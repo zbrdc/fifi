@@ -1,18 +1,19 @@
-//! Format-token probe, committed as an ignored test. The probability of "\n" right after the
-//! tool-call opener on the 922-token pi prompt, whole model, eager, in the layout `FMT_LAYOUT`
-//! names (`native` or `tiled`, the latter by default). `FMT_IDS` is a one-line space-separated id
-//! file (the prompt ids, then `</think>`, `\n\n`, `<tool_call>`); `FMT_NL` is the id of "\n" (198);
-//! `FMT_OUT` a JSON path. The probe reports the softmax over the sampler vocabulary at the last 4
-//! rows and gates nothing. It needs the 3090, `INFERENCE_CUDA_MODEL_GGUF` and the three `FMT_*`
-//! variables, so it is `#[ignore]`d and run by name while it holds the 3090 exclusively:
+//! Format-token probe, committed as an ignored test. It measures the probability of "\n" right
+//! after the tool-call opener on the 922-token pi prompt, whole model, eager. The run uses the
+//! layout `FMT_LAYOUT` names (`native` or `tiled`, the latter by default). `FMT_IDS` is a
+//! one-line space-separated id file (the prompt ids, then `</think>`, `\n\n`, `<tool_call>`).
+//! `FMT_NL` is the id of "\n" (198). `FMT_OUT` is a JSON path. The probe reports the softmax over
+//! the sampler vocabulary at the last 4 rows and gates nothing. It needs the 3090,
+//! `INFERENCE_CUDA_MODEL_GGUF` and the three `FMT_*` variables. So it is `#[ignore]`d and runs by
+//! name while it holds the 3090 exclusively:
 //! `<exe> --ignored --exact family::qwen::qwen36::cuda::r5_fmt::r5_format_token --test-threads=1`.
 //! The optional `FMT_TIERED` is a JSON object in the shape of the gate's `tiered` member
-//! (`{"slots": 40, "threads": 6, "preload": true}`) and runs the tiered expert mode: the layout
-//! must be `native`, the routed expert stacks stay in the file and the banks are attached after
-//! the step, as in the gate, and the output JSON carries the member as `tiered`. Unset, nothing
-//! changes: the plain probe and its output are byte for byte as before.
-//! It is a probe, run alone in its own process: its device phase uses `expect`, so a failure
-//! latches only that process.
+//! (`{"slots": 40, "threads": 6, "preload": true}`). It runs the tiered expert mode. The layout
+//! must be `native`. The routed expert stacks stay in the file. The banks are attached after the
+//! step, as in the gate. The output JSON carries the member as `tiered`. With the variable unset,
+//! nothing changes: the plain probe and its output are byte for byte as before. The probe runs
+//! alone in its own process. Its device phase uses `expect`, so a failure latches only
+//! that process.
 
 use std::{path::PathBuf, time::Instant};
 
@@ -47,7 +48,8 @@ fn required(var: &str) -> String {
         .unwrap_or_else(|| panic!("set {var}"))
 }
 
-/// The tiered plan of `FMT_TIERED` (the gate's member text, checked by the gate's own reader), or `None` when unset.
+/// The tiered plan of `FMT_TIERED` (the gate's member text, checked by the gate's own reader),
+/// or `None` for an unset variable.
 fn tiered_from_env() -> Option<(TieredPlan, String)> {
     let text = std::env::var("FMT_TIERED").ok().filter(|v| !v.is_empty())?;
     let member: serde_json::Value = serde_json::from_str(&text).expect("FMT_TIERED is JSON");
@@ -80,8 +82,8 @@ fn json_f32(value: f32) -> String {
 }
 
 /// Softmax stats of one logits row over the sampler vocabulary: (log-sum-exp, top-5 ids).
-/// Infallible diagnostic formatter: validates length/watch/finiteness without panicking and
-/// surfaces non-finite logits visibly as JSON instead of hiding them.
+/// Infallible diagnostic formatter: checks length/watch/finiteness without panicking and surfaces
+/// non-finite logits visibly as JSON instead of hiding them.
 fn row_stats(logits: &[f32], watch: usize) -> String {
     let Some(row) = logits.get(..SAMPLER_VOCAB) else {
         return format!(
@@ -133,8 +135,8 @@ fn row_stats(logits: &[f32], watch: usize) -> String {
     )
 }
 
-/// The `r5-fmt/1` output document. `member` is the tiered member text of a tiered run; a plain run passes `None` and the
-/// document is byte for byte what the probe wrote before the member existed.
+/// The `r5-fmt/1` output document. `member` is the tiered member text of a tiered run. A plain run
+/// passes `None`, and the document is byte for byte what the probe wrote before the member existed.
 fn output_json(
     n_ids: usize,
     watch: usize,

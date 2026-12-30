@@ -3,18 +3,17 @@
 //! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that
-//!   owns the context and under the dispatch guard. It only enqueues the selected phase(s)
-//!   and returns; the stream is live for the call.
-//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. Sizes,
-//!   alignment and disjointness (`super::Span`) are proved again here, on the extents the
-//!   kernels touch, before the call; the C entry repeats the pointer, alignment and shape
-//!   checks on the addresses.
-//! - The C argument struct is built in one `unsafe` block that cites those checks.
-//! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes
-//!   the device before `cudaFree`.
-//! - The `extern` declaration, the `repr(C)` mirror and every raw pointer are private to this
-//!   file. Nothing is re-exported.
+//! - Callers invoke the launch entry only through `CudaContext::launch_on`, on the thread that owns
+//!   the context and under the dispatch guard. It only enqueues the selected phase(s) and returns.
+//!   The stream is live for the call.
+//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. This file proves
+//!   sizes, alignment and disjointness (`super::Span`) again on the extents the kernels touch
+//!   before the call. The C entry repeats the pointer, alignment and shape checks on the addresses.
+//! - One `unsafe` block builds the C argument struct and cites those checks.
+//! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
+//!   device before `cudaFree`.
+//! - The `extern` declaration, the `repr(C)` mirror and every raw pointer are private to this file.
+//!   Nothing is re-exported.
 
 use core::mem::{align_of, offset_of, size_of};
 use std::ffi::{c_int, c_void};
@@ -27,7 +26,7 @@ use crate::tensor::Dtype;
 /// The fp16 KV mode of `attn_prefill.h` (the KV8 loader arrives with the KV8 cache path).
 pub(in crate::kernels::cuda) const KV_FP16: c_int = 0;
 
-/// Shared tagged-plane ABI; only Q8 affine is submitted through this carrier.
+/// Shared tagged-plane ABI. This carrier submits only Q8 affine.
 #[repr(C)]
 struct AttnKvViewRaw {
     payload: *const c_void,
@@ -674,9 +673,9 @@ fn c_args(io: &AttnPrefillRaw<'_>, views: Option<&AttnKvPairRaw>) -> AttnPrefill
     }
 }
 
-/// Whether the calling thread's current device can run the head_dim 512 kernel (PTX of at
-/// least sm_80 and a shared-memory opt-in of 80 KB per block): a host-only query that
-/// launches nothing. The error is the raw status of a failed query.
+/// Whether the calling thread's current device can run the head_dim 512 kernel. Requires PTX of at
+/// least sm_80 and a shared-memory opt-in of 80 KB per block. This host-only query launches
+/// nothing. The error is the raw status of a failed query.
 pub(in crate::kernels::cuda) fn attn_prefill_d512_supported() -> Result<bool, c_int> {
     let mut supported: c_int = 0;
     // SAFETY: `supported` is a live, writable `c_int` for the whole call; the entry writes it
@@ -690,8 +689,8 @@ pub(in crate::kernels::cuda) fn attn_prefill_d512_supported() -> Result<bool, c_
     }
 }
 
-/// Whether the calling thread's current device can run the direct Q8 head_dim 256 GQA 8
-/// tensor-core kernel (PTX of at least sm_80 and a shared-memory opt-in of 96 KB per block).
+/// Whether the calling thread's current device can run the direct Q8 head_dim 256 GQA 8 tensor-core
+/// kernel. Requires PTX of at least sm_80 and a shared-memory opt-in of 96 KB per block.
 pub(in crate::kernels::cuda) fn attn_prefill_q8_d256_supported() -> Result<bool, c_int> {
     let mut supported: c_int = 0;
     // SAFETY: `supported` is a live, writable `c_int` for the whole call; the entry writes it
@@ -716,9 +715,9 @@ pub(in crate::kernels::cuda) fn attn_prefill_q8_d256_fa2_paged_supported() -> Re
     }
 }
 
-/// Whether the calling thread's current device runs the F16 head_dim 256 kernels at a group of
-/// 4 (16 query heads over 4 kv heads): the launch refuses group 4 where the arm is the SIMT
-/// kernel, which was validated for group 8 only.
+/// Whether the calling thread's current device runs the F16 head_dim 256 kernels at a group of 4.
+/// This group has 16 query heads over 4 kv heads. The launch refuses group 4 where the arm is the
+/// SIMT kernel, which was tested for group 8 only.
 pub(in crate::kernels::cuda) fn attn_prefill_f16_group4_supported() -> Result<bool, c_int> {
     let mut supported: c_int = 0;
     // SAFETY: `supported` is a live, writable `c_int` for the whole call; the entry writes it
@@ -967,7 +966,7 @@ pub(in crate::kernels::cuda) fn attn_prefill_cascade_prefix_paged_launch(
 }
 
 /// Queues the same two kernels with p0 = -1, invalid for both linear and ring positions. The device
-/// re-checks (no partial, NaN out, mask 8) are under test; every other rule of the call holds.
+/// re-checks (no partial, NaN out, mask 8) are under test. Every other rule of the call holds.
 /// Qualified fault path only.
 #[cfg(all(test, feature = "cuda-fault-qualification"))]
 pub(in crate::kernels::cuda) fn attn_prefill_fault_bad_bounds(

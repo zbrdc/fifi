@@ -180,7 +180,7 @@ pub(crate) fn attn_packed_prefill_part_bytes(
 }
 
 /// Chooses the FA2 WMMA prefill split count that fills available SMs while staying within
-/// `part_bytes` (returns `1` when `kv_len` is small or `part_bytes` cannot hold >= 2 splits).
+/// `part_bytes`. Returns `1` for small `kv_len` or for `part_bytes` too small to hold >= 2 splits.
 pub(crate) fn attn_packed_prefill_splits_for(
     part_bytes: usize,
     m: usize,
@@ -282,7 +282,7 @@ struct PackedPlaneBounds {
     v_scales: usize,
 }
 
-/// Checks the head geometry and positive finite scale shared by packed attention calls.
+/// Validates the head geometry and positive finite scale shared by packed attention calls.
 fn check_packed_geometry_and_scale(
     tag: &str,
     scale: f32,
@@ -305,7 +305,7 @@ fn packed_qo_bytes(tag: &str, m: usize, n_head: usize, head_dim: usize) -> Resul
         .ok_or_else(|| EngError::MemoryPlan(format!("{tag} qo bytes overflow")))
 }
 
-/// Validates both packed planes and returns their checked byte bounds.
+/// Validates both packed planes and returns their validated byte bounds.
 fn check_packed_planes(
     tag: &str,
     k_plane: &KvPackedPlane<'_>,
@@ -415,7 +415,8 @@ pub(crate) struct KvPackedPackCall<'b> {
     pub(crate) v_plane: KvPackedPlane<'b>,
     pub(crate) k_sink: Option<DeviceRange<'b>>,
     pub(crate) v_sink: Option<DeviceRange<'b>>,
-    /// Optional device `i32` position word (CUDA graph safe; overrides `pos0` when `Some`).
+    /// Optional device `i32` position word. It is CUDA graph safe.
+    /// A `Some` value overrides `pos0`.
     pub(crate) pos_ptr: Option<DeviceRange<'b>>,
     /// Optional device `i32` status word written `1` on out-of-range device position.
     pub(crate) status_ptr: Option<DeviceRange<'b>>,
@@ -466,7 +467,7 @@ pub(crate) struct AttnPackedPrefillCall<'b> {
     pub(crate) v_plane: KvPackedPlane<'b>,
     pub(crate) k_sink: Option<DeviceRange<'b>>,
     pub(crate) v_sink: Option<DeviceRange<'b>>,
-    /// Optional split-KV partial scratch (`attn_packed_prefill_part_bytes`) when `splits > 1`.
+    /// Optional split-KV partial scratch (`attn_packed_prefill_part_bytes`) for `splits > 1`.
     pub(crate) part: Option<DeviceRange<'b>>,
     pub(crate) out: DeviceRange<'b>,
     pub(crate) proj: Option<DeviceRange<'b>>,
@@ -487,7 +488,7 @@ pub(crate) struct AttnPackedPrefillCall<'b> {
     pub(crate) splits: usize,
     pub(crate) sink_tokens: usize,
     pub(crate) apply_inverse_out: bool,
-    /// `true` when caller already applied forward Hadamard `H_d(D q)` to `q`.
+    /// `true` for a caller that already applied forward Hadamard `H_d(D q)` to `q`.
     pub(crate) q_rotated: bool,
 }
 
@@ -1256,7 +1257,7 @@ impl CudaContext {
     }
 }
 
-/// Checks whether a [`KvPlanePair`] maps directly onto a compiled packed peak kernel.
+/// Tests whether a [`KvPlanePair`] maps directly onto a compiled packed peak kernel.
 pub(crate) fn pair_modes(
     pair: KvPlanePair,
 ) -> Result<(KvPackedPlaneMode, KvPackedPlaneMode), EngError> {

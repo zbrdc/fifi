@@ -1,20 +1,16 @@
-//! The per-card weight-upload manifest: the load plan turned into exact
-//! device bytes and slice plans. This is the host side of the real
-//! GGUF-to-card loading — the loader drives `load` for whole tensors and
-//! `load_sliced` for the planned slices, consuming [`TensorSlice::segments`]
-//! and nothing else, so the file bytes it uploads are exactly the bytes
-//! these plans describe.
+//! The per-card weight-upload manifest: the load plan turned into exact device bytes and slice
+//! plans. This is the host side of the real GGUF-to-card loading. The loader drives `load` for
+//! whole tensors and `load_sliced` for the planned slices. It consumes [`TensorSlice::segments`]
+//! and nothing else, so the file bytes it uploads are exactly the bytes these plans describe.
 //!
-//! The manifest never decides placement: it walks [`shard_loads`], which
-//! derives every range from the SAME [`ShardTable`] the planner selected
-//! and the executor consumes. Byte counts are the planner's exact
-//! [`plan_slice_rows`] figures, not the proportional estimate admission
-//! uses while comparing candidates, so a receipt built from these totals
-//! can be diffed against CUDA's observed allocations without estimation
-//! slack. The DeltaNet `attn_qkv` and `conv1d` slices over-cover the file
-//! by one replicated key copy per card (the kernel pairs value head `h`
-//! with key head `h % 16`); their `sliced_bytes` deliberately count the
-//! replicated copy, because that is what the card uploads and holds.
+//! The manifest never decides placement. It walks [`shard_loads`], which derives every range from
+//! the SAME [`ShardTable`] that the planner selected and the executor consumes. Byte counts are the
+//! planner's exact [`plan_slice_rows`] figures, not the proportional estimate admission uses
+//! while comparing candidates. Thus a receipt built from these totals can be diffed against CUDA's
+//! observed allocations without estimation slack. The DeltaNet `attn_qkv` and `conv1d` slices
+//! over-cover the file by one replicated key copy per card. The kernel pairs value head `h` with
+//! key head `h % 16`. Their `sliced_bytes` deliberately count the replicated copy, because that is
+//! what the card uploads and holds.
 
 use crate::EngError;
 use crate::family::decode_step::shard::{ShardLoad, ShardTable, shard_loads};
@@ -122,7 +118,7 @@ pub(crate) struct CardEntry {
     /// function the slice planner builds on, so the two can never
     /// disagree.
     pub(crate) device_bytes: u64,
-    /// The planned slice when the card loads a slice.
+    /// The planned slice for a card that loads a slice.
     pub(crate) slice: Option<TensorSlice>,
 }
 
@@ -136,8 +132,7 @@ pub(crate) struct CardLoad {
     /// Exact bytes replicated on every card (norms, router, per-head
     /// vectors, shared-expert gate scalars).
     pub(crate) whole_bytes: u64,
-    /// Exact bytes only card 0 uploads (the embedding table); 0 on every
-    /// other card.
+    /// Exact bytes only card 0 uploads (the embedding table). Every other card uploads 0.
     pub(crate) solo_bytes: u64,
 }
 

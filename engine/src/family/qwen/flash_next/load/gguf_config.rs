@@ -1,6 +1,6 @@
-//! The model configuration of a `qwen4exp` GGUF: the metadata keys of shard 1 read into the
-//! same [`Dims`] the `config.json` of the EXL3 pack gives, so every shape check and the memory
-//! plan run on one structure.
+//! The model configuration of a `qwen4exp` GGUF. This module reads the metadata keys of shard
+//! 1 into the same [`Dims`] that the `config.json` of the EXL3 pack gives. Thus every shape check
+//! and the memory plan run on one structure.
 //!
 //! Key by key (GGUF key, then the `config.json` field it replaces):
 //!
@@ -28,15 +28,15 @@
 //! | `context_length` | `max_position_embeddings` |
 //! | token embedding row count | `vocab_size` |
 //!
-//! `expert_weights_norm`, when the file carries it, must be true (the executor renormalises
-//! the top-k weights) and `expert_weights_scale`, when present, must be 0 or 1 (no scaling);
-//! a file that says otherwise is refused by key. The real file carries neither key, so the
+//! A file carrying `expert_weights_norm` must set it to true (the executor renormalises the top-k
+//! weights). A file carrying `expert_weights_scale` must set it to 0 or 1 (no scaling). The loader
+//! refuses a file that says otherwise and names the key. The real file carries neither key, so the
 //! renormalisation stays on, as `norm_topk_prob` absent does in the EXL3 config.
 //!
-//! Fields the GGUF does not carry take the value the EXL3 path gives them:
-//! `split_ngram_parts` has no counterpart (the GGUF holds the n-gram table as one tensor).
-//! `rope.dimension_sections` is read and checked but not used: the model decodes text only, where the
-//! interleaved multi-axis rotary reduces to the plain rotary the step applies.
+//! Fields the GGUF does not carry take the value the EXL3 path gives them. `split_ngram_parts` has
+//! no counterpart because the GGUF holds the n-gram table as one tensor. This module reads
+//! and checks `rope.dimension_sections` but does not use it. The reason is that the model decodes
+//! text only, where the interleaved multi-axis rotary reduces to the plain rotary the step applies.
 
 #![cfg_attr(
     not(any(test, all(feature = "native-cuda", target_os = "linux"))),

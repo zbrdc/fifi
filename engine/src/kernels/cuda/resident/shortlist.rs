@@ -1,5 +1,5 @@
-//! Stable device top-20 selection without a full logits readback. Launch-only; no allocation,
-//! copy or synchronization. The result is a compact candidate list,not a device RNG/draw.
+//! Stable device top-20 selection without a full logits readback. Launch-only with no allocation,
+//! copy or synchronization. The result is a compact candidate list, not a device RNG/draw.
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 use crate::kernels::cuda::native::resident::shortlist::{
@@ -28,7 +28,7 @@ pub(crate) const MASS_SCRATCH_BYTES: usize = raw::MASS_SCRATCH_BYTES;
 /// them).
 #[cfg(test)]
 pub(crate) const PARTS_BYTES: usize = raw::PARTS_BYTES;
-/// The wide width (Bolt's `top_k` 64); [`K`] is the narrow one.
+/// The wide width (Bolt's `top_k` 64). [`K`] is the narrow width.
 pub(crate) const WIDE_K: usize = raw::WIDE_K;
 /// The byte layout of a launch at one ranked width.
 pub(crate) type Shape = raw::Shape;
@@ -48,11 +48,11 @@ pub(crate) struct ShortlistRowsCall<'a> {
     pub(crate) m: usize,
     /// Values per row.
     pub(crate) n: usize,
-    /// Floats between the starts of two logits rows (`>= n`).
+    /// Floats between the first elements of two logits rows (`>= n`).
     pub(crate) ld: usize,
     /// `(m - 1) * ld + n` floats, 4-byte aligned. Read only.
     pub(crate) logits: DeviceRange<'a>,
-    /// Scratch of `m * scratch_stride` bytes, 16-byte aligned; needs no initialization.
+    /// Scratch of `m * scratch_stride` bytes, 16-byte aligned. It needs no initialization.
     pub(crate) scratch: DeviceRange<'a>,
     /// Bytes between the partials of two rows: a multiple of 16, at least the partials of a row at this width.
     pub(crate) scratch_stride: usize,
@@ -194,10 +194,10 @@ impl CudaContext {
     }
 }
 impl CudaContext {
-    /// The softmax mass of the row the shortlist just ranked: sum of
-    /// `expf((logit - top) * inv_temperature)` over the whole row, as [`MASS_PARTS`] f64 partials
-    /// at [`MASS_OFFSET`] of the scratch. One kernel on `stream`; no allocation, copy or
-    /// synchronization. The caller orders the read of the partials after this stream work.
+    /// The softmax mass of the row the shortlist just ranked. It sums
+    /// `expf((logit - top) * inv_temperature)` over the whole row as [`MASS_PARTS`] f64 partials at
+    /// [`MASS_OFFSET`] of the scratch. One kernel runs on `stream` with no allocation, copy
+    /// or synchronization. The caller orders the read of the partials after this stream work.
     pub(crate) fn shortlist_mass(
         &self,
         stream: &DeviceStream,

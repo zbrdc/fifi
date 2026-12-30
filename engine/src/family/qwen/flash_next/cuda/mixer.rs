@@ -1,21 +1,22 @@
 //! The two mixers of a Flash-Next layer on the device: Gated DeltaNet and QSA attention. Each
 //! reads `Mixed(Attn)` (the hyper-connection's mixed row) and writes `BlockOut(Attn)`.
 //!
-//! The in-projections are EXL3 matrices written straight into columns of one projection row
-//! (the plan's `DeltaProj` and `AttnProj`), so no copy kernel moves them. The DeltaNet `b` and
-//! `a` gates are plain F32 matrices widened at upload; they take the router's strided dot (Qwen3.6's
+//! The in-projections are EXL3 matrices written straight into columns of one projection row (the
+//! plan's `DeltaProj` and `AttnProj`). Thus no copy kernel moves them. The DeltaNet `b` and `a`
+//! gates are plain F32 matrices widened at upload. They take the router's strided dot (Qwen3.6's
 //! path for the same gates) into the beta and alpha columns of the row.
 //!
 //! DeltaNet: `qkv | z | b | a` projections, `gdn_conv` over the ring, `gdn_scan_seq` in the
 //! Flash-Next form (grouped key heads, `rsqrt(sum + eps)` L2, sigmoid gate) at one token, the
 //! output projection.
 //!
-//! QSA: `q|gate`, `k`, `v` and the indexer projection, `attn_prep` (q and k norms, rope, the fp16
-//! K/V append), the indexer (pooled keys, scores, selection of the best blocks), the gated sparse
-//! attention over the selected blocks and the open tail, the output projection. For single-token
-//! decode (`m == 1`), both QSA (including `f32` cache) and DeltaNet read the position from the
-//! device word of the step parameters, making the full mixer position-independent for CUDA graph
-//! capture; multi-row prefill (`m > 1`) keeps the routed chunk-parallel WY DeltaNet scan.
+//! QSA runs `q|gate`, `k`, `v` and the indexer projection. Next comes `attn_prep` (q and k norms,
+//! rope, the fp16 K/V append). The indexer runs pooled keys, scores and selection of the best
+//! blocks. Then come the gated sparse attention over the selected blocks and the open tail,
+//! and the output projection. For single-token decode (`m == 1`), QSA (with `f32` cache)
+//! and DeltaNet read position from the step parameters' device word. This makes the full mixer
+//! position-independent for CUDA graph capture. Multi-row prefill (`m > 1`) keeps the routed
+//! chunk-parallel WY DeltaNet scan.
 #![cfg_attr(not(test), allow(dead_code, reason = "staged for the executor"))]
 
 use super::{
@@ -457,10 +458,11 @@ impl FlashStep<'_> {
         )
     }
 
-    /// Mixer for a batched exact decode window: sequence-independent projections and strided
-    /// gate dots run over all `m` rows; every stateful conv, scan, cache append, indexer,
-    /// selection and sparse attention runs one row at a time with that row's state part swapped
-    /// into the shared step, exactly as the solo path does. `positions[r]` is row `r`'s position.
+    /// Mixer for a batched exact decode window. Sequence-independent projections and strided gate
+    /// dots run over all `m` rows. Every stateful conv, scan, cache append, indexer, selection
+    /// and sparse attention runs one row at a time. For each row, the step swaps that row's state
+    /// part into the shared step. The op then runs as in the solo path.
+    /// `positions[r]` is row `r`'s position.
     pub(super) fn mixer_rows(
         &mut self,
         layer: usize,

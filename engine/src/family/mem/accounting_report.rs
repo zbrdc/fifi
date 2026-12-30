@@ -1,17 +1,16 @@
-//! The worker-to-parent accounting report: one immutable snapshot of what an execution owner
-//! committed, published at a lifecycle boundary and validated by the parent against the
+//! The worker-to-parent accounting report is one immutable snapshot of what an execution owner
+//! committed. The owner publishes it at a lifecycle boundary, and the parent checks it against the
 //! reservation it holds.
 //!
-//! This is a contract, not a ledger. Every figure here is owned by an existing owner — the
-//! backing allocator for backed bytes, the state allocation owner for occupancy, the reference
-//! and retention owners for live and retained bytes, the planning contract for the finalized
-//! requirement and `ResourceLedger` for outstanding credits. A figure no owner tracks is
-//! reported as absent, and an absent figure is never read as zero: the parent keeps its
-//! conservative commitment for that category.
+//! This is a contract, not a ledger. The backing allocator owns backed bytes, and the state
+//! allocation owner owns occupancy. The reference and retention owners own live and retained bytes.
+//! The planning contract owns the finalized requirement, and `ResourceLedger` owns outstanding
+//! credits. A figure that no owner tracks is absent, and an absent figure is never read as zero.
+//! The parent keeps its conservative commitment for that category.
 //!
-//! A report never releases anything by itself. Reclamation requires confirmed backing
-//! reclamation or an explicitly relinquished admission commitment, decided by the existing
-//! resource owner.
+//! A report never releases anything by itself. Reclamation requires confirmation of backing
+//! reclamation or an explicitly relinquished admission commitment. The existing resource
+//! owner decides.
 
 use serde::{Deserialize, Serialize};
 
@@ -22,23 +21,23 @@ use crate::family::mem::resource_ledger::{
 /// One resource category inside a report.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct CategoryAccounting {
-    /// The physical domain this row describes, so a row is never applied to another domain's
-    /// allocation once residency is hierarchical.
+    /// The physical domain this row describes. Thus a row is never applied to another domain's
+    /// allocation after residency becomes hierarchical.
     pub(crate) domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
     /// The category this row describes, so a report is never applied to another reservation.
     pub(crate) category: ResourceCategory,
-    /// The resolved requirement for the admitted configuration, when the planning contract
-    /// states one for this category.
+    /// The resolved requirement for the admitted configuration, present for categories where the
+    /// planning contract states one.
     pub(crate) finalized_requirement_bytes: Option<u64>,
     /// Physical memory currently committed to the resource.
     pub(crate) backed_bytes: u64,
     /// Physical backing containing materialized, valid state.
     pub(crate) occupied_bytes: Option<u64>,
-    /// Occupied backing protected by active execution, readers, writers, pins or outstanding
-    /// device operations. Absent when no owner tracks reference lifecycle for this category.
+    /// Occupied backing protected by active execution, readers, writers, pins or outstanding device
+    /// operations. Absent for categories where no owner tracks reference lifecycle.
     pub(crate) live_bytes: Option<u64>,
-    /// Occupied backing under a preservation obligation. Overlaps `live_bytes`; the two are
-    /// never added together.
+    /// Occupied backing under a preservation obligation. Overlaps `live_bytes`. The two are never
+    /// added together.
     pub(crate) retained_bytes: Option<u64>,
     /// Separately attributable metadata and auxiliary backing.
     pub(crate) sidecar_bytes: Option<u64>,
@@ -48,7 +47,7 @@ pub(crate) struct CategoryAccounting {
 
 impl CategoryAccounting {
     /// The lifecycle invariant, checked only over the figures this report carries:
-    /// `0 <= live <= occupied <= backed`. An absent figure is not a violation; it withholds the
+    /// `0 <= live <= occupied <= backed`. An absent figure is not a violation. It withholds the
     /// authority the parent would otherwise have.
     pub(crate) fn invariant_holds(&self) -> bool {
         if let Some(occupied) = self.occupied_bytes
@@ -77,17 +76,17 @@ impl CategoryAccounting {
 }
 
 /// Builds report rows for the non-device physical domains from the worker's authoritative
-/// [`crate::family::mem::resource_ledger::ResourceLedger`]. Host RAM and local NVMe are published
-/// only when the ledger actually records backing for that domain/category; a domain or category
-/// with no owner-stated backing stays absent and keeps the parent's conservative commitment.
-/// Device rows remain owned by the step's KV/expert owners and are not duplicated here.
+/// [`crate::family::mem::resource_ledger::ResourceLedger`]. Publishes host RAM and local NVMe only
+/// for a domain/category where the ledger actually records backing. A domain or category with no
+/// owner-stated backing stays absent and keeps the parent's conservative commitment. The step's
+/// KV/expert owners keep ownership of device rows, and this function does not duplicate them.
 ///
-/// A category the ledger states out of this report's commit order (`occupied` above `backed`, or
-/// `live` above `occupied`) is not published either: [`AccountingReport::invariant_holds`] gates
-/// the whole snapshot, so one such row would refuse the step's own device rows. The ledger states
-/// some categories in another sense — the local-NVMe owner reports occupancy as committed bytes
-/// against physically used backing — and that sense is not a contradiction about physical memory.
-/// The category stays absent, which withholds that category's release and nothing else.
+/// A category stated out of this report's commit order (`occupied` above `backed`, or `live` above
+/// `occupied`) is also not published. [`AccountingReport::invariant_holds`] gates the whole
+/// snapshot, so one such row would refuse the step's own device rows. The ledger states some
+/// categories in another sense: the local-NVMe owner reports occupancy as committed bytes against
+/// physically used backing. That sense is not a contradiction about physical memory. The category
+/// stays absent, which withholds that category's release and nothing else.
 pub(crate) fn ledger_non_device_rows(
     ledger: &crate::family::mem::resource_ledger::ResourceLedger,
 ) -> Vec<CategoryAccounting> {
@@ -169,7 +168,8 @@ impl VerifiedExcess {
 pub(crate) struct AccountingReport {
     /// The worker instance that produced it, distinct across restarts.
     pub(crate) worker_instance_id: String,
-    /// The parent admission commitment this allocation belongs to, when the worker was told it.
+    /// The parent admission commitment this allocation belongs to (absent for workers that were not
+    /// told it).
     pub(crate) reservation_id: Option<String>,
     /// The parent's commitment version this report was produced against. A report whose version
     /// no longer matches the parent's current commitment is stale and authorizes nothing.
@@ -182,8 +182,8 @@ pub(crate) struct AccountingReport {
 }
 
 impl AccountingReport {
-    /// Builds an unbound worker report whose device rows are the step's own facts; owner-stated
-    /// non-device ledger backing is appended without replacing or duplicating device rows.
+    /// Builds an unbound worker report whose device rows are the step's own facts. Appends
+    /// owner-stated non-device ledger backing without replacing or duplicating device rows.
     pub(crate) fn from_worker_categories(
         generation: u64,
         categories: Vec<CategoryAccounting>,
@@ -203,8 +203,8 @@ impl AccountingReport {
         report
     }
 
-    /// Every category row must satisfy the invariant. The report as a whole is refused when one
-    /// does not; the parent keeps its commitments and diagnoses.
+    /// Every category row must satisfy the invariant. A single failing row makes the parent refuse
+    /// the whole report. The parent then keeps its commitments and diagnoses.
     pub(crate) fn invariant_holds(&self) -> bool {
         self.categories
             .iter()
@@ -223,12 +223,12 @@ impl AccountingReport {
 
     /// Whether this report may authorize reconciliation at all.
     ///
-    /// A report never releases by itself: reclamation follows confirmed backing reclamation or an
-    /// explicitly relinquished admission commitment, decided by the resource owner. Beyond that,
-    /// the parent cannot bind a report that names no reservation, and cannot reason about a
-    /// category whose occupancy and liveness no owner reported. Either gap keeps the commitment.
-    /// Whether this report can authorize reconciliation for one category: the reservation is
-    /// bound, the lifecycle invariant holds, and this category's row is present and complete.
+    /// A report never releases by itself. Reclamation follows confirmation of backing reclamation
+    /// or an explicitly relinquished admission commitment, decided by the resource owner. Beyond
+    /// that, the parent cannot bind a report that names no reservation. It also cannot reason about
+    /// a category whose occupancy and liveness no owner reported. Either gap keeps the commitment.
+    /// Whether this report can authorize reconciliation for one category: the reservation is bound,
+    /// the lifecycle invariant holds, and this category's row is present and complete.
     ///
     /// Authorization is per category on purpose. A category this report cannot account for keeps
     /// its commitment, and one it can account for does not wait on the others.
@@ -251,7 +251,7 @@ impl AccountingReport {
                 .is_some_and(CategoryAccounting::is_complete)
     }
 
-    /// The row for one domain and category, when the report carries it.
+    /// The row for one domain and category, for reports that carry it.
     pub(crate) fn row(
         &self,
         domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
@@ -265,12 +265,13 @@ impl AccountingReport {
     /// Verifies this report against the parent's own binding and returns the excess it proves
     /// reclaimable from `parent_backed_bytes` for one domain and category.
     ///
-    /// The check is fail-closed: a missing worker identity, reservation identity, stale or absent
-    /// commitment version, absent or stale allocation generation, a broken lifecycle invariant,
-    /// a missing or incomplete row, or a disagreement with the parent's own requirement or
-    /// outstanding credit withholds the token and keeps the conservative commitment. Physical
-    /// backing and the parent's logical reservation remain distinct: only the excess above both
-    /// the parent's obligation and the worker's reported backing is authorized.
+    /// The check is fail-closed and withholds the token while keeping the conservative commitment
+    /// on any failure. Failure causes are: missing worker identity, missing reservation identity,
+    /// stale or absent commitment version, or absent or stale allocation generation. Other failure
+    /// causes are: a broken lifecycle invariant, a missing or incomplete row, or a disagreement
+    /// with the parent's requirement or outstanding credit. Physical backing and the parent's
+    /// logical reservation remain distinct. Only the excess above both the parent's obligation
+    /// and the worker's reported backing is authorized.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verified_excess(
         &self,
@@ -341,7 +342,7 @@ impl AccountingReport {
 /// An owner that states accounting at its lifecycle boundary. Most owners own no publication
 /// point and keep the defaults.
 pub(crate) trait AccountingOwner {
-    /// This owner's accounting publication point, when it owns one.
+    /// This owner's accounting publication point, present for owners that own one.
     fn accounting_slot(&self) -> Option<AccountingSlot> {
         None
     }
@@ -421,9 +422,9 @@ macro_rules! forward_accounting_owner {
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) use forward_accounting_owner;
 
-/// The execution owner's publication point. The owner assembles a snapshot on its own thread at
-/// a lifecycle boundary and publishes it here; the router reads the latest published snapshot and
-/// never traverses mutable execution state.
+/// The execution owner's publication point. The owner assembles a snapshot on its own thread at a
+/// lifecycle boundary and publishes it here. The router reads the latest published snapshot
+/// and never traverses mutable execution state.
 ///
 /// A snapshot in flight is not published, and an invalidated slot reports nothing, so a reader
 /// never sees a half-assembled report.
@@ -452,9 +453,9 @@ struct SlotInner {
     /// The parent commitment this worker was admitted under, and its version.
     reservation: Option<(String, u64)>,
     report: Option<AccountingReport>,
-    /// Monotonic backing generation stamped into every published snapshot. It advances when the
-    /// owner's own generation key changes, so a stale snapshot can never authorize a newer
-    /// allocation and a steady decode pays no extra work.
+    /// Monotonic backing generation stamped into every published snapshot. It advances on changes
+    /// to the owner's own generation key. Thus a stale snapshot can never authorize a newer
+    /// allocation, and a steady decode pays no extra work.
     allocation_generation: u64,
 }
 
@@ -478,9 +479,9 @@ impl AccountingSlot {
         Self::default()
     }
 
-    /// Name the worker instance this slot publishes for. Until it is named, nothing is published:
-    /// a report without a worker identity cannot be bound to a reservation, so the parent keeps
-    /// its conservative commitment instead of reading an anonymous report.
+    /// Name the worker instance this slot publishes for. Until then, this slot publishes nothing. A
+    /// report without a worker identity cannot be bound to a reservation. Thus the parent keeps its
+    /// conservative commitment instead of reading an anonymous report.
     pub(crate) fn set_worker_instance(&self, id: &str) {
         lock(&self.inner).worker_instance_id = Some(id.to_owned());
         self.mark_dirty();
@@ -509,7 +510,7 @@ impl AccountingSlot {
     }
 
     /// Record that a committed lifecycle transition changed what the owner would report. Owners
-    /// call this; no boundary polls for it.
+    /// call this. No boundary polls for it.
     pub(crate) fn mark_dirty(&self) {
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -533,7 +534,7 @@ impl AccountingSlot {
     }
 
     /// Name the parent commitment this worker's allocation belongs to. The parent stays the
-    /// reservation owner; the worker only carries the identity it was admitted under.
+    /// reservation owner. The worker only carries the identity it was admitted under.
     pub(crate) fn set_reservation(&self, reservation_id: &str, commitment_version: u64) {
         lock(&self.inner).reservation = Some((reservation_id.to_owned(), commitment_version));
         // A report published before this identity was known must not outlive it.
@@ -567,8 +568,8 @@ impl AccountingSlot {
         true
     }
 
-    /// Withdraw the snapshot: an allocation transition is underway, or the lifecycle ended. The
-    /// next boundary republishes even if the facts look unchanged.
+    /// Withdraw the snapshot because an allocation transition is underway or the lifecycle ended.
+    /// The next boundary republishes even for facts that look unchanged.
     pub(crate) fn invalidate(&self) {
         let mut inner = lock(&self.inner);
         inner.report = None;
@@ -577,10 +578,10 @@ impl AccountingSlot {
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Publish the backed rows an owner states at `generation`, unless the owner marked no
-    /// committed transition and the generation was already published. Rows carry only physical
-    /// backing; occupancy, liveness, retention and credit stay absent so nothing reads them as
-    /// zero.
+    /// Publish the backed rows an owner states at `generation`. Skip publication for an
+    /// already-published generation with no marked committed transition. Rows carry only physical
+    /// backing. Occupancy, liveness, retention and credit stay absent so nothing reads them
+    /// as zero.
     pub(crate) fn publish_backing_rows(
         &self,
         generation: u64,
@@ -620,9 +621,9 @@ impl AccountingSlot {
         )
     }
 
-    /// Publish the two arena rows a card step owns: its KV/recurrent state arena and its
-    /// per-step scratch arena. The backing generation advances only when the bytes change, so an
-    /// unchanged device publishes once and an ordinary decode takes no publication lock.
+    /// Publish the two arena rows a card step owns: its KV/recurrent state arena and its per-step
+    /// scratch arena. The backing generation advances only on byte changes. Thus an unchanged
+    /// device publishes once, and an ordinary decode takes no publication lock.
     pub(crate) fn publish_arena_backing(&self, state_bytes: u64, scratch_bytes: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let previous = (
@@ -660,15 +661,15 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// What an owner holds right now, stated from the allocations it currently owns.
 ///
-/// A statement is taken at one moment: an owner builds a fresh tally from its live allocations
-/// each time it publishes, so destruction, replacement, an allocation that failed and rolled
-/// back, an ownership transfer and a progressive unmap all appear as a smaller statement rather
-/// than as a stale accumulation. A view is not an allocation and is never recorded. Bytes an
-/// owner only shares with another owner are recorded apart from the bytes it owns, so a shared
-/// buffer is never claimed as this owner's backing.
+/// A statement is taken at one moment. An owner builds a fresh tally from its live allocations on
+/// each publication. Thus destruction, replacement, a failed allocation that rolled back, an
+/// ownership transfer, and a progressive unmap all appear as a smaller statement. They do not leave
+/// a stale accumulation. A view is not an allocation and is never recorded. Bytes an owner only
+/// shares with another owner are recorded apart from owned bytes. Thus a shared buffer is never
+/// claimed as this owner's backing.
 ///
-/// The tally is an observation. It feeds the existing ledger and accounting contracts and is not
-/// a second resource authority: it states bytes, and it never grants, reserves or releases them.
+/// The tally is an observation. It feeds the existing ledger and accounting contracts and is not a
+/// second resource authority. It states bytes, and it never grants, reserves or releases them.
 #[derive(Clone, Default)]
 pub struct BackingTally {
     inner: std::rc::Rc<std::cell::RefCell<BackingRows>>,
@@ -690,7 +691,7 @@ pub struct BackingRow {
     pub physical_bytes: u64,
     /// Logical capacity the owner holds, which may exceed what is physically backed.
     pub logical_bytes: u64,
-    /// Bytes actually moved across a tier boundary, when the owner observed the movement.
+    /// Bytes actually moved across a tier boundary, for movements the owner observed.
     pub transferred_bytes: Option<u64>,
 }
 
@@ -761,8 +762,8 @@ impl BackingTally {
     }
 }
 
-/// The publication point of a card step whose two arenas are fixed for the owner's lifetime.
-/// The owner stores this by value; dropping it withdraws the published report.
+/// The publication point of a card step whose two arenas are fixed for the owner's lifetime. The
+/// owner stores this by value. Dropping it withdraws the published report.
 pub(crate) struct ArenaAccounting {
     slot: AccountingSlot,
     state_bytes: u64,

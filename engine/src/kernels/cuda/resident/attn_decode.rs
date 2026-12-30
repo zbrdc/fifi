@@ -2,36 +2,36 @@
 //!
 //! Split-KV decode attention with a fixed-order combine.
 //!
-//! [`CudaContext::attn_decode`] queues two kernels on a [`DeviceStream`] and returns: the part
-//! kernel gives every (split, kv head, token) block one partial softmax of its key range, and the
+//! [`CudaContext::attn_decode`] queues two kernels on a [`DeviceStream`] and returns. The part
+//! kernel gives every (split, kv head, token) block one partial softmax of its key range. The
 //! combine kernel merges the partials in split-index order (no float atomic), divides, applies
-//! `sigmoid(gate)` when `proj` is given and writes `out`. The call allocates nothing, copies
-//! nothing and never synchronizes; a fault in the queued work surfaces at the next synchronize of
+//! `sigmoid(gate)` with `proj` present, and writes `out`. The call allocates nothing, copies
+//! nothing, and never synchronizes. A fault in the queued work surfaces at the next synchronize of
 //! the stream and latches the backend there.
 //!
 //! What the caller guarantees:
-//! - `kv_len` is a device `i32` word read when the kernels run, so one captured graph serves every
-//!   position. Token 0 sees the keys `0..kv_len`, token `t` sees `0..kv_len + t`, cut to the last
-//!   `window` positions when `window > 0`. For a decode step `kv_len = pos + 1` after `attn_prep`
-//!   appended row `pos`; `attn_prep`'s `pos_dev` and this word must come from one `StepParams`,
-//!   because an out-of-range `*pos_dev` is a silent out-of-bounds write in `attn_prep` that this
-//!   kernel cannot repair.
-//! - The cache rows `0..kv_len + m - 1` (or the ring cells) hold the appended K and V before the
-//!   call is queued, ordered on the same stream or by an event.
+//! - `kv_len` is a device `i32` word read at kernel execution time, so one captured graph serves
+//!   every position. Token 0 sees the keys `0..kv_len`, and token `t` sees `0..kv_len + t`. For
+//!   `window > 0`, the visible keys are cut to the last `window` positions. For a decode step,
+//!   `kv_len = pos + 1` after `attn_prep` appended row `pos`. The `attn_prep` `pos_dev` and this
+//!   word must come from one `StepParams`. An out-of-range `*pos_dev` causes a silent out-of-bounds
+//!   write in `attn_prep` that this kernel cannot remedy.
+//! - The cache rows `0..kv_len + m - 1` (or the ring cells) hold the appended K and V
+//!   before queuing the call. This ordering comes from the same stream or an event.
 //! - `part` is scratch that is dead after the call. Any use of its bytes on another stream (the
-//!   arena may share them) must be ordered by an event; the overlap check of this call covers this
+//!   arena may share them) must be ordered by an event. The overlap check of this call covers this
 //!   call only.
 //!
-//! A `kv_len` outside `1..=cache_rows - (m - 1)` (a linear cache; any value in `1..2^30` for a
-//! ring) makes `out` NaN. The host cannot check a device word, so the non-finite logit check ends
-//! the job instead: a non-finite `out` reaches the logits and is status bit 2 (Backend `sample`),
-//! and an invalid `pos`/`kv_len` pair is bit 4 (Backend `step_params`).
+//! A `kv_len` outside `1..=cache_rows - (m - 1)` (linear cache) or outside `1..2^30` (ring) makes
+//! `out` NaN. The host cannot check a device word, so the non-finite logit check ends the job
+//! instead. A non-finite `out` reaches the logits and is status bit 2 (Backend `sample`). An
+//! invalid `pos`/`kv_len` pair is bit 4 (Backend `step_params`).
 //!
-//! Every other argument is checked here, before any native call, and refused as `BadRequest`:
-//! the rules below mirror `valid()` of `attn_decode.cu`, so the native entry cannot return
+//! Every other argument is checked here, before any native call, and refused as `BadRequest`. The
+//! rules below mirror `valid()` of `attn_decode.cu`, so the native entry cannot return
 //! `INVALID_ARGUMENT` (which would latch the backend). Local rules carry the tag
-//! `attn_decode: <rule>`; size, alignment and overlap are refused by `require_fit` and
-//! `require_apart` with their own texts.
+//! `attn_decode: <rule>`. Size, alignment, and overlap are refused by `require_fit`
+//! and `require_apart` with their own texts.
 
 use std::ffi::c_int;
 
@@ -53,8 +53,8 @@ const TILE_KEYS: usize = 32;
 const MAX_MIN_KEYS: usize = 1 << 20;
 const SCALE_LIMIT: f32 = 1e30;
 
-/// Geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads (8 or 16
-/// per kv head), `head_dim` 128 or 256, a cache of `cache_rows` rows and the row length `ld` of
+/// Geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads (8 or 16 per kv
+/// head). `head_dim` is 128 or 256, and the cache has `cache_rows` rows. `ld` is the row length of
 /// the projection (0 or unused without `proj`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttnShape {
@@ -66,9 +66,10 @@ pub(crate) struct AttnShape {
     pub(crate) ld: usize,
 }
 
-/// Which positions a token sees: `window` 0 is all of them, else the last `window` (the token's
-/// own position counts as one); `ring` 0 is a linear cache, else position `p` lives in row
-/// `p % ring` (needs `window > 0` and `window + m - 1 <= ring <= cache_rows`).
+/// Which positions a token sees: `window` 0 is all of them. Otherwise it sees the last `window`
+/// positions (the token's own position counts as one). `ring` 0 is a linear cache. Otherwise
+/// position `p` lives in row `p % ring`. This requires `window > 0`
+/// and `window + m - 1 <= ring <= cache_rows`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttnSpan {
     pub(crate) window: i64,
@@ -109,13 +110,14 @@ impl AttnSplit {
 /// One decode attention call. All ranges are device ranges of this context.
 ///
 /// - `q`: f32 `[m][n_head][head_dim]`, 16-byte aligned, after RMSNorm and rope, not scaled.
-/// - `proj`: none (no output gate) or f32 `[m][ld]` with `ld >= n_head * 2 * head_dim`; head
-///   `h`'s gate is at column `h * 2 * head_dim + head_dim + d`.
+/// - `proj`: none (no output gate) or f32 `[m][ld]` with `ld >= n_head * 2 * head_dim`. Head `h`'s
+///   gate is at column `h * 2 * head_dim + head_dim + d`.
 /// - `k_cache`, `v_cache`: fp16 `[cache_rows][n_kv_head][head_dim]`, 16-byte aligned.
 /// - `kv_len`: one device `i32`, 4-byte aligned.
 /// - `part`: f32 scratch of [`attn_part_bytes`] bytes, 16-byte aligned, needs no initialization.
 /// - `out`: f32 `[m][n_head * head_dim]`.
-/// - `scale`: multiplies the scores, finite and in `(0, 1e30)`; `1/sqrt(256) = 0.0625` for Qwen3.6.
+/// - `scale`: multiplies the scores, finite and in `(0, 1e30)`. For Qwen3.6, it is
+///   `1/sqrt(256) = 0.0625`.
 pub(crate) struct AttnDecodeCall<'b> {
     pub(crate) shape: AttnShape,
     pub(crate) span: AttnSpan,
@@ -308,8 +310,8 @@ fn check_fit(call: &AttnDecodeCall<'_>, need: &Needs) -> Result<(), EngError> {
     require_fit("out", &call.out, need.out, 4)
 }
 
-/// Rule (6), disjointness: `out` and `part` are written, so each is apart from every other
-/// range; the inputs may overlap each other.
+/// Rule (6), disjointness: `out` and `part` are written, so each is apart from every other range.
+/// The inputs may overlap each other.
 fn check_apart(call: &AttnDecodeCall<'_>, need: &Needs) -> Result<(), EngError> {
     let out = Claim::of("out", &call.out, need.out);
     let part = Claim::of("part", &call.part, need.part);
@@ -333,17 +335,18 @@ fn check_apart(call: &AttnDecodeCall<'_>, need: &Needs) -> Result<(), EngError> 
 }
 
 impl CudaContext {
-    /// Queues the decode attention of `call` on `stream`: the part kernel, then the combine
-    /// kernel. Returns when both are queued; the output is valid after the stream drained.
+    /// Queues the decode attention of `call` on `stream`: the part kernel, then the combine kernel.
+    /// Returns after both are queued. The output is valid after the stream drained.
     ///
-    /// The module doc lists what the caller guarantees (the `kv_len` word, the appended cache
-    /// rows, the ordering of any other-stream use of `part`) and the NaN rule for a `kv_len`
-    /// outside its range.
+    /// The module doc lists the caller guarantees: the `kv_len` word, the appended cache rows,
+    /// and the ordering of any other-stream use of `part`. It also states the NaN rule for an
+    /// out-of-range `kv_len`.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// stream or buffer of another context, an integer that does not fit `i32`, a geometry,
-    /// window, ring, split or scale the kernel refuses, a range that is too short or misaligned,
-    /// and an `out` or `part` range that overlaps another range of the call.
+    /// Returns `BadRequest`, before any native call and with the backend unchanged, for invalid
+    /// arguments. Invalid cases are a stream or buffer of another context, or an integer outside
+    /// `i32`. Invalid cases also include a refused geometry, window, ring, split, or scale. Short
+    /// or misaligned ranges, or an `out` or `part` range overlapping another call range, also
+    /// return that error.
     pub(crate) fn attn_decode(
         &self,
         stream: &DeviceStream,
@@ -352,8 +355,8 @@ impl CudaContext {
         self.attn_decode_inner(stream, call, None)
     }
 
-    /// Adds one raw F32 zero-value softmax logit per query head, without QK scaling.
-    /// Sinks must be disjoint from out/part; the device kv_len and capture contract is unchanged.
+    /// Adds one raw F32 zero-value softmax logit per query head, without QK scaling. Sinks must be
+    /// disjoint from out/part. The device kv_len and capture contract is unchanged.
     #[allow(dead_code)] // Staged until a model caller is qualified.
     pub(crate) fn attn_decode_sinks(
         &self,

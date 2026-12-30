@@ -1,9 +1,9 @@
 //! Device-memory admission for the CUDA loader.
 //!
-//! Pure arithmetic over byte counts: nothing here calls CUDA, so the admission
-//! test also runs on hosts without a driver. The loader computes the device
-//! size of every tensor, adds the KV cache, the work buffers, and the headroom,
-//! and compares the sum with the free device memory before the first upload.
+//! Pure arithmetic over byte counts. Nothing here calls CUDA, so the admission test also runs on
+//! hosts without a driver. The loader computes the device size of every tensor and adds the KV
+//! cache, work buffers, and headroom. It compares the sum with the free device memory before the
+//! first upload.
 
 use crate::EngError;
 use crate::weights::{GgufType, SMALL_VECTOR_BYTES};
@@ -13,11 +13,10 @@ pub(crate) const TILE_ROWS: u64 = 8;
 pub(crate) const TILE_COLS: u64 = 256;
 /// `kern::kMaxK`: the longest row the vendored matmul accepts.
 pub(crate) const MAX_COLS: u64 = 32768;
-/// Bytes of one tile: `kTileVecs` of `mma884::Q4_K`, `mma884::Q6_K` and
-/// `mma884::Q8_0` times 16. Q4_K, Q8_0 and Q5_0 tiles hold the same bytes as
-/// their ggml blocks; Q6_K tiles add precomputed fp16 scales and are larger
-/// than the ggml blocks. A Q5_0 tile is 8 rows of 128 values (4 blocks of 22
-/// bytes per row) and is built on the host, not by the vendored repack.
+/// Bytes of one tile: `kTileVecs` of `mma884::Q4_K`, `mma884::Q6_K` and `mma884::Q8_0` times 16.
+/// Q4_K, Q8_0 and Q5_0 tiles hold the same bytes as their ggml blocks. Q6_K tiles add precomputed
+/// fp16 scales and are larger than the ggml blocks. A Q5_0 tile holds 8 rows of 128 values (4
+/// blocks of 22 bytes per row). The host builds it, not the vendored repack.
 const Q4K_TILE_BYTES: u64 = 72 * 16;
 const Q6K_TILE_BYTES: u64 = 112 * 16;
 const Q8_0_TILE_BYTES: u64 = 136 * 16;
@@ -41,12 +40,11 @@ pub(crate) struct Demand {
 
 /// Device bytes of the tensor `name` after upload.
 ///
-/// `dims` is in GGUF order: `dims[0]` is the row length, the product of the
-/// rest is the row count. Q4_K, Q6_K, Q8_0 and Q5_0 are stored as tiles, so
-/// their row length must be a multiple of the tile columns (256, or 128 for
-/// Q5_0) and at most 32768, and their row count a multiple of 8. F32 and F16
-/// are stored as read. Any other type, or a shape the tiles cannot hold, fails
-/// with `EngError::Checkpoint` naming the tensor.
+/// `dims` is in GGUF order: `dims[0]` is the row length, and the product of the rest is the row
+/// count. The layout stores Q4_K, Q6_K, Q8_0 and Q5_0 as tiles. Thus their row length must be a
+/// multiple of the tile columns (256, or 128 for Q5_0) and at most 32768. Their row count must
+/// also be a multiple of 8. The layout stores F32 and F16 as read. Any other type, or a shape the
+/// tiles cannot hold, fails with `EngError::Checkpoint` naming the tensor.
 pub(crate) fn device_bytes(name: &str, ty: GgufType, dims: &[u64]) -> Result<u64, EngError> {
     let overflow = || EngError::MemoryPlan(format!("tensor {name}: device size overflows u64"));
     let (&cols, rest) = dims
@@ -85,7 +83,7 @@ pub(crate) fn device_bytes(name: &str, ty: GgufType, dims: &[u64]) -> Result<u64
         .ok_or_else(overflow)
 }
 
-/// Values per block and bytes per block of the native-layout types: the vendored four
+/// Values per block and bytes per block of the native-layout types. These include the vendored four
 /// plus the in-house Q5_K (176 bytes per 256) and Q4_0 (18 bytes per 32).
 const fn native_block(ty: GgufType) -> Option<(u64, u64)> {
     match ty {
@@ -113,13 +111,13 @@ const fn native_block(ty: GgufType) -> Option<(u64, u64)> {
     }
 }
 
-/// Device bytes of the tensor `name` after a native upload: the file's own
-/// blocks, row-major, exactly the source bytes. Q4_K, Q5_0, Q6_K, Q8_0, Q5_K and Q4_0. There is no
-/// 8-row rule and no tile-column rule: any row count from one up loads, and `dims[0]` must be
-/// a positive multiple of the type's block size up to `MAX_COLS`. The count differs from the
-/// tiles only for Q6_K, which needs 1680 native against 1792 tile bytes per 8x256 rows.
-/// F32 and F16 count as in [`device_bytes`]: both layouts load them as raw copies. Any other
-/// type fails with `EngError::Checkpoint` naming the tensor.
+/// Device bytes of the tensor `name` after a native upload: the file's own blocks, row-major,
+/// exactly the source bytes. This covers Q4_K, Q5_0, Q6_K, Q8_0, Q5_K and Q4_0. There is no 8-row
+/// rule and no tile-column rule. Any row count from one up loads. `dims[0]` must be a positive
+/// multiple of the type's block size up to `MAX_COLS`. The count differs from the tiles only for
+/// Q6_K, which needs 1680 native against 1792 tile bytes per 8x256 rows. F32 and F16 count as in
+/// [`device_bytes`]: both layouts load them as raw copies. Any other type fails with
+/// `EngError::Checkpoint` naming the tensor.
 pub(crate) fn native_device_bytes(name: &str, ty: GgufType, dims: &[u64]) -> Result<u64, EngError> {
     if matches!(ty, GgufType::F32 | GgufType::F16 | GgufType::Bf16) {
         return device_bytes(name, ty, dims);
@@ -170,9 +168,9 @@ pub(crate) fn q8_0_encoded_bytes(name: &str, dims: &[u64]) -> Result<u64, EngErr
         .ok_or_else(overflow)
 }
 
-/// One device's slice of a native tensor: the dims it uploads under, its
-/// device bytes, and the source byte segments that assemble it, in upload
-/// order. Segments are relative to the tensor's first data byte.
+/// One device's slice of a native tensor. It holds the dims it uploads under, its device bytes,
+/// and the source byte segments that assemble it, in upload order. Segments are relative to the
+/// tensor's first data byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TensorSlice {
     pub(crate) dims: Vec<u64>,
@@ -191,15 +189,13 @@ const fn slice_unit(ty: GgufType) -> Option<(u64, u64)> {
     }
 }
 
-/// Plans the slice of a native tensor covering columns `cols` and rows
-/// `rows` (both in values, GGUF order: `dims[0]` is the row length,
-/// `dims[1]` the rows per plane, `dims[2]` the planes of a stack). The
-/// row range applies inside every plane, which is how an expert stack is
-/// cut by intermediate width. The full tensor must itself satisfy the
-/// native layout rules, exactly as [`native_device_bytes`] checks them,
-/// and the slice bytes are that function's count on the sliced dims, so
-/// admission and assembly can never disagree. A whole-tensor slice is one
-/// segment: the 1-device upload is byte-identical to today's.
+/// Plans the slice of a native tensor covering columns `cols` and rows `rows` (both in values, in
+/// GGUF order). In that order, `dims[0]` is the row length, `dims[1]` is the rows per plane,
+/// and `dims[2]` is the planes of a stack. The row range applies inside every plane, which is
+/// how an expert stack is cut by intermediate width. The full tensor must itself satisfy the native
+/// layout rules, exactly as [`native_device_bytes`] checks them. The slice bytes equal
+/// that function's count on the sliced dims. Thus admission and assembly can never disagree. A
+/// whole-tensor slice is one segment. The 1-device upload is byte-identical to today's.
 #[cfg(test)]
 pub(crate) fn plan_slice(
     name: &str,
@@ -211,11 +207,10 @@ pub(crate) fn plan_slice(
     plan_slice_rows(name, ty, dims, cols, &[rows])
 }
 
-/// Like [`plan_slice`], with several row ranges concatenated in order: the
-/// sliced tensor's rows are the ranges' rows in the given order. A fused
-/// tensor whose rows group several logical matrices (the DeltaNet `attn_qkv`
-/// channels are Q, then K, then V) slices into one range per group, and the
-/// device layout keeps that order. Ranges must be ascending and disjoint.
+/// Like [`plan_slice`], with several row ranges concatenated in order. The sliced tensor's rows are
+/// the ranges' rows in the given order. A fused tensor whose rows group several logical matrices
+/// slices into one range per group. For example, the DeltaNet `attn_qkv` channels are Q, then K,
+/// then V. The device layout keeps that order. Ranges must be ascending and disjoint.
 pub(crate) fn plan_slice_rows(
     name: &str,
     ty: GgufType,
@@ -326,9 +321,9 @@ pub(crate) fn plan_slice_rows(
     })
 }
 
-/// Assembles a planned slice from the tensor's source bytes. The loader
-/// reads the same segments from the file instead of a memory slice; both
-/// consume [`TensorSlice::segments`] and nothing else.
+/// Assembles a planned slice from the tensor's source bytes. The loader reads the same
+/// segments from the file instead of a memory slice. Both consume [`TensorSlice::segments`]
+/// and nothing else.
 pub(crate) fn assemble_slice(source: &[u8], slice: &TensorSlice) -> Result<Vec<u8>, EngError> {
     let total = usize::try_from(slice.bytes).map_err(|_| {
         EngError::MemoryPlan("cuda slice assembly: byte count overflows usize".into())
@@ -418,9 +413,9 @@ fn admit_with_topology(
 
 /// Admits `demand` against `free` device bytes and returns the bytes required.
 ///
-/// Fails with `EngError::MemoryPlan` when the sum exceeds `free` or overflows, or when
-/// unified-memory topology or host-ledger coordination cannot be determined on an active GPU
-/// or with `HostLedger` enabled.
+/// Fails with `EngError::MemoryPlan` for a sum that exceeds `free` or overflows. It also
+/// returns that error for undetermined unified-memory topology or host-ledger coordination on
+/// an active GPU or with `HostLedger` enabled.
 pub(crate) fn admit(demand: &Demand, free: u64) -> Result<u64, EngError> {
     // On a unified-memory device the pool is one: inspecting the other loading engines'
     // promises, deciding, and publishing this plan's device figure run under the host ledger

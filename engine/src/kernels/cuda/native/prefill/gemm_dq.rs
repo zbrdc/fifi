@@ -3,13 +3,13 @@
 //! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this module relies on (mirrors `matvec_q5k`):
-//! - A device range is proved in bounds by `RawRange::new` before it gets here. This module
-//!   proves, again and on the sizes of the call, that `w` holds `rows` rows of `k / 256`
-//!   native Q5_K blocks, that `x` holds `k * ncols` f16 values, that `y` holds
-//!   `rows * ncols` floats, and that `y`, which the kernel writes, shares no byte with `w`
-//!   or `x`. The C entry repeats the checks on the addresses.
-//! - The launch entry only queues work on the stream it is given; a fault in the kernel
-//!   surfaces at the next synchronize.
+//! - `RawRange::new` proves a device range in bounds before it gets here. This module proves again
+//!   on the call sizes that `w` holds `rows` rows of `k / 256` native Q5_K blocks. It also proves
+//!   that `x` holds `k * ncols` f16 values and that `y` holds `rows * ncols` floats. It proves
+//!   that `y`, which the kernel writes, shares no byte with `w` or `x`. The C entry repeats the
+//!   checks on the addresses.
+//! - The launch entry only queues work on the stream it is given. A fault in the kernel surfaces at
+//!   the next synchronize.
 //! - No raw pointer and no unsafe function leaves this module.
 
 use std::ffi::{c_int, c_void};
@@ -29,11 +29,11 @@ struct GemmDqArgsRepr {
     k: c_int,
     rows: c_int,
     ncols: c_int,
-    /// 0 reads x row-major by k; otherwise x is [ncols][x_col_stride] token rows.
+    /// 0 reads x row-major by k. Otherwise x is [ncols][x_col_stride] token rows.
     x_col_stride: c_int,
-    /// 0 writes y row-major by rows; otherwise y is [ncols][y_col_stride] token rows.
+    /// 0 writes y row-major by rows. Otherwise y is [ncols][y_col_stride] token rows.
     y_col_stride: c_int,
-    /// 1: x holds f32 values converted on load; 0: f16.
+    /// 1: x holds f32 values converted on load. 0: f16.
     x_f32: c_int,
 }
 
@@ -141,20 +141,20 @@ pub(in crate::kernels::cuda) struct GemmDqQ5kRaw<'a> {
     pub(in crate::kernels::cuda) layout: GemmDqLayout,
 }
 
-/// The size/apartness contract shared by every gemm_dq type: `w` holds `rows` rows of
-/// `k / qk` blocks of `block_bytes`, `x` holds `k * ncols` f16 values, `y` holds
-/// `rows * ncols` floats and shares no byte with `w` or `x`, and `k` is a positive
-/// multiple of both the block size and the kernel's 64-value chunk.
+/// The size/apartness contract shared by every gemm_dq type. `w` holds `rows` rows of `k / qk`
+/// blocks of `block_bytes`. `x` holds `k * ncols` f16 values. `y` holds `rows * ncols` floats
+/// and shares no byte with `w` or `x`. `k` is a positive multiple of both the block size and the
+/// kernel's 64-value chunk.
 struct GemmDqGeom {
     qk: usize,
     block_bytes: usize,
     w_align: usize,
 }
 
-/// One K-quant block type behind the geometry-parameterised entry of the dequantizing GEMM
-/// (Q4_K and Q6_K): the block geometry of the weight and the kernel entry that decodes it.
-/// The per-type entries spell their own call, check and launch; a type that rides this one
-/// differs from its sibling only here.
+/// One K-quant block type behind the geometry-parameterised entry of the dequantizing GEMM (Q4_K
+/// and Q6_K). It holds the block geometry of the weight and the kernel entry that decodes it. The
+/// per-type entries spell their own call, check and launch. A type that rides this one differs from
+/// its sibling only here.
 #[derive(Clone, Copy)]
 pub(in crate::kernels::cuda) struct DqKGeometry {
     pub(in crate::kernels::cuda) name: &'static str,
@@ -190,10 +190,9 @@ pub(in crate::kernels::cuda) struct GemmDqKRaw<'a> {
     pub(in crate::kernels::cuda) geometry: DqKGeometry,
 }
 
-/// The x and y layouts: 0/0 keeps the row-major [k][ncols] and [rows][ncols]
-/// forms; otherwise x holds token rows `[ncols][x_col_stride]` and y holds
-/// token rows `[ncols][y_col_stride]`, which is how the prefill buffers are
-/// cut.
+/// The x and y layouts. 0/0 keeps the row-major [k][ncols] and [rows][ncols] forms. Otherwise x
+/// holds token rows `[ncols][x_col_stride]` and y holds token rows `[ncols][y_col_stride]`. This
+/// matches how the prefill buffers are cut.
 pub(in crate::kernels::cuda) struct GemmDqLayout {
     pub(in crate::kernels::cuda) x_col_stride: usize,
     pub(in crate::kernels::cuda) y_col_stride: usize,
@@ -551,12 +550,11 @@ pub(in crate::kernels::cuda) fn gemm_dq_codebook_launch(
     checked(status, stage)
 }
 
-/// The grouped dequantizing GEMM call: `w` holds `n_experts` stacked weights `expert_stride`
-/// bytes apart (each `rows` rows of `k` values of `ty`), `x` f32 rows of `x_row_stride`
-/// floats (`x_rows` of them), `y` f32 slot rows of `y_row_stride` floats (`total_cols` of
-/// them), `ids_dst` the `total_cols` token slots in compact-column order and `expert_bounds`
-/// the `n_experts + 1` column bounds of the experts. Slot `s` reads x row `s / x_div` and
-/// writes y row `s`.
+/// The grouped dequantizing GEMM call. `w` holds `n_experts` stacked weights `expert_stride` bytes
+/// apart (each `rows` rows of `k` values of `ty`). `x` holds `x_rows` f32 rows of `x_row_stride`
+/// floats. `y` holds `total_cols` f32 slot rows of `y_row_stride` floats. `ids_dst` holds the
+/// `total_cols` token slots in compact-column order. `expert_bounds` holds the `n_experts + 1`
+/// column bounds of the experts. Slot `s` reads x row `s / x_div` and writes y row `s`.
 pub(in crate::kernels::cuda) struct GemmDqMmidRaw<'a> {
     pub(in crate::kernels::cuda) ty: QuantType,
     pub(in crate::kernels::cuda) w: RawRange<'a>,

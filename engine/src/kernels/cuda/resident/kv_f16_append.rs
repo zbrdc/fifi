@@ -1,24 +1,22 @@
-//! Safe launch wrapper of the standalone fp16 KV append: converts the gathered, post-rope
-//! `k` rows and post-norm `v` rows of one step to the fp16 caches with the same
-//! `__float2half` and the same plane layout the fused single-device append inside
-//! `attn_prep` writes (`fp16 [cells][n_kv_head][head_dim]`, row `*pos + t`), so the
-//! multi-device card path - whose rows arrive through the peer-ring gathers after the prep
-//! kernel already ran - produces bit-identical caches.
+//! Safe launch wrapper of the standalone fp16 KV append. It converts the gathered, post-rope `k`
+//! rows and post-norm `v` rows of one step to the fp16 caches. It uses the same `__float2half`
+//! and plane layout that the fused single-device append inside `attn_prep` writes
+//! (`fp16 [cells][n_kv_head][head_dim]`, row `*pos + t`). Thus the multi-device card path produces
+//! bit-identical caches. Its rows arrive through the peer-ring gathers after the prep kernel
+//! already ran.
 //!
-//! [`CudaContext::kv_f16_append`] queues one kernel on a [`DeviceStream`] and returns; it
-//! allocates nothing, copies nothing and never synchronizes; a fault in the queued work
-//! surfaces at the next synchronize of the stream and latches the backend there.
+//! [`CudaContext::kv_f16_append`] queues one kernel on a [`DeviceStream`] and returns. It allocates
+//! nothing, copies nothing, and never synchronizes. A fault in the queued work surfaces at the next
+//! synchronize of the stream and latches the backend there.
 //!
-//! The device `pos` word (`StepParams.pos`) is authoritative: token `t` goes to row
-//! `*pos + t`. A word outside `0..=cells - m` is refused on the device exactly as
-//! `attn_prep` refuses it: no cache byte is written and mask 4 is OR-ed into the status
-//! word.
+//! The device `pos` word (`StepParams.pos`) is authoritative: token `t` goes to row `*pos + t`. The
+//! device refuses a word outside `0..=cells - m` exactly as `attn_prep` refuses it. The device
+//! writes no cache byte and ORs mask 4 into the status word.
 //!
-//! Every argument is checked here, before any native call: the rules mirror the
-//! `valid_args` of `kv_f16_append.cu`, so the native entry cannot return
-//! `INVALID_ARGUMENT` (which would latch the backend). Local rules carry the tag
-//! `kv_f16_append: <rule>`; size, alignment and overlap are refused by `require_fit` and
-//! `require_apart` with their own texts.
+//! This wrapper checks every argument before any native call. The rules mirror the `valid_args` of
+//! `kv_f16_append.cu`, so the native entry cannot return `INVALID_ARGUMENT` (which would latch the
+//! backend). Local rules carry the tag `kv_f16_append: <rule>`. `require_fit` and `require_apart`
+//! refuse size, alignment, and overlap with their own texts.
 
 use std::ffi::c_int;
 
@@ -32,7 +30,7 @@ use crate::kernels::cuda::native::resident::kv_f16_append::{
 pub(crate) const HEAD_DIM: usize = 256;
 /// The most kv heads.
 pub(crate) const MAX_N_KV_HEAD: usize = 64;
-/// The most rows of the entry (the decode look-ahead; `kv8_append`'s bound).
+/// The most rows of the entry (the decode look-ahead, `kv8_append`'s bound).
 pub(crate) const MAX_DECODE_ROWS: usize = 16;
 /// The most rows per cache: `2^30 - 1`.
 pub(crate) const MAX_CELLS: usize = (1 << 30) - 1;
@@ -130,17 +128,17 @@ fn check_shape(shape: &KvF16AppendShape) -> Result<KvF16Ints, EngError> {
 }
 
 impl CudaContext {
-    /// Queues the fp16 append of `data` on `stream`: `shape.rows` tokens (1 to 16) of k and
-    /// v, converted to the two caches at rows `*pos .. *pos + rows`. Returns when the kernel
-    /// is queued; the caches are valid after the stream drained.
+    /// Queues the fp16 append of `data` on `stream`. It converts `shape.rows` tokens (1 to 16) of k
+    /// and v to the two caches at rows `*pos .. *pos + rows`. Returns after queueing the kernel.
+    /// The caches are valid after the stream drains.
     ///
     /// The device word `*pos` is authoritative. A word outside `0..=cells - rows` makes the
     /// launch write nothing and OR mask 4 into the status word (`StepParams.status`).
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// buffer or stream of another context, a freed buffer, a shape the kernel refuses, a
-    /// range that is too short or misaligned, and a written range that overlaps another range
-    /// of the call.
+    /// Returns `BadRequest` before any native call and leaves the backend unchanged for invalid
+    /// inputs. Refused inputs are a buffer or stream of another context, a freed buffer, or a shape
+    /// the kernel refuses. They also include a too-short or misaligned range and a written range
+    /// that overlaps another range of the call.
     pub(crate) fn kv_f16_append(
         &self,
         stream: &DeviceStream,

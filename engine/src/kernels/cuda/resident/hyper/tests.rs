@@ -1,23 +1,23 @@
-//! Device tests (3090) of the hyper-connection read and apply of Qwen3.8 Flash-Next: the Rust
-//! wrapper against the C entries against the kernels of `native/resident/hyper.cu`, compared with
-//! an f64 host reference written from the formulas of the Qwen3.8-Next architecture report
-//! (arXiv 2608.30320, Eq. 30-34) as `native/resident/hyper.h` states them.
+//! Device tests (3090) of the hyper-connection read and apply of Qwen3.8 Flash-Next. They test the
+//! Rust wrapper against the C entries and `native/resident/hyper.cu` kernels. They compare results
+//! with an f64 host reference. The reference uses formulas from the Qwen3.8-Next architecture
+//! report (arXiv 2608.30320, Eq. 30-34) as `native/resident/hyper.h` states them.
 //!
-//! The weights are drawn as f32 and rounded to binary16 or bfloat16 by the `half` crate; the
+//! The test draws weights as f32, and the `half` crate rounds them to binary16 or bfloat16. The
 //! reference widens the same bits, so a comparison measures the kernels and not the weight dtype.
-//! For `Q80AndF16` the matrices are encoded as Q8_0 blocks (an fp16 scale and int8 lanes) and the
-//! reference takes the decoded values, fp16 scale times lane: a stage bound is some 1e-6 relative,
-//! where rounding a decoded weight to binary16 again would err by up to 5e-4, so a kernel that did
-//! would fail every stage check of this file.
-//! Each kernel is checked stage by stage: the reference of a stage takes the device output of the
-//! stage before it (read back from the caller scratch), and each device value must lie within
-//! twice a first-order rounding bound of the f32 arithmetic of that stage, computed per value
-//! from the magnitudes of its terms. A whole-read check against the pure f64 chain follows.
+//! For `Q80AndF16`, Q8_0 blocks (an fp16 scale and int8 lanes) encode the matrices. The reference
+//! takes the decoded values, fp16 scale times lane. A stage bound is some 1e-6 relative. Rounding
+//! a decoded weight to binary16 again would err by up to 5e-4. Thus such a kernel would fail
+//! every stage check of this file. The suite checks each kernel stage by stage. A stage reference
+//! takes the device output of the previous stage from the caller scratch. Each device value must
+//! lie within twice a first-order rounding bound of that stage's f32 arithmetic. The test
+//! computes the bound per value from the magnitudes of its terms. A whole-read check against the
+//! pure f64 chain follows.
 //!
-//! Every device buffer carries 1 KiB of sentinel bytes before and after the used bytes; the
-//! sentinels and the inputs must be unchanged after a launch, and an output still holding the
-//! (NaN) sentinel fails its bound. Each refusal is checked by the text of its error and must leave
-//! every output untouched. The suite runs with `--test-threads=1`.
+//! Every device buffer carries 1 KiB of sentinel bytes before and after the used bytes. The
+//! sentinels and the inputs must stay unchanged after a launch. An output that still holds the
+//! (NaN) sentinel fails its bound. The suite checks each refusal by its error text and ensures
+//! every output stays untouched. The suite runs with `--test-threads=1`.
 
 use super::{
     HyperApplyCall, HyperDtype, HyperReadCall, HyperScratch, HyperShape, HyperWeights,
@@ -99,7 +99,7 @@ impl Padded {
         self.at(0, self.len)
     }
 
-    /// `bytes` bytes from `skip` bytes past the data start; the trailing sentinel keeps a short
+    /// `bytes` bytes from `skip` bytes past the data origin. The trailing sentinel keeps a short
     /// shift inside the allocation.
     fn at(&self, skip: usize, bytes: usize) -> DeviceRange<'_> {
         self.buf.range(self.lead + skip, bytes).expect("range")
@@ -198,8 +198,8 @@ fn q80_values(codes: &[u16]) -> Vec<f64> {
         .collect()
 }
 
-/// `n` weights of standard deviation `sd`: vector weights in the bits of `dtype`; matrix weights
-/// too, or Q8_0 blocks for `Q80AndF16`.
+/// `n` weights of standard deviation `sd`. Vector weights use the bits of `dtype`. Matrix weights
+/// do too, or use Q8_0 blocks for `Q80AndF16`.
 fn weights(rng: &mut Rng, dtype: HyperDtype, n: usize, sd: f64, matrix: bool) -> Vec<u16> {
     let values = draw(rng, n, sd);
     match dtype {
@@ -254,8 +254,8 @@ const fn small(
     }
 }
 
-/// One read: `x` f32 and the weight codes (`dtype` bits; the matrices of `Q80AndF16` as Q8_0
-/// blocks, whole words).
+/// One read: `x` f32 and the weight codes in `dtype` bits. The matrices of `Q80AndF16` are Q8_0
+/// blocks as whole words.
 struct Case {
     shape: HyperShape,
     dtype: HyperDtype,
@@ -459,7 +459,7 @@ struct Bounded {
     bound: f64,
 }
 
-/// Returns the largest `|d - value| / bound`; fails above [`SLACK`] or on a non-finite value.
+/// Returns the largest `|d - value| / bound`. Fails above [`SLACK`] or on a non-finite value.
 fn check(what: &str, dev: &[f32], reference: &[Bounded]) -> f64 {
     assert_eq!(dev.len(), reference.len(), "{what}: length");
     let mut worst = 0.0f64;
@@ -477,8 +477,8 @@ fn check(what: &str, dev: &[f32], reference: &[Bounded]) -> f64 {
     worst
 }
 
-/// Terms of a dot product summed by 32 lanes with a stride of 32, then a 5-level butterfly; FMA
-/// or not, each term passes at most this many roundings.
+/// Terms of a dot product summed by 32 lanes with a stride of 32, then a 5-level butterfly. With
+/// or without FMA, each term passes at most this many roundings.
 fn lane_depth(terms: usize) -> f64 {
     (terms.div_ceil(32) + 6) as f64
 }
@@ -655,7 +655,7 @@ fn check_whole(what: &str, dev: &[f32], reference: &[f64], per_token: usize) {
     }
 }
 
-/// Every stage against its reference, then the whole read; prints the worst bound ratios.
+/// Tests every stage against its reference, then the whole read. Prints the worst bound ratios.
 fn check_read(label: &str, c: &Case, got: &Read) {
     let normed = check(&format!("{label} normed"), &got.normed, &ref_normed(c));
     let (low_ref, gate_ref) = ref_low(c, &got.normed);
@@ -1255,9 +1255,9 @@ fn apply_refusals_name_the_argument_and_write_nothing() {
 
 // ---- every weight code, saturation, and a large eps ---------------------------------------
 
-/// A read case of one branch of 65536 with rank 1, `x` all 0.5 (so `x / rms` is one, up to the
-/// eps), the norm weights `norm`, the down row all `2^-15` (so `dot / C` is near 2 and `low` near
-/// silu(2)), the up column `up`, and no inject.
+/// A read case of one branch of 65536 with rank 1 and no inject. It uses `x` all 0.5 (so `x / rms`
+/// is one, up to the eps) and norm weights `norm`. The down row is all `2^-15` (so `dot / C` is
+/// near 2 and `low` near silu(2)). The up column is `up`.
 fn code_case(dtype: HyperDtype, norm: Vec<u16>, up: Vec<u16>) -> Case {
     const HIDDEN: usize = 65536;
     Case {
@@ -1281,10 +1281,10 @@ fn all_codes() -> Vec<u16> {
     (0..=u16::MAX).collect()
 }
 
-/// A device value against a reference that may be NaN, infinite or beyond the f32 range: NaN
-/// must stay NaN, an infinity or a value beyond f32::MAX must come back as the infinity of its
-/// sign, and a finite value must lie within `SLACK * bound` or within the f32 subnormal spacing
-/// 2^-149 (one rounding of a subnormal result).
+/// Compares a device value against a reference that may be NaN, infinite, or beyond the f32 range.
+/// NaN must stay NaN. An infinity or a value beyond f32::MAX must return the infinity of its sign.
+/// A finite value must lie within `SLACK * bound` or the f32 subnormal spacing 2^-149 (one rounding
+/// of a subnormal result).
 fn check_code(what: &str, index: usize, dev: f32, r: &Bounded) {
     let near_max = f64::from(f32::MAX) * (1.0 - U);
     if r.value.is_nan() {
@@ -1306,12 +1306,12 @@ fn check_code(what: &str, index: usize, dev: f32, r: &Bounded) {
     }
 }
 
-/// All 65536 codes of each dtype as norm weights (normal, subnormal, signed zero, infinite and
-/// NaN codes): `normed = x * (1 + w) / rms` with `x / rms` near one exposes the widened value of
-/// every code, and the non-finite codes must give the infinity or NaN the formula gives. In the
-/// norm `1 + w` absorbs a weight of at most 2^-24 (half an f32 ulp of 1), so the tiniest codes
-/// show only in the up-projection test.
-/// Only the norm stage is judged: the non-finite codes make every later stage NaN.
+/// Tests all 65536 codes of each dtype as norm weights (normal, subnormal, signed zero, infinite,
+/// and NaN codes). The formula `normed = x * (1 + w) / rms` with `x / rms` near one exposes every
+/// code's widened value. The non-finite codes must give the infinity or NaN from the formula. In
+/// the norm, `1 + w` absorbs a weight of at most 2^-24 (half an f32 ulp of 1). Thus the tiniest
+/// codes show only in the up-projection test. The test judges only the norm stage. The reason is
+/// that the non-finite codes make every later stage NaN.
 #[test]
 fn every_weight_code_widens_exactly_in_the_norm() {
     if !testkit::device_present("every_weight_code_widens_exactly_in_the_norm") {
@@ -1327,9 +1327,9 @@ fn every_weight_code_widens_exactly_in_the_norm() {
     }
 }
 
-/// All 65536 codes of each dtype as the up column of rank 1: `mix[i] = up[i] * low[0]`, one
-/// product per value, so every code's widened value is exposed, subnormals included (no flush
-/// to zero), and a bfloat16 code near its maximum overflows f32 to the infinity of its sign.
+/// Tests all 65536 codes of each dtype as the up column of rank 1. `mix[i] = up[i] * low[0]` runs
+/// one product per value. This exposes every code's widened value, including subnormals (no flush
+/// to zero). A bfloat16 code near its maximum overflows f32 to the infinity of its sign.
 #[test]
 fn every_weight_code_widens_exactly_in_the_up_projection() {
     if !testkit::device_present("every_weight_code_widens_exactly_in_the_up_projection") {
@@ -1350,11 +1350,10 @@ fn every_weight_code_widens_exactly_in_the_up_projection() {
     }
 }
 
-/// Down and inject rows 64 times their usual size put `dot / C` near +-96, past the f32
-/// overflow of `expf` at 88.7: SiLU must give -0 or the input and both sigmoids 0 or 1, never
-/// NaN, and every stage stays within its bound. The up rows are 64 times smaller so `mix`
-/// stays moderate. The case must reach the overflow: some `low` values and some gates must be
-/// exactly zero.
+/// Down and inject rows 64 times their usual size put `dot / C` near +-96, past the f32 overflow of
+/// `expf` at 88.7. SiLU must give -0 or the input, and both sigmoids must give 0 or 1, never NaN.
+/// Every stage stays within its bound. The up rows are 64 times smaller so `mix` stays moderate.
+/// The case must reach the overflow: some `low` values and some gates must be exactly zero.
 #[test]
 fn saturated_projections_give_exact_limits_and_no_nan() {
     if !testkit::device_present("saturated_projections_give_exact_limits_and_no_nan") {
@@ -1387,10 +1386,10 @@ fn saturated_projections_give_exact_limits_and_no_nan() {
     assert!(zero_gate > 0, "no gate reached the expf overflow");
 }
 
-/// eps 1e-2 at the Flash-Next site, near the mean square of the quietest branch (0.0625): the
-/// eps sits inside the root, `sqrt(mean + eps)`. A kernel that adds it outside the root
-/// (`sqrt(mean) + eps`) would move that branch by about 3 percent, far beyond the norm bound;
-/// the host check below confirms the data separates the two forms before the device runs.
+/// eps 1e-2 at the Flash-Next site, near the mean square of the quietest branch (0.0625). The eps
+/// sits inside the root, `sqrt(mean + eps)`. A kernel that adds it outside the root
+/// (`sqrt(mean) + eps`) would move that branch by about 3 percent, far beyond the norm bound. The
+/// host check below shows the data separates the two forms before the device runs.
 #[test]
 fn a_large_eps_is_added_inside_the_root() {
     let mut rng = Rng::new(0x4c0c_000c);
@@ -1469,11 +1468,10 @@ const fn site(shape: (usize, usize, usize), dtype: HyperDtype, inject: bool) -> 
     }
 }
 
-/// The largest token count below; each spec is drawn once at it and read at every count.
+/// The largest token count below. Each spec is drawn once at it and read at every count.
 const TILED_MAX_M: usize = 513;
-/// Counts that straddle the tile sizes (4 and 8), the token counts from which each product takes
-/// the tiled kernels (4 and 32) and the choice of the larger tile (128 and 32), with ragged
-/// last tiles.
+/// Token counts with ragged last tiles. They straddle the tile sizes (4 and 8) and the tiled-kernel
+/// thresholds (4 and 32). They also straddle the larger-tile choice (128 and 32).
 const TILED_MS: [usize; 15] = [1, 2, 3, 4, 5, 7, 8, 31, 32, 33, 127, 128, 129, 512, 513];
 
 const TILED_SPECS: [Spec; 15] = [
@@ -1521,9 +1519,9 @@ fn tiled_read_is_bit_identical_to_the_one_token_kernels() {
     assert_eq!(reads, TILED_SPECS.len() * TILED_MS.len());
 }
 
-/// The byte rules of the Q8_0 dtype on the host: 34 bytes a block of 32 values for the matrices,
-/// F16 for the vectors and the same scratch as every dtype; a width or a rank inside a block is
-/// refused where the F16 site is taken.
+/// The byte rules of the Q8_0 dtype on the host. Matrices use 34 bytes per block of 32 values.
+/// Vectors use F16, and scratch is the same as for every dtype. The host refuses a width or rank
+/// inside a block where the F16 site is taken.
 #[test]
 fn a_q80_read_takes_whole_blocks() {
     let flash_next = HyperShape {
@@ -1611,10 +1609,10 @@ fn a_q80_read_of_a_partial_block_is_refused_and_writes_nothing() {
     inputs.unchanged(&rig.ctx, &c);
 }
 
-/// The up matrix as Q8_0 blocks of the extreme scales and lanes: the zero scale, the least
-/// subnormal multiple, the least normal scale, and odd mantissas, each with the lanes -128,
-/// -127, -100, ..., 127. The odd scales make most decoded values binary16 numbers only after a
-/// rounding, so a kernel that rounded them again would fail the stage bounds.
+/// The up matrix as Q8_0 blocks of the extreme scales and lanes. The scales are zero, the least
+/// subnormal multiple, the least normal scale, and odd mantissas. Each uses lanes -128, -127,
+/// -100, ..., 127. The odd scales make most decoded values binary16 numbers only after a rounding.
+/// Thus a kernel that rounded them again would fail the stage bounds.
 #[test]
 fn q80_blocks_decode_exactly_in_the_up_projection() {
     if !testkit::device_present("q80_blocks_decode_exactly_in_the_up_projection") {
@@ -1666,10 +1664,10 @@ fn q80_blocks_decode_exactly_in_the_up_projection() {
     check_read("Q8_0 extreme blocks", &c, &got);
 }
 
-/// Microseconds a read takes, the two weight dtypes of the Flash-Next site beside each other on
-/// one device and stream: host-timed over a drained stream, `rounds` reads submitted back to back.
-/// Not a check but a measurement, for an idle device (the lease). The site of one value is the
-/// floor, four launches and no work: a read that takes the floor is bound by its launches, not by
+/// Measures microseconds per read for the two weight dtypes of the Flash-Next site on one device
+/// and stream. It is host-timed over a drained stream with `rounds` reads submitted back to
+/// back. This is a measurement for an idle device (the lease), not a check. The one-value site
+/// is the floor: four launches and no work. A read at the floor is bound by its launches, not by
 /// its bytes.
 #[test]
 #[ignore = "a measurement, not a check: run alone on an idle device"]

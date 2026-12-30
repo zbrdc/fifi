@@ -1,12 +1,12 @@
 //! Tests of the row-batched argmax and the window status fold.
 //!
 //! The device tests compare `argmax_rows` of m rows with m separate launches of the single-row
-//! `argmax` on the same rows, pair for pair (token and status bits), and run the status rules the
-//! kernel depends on: each pair carries only its own row's bits, the step parameters are not
-//! written by `argmax_rows`, the fold ORs the pairs and the EXL3 flag into the status word exactly
-//! once and leaves the pairs alone. A host without a device skips them. The tests without a device
-//! (the table decoder, the sizes, the refusals that are decided before any native call) run
-//! anywhere the native tree builds.
+//! `argmax` on the same rows. The comparison is pair for pair (token and status bits). The device
+//! tests also run the status rules the kernel depends on. Each pair carries only its own row's
+//! bits, and `argmax_rows` does not write the step parameters. The fold ORs the pairs and the EXL3
+//! flag into the status word exactly once and leaves the pairs alone. A host without a device skips
+//! these device tests. The tests without a device (the table decoder, the sizes, the refusals
+//! decided before any native call) run anywhere the native tree builds.
 
 use super::{
     ArgmaxRowsCall, MAX_ARGMAX_ROWS, WindowFoldCall, WindowResult, argmax_rows_part_bytes,
@@ -50,9 +50,9 @@ fn the_sizes_are_one_set_of_partials_per_row_and_a_pair_per_row_plus_the_window_
 }
 
 /// The scratch of a shortlist launch shares the argmax partials slot of the plan
-/// (`Slot::ArgmaxPart`); a K-row plan sizes it as `rows * ARGMAX_PART_BYTES`, so each row's
-/// shortlist scratch (one per row, for a later change that keeps the logits on the device) fits
-/// its own set of partials.
+/// (`Slot::ArgmaxPart`). A K-row plan sizes it as `rows * ARGMAX_PART_BYTES`. Thus each row's
+/// shortlist scratch fits its own set of partials. There is one scratch per row, for a later change
+/// that keeps the logits on the device.
 #[test]
 fn a_shortlist_scratch_fits_one_set_of_partials() {
     use crate::kernels::cuda::resident::shortlist::SCRATCH_BYTES;
@@ -112,8 +112,8 @@ impl Rig {
         (word(0), word(1))
     }
 
-    /// `argmax_rows` on the rows (stride `ld` floats, padding NaN so that a read past a row's
-    /// `n` values would show), then the fold with the given status and flag word. Returns the
+    /// Runs `argmax_rows` on the rows (stride `ld` floats, with NaN padding so a read past a row's
+    /// `n` values shows). It then runs the fold with the given status and flag word. Returns the
     /// table and the step parameter bytes after both.
     fn rows(
         &self,
@@ -198,9 +198,10 @@ fn tied_row(n: usize, at: &[usize]) -> Vec<f32> {
     row
 }
 
-/// Rows built to hit the reduction at its seams: ties across blocks (a block is 256 threads and a
-/// grid-stride loop, so indexes 255/256, 65535/65536 and the last one sit in different threads,
-/// blocks and loop trips), NaN (alone, and the only value), all equal, infinities.
+/// Rows built to hit the reduction at its seams. These include ties across blocks, NaN (alone,
+/// and the only value), all equal, and infinities. A block uses 256 threads in a grid-stride
+/// loop. Thus indexes 255/256, 65535/65536 and the last one sit in different threads, blocks
+/// and loop trips.
 fn hard_rows(n: usize, rng: &mut Rng) -> Vec<Vec<f32>> {
     let last = n - 1;
     let mut rows = vec![
@@ -225,8 +226,8 @@ fn hard_rows(n: usize, rng: &mut Rng) -> Vec<Vec<f32>> {
     rows
 }
 
-/// Every row's pair equals the pair of the single-row kernel on that row, at the
-/// real vocabulary width and at a short one, for 1 to 16 rows and for a padded row stride.
+/// Every row's pair equals the pair of the single-row kernel on that row. This holds at the real
+/// vocabulary width and at a short one, for 1 to 16 rows, and for a padded row stride.
 #[test]
 fn argmax_rows_pairs_equal_the_single_row_kernel_on_every_row() {
     if !testkit::device_present("argmax_rows pairs against the single-row kernel") {
@@ -254,8 +255,8 @@ fn argmax_rows_pairs_equal_the_single_row_kernel_on_every_row() {
     }
 }
 
-/// Ties go to the lowest index, a NaN never wins, nothing is comparable gives -1, in
-/// the rows kernel as the rule says (the host model, not only the single-row kernel).
+/// In the rows kernel, ties go to the lowest index, a NaN never wins, and nothing comparable gives
+/// -1. This matches the rule in the host model, not only the single-row kernel.
 #[test]
 fn argmax_rows_follow_the_tie_and_nan_rules() {
     if !testkit::device_present("argmax_rows tie and NaN rules") {
@@ -284,10 +285,10 @@ fn argmax_rows_follow_the_tie_and_nan_rules() {
 }
 
 /// The row-local bits under concurrency, against a mutant that stores the `atomicOr` return value
-/// in its pair: one NaN row among eight, 100
-/// windows. Only that row's pair carries the bit, in every window; the window word carries it once.
-/// A pair that stored the return value of `atomicOr` on the shared status word would show the bit
-/// in some earlier-scheduled row in some window.
+/// in its pair. The test runs one NaN row among eight for 100 windows. Only that row's pair
+/// carries the bit, in every window. The window word carries it once. Writing the `atomicOr`
+/// return value from the shared status word into a pair would show the bit in some
+/// earlier-scheduled row in some window.
 #[test]
 fn the_status_bits_stay_in_the_row_that_has_them_over_100_windows() {
     if !testkit::device_present("argmax_rows row-local bits") {
@@ -324,8 +325,8 @@ fn the_status_bits_stay_in_the_row_that_has_them_over_100_windows() {
     }
 }
 
-/// The fold: it ORs the pairs and the EXL3 flag into the status once, keeps what the earlier
-/// kernels wrote (router fault, here), zeroes the flag word, and leaves every pair alone.
+/// The fold ORs the pairs and the EXL3 flag into the status once. It keeps what the earlier kernels
+/// wrote (router fault, here). It zeroes the flag word and leaves every pair alone.
 #[test]
 fn the_fold_ors_the_pairs_and_the_flag_into_the_status_once_and_leaves_the_pairs() {
     if !testkit::device_present("window_status_fold") {
@@ -363,8 +364,8 @@ fn the_fold_ors_the_pairs_and_the_flag_into_the_status_once_and_leaves_the_pairs
     assert_eq!(status_of(&params), all);
 }
 
-/// Every window rewrites the whole table, so a stale table (a window of other rows, a larger one)
-/// can never be read for the new one.
+/// Every window rewrites the whole table. Thus no reader can read a stale table (a window of other
+/// rows, a larger one) for the new one.
 #[test]
 fn every_launch_rewrites_every_pair_and_the_window_word() {
     if !testkit::device_present("argmax_rows rewrites the table") {

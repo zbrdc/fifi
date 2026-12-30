@@ -1,19 +1,20 @@
 //! Teacher-forced scoring of a fixed token stream, shared by the quality legs of every family.
 //!
 //! A leg prefills the tokens before each window's scored region, feeds each true token, and reads
-//! the full logits row of the next position. A row is narrowed to the sampler vocabulary and
-//! scored in f64: the true-token log-probability, the greedy argmax (ties to the lower id) and the
-//! [`TOP_ROWS`] largest entries go to a per-window KVQ1 sidecar. When a reference run's sidecars
-//! are named, a sidecar also holds the divergence of the reference distribution from its own over
-//! the reference's stored top rows (no bound on the whole-vocabulary KL, the terms outside being
-//! signed) and the reference's mass outside them. `scripts/kld_vs_llamacpp/score.py` pairs the
-//! sidecars of two runs.
+//! the full logits row of the next position. The leg narrows each row to the sampler vocabulary
+//! and scores it in f64. The true-token log-probability, the greedy argmax (ties to the lower id),
+//! and the [`TOP_ROWS`] largest entries go to a per-window KVQ1 sidecar. For a named reference
+//! run's sidecars, a sidecar also holds two reference values. One is the divergence of the
+//! reference distribution from its own over the reference's stored top rows. That divergence gives
+//! no bound on the whole-vocabulary KL because the terms outside are signed. The other value is the
+//! reference's mass outside those rows. `scripts/kld_vs_llamacpp/score.py` pairs the sidecars of
+//! two runs.
 //!
 //! `Run::from_env` (CUDA builds, beside the legs) reads the stream and the windows from the
-//! environment: `KVQ_IDS` and `KVQ_IDS_SHA` (the little-endian u32 id stream and its SHA-256),
-//! `KVQ_LAYOUT` (the windows), `KVQ_WINDOWS` (`lo:hi`, a range of window indices), `KVQ_OUT`,
-//! optionally `KVQ_REF`, and optionally `KVQ_WRITE_ROWS=1` to also emit full `LLR1` `wNN.rows`
-//! float32 logit matrices alongside each `KVQ1` sidecar.
+//! environment. `KVQ_IDS` and `KVQ_IDS_SHA` give the little-endian u32 id stream and its SHA-256.
+//! `KVQ_LAYOUT` gives the windows, and `KVQ_WINDOWS` gives `lo:hi`, a range of window indices.
+//! `KVQ_OUT` gives the output, and `KVQ_REF` is optional. Optional `KVQ_WRITE_ROWS=1` also emits
+//! full `LLR1` `wNN.rows` float32 logit matrices alongside each `KVQ1` sidecar.
 
 use crate::EngError;
 use std::{
@@ -43,9 +44,9 @@ pub(crate) use run::{Run, Window, score_windows};
 
 /// Rows kept per position in the sidecar.
 pub(crate) const TOP_ROWS: usize = 256;
-/// Bytes of one position record: true id, log-probability of the true id, argmax id, the top
-/// ids and their log-probabilities, the divergence over the reference's top rows, and the
-/// reference's tail mass.
+/// Bytes of one position record. A record holds the true id, the log-probability of the true id,
+/// the argmax id, and the top ids with their log-probabilities. It also holds the divergence over
+/// the reference's top rows and the reference's tail mass.
 const RECORD_BYTES: usize = 4 + 4 + 4 + TOP_ROWS * 8 + 4 + 4;
 /// Magic, window index, positions, top rows.
 const HEADER_BYTES: usize = 16;
@@ -78,8 +79,9 @@ pub(crate) fn parse_write_rows_flag(raw: Option<&str>) -> Result<bool, EngError>
     }
 }
 
-/// Parses optional `KVQ_BOS`: unset/empty uses the model's metadata (`None`); `none`/`off`/`false`
-/// disables BOS prepending (`Some(None)`); a decimal u32 forces that token id (`Some(Some(id))`).
+/// Parses optional `KVQ_BOS`. Unset or empty uses the model's metadata (`None`).
+/// `none`/`off`/`false` disables BOS prepending (`Some(None)`). A decimal u32 forces that token
+/// id (`Some(Some(id))`).
 #[cfg_attr(
     not(any(
         test,
@@ -107,7 +109,7 @@ pub(crate) fn parse_bos_override(raw: Option<&str>) -> Result<Option<Option<u32>
 }
 
 /// Returns the BOS token to prepend at position 0 of a window whose first stream token is
-/// `window_first`, suppressing a duplicate BOS if the window already starts with it.
+/// `window_first`. A window that already starts with that BOS does not receive a duplicate.
 #[cfg_attr(
     not(any(
         test,
@@ -234,8 +236,8 @@ impl Drop for RowsWriter {
     }
 }
 
-/// `ln(sum(exp(row)))` in f64, stable at the max. An all-NaN or empty row
-/// is a caller bug the runner rejects; this returns -inf / NaN faithfully.
+/// `ln(sum(exp(row)))` in f64, stable at the max. An all-NaN or empty row is a caller bug the
+/// runner rejects. This function returns -inf / NaN faithfully.
 pub(crate) fn log_sum_exp(row: &[f32]) -> f64 {
     crate::family::scoring::log_sum_exp(row)
 }

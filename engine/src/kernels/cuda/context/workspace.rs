@@ -1,40 +1,36 @@
 //! The activation workspace of a CUDA context.
 //!
-//! The tiled matmul reads the fp16 buffer `xf`, which it packs from the f32
-//! input `x`, and writes the f32 output `y`. A [`Workspace`] keeps these three
-//! device regions in ONE allocation at the offsets of [`place`], so a linear
-//! call allocates and frees nothing (per-call `cudaMalloc`/`cudaFree` pairs for
-//! the three regions took 58 percent of a token). It is the seed of the resident
-//! decode's static arena; the resident decode adds streams, holds and admission
+//! The tiled matmul reads the fp16 buffer `xf`, which it packs from the f32 input `x`, and writes
+//! the f32 output `y`. A [`Workspace`] keeps these three device regions in ONE allocation at the
+//! offsets of [`place`], so a linear call allocates and frees nothing. Per-call
+//! `cudaMalloc`/`cudaFree` pairs for the three regions took 58 percent of a token. It is the seed
+//! of the resident decode's static arena. The resident decode adds streams, holds, and admission
 //! sizing to this owner.
 //!
-//! Size. A context allocates its workspace when it is created, with the sizes
-//! of its [`Admission`] (the shapes the caller admits; the model's numbers live
-//! with the caller, not here), so its live-byte count is fixed from its first
-//! line (the projector's leak tests compare that count before and after a load).
-//! What a larger call does depends on the admission's [`Growth`]. With
-//! `Unbounded`, a call that needs more in any region grows the workspace
-//! ([`CudaContext::reserve_workspace`]): each region becomes the larger of its old
-//! and new size and one new allocation replaces the old one; the workspace never
-//! shrinks, and a failed grow is `MemoryPlan` that leaves the old workspace in
-//! place. With `Fixed`, a larger call is `MemoryPlan` and nothing changes: a
-//! prefill-sized call is served by a `DeviceArena` made for it, which is freed when
-//! it is dropped, so a 2048-token projection never keeps a gigabyte `y` for good.
+//! Size. A context allocates its workspace at creation, with the sizes of its [`Admission`]. The
+//! admission holds the shapes the caller admits, and the model's numbers live with the caller, not
+//! here. Thus the context's live-byte count is fixed from its first line (the projector's leak
+//! tests compare that count before and after a load). What a larger call does depends on the
+//! admission's [`Growth`]. With `Unbounded`, a call that needs more in any region grows the
+//! workspace ([`CudaContext::reserve_workspace`]). Each region becomes the larger of its old
+//! and new size, and one new allocation replaces the old one. The workspace never shrinks, and a
+//! failed grow is `MemoryPlan` that leaves the old workspace in place. With `Fixed`, a larger call
+//! is `MemoryPlan` and nothing changes. A prefill-sized call uses a temporary `DeviceArena`
+//! that frees on drop, so a 2048-token projection never keeps a gigabyte `y` for good.
 //!
-//! "Retire, never free": a buffer whose address a captured graph holds is never
-//! freed, moved or resized while that graph lives. A graph takes an [`ArenaHold`]
-//! ([`CudaContext::workspace_hold`]); while any hold lives a grow is refused with
-//! `BadRequest` before it allocates, so the old allocation is never freed under a
-//! graph. The caller builds a new arena (and new graphs) instead. A grow that no
-//! hold prevents frees the old allocation at once (it holds old plus new bytes for
-//! a moment); a retired list for growing under graphs is not built.
+//! "Retire, never free": a buffer whose address a captured graph holds is never freed, moved,
+//! or resized while that graph lives. A graph takes an [`ArenaHold`]
+//! ([`CudaContext::workspace_hold`]). While any hold lives, a grow is refused with `BadRequest`
+//! before it allocates. Thus the old allocation is never freed under a graph. The caller builds a
+//! new arena (and new graphs) instead. A grow that no hold prevents frees the old allocation at
+//! once (it holds old plus new bytes for a moment). A retired list for growing under graphs is
+//! not built.
 //!
-//! Serialization. A context is `!Send` and `!Sync`, so one thread owns its
-//! workspace. `linear_rows` enters the process dispatch guard first, then
-//! borrows the workspace for the length of one call, so the native call, a grow
-//! and the free of the old allocation are serialized with the native calls of
-//! every other context. Nothing between the borrow and its
-//! release calls back into the context; a nested borrow is still a typed error.
+//! Serialization. A context is `!Send` and `!Sync`, so one thread owns its workspace. `linear_rows`
+//! enters the process dispatch guard first, then borrows the workspace for one call. The native
+//! call, a grow, and the free of the old allocation are thus serialized with the native calls of
+//! every other context. Nothing between the borrow and its release calls back into the context. A
+//! nested borrow is still a typed error.
 
 use crate::family::mem::resource_ledger::{CommittedAllocation, LedgerReservation};
 use crate::family::mem::{
@@ -67,7 +63,7 @@ pub(super) struct Workspace {
     pub(super) buffer: DeviceBuffer,
     pub(super) caps: Activations,
     pub(super) placement: Placement,
-    /// Holds on this allocation; a grown workspace starts with none.
+    /// Holds on this allocation. A grown workspace starts with none.
     holds: HoldCount,
     // Must retire after the buffer, including deferred CUDA frees.
     charge: WorkspaceCharge,
@@ -89,7 +85,7 @@ impl Drop for WorkspaceCharge {
 pub(crate) enum Growth {
     /// A larger call replaces the workspace with a bigger one.
     Unbounded,
-    /// A larger call is refused; the workspace keeps its allocation.
+    /// A larger call is refused. The workspace keeps its allocation.
     Fixed,
 }
 
@@ -117,9 +113,9 @@ impl WorkspaceShape {
             .map_err(|status| native_error(&TERMINAL, ADAPTER_OPERATION, status))
     }
 
-    /// `BadRequest` unless the adapter accepts the shape. The checks repeat the
-    /// adapter's, so a caller mistake is refused here and never reaches a native
-    /// call whose rejection would latch the backend.
+    /// `BadRequest` for a shape the adapter does not accept. The checks repeat the adapter's, so a
+    /// caller mistake is refused here and never reaches a native call whose rejection would latch
+    /// the backend.
     fn validate(&self) -> Result<(), EngError> {
         let tile_ok = self.n_rows > 0
             && std::ffi::c_int::try_from(self.n_rows).is_ok()
@@ -169,16 +165,16 @@ impl Admission {
     }
 }
 
-/// The sizes of the served model's workspace; the tests that pin the default
-/// numbers read them here.
+/// The sizes of the served model's workspace. The tests that pin the default numbers read
+/// them here.
 #[cfg(test)]
 pub(super) fn default_caps() -> Result<Activations, EngError> {
     crate::family::project::cuda::served_admission().caps()
 }
 
-/// Places x, xf and y with the arena planner. All three are live for the whole
-/// call (x is read by the pack, xf by the matmul, y is written by the matmul and
-/// copied back after), so they get one lifetime and never share an address.
+/// Places x, xf, and y with the arena planner. All three are live for the whole call: pack reads x,
+/// matmul reads xf, and matmul writes y before the copy back. They thus get one lifetime and never
+/// share an address.
 pub(super) fn place(caps: Activations) -> Result<Placement, EngError> {
     let whole_call = |bytes: usize| ArenaTensor {
         bytes,
@@ -307,13 +303,13 @@ impl CudaContext {
         Ok((contexts, group))
     }
 
-    /// Grows `workspace` until it holds `need`; a no-op when it already does.
+    /// Grows `workspace` until it holds `need`. It is a no-op for a workspace that already holds
+    /// that size.
     ///
-    /// Refusals come before any allocation and leave the workspace, the live
-    /// bytes and the terminal flag untouched: a `Fixed` workspace answers
-    /// `MemoryPlan` (the call does not fit), then a workspace under a hold
-    /// answers `BadRequest` (the caller must build a new arena instead). The new
-    /// allocation of a grow is made first, so a failure (`MemoryPlan`) leaves the
+    /// Refusals come before any allocation and leave the workspace, the live bytes, and the
+    /// terminal flag untouched. A `Fixed` workspace answers `MemoryPlan` (the call does not fit).
+    /// Next, a workspace under a hold answers `BadRequest` (the caller must build a new arena
+    /// instead). The new allocation of a grow is made first, so a failure (`MemoryPlan`) leaves the
     /// old workspace and its sizes untouched. Callers hold the dispatch guard.
     pub(super) fn reserve_workspace(
         &self,

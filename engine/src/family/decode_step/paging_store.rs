@@ -221,7 +221,7 @@ impl PagedKv {
         Ok(())
     }
 
-    /// Exposes a potentially writable view; internal attention uses a clean private view.
+    /// Exposes a potentially writable view. Internal attention uses a clean private view.
     pub(crate) fn resident(&self, slot: usize) -> Result<DeviceRange<'_>, EngError> {
         let slot = self
             .slots
@@ -238,8 +238,8 @@ impl PagedKv {
         self.plan.device_bytes
     }
 
-    /// Drains the owning stream and retires pending pin use before forgetting cached pages.
-    /// Reset keeps stale backing; committed visibility restarts at zero in StateBook.
+    /// Drains the owning stream and retires pending pin use before forgetting cached pages. Reset
+    /// keeps stale backing. Committed visibility restarts at zero in StateBook.
     pub(crate) fn invalidate(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
         self.ensure_stream(stream)?;
         for slot in &mut self.slots {
@@ -415,7 +415,7 @@ pub(crate) struct PageAttention<'a> {
 }
 
 impl PagedKv {
-    /// Owns the whole store-bound page iteration; no caller-supplied page can enter.
+    /// Owns the whole store-bound page iteration. No caller-supplied page can enter.
     pub(crate) fn attend(
         &mut self,
         context: &CudaContext,
@@ -471,7 +471,7 @@ impl PagedKv {
     }
 }
 
-/// Immutable committed page range; clones share its charged metadata and allocation holds.
+/// Immutable committed page range. Clones share its charged metadata and allocation holds.
 #[derive(Clone)]
 pub(crate) struct PageSnapshot {
     pages: backing::Snapshot,

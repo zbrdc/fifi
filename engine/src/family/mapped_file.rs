@@ -1,28 +1,23 @@
 #![allow(unsafe_code)]
 //! The one scoped module that maps a model file read-only.
 //!
-//! WHAT: [`MappedFile`] opens a file read-only, refuses a length the caller did
-//! not expect (the GGUF header's end of data), and maps the whole file
-//! PROT_READ, so the CPU expert tier reads experts straight from the OS page
-//! cache with plain faults and DEFAULT advice (a measurement showed that any
-//! madvise hint is harmful at map time; the advices this module gives are
-//! `MADV_WILLNEED` from [`MappedFile::prefetch`] and `MADV_DONTNEED` on a range
-//! after its device upload, under the integrated load policy). WHY: `memmap2`
-//! 0.9.11 marks the file-backed map constructor `unsafe` because another writer
-//! can invalidate the mapped references, and the crate's unsafe-code policy
-//! forbids a safe constructor that silently passes that obligation on; this
-//! file is the ONE place carrying this scoped `allow(unsafe_code)`, it opens
-//! and maps read-only only, recording length and mtime at open and re-checking
-//! them around the map and on demand, and it holds exactly TWO `unsafe` blocks -
-//! the `Mmap` map call and one `madvise(MADV_DONTNEED)` of a range whose device
-//! upload returned, each under its stated argument - whose only view out is
-//! `AsRef<[u8]>` (a safe
-//! [`MappedRegion`](super::cpu_pool::MappedRegion)), so no pointer leaves.
-//! Residual risk: truncation under a live mapping still faults (SIGBUS) when a
-//! page past the new end is touched, and an in-place overwrite by another
-//! process changes the bytes behind the `&[u8]` without any fault; no
-//! Rust-level check closes that window, only narrows it, and model files are
-//! immutable by policy. Opened by the tiered load.
+//! WHAT: [`MappedFile`] opens a file read-only and refuses a length the caller did not expect (the
+//! GGUF header's end of data). It maps the whole file PROT_READ, so the CPU expert tier reads
+//! experts straight from the OS page cache with plain faults and DEFAULT advice. A measurement
+//! showed that any madvise hint is harmful at map time. Under the integrated load policy, this
+//! module gives `MADV_WILLNEED` from [`MappedFile::prefetch`] and `MADV_DONTNEED` on a range
+//! after its device upload. WHY: `memmap2` 0.9.11 marks the file-backed map constructor `unsafe`
+//! because another writer can invalidate the mapped references. The crate's unsafe-code policy
+//! forbids a safe constructor that silently passes that obligation on. This file is the ONE place
+//! carrying this scoped `allow(unsafe_code)`. It opens and maps read-only only, and it records
+//! length and mtime at open. It also checks length and mtime again around the map and on demand. It
+//! holds exactly TWO `unsafe` blocks, each under its stated argument. Those blocks are the `Mmap`
+//! map call and one `madvise(MADV_DONTNEED)` of a range whose device upload returned. Its only view
+//! out is `AsRef<[u8]>`, a safe [`MappedRegion`](super::cpu_pool::MappedRegion), so no pointer
+//! leaves. Residual risk: truncation under a live mapping still faults (SIGBUS) on a touch to a
+//! page past the new end. An in-place overwrite by another process changes the bytes behind the
+//! `&[u8]` without any fault. No Rust-level check closes that window. It only narrows the window,
+//! and model files are immutable by policy. The tiered load opens this mapping.
 
 use std::fmt;
 use std::fs::File;
@@ -37,8 +32,8 @@ pub enum MapError {
     Io(String),
     /// The file has zero bytes: an empty mapping would hide a wrong-path bug.
     Empty,
-    /// The file length is not the `expected_len` the caller passed (the GGUF
-    /// header's end of data); slicing expert ranges into it runs out of bounds.
+    /// The file length differs from the `expected_len` the caller passed (the GGUF header's end of
+    /// data). Slicing expert ranges into the file runs out of bounds.
     LengthMismatch {
         expected: u64,
         actual: u64,
@@ -68,12 +63,11 @@ impl fmt::Display for MapError {
 
 impl std::error::Error for MapError {}
 
-/// A read-only mapping of a whole file, kept with the open handle it was made
-/// from so the recorded length and mtime can be re-checked against the same
-/// inode at any time (a rename-over of the path cannot matter: the handle and
-/// the mapping belong to the inode; the handle is kept exactly so
-/// `check_unchanged` fstats the file that was mapped). `AsRef<[u8]>` is the
-/// only view out, which makes this a region for the CPU pool.
+/// A read-only mapping of a whole file, kept with the open handle that created it. That handle lets
+/// callers check the recorded length and mtime against the same inode at any time. A rename-over of
+/// the path cannot matter because the handle and the mapping belong to the inode. The struct keeps
+/// the handle so `check_unchanged` fstats the mapped file. `AsRef<[u8]>` is the only view out,
+/// which makes this a region for the CPU pool.
 pub struct MappedFile {
     file: File,
     map: Mmap,
@@ -88,7 +82,7 @@ impl MappedFile {
         Self::map(file, expected_len, len, mtime)
     }
 
-    /// Maps the original read-only handle after a caller has validated its metadata.
+    /// Maps the original read-only handle after a caller checks its metadata.
     pub(crate) fn from_file(
         file: File,
         expected_len: u64,
@@ -139,7 +133,7 @@ impl MappedFile {
         })
     }
 
-    /// The modification timestamp validated when this handle was opened.
+    /// The modification timestamp checked at open.
     pub(crate) fn mtime(&self) -> SystemTime {
         self.mtime
     }
@@ -154,12 +148,12 @@ impl MappedFile {
         .map_err(|error| crate::EngError::Checkpoint(format!("drop mapped expert cache: {error}")))
     }
 
-    /// Releases from this process the pages of `bytes` (`madvise(MADV_DONTNEED)`). The advice
-    /// of [`Self::drop_cache`] cannot: it leaves a page that a process maps in place. The pages
+    /// Releases from this process the pages of `bytes` (`madvise(MADV_DONTNEED)`). The advice of
+    /// [`Self::drop_cache`] cannot release them because it leaves a mapped page in place. The pages
     /// stay in the page cache, so a later read faults them back without I/O. The release is
-    /// page-granular: the start is rounded down to a page and the end up, so a page shared with
-    /// a neighbouring range is released too and re-faults on its next read. The load drops a
-    /// range after the synchronous upload that read it has returned.
+    /// page-granular: rounding shifts the start down to a page and the end up. Thus a page shared
+    /// with a neighbouring range is also released and re-faults on its next read. The load drops a
+    /// range after the synchronous upload that read it returns.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     pub(crate) fn unmap(&self, bytes: std::ops::Range<usize>) -> Result<(), crate::EngError> {
         let in_range = bytes.start <= bytes.end && bytes.end <= self.map.len();
@@ -185,9 +179,9 @@ impl MappedFile {
         })
     }
 
-    /// Rule 2 of the load policy for a mapped checkpoint: drops the pages of `bytes` after
-    /// their upload. A policy that drops each tensor's pages releases them from this mapping
-    /// first; every policy then gives the advice, which is all a discrete GPU's load did before.
+    /// Rule 2 of the load policy for a mapped checkpoint: drops the pages of `bytes` after their
+    /// upload. A policy that drops each tensor's pages releases them from this mapping first. Every
+    /// policy then gives the advice, which is all a discrete GPU's load did before.
     #[cfg(all(
         feature = "native-cuda",
         target_os = "linux",
@@ -205,7 +199,7 @@ impl MappedFile {
     }
 
     /// Rule 1 for a mapped checkpoint: under a policy that evicts the model file, releases the
-    /// whole mapping and drops every page of the file before the uploads start.
+    /// whole mapping. It also drops every page of the file before the uploads start.
     #[cfg(all(
         feature = "native-cuda",
         target_os = "linux",
@@ -233,16 +227,17 @@ impl MappedFile {
         self.len
     }
 
-    /// Always false (`open` refuses an empty file); here for container
-    /// conventions.
+    /// Always false because `open` refuses an empty file. This method exists for
+    /// container conventions.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Re-stats the OPEN handle (fstat; a rename-over of the path cannot
-    /// matter because the mapping belongs to the inode): `Changed { what:
-    /// "length" | "mtime" }` when the file differs from the recorded values,
-    /// else `Ok(())` - the narrowest cheap evidence the bytes did not move. It narrows the window for observing a mutation without closing it.
+    /// Re-stats the OPEN handle with fstat. A rename-over of the path cannot matter because the
+    /// mapping belongs to the inode. Returns `Changed { what: "length" | "mtime" }` for a file
+    /// that differs from the recorded values, else `Ok(())`. The success result is the narrowest
+    /// cheap evidence that the bytes did not move. It narrows the window for observing a mutation
+    /// without closing it.
     pub fn check_unchanged(&self) -> Result<(), MapError> {
         let (len, mtime) = stat(&self.file)?;
         if len != self.len {

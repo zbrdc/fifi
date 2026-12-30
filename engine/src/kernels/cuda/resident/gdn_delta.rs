@@ -4,39 +4,38 @@
 //! exposes a state-partition experiment selected only in test binaries. The ggml comparison
 //! of `gated_delta_k` found no shape match.
 //!
-//! [`CudaContext::gdn_delta`] queues one kernel on a [`DeviceStream`] and returns. Per value head
-//! it L2-normalizes q and k (`x * rsqrt(sum(x^2) + eps)`, q also times `1/sqrt(128)`), forms the
-//! decay `exp(softplus(alpha + dt_bias) * a)` and the write strength `sigmoid(beta)`, updates the
-//! 128 x 128 state in place (decay, delta-rule correction, rank-one write), reads out with q,
-//! applies the gated RMSNorm with `silu(z)` and writes the f32 row that the `ssm_out` projection
-//! packs. Key head `kh = h % n_k_heads` (tiled, the GGUF layout). `a` is the GGUF `ssm_a` as
-//! stored (`-exp(A_log)`, negative). The call allocates nothing, copies nothing and never
-//! synchronizes; a fault in the queued work surfaces at the next synchronize of the stream.
+//! [`CudaContext::gdn_delta`] queues one kernel on a [`DeviceStream`] and returns. For each value
+//! head, it L2-normalizes q and k (`x * rsqrt(sum(x^2) + eps)`), multiplying q by `1/sqrt(128)`. It
+//! forms the decay `exp(softplus(alpha + dt_bias) * a)` and the write strength `sigmoid(beta)`. It
+//! updates the 128 x 128 state in place with decay, delta-rule correction, and a rank-one write.
+//! Then it reads out with q, applies gated RMSNorm with `silu(z)`, and writes the f32 row packed by
+//! `ssm_out`. Key head `kh = h % n_k_heads` (tiled, the GGUF layout). `a` is the GGUF `ssm_a`
+//! as stored (`-exp(A_log)`, negative). The call allocates nothing, copies nothing, and never
+//! synchronizes. A fault in the queued work surfaces at the next synchronize of the stream.
 //!
 //! What the caller guarantees:
-//! - **Sequence start.** The state is zero at the start of a sequence. The call is launch-only and
-//!   in place and does not zero it; zeroing is the caller's.
-//! - **State layout.** `state` is f32 `[n_v_heads][128 key i][128 value j]`, `j` fastest. ggml keeps
-//!   the transpose, `[head][128 value j][128 key i]` with the key index fastest, so a state import
-//!   or export transposes (tag `qwen36-gguf-xq-1` keeps the device order).
-//! - `conv` is f32 `[m][conv_ld]` laid out q (`n_k_heads` x 128) | k (`n_k_heads` x 128) |
-//!   v (`n_v_heads` x 128), the output of the conv step, written before the call.
+//! - **Sequence entry.** The state is zero at sequence entry. The call is launch-only, operates in
+//!   place, and does not zero the state. The caller zeroes it.
+//! - **State layout.** `state` is f32 `[n_v_heads][128 key i][128 value j]`, `j` fastest. ggml
+//!   keeps the transpose, `[head][128 value j][128 key i]` with the key index fastest. Thus a state
+//!   import or export transposes (tag `qwen36-gguf-xq-1` keeps the device order).
+//! - `conv` is f32 `[m][conv_ld]` laid out q (`n_k_heads` x 128) | k (`n_k_heads` x 128) | v
+//!   (`n_v_heads` x 128), the output of the conv step, written before the call.
 //! - `proj` is f32 `[m][ld]` holding `z` (`n_v_heads` x 128 at `z_off`), the beta logits
-//!   (`n_v_heads` at `beta_off`) and the alpha logits (`n_v_heads` at `alpha_off`).
-//! - A NaN or infinity in the state or in an input stays in the state for the rest of the
-//!   sequence; the host cannot see device data, and the non-finite logits flag of the step
-//!   catches the consequence.
+//!   (`n_v_heads` at `beta_off`), and the alpha logits (`n_v_heads` at `alpha_off`).
+//! - A NaN or infinity in the state or input stays in the state for the rest of the sequence. The
+//!   host cannot see device data. The non-finite logits flag of the step catches the consequence.
 //!
-//! **The eps rule.** One `eps` serves both the L2 norm and the output RMS norm, and the kernel is
-//! only validated for the GGUF value, the f32 `1e-6`. The wrapper refuses any other value, bit for
-//! bit ([`GDN_EPS`]); the field exists so that the value is asserted at the call.
+//! **The eps rule.** One `eps` serves both the L2 norm and the output RMS norm. The kernel is only
+//! qualified for the GGUF value, the f32 `1e-6`. The wrapper refuses any other value, bit for bit
+//! ([`GDN_EPS`]). The field exists so the call asserts that value.
 //!
-//! The kernel reads no position, length or slot word, so the wrapper takes no `StepParams`.
-//! Every other argument is checked here, before any native call, and refused as `BadRequest`:
-//! the rules mirror `valid()` of `gdn_delta.cu`, so the native entry cannot return
-//! `INVALID_ARGUMENT` (which would latch the backend). Local rules carry the tag
-//! `gdn_delta: <rule>`; size, alignment and overlap are refused by `require_fit` and
-//! `require_apart` with their own texts.
+//! The kernel reads no position, length, or slot word, so the wrapper takes no `StepParams`. The
+//! wrapper checks every other argument before any native call and refuses invalid ones
+//! as `BadRequest`. The rules mirror `valid()` of `gdn_delta.cu`, preventing the native entry from
+//! returning `INVALID_ARGUMENT` (which would latch the backend). Local rules carry the tag
+//! `gdn_delta: <rule>`. `require_fit` and `require_apart` refuse size, alignment, and overlap
+//! violations with their own texts.
 
 use std::ffi::c_int;
 
@@ -48,21 +47,21 @@ use crate::kernels::cuda::native::resident::gdn_delta::{
     GdnDeltaInts, GdnDeltaRaw, gdn_delta_launch,
 };
 
-/// The one `eps` the kernel is validated for: the GGUF rms eps, the f32 `1e-6`.
+/// The one `eps` the kernel is qualified for: the GGUF rms eps, the f32 `1e-6`.
 pub(crate) const GDN_EPS: f32 = 1.0e-6_f32;
 /// Key and value head size, the vendored constant `kStateDim`.
 pub(crate) const GDN_HEAD_DIM: usize = 128;
 pub(crate) const GDN_DELTA_MAX_M: usize = 32768;
-/// The most key heads (policy; Qwen3.6 has 16).
+/// The most key heads (policy limit, Qwen3.6 has 16).
 pub(crate) const GDN_MAX_K_HEADS: usize = 64;
-/// The most value heads (policy; Qwen3.6 has 32).
+/// The most value heads (policy limit, Qwen3.6 has 32).
 pub(crate) const GDN_MAX_V_HEADS: usize = 128;
 const MAX_CONV_LD: usize = 1 << 20;
 const MAX_LD: usize = 1 << 22;
 
-/// Geometry of one call: `m` tokens, `n_k_heads` key heads and `n_v_heads` value heads (a
-/// multiple of `n_k_heads`), the row length `conv_ld` of `conv`, and the row length `ld` of `proj`
-/// with the float offsets of `z`, the beta logits and the alpha logits inside a row.
+/// Geometry of one call: `m` tokens, `n_k_heads` key heads, and `n_v_heads` value heads (a multiple
+/// of `n_k_heads`). It also holds the row length `conv_ld` of `conv`, and the row length `ld` of
+/// `proj` with the float offsets of `z`, beta logits, and alpha logits.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DeltaShape {
     pub(crate) m: usize,
@@ -99,7 +98,7 @@ pub(crate) struct DeltaWeights<'b> {
 /// - `eps`: exactly [`GDN_EPS`], bit for bit.
 /// - `conv`, `proj`: see the module doc.
 /// - `state`: f32 `[n_v_heads][128][128]`, read and written in place.
-/// - `out`: f32 `[m][n_v_heads * 128]`, written; `state` and `out` overlap no other range.
+/// - `out`: f32 `[m][n_v_heads * 128]`, written. `state` and `out` overlap no other range.
 pub(crate) struct DeltaCall<'b> {
     pub(crate) shape: DeltaShape,
     pub(crate) eps: f32,
@@ -252,8 +251,8 @@ fn check_fit(call: &DeltaCall<'_>, need: &DeltaBytes) -> Result<(), EngError> {
     require_fit("out", &call.out, need.out, 4)
 }
 
-/// Rule (3), disjointness: `state` and `out` are written, so each is apart from every other
-/// range; the five read ranges may share bytes.
+/// Rule (3), disjointness: `state` and `out` are written, so each is apart from every other range.
+/// The five read ranges may share bytes.
 fn check_apart(call: &DeltaCall<'_>, need: &DeltaBytes) -> Result<(), EngError> {
     let state = Claim::of("state", &call.state, need.state);
     let out = Claim::of("out", &call.out, need.out);
@@ -274,18 +273,17 @@ fn check_apart(call: &DeltaCall<'_>, need: &DeltaBytes) -> Result<(), EngError> 
 
 impl CudaContext {
     /// Queues the gated delta step of `call` on `stream`: `m` tokens through all value heads,
-    /// the state updated in place and `out` written. Returns when the kernel is queued; the
-    /// output is valid after the stream drained.
+    /// updating the state in place and writing `out`. Returns immediately after queuing. The output
+    /// is valid after the stream drains.
     ///
-    /// The module doc lists what the caller guarantees (zero state at a sequence start, the
-    /// state layout and its transpose against ggml, the `conv` and `proj` rows written before
-    /// the call) and the eps rule.
+    /// The module doc lists the eps rule and the caller guarantees. These are zero state at
+    /// sequence entry, the state layout and its transpose against ggml, and `conv` and `proj` rows
+    /// written beforehand.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// stream or buffer of another context, an `eps` other than `1e-6`, a token or head count
-    /// the kernel refuses, a row length that does not hold the columns read, a range that is
-    /// too short or misaligned, and a `state` or `out` range that overlaps another range of
-    /// the call.
+    /// Returns `BadRequest` before any native call, leaving the backend unchanged. Reasons include
+    /// a stream or buffer of another context, an `eps` other than `1e-6`, or a refused token
+    /// or head count. Other reasons are a short row length, a short or misaligned range, or an
+    /// overlapping `state` or `out` range.
     pub(crate) fn gdn_delta(
         &self,
         stream: &DeviceStream,

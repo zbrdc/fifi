@@ -1,14 +1,12 @@
 //! The safe device-set probe: which visible devices exist, what they are, and
 //! whether each ordered pair may directly access the other's memory.
 //!
-//! The raw entries live in `native::peer_probe`; every call here runs under
-//! the process dispatch guard. Probing changes no persistent device state:
-//! the free-memory figure of the profile query selects the device briefly
-//! and restores the thread's previous device, so the selection cache stays
-//! true. `enable_peer_access` is the one stateful call: it enables peer
-//! mappings for the process and restores device 0 of the set as the thread's
-//! current device through `context::select_device`, so the selection cache
-//! there stays true.
+//! The raw entries live in `native::peer_probe`. Every call here runs under the process dispatch
+//! guard. Probing changes no persistent device state. The free-memory figure of the profile query
+//! selects the device briefly and restores the thread's previous device. Thus the selection cache
+//! stays true. `enable_peer_access` is the one stateful call. It enables peer mappings for the
+//! process. It then restores device 0 of the set as the thread's current device through
+//! `context::select_device`. Thus the selection cache there stays true.
 
 use std::ffi::c_int;
 
@@ -19,26 +17,24 @@ use crate::EngError;
 use crate::family::hardware_capability::MemoryTopologyClass;
 use crate::family::mem::resource_cost::{HardwareClass, PcieLinkState, active_pcie_link_for};
 
-/// The most devices one engine may span. The config surface enforces the same
-/// bound; this is the backend's own statement of it.
+/// The most devices one engine may span. The config surface enforces the same bound. This constant
+/// is the backend's own statement of that bound.
 pub(crate) const MAX_DEVICES: usize = 4;
 
 /// `cudaErrorPeerAccessAlreadyEnabled` from `cuda_runtime_api.h`.
 const PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
 
-/// What one probed device is and which set members it may access directly.
-/// The memory figures and the name are the placement facts of the same
-/// probe: one loop answers both, so the caller never mixes snapshots of the
-/// same device taken at different times.
+/// What one probed device is and which set members it may access directly. The memory figures
+/// and the name are the placement facts of the same probe. One loop answers both. Thus the caller
+/// never mixes snapshots of the same device taken at different times.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeviceFacts {
     /// The CUDA device ordinal.
     pub(crate) device: usize,
     pub(crate) cc_major: c_int,
     pub(crate) cc_minor: c_int,
-    /// One entry per probed set member, in set order: `true` when this device
-    /// may directly access that member's memory. The diagonal is `true` by
-    /// definition and is not queried.
+    /// One entry per probed set member, in set order. An entry is `true` for a member whose memory
+    /// this device may directly access. The diagonal is `true` by definition and is not queried.
     pub(crate) can_access: Vec<bool>,
     /// The device name, as the runtime reports it.
     pub(crate) name: String,
@@ -49,9 +45,9 @@ pub(crate) struct DeviceFacts {
     pub(crate) free_bytes: u64,
     /// The SM count, a hardware fact of the share model.
     pub(crate) multiprocessors: u32,
-    /// Memory bus width in bits and memory clock in Hz: the two facts the
-    /// bandwidth figure of the placement profile derives from (bus/8 x 2 x
-    /// clock, the double-data-rate peak, a device property, not a benchmark).
+    /// Memory bus width in bits and memory clock in Hz. These two facts derive the bandwidth figure
+    /// of the placement profile (bus/8 x 2 x clock, the double-data-rate peak). This peak is a
+    /// device property, not a benchmark.
     pub(crate) bus_width_bits: u32,
     pub(crate) memory_clock_hz: u64,
 }
@@ -145,7 +141,8 @@ impl DeviceExecutionCapability {
     }
 }
 
-/// Machine-readable reason when peer execution diverges from unqualified homogeneous direct P2P.
+/// Machine-readable reason for peer execution that diverges from unqualified homogeneous
+/// direct P2P.
 #[allow(
     dead_code,
     reason = "shared fallback taxonomy for topology, operator overrides, and cost/resource gates"
@@ -283,9 +280,10 @@ impl PeerExecutionPlan {
         self.routes.clone()
     }
 
-    /// Conservative effective host-staged DMA throughput (`GB/s`) along `source -> owner`
-    /// derived from the endpoints' upstream [`PcieLinkState`]s, or `None` when the route is
-    /// not `HostStaged` or either endpoint lacks a resolved PCIe link (e.g., unified memory).
+    /// Conservative effective host-staged DMA throughput (`GB/s`) along `source -> owner`. The
+    /// value derives from the endpoints' upstream [`PcieLinkState`]s. The method returns `None` for
+    /// any route other than `HostStaged`, or for either endpoint lacking a resolved PCIe link
+    /// (for example, unified memory).
     pub(crate) fn staged_link_effective_gb_s(&self, source: usize, owner: usize) -> Option<f64> {
         if self.route(source, owner) != Some(LinkTransport::HostStaged) {
             return None;
@@ -359,7 +357,7 @@ pub(crate) fn probe_peer_link_profiles(facts: &[DeviceFacts]) -> Vec<PeerLinkPro
     profiles
 }
 
-/// Validates device execution capabilities and directional peer transport without link priors.
+/// Checks device execution capabilities and directional peer transport without link priors.
 #[cfg(test)]
 pub(crate) fn plan_peer_execution(
     facts: &[DeviceFacts],
@@ -368,8 +366,8 @@ pub(crate) fn plan_peer_execution(
     plan_peer_execution_with_links(facts, policy, &[])
 }
 
-/// Validates device execution capabilities and directional peer transport while consuming
-/// upstream [`PeerLinkProfile`] metadata (`MemoryTopologyClass` + `PcieLinkState`).
+/// Checks device execution capabilities and directional peer transport while consuming upstream
+/// [`PeerLinkProfile`] metadata (`MemoryTopologyClass` + `PcieLinkState`).
 pub(crate) fn plan_peer_execution_with_links(
     facts: &[DeviceFacts],
     policy: PeerTopologyPolicy,

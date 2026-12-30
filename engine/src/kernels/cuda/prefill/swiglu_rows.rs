@@ -1,20 +1,19 @@
-//! Safe launch wrapper of `swiglu_rows`: the M-row SwiGLU with f32 output of the
-//! chunked-prefill MoE path, `act[r][c] = silu(gu[r][c]) * gu[r][up_off + c]`. The routed
-//! experts run it on the 8M token-slot rows of the grouped gate/up GEMM and the shared expert
-//! on M rows; `act` then feeds the MMQ q8_1 quantizer. The silu is the upstream helper
-//! compiled under the MMQ glue group's fast math (`__expf`, approximate division, subnormals
-//! flushed to zero), so the tolerance is the tests' `SW0` bound (2^-18 relative), not bit
-//! equality with an IEEE silu.
+//! Safe launch wrapper of `swiglu_rows`: the M-row SwiGLU with f32 output of the chunked-prefill
+//! MoE path. It computes `act[r][c] = silu(gu[r][c]) * gu[r][up_off + c]`. The routed experts run
+//! it on the 8M token-slot rows of the grouped gate/up GEMM. The shared expert runs it on M rows.
+//! `act` then feeds the MMQ q8_1 quantizer. The silu is the upstream helper compiled under the MMQ
+//! glue group's fast math (`__expf`, approximate division, subnormals flushed to zero). Thus the
+//! tolerance is the tests' `SW0` bound (2^-18 relative), not bit equality with an IEEE silu.
 //!
 //! [`CudaContext::swiglu_rows`] queues one kernel on a [`DeviceStream`] and returns. The call
-//! allocates nothing, copies nothing and never synchronizes; a fault in the queued work
-//! surfaces at the next synchronize of the stream and latches the backend there.
+//! allocates nothing, copies nothing and never synchronizes. A fault in the queued work surfaces at
+//! the next synchronize of the stream and latches the backend there.
 //!
-//! Every argument is checked here, before any native call, and refused as `BadRequest`: the
-//! rules mirror `valid_swiglu_rows` of `swiglu_rows.cu`, so the native entry cannot return
-//! `INVALID_ARGUMENT` (which would latch the backend). Shape rules carry the tag
-//! `swiglu_rows: <rule>`; size, alignment and overlap are refused by `require_fit` and
-//! `require_apart` with their own texts.
+//! This wrapper checks every argument before any native call and refuses invalid ones
+//! as `BadRequest`. The rules mirror `valid_swiglu_rows` of `swiglu_rows.cu`. Thus the native entry
+//! cannot return `INVALID_ARGUMENT` (which would latch the backend). Shape rules carry the tag
+//! `swiglu_rows: <rule>`. `require_fit` and `require_apart` refuse size, alignment and overlap
+//! failures with their own texts.
 
 use std::ffi::c_int;
 
@@ -32,8 +31,8 @@ pub(crate) const MAX_FF: usize = 32_768;
 /// `n_ff`, `up_off`, `ld_in` and `ld_out` are multiples of this: the kernel moves `float4`.
 pub(crate) const QUAD: usize = 4;
 
-/// Geometry of one call: `rows` rows of `n_ff` outputs; the up half starts at column
-/// `up_off` of a `gu` row of `ld_in` floats, and an `act` row holds `ld_out` floats.
+/// Geometry of one call: `rows` rows of `n_ff` outputs. Column `up_off` is the first column of the
+/// up half in a `gu` row of `ld_in` floats. An `act` row holds `ld_out` floats.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SwigluRowsShape {
     pub(crate) rows: usize,
@@ -45,9 +44,9 @@ pub(crate) struct SwigluRowsShape {
 
 /// One call. Both ranges are device ranges of this context.
 ///
-/// - `gu`: f32 `[rows][ld_in]`, 16-byte aligned, read only: the gate at columns `0..n_ff`,
-///   the up values at `up_off..up_off + n_ff`; other columns are not read.
-/// - `act`: f32 `[rows][ld_out]`, 16-byte aligned: columns `0..n_ff` are written, no other
+/// - `gu`: f32 `[rows][ld_in]`, 16-byte aligned, read only. The gate sits at columns `0..n_ff`. The
+///   up values sit at `up_off..up_off + n_ff`. The kernel reads no other columns.
+/// - `act`: f32 `[rows][ld_out]`, 16-byte aligned. The kernel writes columns `0..n_ff` and no other
 ///   byte. Its extent shares no byte with the `gu` extent.
 pub(crate) struct SwigluRowsCall<'b> {
     pub(crate) shape: SwigluRowsShape,
@@ -102,9 +101,8 @@ fn require_at_least(tag: &str, value: usize, least: usize, what: &str) -> Result
     ))
 }
 
-/// Checks every shape rule of `valid_shape` in `swiglu_rows.cu`, in the order of the tags
-/// below, and converts the integers once, so that no conversion can fail inside the launch
-/// closure.
+/// Checks every shape rule of `valid_shape` in `swiglu_rows.cu`, in the order of the tags below. It
+/// converts the integers once, so no conversion can fail inside the launch closure.
 pub(in crate::kernels::cuda) fn check_shape(
     shape: &SwigluRowsShape,
 ) -> Result<SwigluRowsInts, EngError> {
@@ -137,13 +135,14 @@ pub(in crate::kernels::cuda) fn check_shape(
 }
 
 impl CudaContext {
-    /// Queues the SwiGLU of `call` on `stream`: `act[r][c] = silu(gu[r][c]) * gu[r][up_off +
-    /// c]` for every row and every column `c < n_ff`. Returns when the kernel is queued; `act`
-    /// is valid after the stream drained.
+    /// Queues the SwiGLU of `call` on `stream`. It computes
+    /// `act[r][c] = silu(gu[r][c]) * gu[r][up_off + c]` for every row and every column `c < n_ff`.
+    /// The call returns after queueing the kernel. `act` is valid after the stream drains.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// buffer or stream of another context, a shape the kernel refuses, a range that is too
-    /// short or not 16-byte aligned, and an `act` extent that overlaps the `gu` extent.
+    /// Returns `BadRequest` before any native call, with the backend unchanged. This happens for
+    /// a buffer or stream of another context, or a shape the kernel refuses. It also happens for
+    /// a range that is too short or not 16-byte aligned, or an `act` extent that overlaps the
+    /// `gu` extent.
     pub(crate) fn swiglu_rows(
         &self,
         stream: &DeviceStream,

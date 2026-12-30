@@ -1,31 +1,27 @@
 //! Cardless guard: no new initialized `__constant__` arrays in the CUDA sources.
 //!
-//! The at-load constant-bank layout of this .so's multi-cubin image aliases per-TU
-//! initialized `__constant__` arrays by position, not by name or linkage. Observed
-//! 2026-11-18 on the 3090: the gemm_dq TU's uniquely named IQ4_NL table read nvfp4
-//! kE2M1's initializer, and renaming and external linkage both still aliased. The
-//! fix pattern is a by-value kernel argument (iq4_nl_values.cuh's
-//! `make_iq4nl_table`); no cardless gate can see this class of bug once it is in
-//! the tree, so this test keeps the tree free of new instances of it.
+//! In this .so's multi-cubin image, the at-load constant-bank layout aliases per-TU initialized
+//! `__constant__` arrays by position, not by name or linkage. Observed 2026-11-18 on the 3090: the
+//! gemm_dq TU's uniquely named IQ4_NL table read nvfp4 kE2M1's initializer. Renaming and external
+//! linkage both still aliased. The fix passes the table by value (iq4_nl_values.cuh's
+//! `make_iq4nl_table`). No cardless gate can see this class of bug after it enters the tree.
+//! Thus this test keeps the tree free of new instances of it.
 //!
-//! Coverage: everything the build compiles as CUDA — `src/kernels/cuda/native/**`
-//! (CUDA_SOURCES and sparse fast-math sources) and `vendor/xavier-qwen/**` (the
-//! vendored repack kernels). Comments are stripped (newlines kept, so line
-//! numbers stay true) and each `__constant__` is scanned to the next `;`, so an
-//! initializer any distance from the declaration — brace on its own line,
-//! declares-then-initializes — is still found. An initializer this test cannot
-//! read as literal floats (a macro, an expression) is flagged, not skipped: what
-//! the guard cannot pin, it refuses.
+//! Coverage: everything the build compiles as CUDA — `src/kernels/cuda/native/**` (CUDA_SOURCES
+//! and sparse fast-math sources) and `vendor/xavier-qwen/**` (the vendored repack kernels). The
+//! scanner strips comments while keeping newlines, so line numbers stay true. It scans each
+//! `__constant__` to the next `;`. Thus it finds an initializer at any distance from the
+//! declaration, including a brace on its own line or declares-then-initializes. This test flags,
+//! and does not skip, an initializer it cannot read as literal floats (a macro or an expression).
+//! What the guard cannot pin, it refuses.
 //!
-//! The two landed kE2M1 twins stay allowed, pinned BY FILE AND BY VALUE: if one
-//! twin's sixteen values change, the two tables can disagree again and this guard
-//! fails that file too.
+//! The two landed kE2M1 twins stay allowed, pinned BY FILE AND BY VALUE. A change to one twin's
+//! sixteen values lets the two tables disagree again, and this guard fails that file too.
 //!
-//! NOT covered: `static const __device__` tables. The observed aliasing was
-//! specific to the module `__constant__` bank, whose at-load layout overlaid
-//! per-TU initialized arrays by position; whether per-TU `__device__` statics
-//! can alias the same way was never probed, and this guard claims nothing about
-//! them either way.
+//! NOT covered: `static const __device__` tables. The observed aliasing was specific to the module
+//! `__constant__` bank, whose at-load layout overlaid per-TU initialized arrays by position.
+//! Whether per-TU `__device__` statics can alias the same way was never probed. This guard claims
+//! nothing about them either way.
 
 /// The only files allowed an initialized `__constant__` array, with the exact
 /// sixteen initializer values the file must carry.
@@ -95,11 +91,11 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
-/// The initializer floats of the declaration that `constant_at` points into
-/// (the `__constant__` occurrence), scanned through the joined multi-line text
-/// to the declaration's `;`. `Ok(None)` = no initializer (runtime symbol init,
-/// unaffected by the at-load aliasing); `Err(())` = initialized, but not
-/// readable as literal floats (macro or expression) — the caller refuses it.
+/// The initializer floats of the declaration that `constant_at` points into (the `__constant__`
+/// occurrence). The scan reads through the joined multi-line text to the declaration's `;`.
+/// `Ok(None)` = no initializer (runtime symbol init), which the at-load aliasing does not affect.
+/// `Err(())` = initialized, but not readable as literal floats (macro or expression) — the caller
+/// refuses it.
 fn initializer_values(text: &str, constant_at: usize) -> Result<Option<Vec<f32>>, ()> {
     let decl = &text[constant_at..];
     let end = decl
@@ -146,10 +142,9 @@ fn parse_floats(body: &str) -> Vec<f32> {
     out
 }
 
-/// Fixture classifier tests: the exact behaviors the tree scan relies on.
-/// Written after the 2026-11-18 rewrite bug (body slice started on the '{',
-/// every literal read as non-literal) — these pin each classification so a
-/// rewrite cannot pass the tree test vacuously.
+/// Fixture classifier tests: the exact behaviors the tree scan relies on. Written after the
+/// 2026-11-18 rewrite bug (body slice started on the '{', every literal read as non-literal). These
+/// pin each classification. Thus a rewrite cannot pass the tree test vacuously.
 #[test]
 fn the_classifier_reads_the_declaration_forms() {
     // A literal table on one line reads as its values.

@@ -1,5 +1,6 @@
-//! Host-only tests of the raw classification entry (TCAP C2): the C entry refuses every bad argument before any
-//! CUDA call, and `check_classify` refuses the same terms on the Rust side. No device is needed.
+//! Host-only tests of the raw classification entry (TCAP C2). The C entry refuses every bad
+//! argument before any CUDA call. On the Rust side, `check_classify` refuses the same terms. No
+//! device is needed.
 
 use super::super::super::{RawDevice, STATUS_INVALID_ARGUMENT};
 use super::*;
@@ -29,9 +30,9 @@ const WORD: usize = 8;
 const MBOX_REQ: usize = 9;
 const MBOX_ROW: usize = 10;
 
-/// A Qwen3.6-sized call (256 experts, 31 slots, 8 picks, 2048 hidden) on made-up addresses 4 GiB
-/// apart; each case changes one thing so that the entry refuses before it reaches the device, and a
-/// valid call is never made.
+/// A Qwen3.6-sized call (256 experts, 31 slots, 8 picks, 2048 hidden) uses made-up addresses 4 GiB
+/// apart. Each case changes one thing so the entry refuses before it reaches the device. No case
+/// makes a valid call.
 const BASE: Numbers = Numbers {
     at: [
         1 << 32,
@@ -94,9 +95,10 @@ fn run_entry(numbers: Numbers, null_args: bool) -> (c_int, c_int) {
     (status, stage)
 }
 
-/// Host only: every case is refused by the entry's own checks before any CUDA call. It covers the C
-/// half of the defence in depth: a NULL pointer or stream, every limit, every alignment and every
-/// overlap of a written range, all of which the Rust wrapper already refuses.
+/// Host only: the entry's own checks refuse every case before any CUDA call. This test covers
+/// the C half of the defence in depth. That includes a NULL pointer or stream, every limit,
+/// every alignment, and every overlap of a written range. The Rust wrapper already refuses all
+/// of those cases.
 #[test]
 fn the_native_classify_entry_refuses_bad_arguments_before_any_device_call() {
     let refused = (STATUS_INVALID_ARGUMENT, STAGE_NONE);

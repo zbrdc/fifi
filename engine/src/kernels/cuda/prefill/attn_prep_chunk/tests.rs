@@ -1,18 +1,17 @@
-//! Tests of the chunk attention preparation wrapper. Device tests 4, 5 and 16 pin the math: bit
-//! equality against the vendored `attn_prep` at one row, row equality across `m`, and the fp16
-//! rounding at the E2 boundary values. The refusal tables cover every wrapper guard, one row
-//! per rule, each asserted by the text of its own error, with every earlier check satisfied.
+//! Tests of the chunk attention preparation wrapper. Device tests 4, 5 and 16 pin bit equality
+//! against the vendored `attn_prep` at one row and row equality across `m`. They also pin the
+//! fp16 rounding at the E2 boundary values. The refusal tables cover every wrapper guard, one row
+//! per rule, with every earlier check satisfied. Each row names the error text that asserts it.
 //!
 //! Device-test structure: every test runs its device phase as `Result`-only (no
 //! `assert`/`expect`/`unwrap` while a device owner is alive), drops every owner, then asserts
 //! on host `Vec`s. The tests run with `--test-threads=1`.
 //!
-//! Argued, not tested: (1) the mode/NULL consistency guard of the C entry — the Rust
-//! [`PrepChunkMode`] enum makes an inconsistent call unconstructible, so only C can reach it.
-//! (2) The layout of the raw argument struct is pinned by the `const` assert of the native
-//! child. (3) The p0 bound is refused by the wrapper, by the C entry and by the kernel's
-//! device re-check; the first two are the refusal rows of `p0`, the third is unreachable
-//! through the validating entry and runs in
+//! Argued, not tested: (1) the mode/NULL consistency guard of the C entry. The Rust
+//! [`PrepChunkMode`] enum makes an inconsistent call unconstructible, so only C can reach it. (2)
+//! The `const` assert of the native child pins the layout of the raw argument struct. (3) The
+//! wrapper, the C entry and the kernel's device re-check refuse the p0 bound. The first two are the
+//! refusal rows of `p0`. The third is unreachable through the checking entry and runs in
 //! `attn_prep_chunk_fault_bad_bounds_reports_bit_8` under `cuda-fault-qualification`.
 
 use super::{
@@ -44,9 +43,9 @@ const D: usize = HEAD_DIM;
 const SENT: u8 = 0x5a;
 /// The byte that fills `q` before a launch: not a NaN, so a NaN write is visible.
 const Q_FILL: u8 = 0x55;
-/// Slack bytes after every range, so a "short", "shifted" or "moved" slot still builds a
-/// range inside its buffer and the case reaches its own guard, not the range boundary
-/// (`DeviceBuffer::range` refuses empty and past-the-end ranges).
+/// Slack bytes follow every range, so a "short", "shifted" or "moved" slot still builds a range
+/// inside its buffer. Thus the case reaches its own guard, not the range boundary.
+/// `DeviceBuffer::range` refuses empty and past-the-end ranges.
 const SLACK: usize = 1 << 20;
 
 /// The Qwen3.6 chunk shape at `m` tokens and `rows` cache rows, `p0` positions in.
@@ -242,8 +241,8 @@ impl Fx {
         })
     }
 
-    /// The same geometry through the vendored decode entry, reading the pos word of the
-    /// StepParams block (test 4's oracle: the same proj/norm bytes, the pos word = p0).
+    /// The same geometry through the vendored decode entry, reading the pos word of the StepParams
+    /// block. This is test 4's oracle: the same proj/norm bytes and pos word = p0.
     fn vendored_call(&self) -> Result<AttnPrepCall<'_>, EngError> {
         let r = |i: usize| {
             let (index, offset, bytes) = self.base[i];
@@ -310,8 +309,8 @@ impl Fx {
         i32::from_le_bytes(b[..4].try_into().expect("the status word"))
     }
 
-    /// The raw argument block the native fault entry takes: the same conversion the wrapper
-    /// performs (every range proved, every integer converted), for the fault path only.
+    /// The raw argument block the native fault entry takes, for the fault path only. This method
+    /// applies the same conversion as the wrapper: every range proved and every integer converted.
     #[cfg(feature = "cuda-fault-qualification")]
     fn fault_io(
         &self,
@@ -368,10 +367,10 @@ fn row(label: &str, text: &str, edit: impl Fn(&mut Fx) + 'static) -> Row {
     (label.to_owned(), text.to_owned(), Box::new(edit))
 }
 
-/// The device phase of a refusal group: one fixture, the base call proven good in BOTH output
-/// modes, every row's outcome collected, and a good call at the end. Owners are dropped
-/// before any assertion: each row must have been refused with its own error text, and no
-/// buffer may have changed across the refusals (the good calls write their outputs).
+/// The device phase of a refusal group uses one fixture and proves the base call good in BOTH
+/// output modes. It collects every row's outcome and runs a good call at the end. It drops owners
+/// before any assertion. Each row must have been refused with its own error text. No buffer may
+/// have changed across the refusals (the good calls write their outputs).
 fn refusal_phase(shape: AttnPrepChunkShape, out: Out, rows: Vec<Row>) -> Result<(), EngError> {
     let mut fx = Fx::new(shape, out, true)?;
     let base_shape = fx.shape;
@@ -753,9 +752,10 @@ fn attn_prep_chunk_refuses_foreign_buffers_and_streams() {
 
 // ---- device test 4: bit equality against the vendored entry ------------------------------
 
-/// Test 4: `attn_prep_chunk` is bit-equal to the vendored `attn_prep` at m = 1, at p0 = 0 and
-/// at p0 > 0: the same q rows and the same fp16 K/V plane bytes, with the pos word = p0 and
-/// the same proj/norm inputs. The PA2 anchor (E2 part frozen; RoPE part RP1, provisional).
+/// Test 4: `attn_prep_chunk` is bit-equal to the vendored `attn_prep` at m = 1, p0 = 0
+/// and p0 > 0. It has the same q rows and fp16 K/V plane bytes with the pos word = p0
+/// and the same proj/norm inputs. This is the PA2 anchor (E2 part frozen,
+/// RoPE part RP1 provisional).
 #[test]
 fn attn_prep_chunk_is_bit_equal_to_the_vendored_attn_prep_at_one_row() {
     if !testkit::device_present("attn_prep_chunk_is_bit_equal_to_the_vendored_attn_prep_at_one_row")
@@ -828,8 +828,8 @@ fn read_run(fx: &Fx) -> Run {
     ]
 }
 
-/// Test 5: row t of an m = 8 chunk equals the m = 1 run at p0 + t, in q, in the fp16 planes
-/// and in the RowsOut f32 rows — which kills the t-versus-p0+t confusion of the position.
+/// Test 5: row t of an m = 8 chunk equals the m = 1 run at p0 + t. This equality holds in q, in the
+/// fp16 planes and in the RowsOut f32 rows. It kills the t-versus-p0+t confusion of the position.
 #[test]
 fn attn_prep_chunk_rows_are_bit_equal_across_m() {
     if !testkit::device_present("attn_prep_chunk_rows_are_bit_equal_across_m") {
@@ -905,10 +905,10 @@ fn attn_prep_chunk_rows_are_bit_equal_across_m() {
 
 // ---- device test 16: the fp16 rounding at the E2 boundary values --------------------------
 
-/// The E2 edge list: signed zeros, the subnormal edge and its halfway points, the normal edge
-/// 65504 with the overflow midpoint 65520, and the two exact ties at 1.0. Each value rides a
-/// v-head column of `proj` unchanged (a pure passthrough), so the written fp16 bits pin the
-/// kernel's round-to-nearest-even exactly.
+/// The E2 edge list: signed zeros, the subnormal edge and its halfway points. It also holds the
+/// normal edge 65504 with the overflow midpoint 65520, and the two exact ties at 1.0. Each value
+/// rides a v-head column of `proj` unchanged (a pure passthrough). Thus the written fp16 bits pin
+/// the kernel's round-to-nearest-even exactly.
 #[rustfmt::skip]
 fn edges() -> Vec<f32> {
     vec![
@@ -927,11 +927,11 @@ fn edges() -> Vec<f32> {
     ]
 }
 
-/// Test 16: the fp16 rows pin the rounding. The v passthrough must be bit-equal to the
-/// host's round-to-nearest-even at every edge value (a round-toward-zero kernel moves an
-/// exact tie down one bit and fails); the k tail (dims at and above n_rot, where no rope
-/// mixes values) must lie inside the E2 interval of the f64 reference, which absorbs the
-/// device's f32 arithmetic around the rounding boundary but not a wrong rounding mode.
+/// Test 16: the fp16 rows pin the rounding. The v passthrough must be bit-equal to the host's
+/// round-to-nearest-even at every edge value. A round-toward-zero kernel moves an exact tie down
+/// one bit and fails. The k tail covers dims at and above n_rot, where no rope mixes values. It
+/// must lie inside the E2 interval of the f64 reference. That interval absorbs the device's f32
+/// arithmetic around the rounding boundary, not a wrong rounding mode.
 #[test]
 fn attn_prep_chunk_fp16_rows_pin_the_rounding() {
     if !testkit::device_present("attn_prep_chunk_fp16_rows_pin_the_rounding") {
@@ -1009,9 +1009,9 @@ fn attn_prep_chunk_fp16_rows_pin_the_rounding() {
     }
 }
 
-/// The layer kind without the per-head query and key norms: the rope turns the projection as it
-/// is. Every query and key element is the host rotation of the same projection element and the
-/// values pass through, so a launch that still normalized would miss every element.
+/// The layer kind without the per-head query and key norms: the rope turns the projection as it is.
+/// Every query and key element is the host rotation of the same projection element, and the values
+/// pass through. Thus a launch that still normalized would miss every element.
 #[test]
 fn attn_prep_chunk_without_norms_rotates_the_projection_as_it_is() {
     if !testkit::device_present("attn_prep_chunk_without_norms_rotates_the_projection_as_it_is") {
@@ -1277,8 +1277,8 @@ fn attn_prep_chunk_512k_rope_matches_f64_reference() {
     }
 }
 
-/// Verifies the tall-chunk row kernel (`m >= 64`) is bit-equal to single-row runs across
-/// `Fp16` and `RowsOut`, and handles `kNorm = false` and `n_rot = 0` cleanly.
+/// Checks that the tall-chunk row kernel (`m >= 64`) is bit-equal to single-row runs across `Fp16`
+/// and `RowsOut`. It also handles `kNorm = false` and `n_rot = 0` cleanly.
 #[test]
 fn attn_prep_chunk_tall_row_kernel_matches_single_row_and_nonorm() {
     if !testkit::device_present("attn_prep_chunk_tall_row_kernel_matches_single_row_and_nonorm") {

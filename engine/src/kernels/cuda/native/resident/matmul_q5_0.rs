@@ -3,20 +3,21 @@
 //! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this module relies on:
-//! - A device range is proved in bounds by `RawRange::new` (or a `DeviceView` check) before it
-//!   gets here. This module proves, again and on the sizes of the call, that the weight tiles
-//!   (and, for an expert call, the `count` experts and the `slot + 1` ids) lie inside their
-//!   allocation, that `xf` and `y` hold what `activation_bytes` says for the 256-padded row
-//!   width, that every range is aligned, and that `y`, which the kernel writes, shares no byte
-//!   with `xf`, the weight tiles or the ids. The C entries repeat these checks on the addresses.
-//! - The ids are not read by the host: the kernel reads `ids[slot]` when it runs, and an id
-//!   outside `[0, count)` makes it write NaN to `y` and read no weight.
-//! - The kernel never reads the `xf` content beyond `k`, so the zero tail of the activation row is
-//!   a convention of the producer, not a memory-safety condition.
+//! - `RawRange::new` (or a `DeviceView` check) proves each device range is in bounds before it gets
+//!   here. This module proves again, on the call sizes, that the weight tiles lie inside their
+//!   allocation. For an expert call, it also proves that the `count` experts and the `slot + 1` ids
+//!   lie inside their allocation. It proves that `xf` and `y` hold the `activation_bytes` size for
+//!   the 256-padded row width, and that every range is aligned. Finally, it proves that `y`,
+//!   which the kernel writes, shares no byte with `xf`, the weight tiles, or the ids. The C entries
+//!   repeat these checks on the addresses.
+//! - The host does not read the ids. The kernel reads `ids[slot]` at execution time. An id outside
+//!   `[0, count)` makes the kernel write NaN to `y` and read no weight.
+//! - The kernel never reads the `xf` content beyond `k`. Thus the zero tail of the activation row
+//!   is a producer convention, not a memory-safety condition.
 //! - The allocations stay valid until the queued launch finishes because `inference_cuda_free`
 //!   synchronizes the whole device before `cudaFree`.
-//! - The launch entries only queue work on the stream they are given and return the launch status;
-//!   a fault in the kernel surfaces at the next synchronize.
+//! - The launch entries only queue work on the given stream and return the launch status. A fault
+//!   in the kernel surfaces at the next synchronize.
 //! - Every call runs under the process dispatch guard and on the thread that owns the context.
 //! - No raw pointer and no unsafe function leaves this module.
 
@@ -65,9 +66,9 @@ unsafe extern "C" {
 /// Most tokens a dense Q5_0 launch takes (two token groups of 8).
 pub(in crate::kernels::cuda) const MAX_DENSE_TOKENS: usize = 16;
 
-/// True when `m` tokens against `rows` x `k` Q5_0 values are a shape the launch accepts: `m` in
-/// `1..=8` for an expert call and `1..=16` for a dense one, `rows` a positive multiple of 8, `k` a
-/// positive multiple of 128 up to 32768.
+/// Reports whether `m` tokens against `rows` x `k` Q5_0 values are a shape the launch accepts. The
+/// limits are `m` in `1..=8` for an expert call and `1..=16` for a dense call. Also, `rows` must be
+/// a positive multiple of 8, and `k` must be a positive multiple of 128 up to 32768.
 pub(in crate::kernels::cuda) fn q5_0_shape_ok(
     m: usize,
     rows: usize,

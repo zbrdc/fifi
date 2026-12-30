@@ -1,12 +1,12 @@
 //! The launches of one mixer block as DATA: an ordered list of [`BlockOp`] that `Mixers::run_block`
 //! executes one by one. Pure host code.
 //!
-//! The list is the single source of what a block does: the order of the launches, every plan slot
-//! each launch reads and writes, the weight roles it names, the `StepParams` words it takes and
-//! the column of the shared projection row each projection writes. The executor takes ALL of
-//! these from the op it runs (its wrapper arguments that are not slots come from the pure shape
-//! builders of `mixer_shapes.rs`); `reads()` and `writes()` are derived from the same fields by a
-//! `match`, so there is no second copy. The CPU tests check this list against the step plan
+//! The list is the single source of what a block does. It specifies launch order, every plan slot
+//! each launch reads and writes, and the weight roles it names. It also names the `StepParams`
+//! words it takes and the shared projection row column each projection writes. The executor takes
+//! ALL of these from the op it runs. Its wrapper arguments that are not slots come from the pure
+//! shape builders of `mixer_shapes.rs`. `reads()` and `writes()` are derived from the same fields
+//! by a `match`, so there is no second copy. The CPU tests check this list against the step plan
 //! (lifetimes, write-before-read, phase order, column tiling), so they check what runs.
 
 use super::{
@@ -30,8 +30,8 @@ const F32: usize = size_of::<f32>();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BlockOp {
-    /// `resid += delta` (when given), then `xf = pack(RMSNorm(resid) * weight)` and, when asked,
-    /// the f32 normalized row.
+    /// `resid += delta` (for a given delta), then `xf = pack(RMSNorm(resid) * weight)` and, on
+    /// request, the f32 normalized row.
     NormPack {
         phase: Phase,
         weight: Role,
@@ -40,10 +40,10 @@ pub(super) enum BlockOp {
         norm_out: Option<Slot>,
     },
     /// The NATIVE twin of [`BlockOp::NormPack`]: the same fused add and norm through
-    /// `add_rmsnorm_q8`, writing the padded q8_1 row `q8` (the matvec input) beside the f32
-    /// normalized row `norm_out` — the producer always writes both, so every `NormQ8` names
-    /// `NormRow` (the router's input at the epilogue, dead scratch at the prologue and the final
-    /// norm, which is why the NATIVE plan holds `NormRow` live across the whole layer).
+    /// `add_rmsnorm_q8`. It writes the padded q8_1 row `q8` (the matvec input) beside the f32
+    /// normalized row `norm_out`. The producer always writes both, so every `NormQ8` names
+    /// `NormRow`. `NormRow` is the router's input at the epilogue and dead scratch at the prologue
+    /// and final norm. Thus the NATIVE plan holds the row live across the whole layer.
     NormQ8 {
         phase: Phase,
         weight: Role,
@@ -60,8 +60,8 @@ pub(super) enum BlockOp {
         col: usize,
     },
     /// The NATIVE twin of [`BlockOp::Project`]: one `matvec_q` launch against the native blocks of
-    /// `role`, reading the padded q8_1 row `x_q8` and writing `rows` f32 values at column `col` of
-    /// `y`'s row (one row only, the matvec's `y[j * rows + r]`).
+    /// `role`. It reads the padded q8_1 row `x_q8` and writes `rows` f32 values at column `col` of
+    /// `y`'s row. This targets one row only, the matvec's `y[j * rows + r]`.
     ProjectQ {
         phase: Phase,
         role: Role,
@@ -99,7 +99,7 @@ pub(super) enum BlockOp {
         dt_bias: Role,
         norm: Role,
     },
-    /// Attention prep: `proj` -> `q`, and the K and V rows into the cache at the `pos` word; a
+    /// Attention prep: `proj` -> `q`, and the K and V rows into the cache at the `pos` word. A
     /// refused position ORs mask 4 into the `status` word.
     AttnPrep {
         proj: Slot,
@@ -119,9 +119,9 @@ pub(super) enum BlockOp {
         kv_len: StepField,
     },
     /// The Int8G32 twin of [`BlockOp::AttnPrep`]: the same per-head RMSNorm and rope through the
-    /// rows entry of `attn_prep`, but the post-rope k and the unchanged v go to the f32 rows slots
-    /// `k_rows`/`v_rows` (indexed by the token) and no fp16 cache byte is written; a refused
-    /// position ORs mask 4 into the `status` word.
+    /// rows entry of `attn_prep`. The post-rope k and unchanged v go to the f32 rows slots
+    /// `k_rows`/`v_rows` (indexed by the token). No fp16 cache byte is written. A refused position
+    /// ORs mask 4 into the `status` word.
     AttnPrepRows {
         proj: Slot,
         q: Slot,
@@ -132,10 +132,10 @@ pub(super) enum BlockOp {
         pos: StepField,
         status: StepField,
     },
-    /// The KV8 append of the Int8G32 step: the f32 `k`/`v` rows of the prep op, quantized into the
-    /// four code and scale `planes` of this layer's KV pool at cells `*pos ..`; a refused position
-    /// ORs mask 4 into the `status` word. `k_at`/`v_at` is the f32-value offset of the card's
-    /// K/V head slice inside the gathered full-width row (0 for a whole-row state).
+    /// The KV8 append of the Int8G32 step: the f32 `k`/`v` rows of the prep op. They are quantized
+    /// into the four code and scale `planes` of this layer's KV pool at cells `*pos ..`. A refused
+    /// position ORs mask 4 into the `status` word. `k_at`/`v_at` is the f32-value offset of the
+    /// card's K/V head slice inside the gathered full-width row (0 for a whole-row state).
     Kv8Append {
         k: Slot,
         v: Slot,
@@ -148,9 +148,9 @@ pub(super) enum BlockOp {
         pos: StepField,
         status: StepField,
     },
-    /// The KV8 split-KV decode attention: `q`, the gate columns of `proj` and the code and scale
-    /// `planes` (up to the `kv_len` word) -> `part` partials -> `out`, at the `split` the plan
-    /// sized the partials with (Q8).
+    /// The KV8 split-KV decode attention: `q`, the gate columns of `proj`, and the code and scale
+    /// `planes` (up to the `kv_len` word). They feed `part` partials -> `out`, at the `split` the
+    /// plan sized the partials with (Q8).
     AttnDecodeQ8 {
         q: Slot,
         proj: Slot,
@@ -163,13 +163,11 @@ pub(super) enum BlockOp {
         out: Slot,
         split: AttnSplit,
     },
-    /// The multi-device twin of [`BlockOp::AttnDecodeQ8`]: the same q8
-    /// decode over THIS card's query heads against the card's own
-    /// `kv_heads` of the replicated planes. The kernel serves exactly
-    /// `GROUP` query heads per kv head, so a card's head run (a whole
-    /// number of groups) decodes over exactly its kv-head range - and the
-    /// head-major kv8 planes make that range contiguous. The fp16 twin
-    /// waits on the fp16 kernel's cell-major planes.
+    /// The multi-device twin of [`BlockOp::AttnDecodeQ8`]. It runs the same q8 decode over THIS
+    /// card's query heads against the card's own `kv_heads` of the replicated planes. The kernel
+    /// serves exactly `GROUP` query heads per kv head. Thus a card's head run (a whole number of
+    /// groups) decodes over exactly its kv-head range. The head-major kv8 planes make that range
+    /// contiguous. The fp16 twin waits on the fp16 kernel's cell-major planes.
     AttnDecodeQ8Card {
         q: Slot,
         proj: Slot,
@@ -184,14 +182,12 @@ pub(super) enum BlockOp {
         /// The card's ABSOLUTE kv-head range in the full replicated plane.
         kv_heads: (usize, usize),
     },
-    /// The multi-device twin of [`BlockOp::AttnPrepRows`]: the same per-head
-    /// RMSNorm and rope for THIS card's query-head run and `k_range` rows of
-    /// the new K row - the range is absolute in the full row, because a
-    /// card's run may start inside a head and a K row's RoPE phase comes
-    /// from the range, never from the slice - with the unchanged V slice
-    /// beside it, into the card's extents of the full replicated `k_rows`
-    /// and `v_rows` slots. No cache byte is written: the append waits for
-    /// the gathers.
+    /// The multi-device twin of [`BlockOp::AttnPrepRows`]: the same per-head RMSNorm and rope
+    /// for THIS card's query-head run and `k_range` rows of the new K row. The range is absolute
+    /// in the full row. The reason is that a card's run may have its first row inside a head. A K
+    /// row's RoPE phase comes from the range, never from the slice. The K row and the unchanged V
+    /// slice go into the card's extents of the full replicated `k_rows` and `v_rows` slots. No
+    /// cache byte is written: the append waits for the gathers.
     AttnPrepCard {
         proj: Slot,
         q: Slot,
@@ -203,10 +199,9 @@ pub(super) enum BlockOp {
         pos: StepField,
         status: StepField,
     },
-    /// The multi-device twin of the fused fp16 append inside
-    /// [`BlockOp::AttnPrep`]: the gathered FULL f32 `k` and `v` rows written
-    /// into this layer's fp16 cache `planes` at the `pos` word; a refused
-    /// position ORs mask 4 into the `status` word.
+    /// The multi-device twin of the fused fp16 append inside [`BlockOp::AttnPrep`]. It writes the
+    /// gathered FULL f32 `k` and `v` rows into this layer's fp16 cache `planes` at the `pos` word.
+    /// A refused position ORs mask 4 into the `status` word.
     KvAppendF16 {
         k: Slot,
         v: Slot,
@@ -293,12 +288,12 @@ impl BlockOp {
     }
 }
 
-/// The byte offset of column `col` inside a fused f32 row, checked for every `ProjectQ` pair of the
-/// geometry at block construction (a typed refusal here, never a launch-time wrapper error inside a
-/// token): `col * 4` must not overflow and `rows` must fit the fused row's rest. There is no 4-byte
-/// alignment arm: `col * 4` is a multiple of 4 for every integer `col`, so such an arm could never
-/// fire; the wrapper's own alignment check on the (always 4-aligned, because 256-byte arena
-/// offsets) slot remains.
+/// The byte offset of column `col` inside a fused f32 row. Block construction checks it for every
+/// `ProjectQ` pair of the geometry. An invalid offset causes a typed refusal here, never a
+/// launch-time wrapper error inside a token. `col * 4` must not overflow and `rows` must fit the
+/// fused row's rest. There is no 4-byte alignment arm. `col * 4` is a multiple of 4 for every
+/// integer `col`, so such an arm could never fire. The wrapper's own alignment check on the slot
+/// remains (always 4-aligned, because 256-byte arena offsets).
 pub(super) fn check_native_column(
     role: Role,
     col: usize,
@@ -594,13 +589,13 @@ fn native_columns(
     }
 }
 
-/// The launches of one block for a layer of `kind`, in queue order. With `Tiled` the list is
-/// byte-identical to the earlier Tiled lists (pinned by the literal fixture test); with `Native`
-/// the `NormPack`/`Project`/`Pack` triples become `NormQ8`/`ProjectQ`/`QuantizeQ8` and the
-/// fused-row column offsets are checked first (`check_native_column`), so a bad offset is a typed
-/// refusal here at construction, never a launch-time wrapper error inside a token. Under `Int8G32`
-/// (Native only, `check_layout_rows`) the attention core becomes the KV8 path (the rows entry, the
-/// append, the q8 decode).
+/// The launches of one block for a layer of `kind`, in queue order. With `Tiled`, the list is
+/// byte-identical to the earlier Tiled lists (pinned by the literal fixture test). With `Native`,
+/// the `NormPack`/`Project`/`Pack` triples become `NormQ8`/`ProjectQ`/`QuantizeQ8`. The fused-row
+/// column offsets are checked first (`check_native_column`). Thus a bad offset is a typed refusal
+/// here at construction, never a launch-time wrapper error inside a token. Under `Int8G32` (Native
+/// only, `check_layout_rows`), the attention core becomes the KV8 path (the rows entry, the append,
+/// the q8 decode).
 pub(super) fn block_ops(
     kind: AttentionKind,
     g: &MixerGeometry,
@@ -656,12 +651,11 @@ pub(super) fn block_ops_with(
     Ok(ops)
 }
 
-/// One step of one card's mixer block: a local [`BlockOp`] launch, or one of
-/// the two K/V row gathers of a full-attention layer, which sit between the
-/// card's prep and the cache append and each consume one ring sequence (the
-/// token plan of `multi.rs` counts one `KvGatherK` and one `KvGatherV` per
-/// full-attention layer). The gathers are markers: the driver runs them
-/// through the peer ring between the neighbouring local launches.
+/// One step of one card's mixer block: a local [`BlockOp`] launch, or one of the two K/V row
+/// gathers of a full-attention layer. The gathers sit between the card's prep and the cache append,
+/// and each consumes one ring sequence. The token plan of `multi.rs` counts one `KvGatherK` and one
+/// `KvGatherV` per full-attention layer. The gathers are markers: the driver runs them through the
+/// peer ring between the neighbouring local launches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CardOp {
     Local(BlockOp),
@@ -670,17 +664,16 @@ pub(super) enum CardOp {
     GatherK,
     /// The V half, its own `all_gather_row` and sequence.
     GatherV,
-    /// The sum of every card's `Slot::MixOut` partial at the mixer/MoE
-    /// boundary, so the epilogue's fused residual add and norm see the
-    /// full mixer output: one ring sum, one sequence. Sits between the
-    /// block's out projection and the epilogue that consumes the row.
+    /// The sum of every card's `Slot::MixOut` partial at the mixer/MoE boundary. Thus the
+    /// epilogue's fused residual add and norm see the full mixer output: one ring sum, one
+    /// sequence. Sits between the block's out projection and the epilogue that consumes the row.
     MixerSum,
 }
 
-/// The attention core of one card: the card's projections at its geometry's
-/// offsets, the card prep (absolute `k_range` rows into the full row slots),
-/// the two gathers, the full-row append of the KV mode, and the decode over
-/// the card's query-head run against the replicated cache.
+/// The attention core of one card. It includes the card's projections at its geometry's offsets
+/// and the card prep (absolute `k_range` rows into the full row slots). It also includes the two
+/// gathers and the full-row append of the KV mode. Finally, it includes the decode over the card's
+/// query-head run against the replicated cache.
 fn attn_ops_card(
     g: &MixerGeometry,
     k_range: (usize, usize),
@@ -816,19 +809,16 @@ fn attn_ops_card(
     Ok(ops)
 }
 
-/// The mixer block of one card of a layer of `kind`, as pure planning: the
-/// same prologue, epilogue and op vocabulary as [`block_ops_with`] over the
-/// CARD's geometry (its query-head run, its K/V projection rows, its channel
-/// segments), with the full-attention core split around the two K/V gathers.
-/// A DeltaNet card block is exactly the single-device list over the card
-/// geometry (every DeltaNet shape is a geometry field); a full-attention card
-/// block is the only place the distributed step departs from the fused
-/// single-device prep. Card lists are NATIVE-only: the card's fp16 append and
-/// the `KRows`/`VRows` gather slots exist in native plans, and v1 serves
-/// multi-device on native weights. The fused input projection is refused -
-/// `check_fused_inproj` stops it at start, and the card path states it again
-/// so no caller can fuse its way past the shard table's four separate
-/// projections.
+/// The mixer block of one card of a layer of `kind`, as pure planning. It uses the same prologue,
+/// epilogue and op vocabulary as [`block_ops_with`] over the CARD's geometry. That geometry covers
+/// its query-head run, its K/V projection rows, and its channel segments. The full-attention core
+/// splits around the two K/V gathers. A DeltaNet card block is exactly the single-device list over
+/// the card geometry (every DeltaNet shape is a geometry field). A full-attention card block is the
+/// only place the distributed step departs from the fused single-device prep. Card lists are
+/// NATIVE-only. The card's fp16 append and the `KRows`/`VRows` gather slots exist in native plans,
+/// and v1 serves multi-device on native weights. The fused input projection is refused.
+/// `check_fused_inproj` stops it at initialization, and the card path states it again. Thus no
+/// caller can fuse its way past the shard table's four separate projections.
 pub(super) fn block_ops_card(
     kind: AttentionKind,
     g: &MixerGeometry,

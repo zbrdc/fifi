@@ -1,36 +1,31 @@
 //! Launch-only pack and matmul entries on an owned stream.
 //!
-//! [`CudaContext::pack`] and [`CudaContext::matmul`] queue the vendored kernels
-//! on a [`DeviceStream`] and return when they are queued. They allocate nothing,
-//! copy nothing and never synchronize; a fault in the queued work surfaces at the
-//! next synchronize of the stream (or of an event behind it) and latches the
-//! backend there. The caller owns the order: `x` must hold its data before the
-//! pack is queued, `xf` is written by the pack and read by the matmuls queued
-//! behind it, and `y` is read only after the stream drained. The stream is always
-//! explicit; there is no default-stream fallback.
+//! [`CudaContext::pack`] and [`CudaContext::matmul`] queue the vendored kernels on a
+//! [`DeviceStream`] and return after queueing them. They allocate nothing, copy nothing, and never
+//! synchronize. A fault in the queued work surfaces at the next synchronize of the stream (or of an
+//! event behind it) and latches the backend there. The caller owns the order. `x` must hold its
+//! data before the caller queues the pack. The pack writes `xf`, and the matmuls queued behind it
+//! read that buffer. Read `y` only after the stream drained. The stream is always explicit. There
+//! is no default-stream fallback.
 //!
-//! What each call queues, in order, on the stream it is given:
-//! - `pack`: for `m <= 16` one `cudaMemsetAsync` that zeroes the whole
-//!   fragment-order `xf` (the kernels read its padding positions and its last 16
-//!   bytes), then the pack kernel. For `m > 16` the row-major `xf` is fully written
-//!   by the kernel and is not zeroed.
-//! - `matmul`: when the shape splits along k, one `cudaMemset2DAsync` that zeroes
-//!   `y` for the atomic partial sums, then the kernel (for `m > 16` the tensor-core
-//!   gemm).
-//! - `matmul` of a Q5_0 weight: the own kernel of
-//!   `native/resident/matmul_q5_0.cu`, one launch, no split along k, 1 to 16 tokens
-//!   (more is a `BadRequest`; Q5_0 prefill is not supported). Its `xf` is the
-//!   fragment-order buffer of a row rounded up to the 256 grid with a zero tail, the
-//!   width `native::activation_k` gives, so `pack` takes that width as `k` and `x`
-//!   holds `m` rows of it. The kernel never reads `xf` beyond the weight's `k`.
+//! Each call queues these steps in order on the given stream:
+//! - `pack`: for `m <= 16`, one `cudaMemsetAsync` zeroes the whole fragment-order `xf` because the
+//!   kernels read its padding positions and last 16 bytes. Then the pack kernel runs. For `m > 16`,
+//!   the kernel writes all of the row-major `xf` and does not zero it.
+//! - `matmul`: for a shape that splits along k, one `cudaMemset2DAsync` zeroes `y` for the atomic
+//!   partial sums. Then the kernel runs (for `m > 16`, the tensor-core gemm).
+//! - `matmul` of a Q5_0 weight: its own kernel in `native/resident/matmul_q5_0.cu`, one launch, no
+//!   split along k, 1 to 16 tokens. More is a `BadRequest`. Q5_0 prefill is not supported. Its `xf`
+//!   is the fragment-order buffer of a row rounded up to the 256 grid with a zero tail.
+//!   `native::activation_k` gives that width, so `pack` takes that width as `k`, and `x` holds `m`
+//!   rows of it. The kernel never reads `xf` beyond the weight's `k`.
 //!
-//! Every range is a checked [`DeviceRange`]. Before any native call the wrappers
-//! prove that the stream and every buffer belong to this context, that the shape
-//! is one the kernels accept, that each range holds the bytes the call uses and is
-//! aligned (x 4, xf 16, y 4, weight tiles 16), and that the range a launch writes
-//! overlaps none it reads. `native::resident` and the C entries repeat these
-//! checks, so a rejection is always a `BadRequest` here and never a terminal
-//! adapter failure. A refused call changes nothing.
+//! Every range is a checked [`DeviceRange`]. Before any native call, the wrappers prove that the
+//! stream and every buffer belong to this context. They also prove that the kernels accept the
+//! shape. They prove that each range holds the bytes the call uses and is aligned (x 4, xf 16, y 4,
+//! weight tiles 16). They prove that the range a launch writes overlaps no range it reads.
+//! `native::resident` and the C entries repeat these checks. Thus a rejection is always a
+//! `BadRequest` here and never a terminal adapter failure. A refused call changes nothing.
 
 use super::stream::{DeviceStream, same_adapter};
 use super::{
@@ -71,10 +66,9 @@ pub(crate) struct MatmulIo<'b> {
 impl CudaContext {
     /// Queues the pack of `call.x` into `call.xf` on `stream`.
     ///
-    /// Returns `BadRequest` for a stream or buffer of another adapter, for `m`
-    /// outside `1..=32768`, for `k` that is not a multiple of 256 in
-    /// `256..=32768`, for a range that is too short or misaligned, and for `x`
-    /// and `xf` ranges that overlap.
+    /// Returns `BadRequest` for a stream or buffer of another adapter, for `m` outside `1..=32768`,
+    /// or for `k` that is not a multiple of 256 in `256..=32768`. It also returns that error for a
+    /// range that is too short or misaligned, or for `x` and `xf` ranges that overlap.
     pub(crate) fn pack(&self, stream: &DeviceStream, call: PackCall<'_>) -> Result<(), EngError> {
         self.ensure_usable()?;
         let raw = self.plan_pack(&call)?;
@@ -84,8 +78,8 @@ impl CudaContext {
     /// Queues the matmul of `projection` on `stream`, reading `io.xf` and writing
     /// `io.y`.
     ///
-    /// Returns `BadRequest` for the conditions of [`Self::pack`] that apply, for
-    /// rows that are not whole 8-row groups inside the weight, and for a `y` range
+    /// Returns `BadRequest` for the applicable conditions of [`Self::pack`] and for rows that are
+    /// not whole 8-row groups inside the weight. It also returns that error for a `y` range
     /// that overlaps the weight tiles or `xf`.
     pub(crate) fn matmul(
         &self,
@@ -107,15 +101,16 @@ impl CudaContext {
     /// Runs one native launch on `stream`, for the callers that queue work on it:
     /// the entries above and the kernel wrappers of `kernels::cuda::resident`.
     ///
-    /// In order: the terminal check, the check that `stream` belongs to this
-    /// context, the dispatch guard, `launch` with the raw stream, then one enqueue
-    /// counted on the stream if the launch succeeded. A failed launch is mapped
-    /// like every other native failure and counts nothing. The raw handle stays
-    /// inside the native tree: `launch` borrows it for the call and cannot keep it.
+    /// In order: the terminal check, the check that `stream` belongs to this context, the dispatch
+    /// guard, and `launch` with the raw stream. After a successful launch, this method counts
+    /// one enqueue on the stream. It maps a failed launch like every other native failure
+    /// and counts nothing.
+    /// The raw handle stays inside the native tree: `launch` borrows it for the call and cannot
+    /// keep it.
     ///
-    /// `launch` must queue its work and return, as every launch entry does, and
-    /// the caller must have proved the arguments of the call before this one; a
-    /// rejection from the native side is an adapter failure and latches terminal.
+    /// `launch` must queue its work and return, as every launch entry does. The caller must have
+    /// proved the arguments of the call before this one. A rejection from the native side is an
+    /// adapter failure and latches terminal.
     pub(in crate::kernels::cuda) fn launch_on<R>(
         &self,
         stream: &DeviceStream,
@@ -281,9 +276,9 @@ fn check_tokens(m: usize) -> Result<(), EngError> {
     )))
 }
 
-/// `BadRequest` unless `range` holds the `need` bytes the call uses and starts at
-/// a multiple of `align`. Every allocation starts 256-byte aligned, so the offset
-/// decides the alignment of the address.
+/// `BadRequest` for a `range` that does not hold the `need` bytes the call uses or is not aligned
+/// to a multiple of `align`. Every allocation is 256-byte aligned, so the offset decides the
+/// alignment of the address.
 pub(crate) fn require_fit(
     name: &str,
     range: &DeviceRange<'_>,
@@ -307,8 +302,8 @@ pub(crate) fn require_fit(
 
 /// Bytes of one allocation that a call reads or writes.
 ///
-/// The kernel wrappers of `kernels::cuda::resident` build their claims with [`Claim::of`] and
-/// compare them with [`require_apart`]; they must not keep a local copy of the overlap rule.
+/// The kernel wrappers of `kernels::cuda::resident` build their claims with [`Claim::of`]
+/// and compare them with [`require_apart`]. They must not keep a local copy of the overlap rule.
 /// (The native children use `native::resident::Span` instead.)
 pub(crate) struct Claim<'a> {
     name: &'static str,
@@ -339,7 +334,7 @@ impl<'a> Claim<'a> {
     }
 }
 
-/// `BadRequest` when the two claims share a byte of one allocation.
+/// `BadRequest` for two claims that share a byte of one allocation.
 pub(crate) fn require_apart(a: &Claim<'_>, b: &Claim<'_>) -> Result<(), EngError> {
     let apart = !std::ptr::eq(a.buffer, b.buffer)
         || a.start.saturating_add(a.bytes) <= b.start

@@ -2,21 +2,22 @@
 //! through the layer's slot table row, in one launch. The host oracle is
 //! `family::tiered_classify::classify_reference`.
 //!
-//! Original code; the kernel and its semantics are documented in
-//! `native/resident/tiered_classify.h`.
+//! This is original code. `native/resident/tiered_classify.h` documents the kernel
+//! and its semantics.
 //!
 //! [`CudaContext::tiered_classify`] queues one kernel on a [`DeviceStream`] and returns. It
-//! allocates nothing, copies nothing and never synchronizes; a fault in the queued work surfaces
-//! at the next synchronize of the stream. The caller owns the order: `ids`, `weights`,
-//! `slot_row` and `norm_row` must hold their data before the call is queued (the stream or an
-//! event), and the ranges the kernel writes are read only behind the stream.
+//! allocates nothing, copies nothing, and never synchronizes. A fault in the queued work surfaces
+//! at the next synchronize of the stream. The caller owns the order. `ids`, `weights`, `slot_row`,
+//! and `norm_row` must hold their data before the call is queued (by stream or event). The caller
+//! reads the ranges the kernel writes only behind the stream.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a rejection from
-//! the native layer latches the backend terminal. In order: the backend is usable; every range
-//! belongs to this context; the shape (see [`check_shape`]); each range holds what the call uses
-//! and starts at its alignment; every range the call writes overlaps no other range; and last,
-//! when the launch is queued, the stream belongs to this context. The native entry and the C
-//! entry repeat the checks on the ranges. A refused call changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call. This prevents a rejection
+//! from the native layer from latching the backend terminal. The checks run in order. First, the
+//! backend is usable. Second, every range belongs to this context. Third, the shape passes (see
+//! [`check_shape`]). Fourth, each range holds what the call uses and sits at its alignment. Fifth,
+//! every range the call writes overlaps no other range. Last, for the queued launch, the stream
+//! belongs to this context. The native entry and the C entry repeat the checks on the ranges. A
+//! refused call changes nothing.
 
 use std::ffi::c_int;
 
@@ -29,10 +30,11 @@ use crate::kernels::cuda::native::resident::tiered_classify::{
 };
 
 const MAX_EXPERT: usize = 4096;
-/// Picks one launch may classify. Flash-Next selects 10; Qwen3.6 selects 8.
+/// Picks one launch may classify. Flash-Next selects 10, and Qwen3.6 selects 8.
 pub(crate) const MAX_TOP_K: usize = 12;
-/// Picks whose entries sit in the first half of the request line, where they always sat. A launch of
-/// more picks also fills the tail entries (see [`request_pick_at`]); a launch of at most this many leaves the tail alone.
+/// Picks whose entries sit in the first half of the request line, where they always sat. A launch
+/// of more picks also fills the tail entries (see [`request_pick_at`]). A launch of at most this
+/// many leaves the tail alone.
 pub(crate) const BASE_PICKS: usize = 8;
 const MAX_HIDDEN: usize = 65536;
 const MAX_LAYER: usize = 1023;
@@ -40,9 +42,10 @@ const MAX_LAYER: usize = 1023;
 /// counter, `[3]` visit sequence (`tiered_classify_lru` only).
 pub(crate) const CTRL_BYTES: usize = 64;
 pub(crate) const REQUEST_BYTES: usize = 128;
-/// Byte offsets inside the request line of pick `index` (`0..MAX_TOP_K`): its expert id and its router weight.
-/// Picks 0 to 7 are `ids[8]` at byte 16 and `weights[8]` at byte 48; picks 8 to 11 are `ids[4]` at byte 80 and
-/// `weights[4]` at byte 96. `native/resident/tiered_classify.h` is the other copy of this table.
+/// Byte offsets inside the request line of pick `index` (`0..MAX_TOP_K`): its expert id and its
+/// router weight. Picks 0 to 7 are `ids[8]` at byte 16 and `weights[8]` at byte 48. Picks 8 to
+/// 11 are `ids[4]` at byte 80 and `weights[4]` at byte 96. `native/resident/tiered_classify.h` is
+/// the other copy of this table.
 pub(crate) const fn request_pick_at(index: usize) -> (usize, usize) {
     if index < BASE_PICKS {
         (16 + 4 * index, 48 + 4 * index)
@@ -54,14 +57,14 @@ pub(crate) const fn request_pick_at(index: usize) -> (usize, usize) {
 /// Bytes of one logged pick: an i32 id and the f32 bits of its weight.
 pub(crate) const LOG_BYTES_PER_PICK: usize = 8;
 
-/// Qwen3.6 is `n_expert` 256, `top_k` 8 and `hidden` 2048; `slots` is the bank size of the layer.
+/// Qwen3.6 is `n_expert` 256, `top_k` 8, and `hidden` 2048. `slots` is the bank size of the layer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ClassifyShape {
     pub(crate) n_expert: usize,
     pub(crate) slots: usize,
     pub(crate) top_k: usize,
     pub(crate) hidden: usize,
-    /// Layer 0 starts a token (it clears the tiered word).
+    /// Layer 0 is the first layer of a token (it clears the tiered word).
     pub(crate) layer: usize,
 }
 

@@ -2,13 +2,13 @@
 //! kernel), and of the two producers together (`q8_producers_*`). Device tests assume
 //! `--test-threads=1`.
 //!
-//! silu keeps the fast `__expf` of `swiglu_pack_k` (by decision; the E2 domain of the
-//! `swiglu_pack` doc), so the activation values are NOT bit-exact against an IEEE host silu:
-//! the test states the tolerance (`__expf` is within `2 + floor(|1.16 * x|)` ulp, so the value
-//! error is covered by `1e-5` relative) and asserts the QUANTIZATION exactly given the values
-//! the kernel saw — via invariants `|q * d - y_ref| <= d/2 + 1e-5 * |y_ref| + 1e-30`, d and s
-//! within one half code of the reference built from the f64 silu row — plus byte equality of
-//! the zero padding tail.
+//! silu keeps the fast `__expf` of `swiglu_pack_k` (by decision, in the E2 domain of the
+//! `swiglu_pack` doc). Thus the activation values are NOT bit-exact against an IEEE host silu. The
+//! test states the tolerance: `__expf` is within `2 + floor(|1.16 * x|)` ulp, so `1e-5` relative
+//! covers the value error. It asserts the QUANTIZATION exactly given the values the kernel saw. It
+//! tests the invariant `|q * d - y_ref| <= d/2 + 1e-5 * |y_ref| + 1e-30`. It asserts that d and s
+//! stay within one half code of the reference built from the f64 silu row. It also asserts byte
+//! equality of the zero padding tail.
 
 #[test]
 fn swiglu_q8_needs_are_pure_and_exact() {
@@ -54,7 +54,7 @@ fn parse_block(bytes: &[u8], at: usize) -> (f32, f32, [i8; 32]) {
 }
 
 /// The f64 silu row of one slot, rounded to f32: the fp16-free reference `silu(g) * u` (an IEEE
-/// silu; the kernel's __expf differs within the stated 1e-5 relative slack).
+/// silu). The kernel's __expf differs within the stated 1e-5 relative slack.
 fn reference_slot(gate: &[f32], up: &[f32]) -> Vec<f32> {
     gate.iter()
         .zip(up)
@@ -62,7 +62,7 @@ fn reference_slot(gate: &[f32], up: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// One launch of the producer into a canaried buffer; returns the read-back `q8` bytes.
+/// Runs one launch of the producer into a canaried buffer. Returns the read-back `q8` bytes.
 fn launch_swiglu(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -106,13 +106,13 @@ fn slot_bytes(row: &[u8], slot: usize, blocks_per_slot: usize) -> &[u8] {
     &row[slot * blocks_per_slot * 36..(slot + 1) * blocks_per_slot * 36]
 }
 
-/// The batched producer against the host reference: eight slots of distinct data, the Qwen
-/// shape (n_ff 512, stride exactly 2 * n_ff), the Mellum shape (n_ff 896, stride above 2 * n_ff,
-/// padded to 32 blocks per slot with a zero tail of four blocks) and the one-slot shared-expert
-/// form. The kernel's silu keeps `__expf`, so the check is: d and s within one half code of the
-/// reference row (a relative value error of 1e-5 is far below the half spacing 2^-11), every
-/// code within `d/2 + 1e-5 * |y|` of the f64 reference rounded to f32, codes inside
-/// [-127, 127], and the zero tail exact.
+/// Tests the batched producer against the host reference using eight slots of distinct data. It
+/// covers the Qwen shape (n_ff 512, stride exactly 2 * n_ff). It covers the Mellum shape (n_ff 896,
+/// stride above 2 * n_ff). That shape pads to 32 blocks per slot with a zero tail of four blocks.
+/// It also covers the one-slot shared-expert form. The kernel's silu keeps `__expf`, so the check
+/// has four parts. d and s stay within one half code of the reference row (1e-5 relative error is
+/// far below the half spacing 2^-11). Every code stays within `d/2 + 1e-5 * |y|` of the f64
+/// reference rounded to f32. Codes stay inside [-127, 127], and the zero tail is exact.
 #[test]
 fn swiglu_q8_matches_the_host_reference() {
     if !testkit::device_present("swiglu_q8_matches_the_host_reference") {
@@ -237,11 +237,12 @@ fn swiglu_q8_slots_are_independent() {
 }
 
 /// NaN semantics: a faulted router slot reaches the producer as a NaN row (the guard writes the
-/// whole slot). Its LIVE blocks carry NaN `d` scales — any binary16 NaN; the device's
-/// `__float2half(NaN)` is 0x7fff, not the host oracle's 0x7e00 — with zeroed unused `ds.y`,
-/// zero codes, no crash, no clamp to zero, and no other slot's bytes and no byte outside the
-/// output moves. Both shapes: the Qwen width 512 (no padded tail) and the Mellum width 896 whose
-/// four tail blocks are all-zero (an amax of 0 gives `d = 0`, `ds.y = 0`, not NaN).
+/// whole slot). Its LIVE blocks carry NaN `d` scales (any binary16 NaN is valid). (The device's
+/// `__float2half(NaN)` is 0x7fff, not the host oracle's 0x7e00.) Unused `ds.y` stays zero, codes
+/// stay zero, and the kernel does not crash or clamp to zero. No other slot's bytes and no byte
+/// outside the output moves. The test covers two shapes: Qwen width 512 (no padded tail) and Mellum
+/// width 896. Mellum's four tail blocks are all-zero, where an amax of 0 gives `d = 0`, `ds.y = 0`,
+/// not NaN.
 #[test]
 fn swiglu_q8_propagates_nan_slots() {
     if !testkit::device_present("swiglu_q8_propagates_nan_slots") {
@@ -302,9 +303,9 @@ struct Spec {
     stream_of: Owner,
 }
 
-/// Where `q8` of a case lies: its own buffer, or inside `gu`'s — an overlap case is an overlap
-/// only when the two ranges share one allocation (`require_apart` compares ranges of one
-/// buffer), the `YIn` pattern of the dense rig.
+/// Where `q8` of a case lies: its own buffer, or inside `gu`'s. A case counts as an overlap only
+/// for two ranges that share one allocation (`require_apart` compares ranges of one buffer). This
+/// is the `YIn` pattern of the dense rig.
 #[derive(Clone, Copy)]
 enum Q8In {
     Own,
@@ -699,9 +700,9 @@ fn q8_producers_are_deterministic() {
     assert_eq!(first.1, second.1, "the swiglu_q8 rows are deterministic");
 }
 
-/// The producers write only their claimed ranges: the bytes past `norm_out`, `q8` of both
-/// producers stay canaried, and the read-only inputs (`weight`, `gu`, and `h` without a delta)
-/// hash unchanged across the launches.
+/// The producers write only their claimed ranges. The bytes past `norm_out` and `q8` of both
+/// producers stay canaried. The read-only inputs (`weight`, `gu`, and `h` without a delta) hash
+/// unchanged across the launches.
 #[test]
 fn q8_producers_write_only_their_range() {
     if !testkit::device_present("q8_producers_write_only_their_range") {
@@ -792,10 +793,10 @@ fn ids_buffer(ctx: &CudaContext, ids: &[i32]) -> DeviceBuffer {
     testkit::upload_bytes(ctx, &bytes)
 }
 
-/// The expert consumer: the Q4_K expert launch on the swiglu_q8 output as the down-projection
-/// input (x_per_slot) equals the launch on the standalone quantize of the f64 reference silu
-/// rows, each within the matvec tolerance `64 * 2^-24 * sum(|term|)` of the f64 host dot for
-/// EVERY output of every slot.
+/// The expert consumer uses the Q4_K expert launch with the swiglu_q8 output as the down-projection
+/// input (x_per_slot). That launch equals the launch on the standalone quantize of the f64
+/// reference silu rows. Both stay within the matvec tolerance `64 * 2^-24 * sum(|term|)` of the f64
+/// host dot for EVERY output of every slot.
 #[test]
 fn swiglu_q8_feeds_the_expert_matvec() {
     if !testkit::device_present("swiglu_q8_feeds_the_expert_matvec") {
@@ -933,9 +934,9 @@ fn swiglu_q8_feeds_the_expert_matvec() {
     }
 }
 
-/// The Mellum consumer: Q8_0 and Q5_0 down projections at K 896 read the producer's padded rows
-/// (32 blocks, the zero tail included) and match the standalone quantize of the reference silu
-/// rows within the matvec tolerance for every output row.
+/// The Mellum consumer runs Q8_0 and Q5_0 down projections at K 896. They read the producer's
+/// padded rows (32 blocks, the zero tail included). They match the standalone quantize of the
+/// reference silu rows within the matvec tolerance for every output row.
 #[test]
 fn swiglu_q8_feeds_the_dense_matvec_at_896() {
     if !testkit::device_present("swiglu_q8_feeds_the_dense_matvec_at_896") {

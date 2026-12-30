@@ -1,17 +1,17 @@
 //! The host forward pass of Flash-Next run over a GGUF: the existing host step
 //! (`flash_next::step`) with weights read from the file and decoded on the CPU.
 //!
-//! The step expects the layout of the Hugging Face checkpoint, so the loader converts what
-//! the GGUF stores differently, on read:
-//! - norm gammas stored as `1 + w` are returned to `w` (the hyper-connection, indexer, PLE and
-//!   attention query and key norms; the step applies the 1 itself);
-//! - `ssm_a` holds `-exp(A_log)`, so `A_log` is `ln(-a)`;
-//! - the DeltaNet value heads are stored tiled (key head `h % key_heads`) and the step reads
-//!   them grouped (key head `h / (value_heads / key_heads)`): the rows of the qkv, z, beta and
-//!   alpha projections, the value channels of the convolution, `A_log` and `dt_bias` are
-//!   reordered on read, and the output projection's input is reordered before its matvec.
+//! The step expects the layout of the Hugging Face checkpoint, so the loader converts what the GGUF
+//! stores differently, on read:
+//! - Norm gammas stored as `1 + w` are returned to `w` (hyper-connection, indexer, PLE, attention
+//!   query and key norms). The step applies the 1 itself.
+//! - `ssm_a` holds `-exp(A_log)`, so `A_log` is `ln(-a)`.
+//! - DeltaNet value heads are stored tiled (key head `h % key_heads`) and read grouped (key head
+//!   `h / (value_heads / key_heads)`). The loader reorders the rows of the qkv, z, beta and alpha
+//!   projections on read. It also reorders the convolution value channels, `A_log` and `dt_bias` on
+//!   read, and the output projection's input before its matvec.
 //!
-//! Projections stream the tensor from the file in chunks and decode each chunk to F32, so no
+//! Projections stream the tensor from the file in chunks and decode each chunk to F32. Thus no
 //! matrix is ever held whole (the output head has 636 million weights). Routed experts are read
 //! as one slice per expert. The n-gram rows come from [`GgufNgramRows`].
 //!
@@ -392,8 +392,8 @@ pub(super) fn run_with(
     Ok(run)
 }
 
-/// Full logit rows for successive greedy decisions on one uninterrupted host state.
-/// The first row predicts the token after the prompt; each later row feeds the prior argmax.
+/// Full logit rows for successive greedy decisions on one uninterrupted host state. The first row
+/// predicts the token after the prompt. Each later row feeds the prior argmax.
 pub(super) fn greedy_rows(
     model: &GgufModel,
     host: &HostModel,

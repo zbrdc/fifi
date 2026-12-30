@@ -10,12 +10,12 @@
 //! +---------------------------------+--------------------------+------------------------+
 //! ```
 //!
-//! Experts are ordered coldest-first by [`ExpertHeatProfile`]. The hottest resident expert sits at
-//! the very top of the arena (`arena_bytes - expert_slot_bytes`) and the coldest resident expert
-//! sits right above `expert_boundary_bytes`. Lending cold experts to the host tier advances
-//! `expert_boundary_bytes` upward without moving hotter experts; reclaiming them returns slots
-//! hottest-first back to their original offsets once top KV pages are free and the quiet window has
-//! elapsed.
+//! [`ExpertHeatProfile`] orders experts coldest-first. The hottest resident expert sits at the
+//! very top of the arena (`arena_bytes - expert_slot_bytes`). The coldest resident expert sits
+//! right above `expert_boundary_bytes`. Lending cold experts to the host tier advances
+//! `expert_boundary_bytes` upward without moving hotter experts. Reclaiming them returns slots
+//! hottest-first back to their original offsets after top KV pages are free and the quiet
+//! window elapses.
 //!
 //! Pure deterministic host state machine: callers inject timestamps (`Instant`) and enforce the
 //! resulting placement transitions on their device allocator and graph cache.
@@ -111,7 +111,7 @@ impl ExpertHeatProfile {
         entry.prefill_weight = entry.prefill_weight.saturating_add(weight);
     }
 
-    /// Returns the raw tally for `id`, or zeroed defaults when unseen.
+    /// Returns the raw tally for `id`, or zeroed defaults for an unseen id.
     pub(crate) fn entry(&self, id: ExpertId) -> ExpertHeatEntry {
         self.entries.get(&id).copied().unwrap_or_default()
     }
@@ -207,7 +207,7 @@ pub(crate) struct LendReport {
     pub(crate) new_kv_capacity_pages: u64,
     /// Expert bytes freed for KV growth.
     pub(crate) freed_bytes: u64,
-    /// Arena generation after the lend (unchanged when `moved_experts` is empty).
+    /// Arena generation after the lend (unchanged for an empty `moved_experts`).
     pub(crate) lent_generation: u64,
 }
 
@@ -220,7 +220,7 @@ pub(crate) struct ReclaimReport {
     pub(crate) new_kv_capacity_pages: u64,
     /// Expert bytes restored to device residency.
     pub(crate) restored_bytes: u64,
-    /// Arena generation after the attempt (unchanged when `returned_experts` is empty).
+    /// Arena generation after the attempt (unchanged for an empty `returned_experts`).
     pub(crate) lent_generation: u64,
 }
 
@@ -242,10 +242,10 @@ struct ArenaSlot {
 
 /// Plans startup placement of `total_experts` inside an arena of `arena_bytes`.
 ///
-/// When `arena_bytes` cannot hold both `min_own_kv_pages` and all experts, the exact shortfall of
-/// coldest experts (ordered by `profile`) is placed on the host tier. Fails closed with
-/// [`EngError::MemoryPlan`] naming every term when even `min_own_kv_pages` cannot fit or when
-/// `total_experts` contains duplicate ids.
+/// For `arena_bytes` too small for both `min_own_kv_pages` and all experts, places the exact
+/// shortfall of coldest experts (ordered by `profile`) on the host tier. Fails closed with
+/// [`EngError::MemoryPlan`] naming every term for `min_own_kv_pages` that cannot fit or duplicate
+/// ids in `total_experts`.
 pub(crate) fn plan_startup(
     arena_bytes: u64,
     total_experts: &[ExpertId],
@@ -405,13 +405,13 @@ impl ElasticArena {
         self.expert_boundary_bytes() / self.config.page_bytes
     }
 
-    /// Current placement of `id`, or `None` when `id` is not managed by this arena.
+    /// Current placement of `id`, or `None` for an `id` not managed by this arena.
     pub(crate) fn placement_of(&self, id: ExpertId) -> Option<Placement> {
         let &idx = self.index_of.get(&id)?;
         Some(self.slots[idx].placement)
     }
 
-    /// Byte offset of `id` inside the single VRAM allocation when resident, or `None` if on host.
+    /// Byte offset of a resident `id` inside the single VRAM allocation, or `None` on host.
     ///
     /// Hotter experts occupy higher offsets near `arena_bytes`, so lending colder experts never
     /// changes the offset of any remaining device-resident expert.
@@ -432,18 +432,19 @@ impl ElasticArena {
         }
     }
 
-    /// Returns `true` when an idle lane should park: at least one expert slot is currently lent
-    /// and the lane has been idle for at least `idle_park_secs`.
+    /// Returns `true` for an idle lane that should park. Both conditions must hold: at least one
+    /// expert slot is currently lent, and the lane is idle for at least `idle_park_secs`.
     pub(crate) const fn should_park_idle(&self, idle_secs: u64) -> bool {
         self.any_lent() && idle_secs >= self.config.idle_park_secs
     }
 
     /// Lends coldest remaining device-resident expert slots to host to expose at least
-    /// `needed_pages` additional KV pages, enforcing the `min_lend_pages` hysteresis floor when
-    /// enough device slots remain.
+    /// `needed_pages` additional KV pages. With enough device slots left, enforces the
+    /// `min_lend_pages` hysteresis floor.
     ///
-    /// Atomic on error: returns [`EngError::MemoryPlan`] without mutating state when even lending
-    /// every remaining resident expert cannot expose `needed_pages` additional KV pages.
+    /// Atomic on error. For a request whose `needed_pages` additional KV pages exceed
+    /// what lending every remaining resident expert exposes, returns [`EngError::MemoryPlan`]
+    /// without mutating state.
     pub(crate) fn lend_for_kv(
         &mut self,
         needed_pages: u64,
@@ -510,8 +511,8 @@ impl ElasticArena {
         })
     }
 
-    /// Ensures the arena exposes at least `required_kv_pages` total KV pages, lending cold experts
-    /// only when the current KV capacity is short.
+    /// Ensures the arena exposes at least `required_kv_pages` total KV pages. Lends cold experts
+    /// only for a current KV capacity shortfall.
     pub(crate) fn ensure_kv_pages(
         &mut self,
         required_kv_pages: u64,
@@ -521,7 +522,7 @@ impl ElasticArena {
         self.lend_for_kv(deficit, now)
     }
 
-    /// Returns lent expert slots hottest-first back to device residency when both conditions hold:
+    /// Returns lent expert slots hottest-first back to device residency under both conditions:
     ///
     /// 1. At least `reclaim_quiet_secs` have elapsed since the latest lend transition.
     /// 2. The top KV pages above each reclaimed slot's boundary are free

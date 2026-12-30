@@ -1,49 +1,49 @@
-//! Safe launch wrapper of the attention preparation of one full-attention layer: per-head
-//! RMSNorm of q and k, NEOX rope over the first `n_rot` dimensions at the position `*pos + t`
-//! read from the device, the f32 `q` output, and the append of the normed and rotated k and the
+//! Safe launch wrapper for the attention preparation of one full-attention layer. It runs per-head
+//! RMSNorm of q and k, then applies NEOX rope over the first `n_rot` dimensions at the device
+//! position `*pos + t`. It writes the f32 `q` output. It appends the normed and rotated k and the
 //! unchanged v to the fp16 KV cache at the same rows.
 //!
 //! [`CudaContext::attn_prep`] queues one kernel on a [`DeviceStream`] and returns. The call
-//! allocates nothing, copies nothing and never synchronizes; a fault in the queued work surfaces
-//! at the next synchronize of the stream and latches the backend there.
+//! allocates nothing, copies nothing and never synchronizes. A fault in the queued work surfaces at
+//! the next synchronize of the stream and latches the backend there.
 //!
-//! The device `pos` word (`StepParams.pos`) is authoritative. The kernel reads only that word:
-//! token `t` goes to row `*pos + t` of both caches. The host value `admit_pos` is advisory: it is
-//! used for the admission check [`ensure_rows`] and for nothing else, and it never reaches the
-//! kernel. The caller owns the host mirror of the word and runs the admission check per replay
-//! window; in a captured graph `admit_pos` is checked once, at capture. If the host value and
-//! the word disagree in range, the kernel writes the row the word names. A word outside
-//! `0..=rows - m` is refused on the device: no KV row is written, every `q` element is NaN and
-//! mask 4 is OR-ed into the status word (`StepParams.status`), so the host may see status bits 1,
-//! 2 and 4 in any combination (precedence 4, 1, 2).
+//! The device `pos` word (`StepParams.pos`) is authoritative. The kernel reads only that word.
+//! Token `t` goes to row `*pos + t` of both caches. The host value `admit_pos` is advisory. It
+//! serves only for the admission check [`ensure_rows`] and never reaches the kernel. The caller
+//! owns the host mirror of the word and runs the admission check per replay window. In a captured
+//! graph, `admit_pos` is checked once, at capture. For a host value and device word that disagree
+//! in range, the kernel writes the row the word names. The device refuses a word outside
+//! `0..=rows - m`. In that case it writes no KV row, sets every `q` element to NaN, and ORs mask
+//! 4 into the status word (`StepParams.status`). Thus the host may see status bits 1, 2 and 4 in
+//! any combination (precedence 4, 1, 2).
 //!
-//! Layouts: `proj` is f32 `[m][ld]`; per q head `[q 256 | gate 256]`, then `n_kv_head` k heads of
-//! 256, then `n_kv_head` v heads of 256. The gate half is not read here: the decode attention reads
-//! head `h`'s gate from the same row at column `h * 512 + 256 + d`. `q` is f32 `[m][n_head][256]`,
-//! normed times weight, then rotated, not scaled. The caches are fp16 `[rows][n_kv_head][256]`,
-//! rounded to nearest even.
+//! Layouts: `proj` is f32 `[m][ld]`. Each row holds per q head `[q 256 | gate 256]`, then
+//! `n_kv_head` k heads of 256, then `n_kv_head` v heads of 256. The gate half is not read here. The
+//! decode attention reads head `h`'s gate from the same row at column `h * 512 + 256 + d`. `q` is
+//! f32 `[m][n_head][256]`, normed times weight, then rotated, not scaled. The caches are fp16
+//! `[rows][n_kv_head][256]`, rounded to nearest even.
 //!
 //! Head size 128 or 256 with an output gate and a linear cache (`SlotMode::Position`) run. Mellum
 //! (no gate, a ring on 21 layers) needs a new kernel behind this API, and is refused as
 //! `BadRequest` before any native call. Every 256 in the layouts below is the head size.
 //!
-//! Every argument is checked here, before any native call: the rules mirror `valid_attn_prep` of
+//! Every argument is checked here, before any native call. The rules mirror `valid_attn_prep` of
 //! `attn_prep.cu`, so the native entry cannot return `INVALID_ARGUMENT` (which would latch the
-//! backend). The ranges are converted with `raw_range` first, then the shape rules (tag
-//! `attn_prep: <rule>`), then the admission check, then `require_fit` and `require_apart`; on a
-//! latched context a call with a bad range or argument still answers `BadRequest`, and a call
-//! with good arguments answers the latch error (`launch_on` checks the terminal flag itself).
+//! backend). First, ranges convert with `raw_range`, followed by the shape rules (tag
+//! `attn_prep: <rule>`). Next run the admission check, then `require_fit` and `require_apart`. On a
+//! latched context, a call with a bad range or argument still answers `BadRequest`. A call with
+//! good arguments answers the latch error (`launch_on` checks the terminal flag itself).
 //!
 //! RoPE accuracy: the kernel computes the angle in f32. The tests hold it to the class RP1: f32
 //! RoPE angle, checked against an f64 reference only up to about position 1,150.
 //!
 //! [`CudaContext::attn_prep_rows`] is the f32 rows entry of the same kernel, the Int8G32 KV
-//! handoff: the same math stores the post-rope k and the unchanged v as f32 at
-//! `[t][n_kv_head][256]` of `k_rows`/`v_rows`, indexed by the token `t` instead of the position,
-//! and no fp16 cache byte is written. The device `pos` word is bounded by the Int8G32 plane cell
-//! count (`shape.rows`), the poison rule is the same (no row, NaN `q`, mask 4), and `m` is at most
-//! the decode bound of `kv8_append` (16): chunk prefill under Int8G32 uses the chunk entry of
-//! `prefill/attn_prep_chunk.rs`, not this one. The step op list wires it.
+//! handoff. The same math stores the post-rope k and the unchanged v as f32 at
+//! `[t][n_kv_head][256]` of `k_rows`/`v_rows`. Those outputs are indexed by the token `t` instead
+//! of the position, and no fp16 cache byte is written. The device `pos` word is bounded by the
+//! Int8G32 plane cell count (`shape.rows`). The poison rule is the same (no row, NaN `q`, mask 4).
+//! `m` is at most the decode bound of `kv8_append` (16). Chunk prefill under Int8G32 uses the chunk
+//! entry of `prefill/attn_prep_chunk.rs`, not this one. The step op list wires it.
 
 use std::ffi::c_int;
 
@@ -80,10 +80,10 @@ pub(crate) enum SlotMode {
     Ring(u32),
 }
 
-/// Geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads, the head
-/// size, the rotated dimensions `n_rot` (a power of two in `2..=256`), whether the projection
-/// row carries an output gate, the slot mode, the cache length `rows` and the row length `ld` of
-/// the projection.
+/// Geometry of one call. It gives `m` tokens, `n_head` query heads over `n_kv_head` kv heads,
+/// and the head size. It gives the rotated dimensions `n_rot` (a power of two in `2..=256`). It
+/// gives whether the projection row carries an output gate and the slot mode. It also gives the
+/// cache length `rows` and the row length `ld` of the projection.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttnPrepShape {
     pub(crate) m: usize,
@@ -107,18 +107,18 @@ pub(crate) struct RopeParams {
 
 /// One attention preparation call. All ranges are device ranges of this context.
 ///
-/// - `admit_pos`: the host's advisory position of token 0, used only for the admission check
-///   `ensure_rows(admit_pos, m, rows)`; the kernel never sees it.
+/// - `admit_pos`: the host's advisory position of token 0, used only for the admission
+///   check `ensure_rows(admit_pos, m, rows)`. The kernel never sees it.
 /// - `proj`: f32 `[m][ld]`, 4-byte aligned, see the module doc for the row layout.
 /// - `norms`: the per-head RMSNorm weights of the query and key heads, f32 `head_dim` each,
-///   4-byte aligned; they may alias each other. `None` for a layer whose heads are not
+///   4-byte aligned. They may alias each other. `None` for a layer whose heads are not
 ///   normalized: q and k go to the rope as they are.
-/// - `k_cache`, `v_cache`: fp16 `[rows][n_kv_head][256]`, 16-byte aligned; row `*pos + t` is
-///   written.
-/// - `q`: f32 `[m][n_head][256]`, 16-byte aligned; NaN on a refused launch.
-/// - `pos`: one device `i32` (`StepParams.pos`), 4-byte aligned; read only.
-/// - `status`: one device `i32` (`StepParams.status`), 4-byte aligned; receives mask 4 on a
-///   refused launch and is untouched by a valid one.
+/// - `k_cache`, `v_cache`: fp16 `[rows][n_kv_head][256]`, 16-byte aligned. Row `*pos + t`
+///   is written.
+/// - `q`: f32 `[m][n_head][256]`, 16-byte aligned. Holds NaN on a refused launch.
+/// - `pos`: one device `i32` (`StepParams.pos`), 4-byte aligned. Read only.
+/// - `status`: one device `i32` (`StepParams.status`), 4-byte aligned. Receives mask 4 on a
+///   refused launch and stays untouched by a valid one.
 pub(crate) struct AttnPrepCall<'b> {
     pub(crate) shape: AttnPrepShape,
     pub(crate) rope: RopeParams,
@@ -152,8 +152,8 @@ fn ranged(tag: &str, value: usize, low: usize, high: usize) -> Result<c_int, Eng
     to_int(tag, value)
 }
 
-/// Floats in one projection row with explicit gate presence: when `has_gate` is true, each q
-/// head has `[q | gate]` (`2 * head_dim`); when false, `[q]` (`head_dim`).
+/// Floats in one projection row with explicit gate presence. For true `has_gate`, each q head has
+/// `[q | gate]` (`2 * head_dim`). For false, each q head has `[q]` (`head_dim`).
 pub(crate) fn row_width_for(
     n_head: usize,
     n_kv_head: usize,
@@ -319,11 +319,11 @@ fn check_fit(call: &AttnPrepCall<'_>) -> Result<(), EngError> {
     Ok(())
 }
 
-/// Disjointness of the touched extents: the four written ranges (`q`, both caches, `status`)
-/// pairwise (6 pairs), each against the read ranges (the projection row and the position word,
-/// plus the two norms of a layer that has them) and, when given, against the rope table
-/// (4 pairs). The read ranges may overlap each other. The claims on `pos` and `status` are
-/// their 4 bytes, not the whole `StepParams` block.
+/// Disjointness of the touched extents covers the four written ranges (`q`, both caches, `status`)
+/// pairwise (6 pairs). It also checks each written range against the read ranges (projection row,
+/// position word, and two norms of a layer that has them). For a given rope table, it checks those
+/// written ranges against the table (4 pairs). The read ranges may overlap each other. The claims
+/// on `pos` and `status` are their 4 bytes, not the whole `StepParams` block.
 fn check_apart(call: &AttnPrepCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
     let row_w = row_width_for(
@@ -361,8 +361,8 @@ fn check_apart(call: &AttnPrepCall<'_>) -> Result<(), EngError> {
 
 /// One rows attention preparation call: as [`AttnPrepCall`] with the f32 rows buffers in place of
 /// the fp16 caches. Token `t` goes to `[t]` of `k_rows`/`v_rows` (f32 `[m][n_kv_head][256]`,
-/// 16-byte aligned), indexed by the token; `shape.rows` is the Int8G32 plane cell count that
-/// bounds the pos word, and `shape.m` is at most [`MAX_DECODE_ROWS`].
+/// 16-byte aligned), indexed by the token. `shape.rows` is the Int8G32 plane cell count that bounds
+/// the pos word. `shape.m` is at most [`MAX_DECODE_ROWS`].
 pub(crate) struct AttnPrepRowsCall<'b> {
     pub(crate) shape: AttnPrepShape,
     pub(crate) rope: RopeParams,
@@ -399,8 +399,8 @@ fn rows_ranged(tag: &str, value: usize, low: usize, high: usize) -> Result<c_int
     rows_to_int(tag, value)
 }
 
-/// Checks every shape rule of the rows entry and converts the integers once: the configuration
-/// rules are [`check_shape`]'s, `m` is bounded by the decode bound [`MAX_DECODE_ROWS`] and `rows`
+/// Checks every shape rule of the rows entry and converts the integers once. The configuration
+/// rules are [`check_shape`]'s. `m` is bounded by the decode bound [`MAX_DECODE_ROWS`], and `rows`
 /// is the plane cell count.
 fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
     if !HEAD_DIMS.contains(&shape.head_dim) {
@@ -531,19 +531,21 @@ fn check_rows_apart_for(call: &AttnPrepRowsCall<'_>, cache_rows: usize) -> Resul
 }
 
 impl CudaContext {
-    /// Queues the attention preparation of `call` on `stream`: RMSNorm and rope of every q and k
-    /// head at position `*pos + t`, the `q` output, and the append of the k and v rows to the
-    /// caches. Returns when the kernel is queued; the outputs are valid after the stream drained.
+    /// Queues the attention preparation of `call` on `stream`. This runs RMSNorm and rope of
+    /// every q and k head at position `*pos + t`. It writes the `q` output and appends the k
+    /// and v rows to the caches. Returns after the kernel queues. The outputs are valid after the
+    /// stream drained.
     ///
-    /// The device word `*pos` is authoritative and the kernel reads only it; `admit_pos` is the
+    /// The device word `*pos` is authoritative and the kernel reads only it. `admit_pos` is the
     /// host's advisory value for the admission check. A word outside `0..=rows - m` makes the
     /// launch write NaN to `q`, no KV row, and OR mask 4 into the status word. Mellum
     /// configurations (no gate, a ring) are refused.
     ///
     /// Returns `BadRequest`, before any native call and with the backend unchanged, for a buffer
-    /// or stream of another context, a freed buffer, a shape, rope scalar or configuration the
-    /// kernel refuses, an `admit_pos` that does not leave `m` rows, a range that is too short or
-    /// misaligned, and a written range that overlaps another range of the call.
+    /// or stream of another context or a freed buffer. Also returns it for a shape, rope scalar
+    /// or configuration that the kernel refuses. Also returns it for an `admit_pos` without room
+    /// for `m` rows, a short or misaligned range, or a written range overlapping another
+    /// call range.
     pub(crate) fn attn_prep(
         &self,
         stream: &DeviceStream,
@@ -594,19 +596,20 @@ impl CudaContext {
         })
     }
 
-    /// Queues the f32 rows attention preparation of `call` on `stream` (the Int8G32 KV handoff):
-    /// the same RMSNorm and rope math as [`Self::attn_prep`], but the post-rope k and the unchanged
-    /// v go to f32 rows `[t]` of `k_rows`/`v_rows`, indexed by the token, and no cache byte is
-    /// written. Returns when the kernel is queued; the outputs are valid after the stream drained.
+    /// Queues the f32 rows attention preparation of `call` on `stream` (the Int8G32 KV handoff). It
+    /// runs the same RMSNorm and rope math as [`Self::attn_prep`]. The post-rope k and the
+    /// unchanged v go to f32 rows `[t]` of `k_rows`/`v_rows`, indexed by the token. No cache byte
+    /// is written. Returns after the kernel queues. The outputs are valid after the stream drained.
     ///
-    /// The device word `*pos` is authoritative; a word outside `0..=rows - m` (with `rows` the
-    /// plane cell count) writes no row, NaNs every `q` element and ORs mask 4 into the status
-    /// word. `m` is at most [`MAX_DECODE_ROWS`]; the step op list is its caller.
+    /// The device word `*pos` is authoritative. Here `rows` is the plane cell count. A word outside
+    /// `0..=rows - m` writes no row, NaNs every `q` element and ORs mask 4 into the status word.
+    /// `m` is at most [`MAX_DECODE_ROWS`]. The step op list is its caller.
     ///
     /// Returns `BadRequest`, before any native call and with the backend unchanged, for a buffer
-    /// or stream of another context, a freed buffer, a shape, rope scalar or configuration the
-    /// kernel refuses, an `admit_pos` that does not leave `m` rows, a range that is too short or
-    /// misaligned, and a written range that overlaps another range of the call.
+    /// or stream of another context or a freed buffer. Also returns it for a shape, rope scalar
+    /// or configuration that the kernel refuses. Also returns it for an `admit_pos` without room
+    /// for `m` rows, a short or misaligned range, or a written range overlapping another
+    /// call range.
     pub(crate) fn attn_prep_rows(
         &self,
         stream: &DeviceStream,

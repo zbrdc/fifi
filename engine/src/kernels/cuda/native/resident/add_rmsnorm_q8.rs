@@ -3,14 +3,14 @@
 //! the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this module relies on:
-//! - A device range is proved in bounds by `RawRange::new` before it gets here. This module
-//!   proves, again and on the sizes of the call, that `h`, `delta`, `weight` and `norm_out` hold
-//!   `n` floats, that `q8` holds the padded `block_q8_1` row (`pad(n, 512)/32 * 36` bytes), that
-//!   the f32 ranges are 4-byte aligned (`norm_out` 16) and `q8` 4, and that the ranges the kernel
-//!   writes (`h`, `norm_out`, `q8`) share no byte with any other range. The C entry repeats these
-//!   checks on the addresses.
-//! - The launch entry only queues one kernel on the stream it is given and returns the launch
-//!   status; a fault in the kernel surfaces at the next synchronize.
+//! - `RawRange::new` proves a device range in bounds before it gets here. On the sizes of the call,
+//!   this module proves again that `h`, `delta`, `weight`, and `norm_out` hold `n` floats. It also
+//!   proves that `q8` holds the padded `block_q8_1` row (`pad(n, 512)/32 * 36` bytes). It proves
+//!   that the f32 ranges are 4-byte aligned (`norm_out` 16) and `q8` is 4-byte aligned. Finally, it
+//!   proves that the ranges the kernel writes (`h`, `norm_out`, `q8`) share no byte with any other
+//!   range. The C entry repeats these checks on the addresses.
+//! - The launch entry only queues one kernel on the given stream and returns the launch status. A
+//!   fault in the kernel surfaces at the next synchronize.
 //! - The allocations stay valid until the queued launch finishes because `inference_cuda_free`
 //!   synchronizes the whole device before `cudaFree`.
 //! - Every call runs under the process dispatch guard and on the thread that owns the context.
@@ -72,8 +72,8 @@ const _: () = assert!(
         && offset_of!(AddNormQ8ArgsRepr, threads) == 56
 );
 
-/// What one launch reads and writes: the residual row `h` (updated in place when `delta` is
-/// given), the weight, and the two outputs `norm_out` (f32 `[n]`) and `q8` (the padded
+/// One launch reads the weight and reads and writes the residual row `h` (updated in place with
+/// `delta` present). It writes two outputs: `norm_out` (f32 `[n]`) and `q8` (the padded
 /// `block_q8_1` row).
 pub(in crate::kernels::cuda) struct AddNormQ8Raw<'a> {
     pub(in crate::kernels::cuda) h: RawRange<'a>,
@@ -84,21 +84,22 @@ pub(in crate::kernels::cuda) struct AddNormQ8Raw<'a> {
     pub(in crate::kernels::cuda) n: usize,
     pub(in crate::kernels::cuda) eps: f32,
     pub(in crate::kernels::cuda) rows: usize,
-    /// f32 elements between rows of `h`; 0 is `n` (dense).
+    /// f32 elements between rows of `h`. A value of 0 means `n` (dense).
     pub(in crate::kernels::cuda) h_stride: usize,
-    /// Threads per row block: 0 or 256 is add_rmsnorm_pack_k's summation order; 128 or 1024 another.
+    /// Threads per row block: 0 or 256 uses add_rmsnorm_pack_k's summation order. Values 128
+    /// or 1024 use another.
     pub(in crate::kernels::cuda) threads: usize,
 }
 
 /// Bytes of the `block_q8_1` output of one row of `n` values: padded to 512 values, one 36-byte
-/// block per 32. The safe wrapper's `q8_1_bytes(n, 1)` is the same rule; this copy keeps the
+/// block per 32. The safe wrapper's `q8_1_bytes(n, 1)` uses the same rule. This copy keeps the
 /// native child free of safe-tree imports.
 fn q8_bytes_native(n: usize) -> Option<usize> {
     let padded = n.checked_add(511)? & !511;
     padded.checked_div(32)?.checked_mul(36)
 }
 
-/// `delta` and `weight` may share bytes; every extent the kernel writes must be apart.
+/// `delta` and `weight` may share bytes. Every extent the kernel writes must be apart.
 fn check_add_norm_q8(call: &AddNormQ8Raw<'_>) -> Result<(), DeviceFailure> {
     let n = call.n;
     let rows = call.rows;

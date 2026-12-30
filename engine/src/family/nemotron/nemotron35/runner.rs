@@ -15,13 +15,12 @@ use crate::{EngError, memory::MemoryPolicy, tensor::Tensor};
 
 pub use super::cpu_experts::{CpuLayerTiming, time_cpu_experts};
 
-/// The pinned generation config lists eos ids [2, 11]; the tokenizer bundle resolves 11.
+/// The pinned generation config lists eos ids [2, 11]. The tokenizer bundle resolves 11.
 const EOS_ID: u32 = 11;
 
-/// Cumulative per-token wall timestamps of the current run, filled only when
-/// NEM35_TOKEN_TIMING=1. Index 0 is the prefill prediction (time to first
-/// token); each later entry is the cumulative time after emitting that token.
-/// Measurement only: enabling it changes no model math.
+/// Cumulative per-token wall timestamps of the current run, filled only for NEM35_TOKEN_TIMING=1.
+/// Index 0 is the prefill prediction (time to first token). Each later entry is the cumulative time
+/// after emitting that token. Measurement only: enabling this flag changes no model math.
 static TOKEN_TIMING: std::sync::Mutex<Option<Vec<f64>>> = std::sync::Mutex::new(None);
 static RUN_STARTED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
@@ -51,8 +50,8 @@ fn record_token_timing(now: Instant) {
     }
 }
 
-/// With NEM35_TOKEN_TIMING=1, prints each emitted token to stderr as it appears, so a run that is
-/// killed at its time limit still leaves the tokens it reached. Measurement only.
+/// With NEM35_TOKEN_TIMING=1, prints each emitted token to stderr as it appears. Thus a run killed
+/// at its time limit still leaves the tokens it reached. Measurement only.
 fn trace_token(index: usize, id: u32) {
     if !token_timing_enabled() {
         return;
@@ -83,8 +82,8 @@ pub fn token_deltas(cumulative: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// The adapter that feeds `NemotronStack` from `NemotronLoader`.
-/// Dense names pass through unchanged; expert fetches map onto loader keys.
+/// The adapter that feeds `NemotronStack` from `NemotronLoader`. Dense names pass through
+/// unchanged. Expert fetches map onto loader keys.
 pub struct LoaderWeightSource {
     loader: NemotronLoader,
 }
@@ -188,10 +187,12 @@ pub struct Generated {
     pub prompt: Vec<u32>,
     pub produced: Vec<u32>,
     pub elapsed: Duration,
-    /// Time from the start of the run until the stack was built (config, admission, checkpoint
-    /// index, state, device context, and the hybrid placement when it is on), before the prefill.
+    /// Time from the start of the run until the stack build finishes, before the prefill.
+    /// That build covers config, admission, checkpoint index, state, device context, and any
+    /// enabled hybrid placement.
     pub setup: Duration,
-    /// Placement and per-token split when `NEM35_CPU_EXPERTS=1` ran; `None` on the sequential path.
+    /// Placement and per-token split for a `NEM35_CPU_EXPERTS=1` run. `None` on the
+    /// sequential path.
     pub hybrid: Option<exec::HybridReport>,
 }
 
@@ -212,10 +213,9 @@ pub fn generate(
     )
 }
 
-/// Runs one greedy generation with a caller-supplied host-available byte budget.
-/// The admission ceiling is the larger of the 20 GiB floor and the policy
-/// share of the budget, capped at the measured available bytes; it does not
-/// reduce the requested cache or capacity.
+/// Runs one greedy generation with a caller-supplied host-available byte budget. The admission
+/// ceiling is the larger of the 20 GiB floor and the policy share of the budget, capped at the
+/// measured available bytes. It does not reduce the requested cache or capacity.
 pub fn generate_with_admission(
     model_dir: &Path,
     prompt_tokens: &[u32],
@@ -240,7 +240,7 @@ pub fn generate_with_admission(
 }
 
 /// The CUDA run. `NEM35_CPU_EXPERTS=1` serves the routed experts from the host CPU (see
-/// `exec::HybridConfig`); otherwise the sequential device path runs exactly as before.
+/// `exec::HybridConfig`). Otherwise the sequential device path runs exactly as before.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub fn generate_cuda(
     model_dir: &Path,

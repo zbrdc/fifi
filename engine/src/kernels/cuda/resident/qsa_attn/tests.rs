@@ -1,9 +1,10 @@
-//! Device tests (3090) of the QSA attention wrapper: refusals answer `BadRequest` with their
-//! rule's text before any native call and write nothing (each limit, size and alignment rule on
-//! its own); a chosen block that is not a completed block gives its token a NaN output and status
-//! bits 4, a position word outside the cache (or a chunk running past it) gives every token a NaN
-//! output and status bits 4; and cache rows past a token's position (NaN here) are never read for
-//! it. The numerics against the host attention are in `family::qwen::flash_next::qsa::cuda_attn_tests`.
+//! Device tests (3090) of the QSA attention wrapper. Refusals answer `BadRequest` with their
+//! rule's text before any native call and write nothing. Each limit, size and alignment rule
+//! is tested on its own. A chosen block that is not a completed block gives its token a NaN
+//! output and status bits 4. A position word outside the cache (or a chunk running past it)
+//! gives every token a NaN output and status bits 4. The kernel never reads cache rows past a
+//! token's position (NaN here) for that token. The numerics against the host attention live
+//! in `family::qwen::flash_next::qsa::cuda_attn_tests`.
 
 use super::{QsaAttnCall, QsaAttnShape};
 use crate::EngError;
@@ -510,9 +511,9 @@ fn qsa_attn_refuses_bad_calls_and_writes_nothing() {
     assert_eq!(rig.status(), 0, "a refusal raised a status bit");
 }
 
-/// The exact reader takes f32 caches: an fp16-sized cache is refused before any native call, by
-/// name, and writes nothing; over f32 caches of values fp16 holds exactly it runs, leaves the
-/// status alone, and is compared with the fp16 reader float for float.
+/// The exact reader takes f32 caches. The wrapper refuses an fp16-sized cache by name before any
+/// native call and writes nothing. Over f32 caches of values fp16 holds exactly, the reader runs
+/// and leaves the status alone. The test compares its output with the fp16 reader float for float.
 #[test]
 fn qsa_attn_exact_takes_f32_caches_and_is_compared_with_the_fp16_reader() {
     let test = "qsa_attn_exact_takes_f32_caches_and_is_compared_with_the_fp16_reader";

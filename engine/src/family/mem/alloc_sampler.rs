@@ -1,36 +1,36 @@
 //! A default-off device-allocation stage sampler (`FIFI_ALLOC_SAMPLER=<path>`).
 //!
-//! With the variable unset every entry point here returns before it allocates, queries the
-//! device or starts a thread, so a normal start is unchanged. With it set to a file path, each
-//! [`sample`] appends one JSON line, [`phase`] marks a phase change and emits the peak of the
-//! phase that just ended, and a poller started lazily by the first sample tracks the maximum
-//! used and live bytes every 20 ms.
+//! With the variable unset, every entry point here returns before it allocates, queries the device,
+//! or starts a thread. Thus a normal start does not change. With the variable set to a file path,
+//! each [`sample`] appends one JSON line. [`phase`] marks a phase change and emits the peak of the
+//! phase that just ended. The first sample starts a poller lazily, and that poller tracks the
+//! maximum used and live bytes every 20 ms.
 //!
-//! A request runs the phases `prefill`, then `decode`, then `idle` again when its
-//! [`RequestScope`] drops, on a finished answer, an error or a cancellation alike. The schedulers
-//! enter `prefill` and `decode` at their prefill and decode calls, whatever the family and the
-//! route, and a family's loader enters `load`. The serial worker holds one scope per job and
-//! each slot of the batch worker holds its own, so the phase ends when the last open request of
-//! the engine ends. The record of a phase that ends therefore carries the high-water marks of the
-//! requests that ran in it, in device-wide used bytes and in the allocator's live bytes. With
-//! concurrent requests the phase follows the last step taken, so interleaved slots write a
-//! record at each flip; per-request peaks need a phase per slot. A route whose only binding
-//! ends with its load, such as the shared card route, has no bound context while it serves,
-//! so its serving records carry the readings at the flip alone: `peak_used_bytes`,
-//! `peak_stage` and `peak_live_bytes` are 0 or empty there, and `free_ctx` and `idle` are
-//! null. The peaks of those phases stay with the device-wide card series.
+//! A request runs the phases `prefill`, then `decode`, then `idle` again after its [`RequestScope`]
+//! drops. That return happens on a finished answer, an error, or a cancellation alike. The
+//! schedulers enter `prefill` and `decode` at their prefill and decode calls for every family
+//! and route. A family's loader enters `load`. The serial worker holds one scope per job, and each
+//! slot of the batch worker holds its own scope. Thus the phase ends at the end of the engine's
+//! last open request. The record of an ended phase therefore carries the high-water marks of the
+//! requests that ran in that phase. Those marks measure device-wide used bytes and the allocator's
+//! live bytes. With concurrent requests, the phase follows the last step taken, so interleaved
+//! slots write a record at each flip. Per-request peaks need a phase per slot. A route whose only
+//! binding ends with its load, such as the shared card route, has no bound context during serving.
+//! Its serving records therefore carry only the readings at the flip. `peak_used_bytes`,
+//! `peak_stage`, and `peak_live_bytes` are 0 or empty there, and `free_ctx` and `idle` are null.
+//! The peaks of those phases stay with the device-wide card series.
 //!
-//! A loader binds its context with [`bind_context`], which returns a [`Binding`] that unbinds
-//! when dropped: a load that fails after the bind leaves no address for the poller to read. A
-//! loader that hands the context to a longer-lived owner forgets the binding, and that owner's
-//! `Drop` calls [`unbind_context`] before the context drops.
+//! A loader binds its context with [`bind_context`], which returns a [`Binding`]. Dropping
+//! that binding unbinds the context, so a load that fails after the bind leaves no address for the
+//! poller to read. A loader that hands the context to a longer-lived owner forgets the binding.
+//! That owner's `Drop` calls [`unbind_context`] before the context drops.
 //!
-//! The used/free pair comes from the RAW `cudaMemGetInfo` (`inference_cuda_memory_info`, the
-//! symbol behind `kernels::cuda::native::memory_info`), never from `CudaContext::memory_info`,
-//! which adds allocation-cache idle bytes back into `free` and would hide them. The bound
-//! context's `memory_info` supplies the pair that does include them, `free_ctx` and `idle`;
-//! only the engine thread queries it, and `peak_used_bytes` is the largest `used_raw` the
-//! poller saw in the phase. Every query error is ignored: the raw call legitimately fails
+//! The used/free pair comes from the RAW `cudaMemGetInfo` (`inference_cuda_memory_info`, the symbol
+//! behind `kernels::cuda::native::memory_info`). It never comes from `CudaContext::memory_info`,
+//! which adds allocation-cache idle bytes back into `free` and would hide them. The bound context's
+//! `memory_info` supplies the pair that includes those bytes, `free_ctx` and `idle`. Only the
+//! engine thread queries the bound context. `peak_used_bytes` is the largest `used_raw` the poller
+//! saw in the phase. The sampler ignores every query error because the raw call legitimately fails
 //! inside a CUDA graph capture window.
 
 #![allow(unsafe_code)]
@@ -50,25 +50,26 @@ use crate::kernels::cuda::CudaContext;
 const ENV: &str = "FIFI_ALLOC_SAMPLER";
 /// The poller's period.
 const POLL: Duration = Duration::from_millis(20);
-/// Linux `USER_HZ`; the value every glibc build of this engine reports.
+/// Linux `USER_HZ`. Every glibc build of this engine reports this value.
 const CLOCK_TICKS_PER_SEC: u64 = 100;
 
 unsafe extern "C" {
-    /// The raw `cudaMemGetInfo` adapter; `0` on success. Declared here because
-    /// `kernels::cuda::native::memory_info` is private to the CUDA module and
-    /// `kernels::cuda::memory_info_first_device` latches the backend terminal on a failure,
-    /// which a diagnostic sampler must never do.
+    /// The raw `cudaMemGetInfo` adapter. It returns `0` on success. This module declares the
+    /// adapter because `kernels::cuda::native::memory_info` is private to the CUDA module. Also,
+    /// `kernels::cuda::memory_info_first_device` latches the backend terminal on a failure, which a
+    /// diagnostic sampler must never do.
     fn inference_cuda_memory_info(out_free: *mut usize, out_total: *mut usize) -> c_int;
 }
 
 /// The context whose cache-adjusted `memory_info` supplies `free_ctx` and `idle`.
 static CONTEXT: AtomicPtr<CudaContext> = AtomicPtr::new(std::ptr::null_mut());
-/// Held for reading by every query of [`CONTEXT`] and for writing by a bind and by an unbind.
-/// An unbind is its owner's last act before the context drops, so it returns only once no query
-/// is in flight, and a query that starts after it finds the slot empty. A reader admitted while
-/// the writer waits still addresses a live context: the writer cannot run before that reader
-/// leaves, whichever side the lock prefers. The poller takes no part in this: it reads the slot
-/// for a null check only, so its query never waits for the engine's dispatch lock.
+/// Every query of [`CONTEXT`] holds this lock for reading. A bind or an unbind holds this lock
+/// for writing. An unbind is its owner's last act before the context drops. Thus the unbind returns
+/// only after no query is in flight. A query that starts after the unbind finds the slot empty. A
+/// reader admitted while the writer waits still addresses a live context. The writer cannot run
+/// before that reader leaves, whichever side the lock prefers. The poller takes no part in this
+/// lock. It reads the slot for a null check only, so its query never waits for the engine's
+/// dispatch lock.
 static CONTEXT_GUARD: RwLock<()> = RwLock::new(());
 /// Whether the poller thread has been started.
 static POLLER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -89,19 +90,19 @@ struct Sampler {
     peak_live: u64,
     /// Stage and phase names already emitted, for the once-only entry points.
     seen: HashSet<String>,
-    /// Requests whose sampler lifetime is open; the phase returns to `idle` when it reaches zero.
+    /// Requests whose sampler lifetime is open. At a count of zero, the phase returns to `idle`.
     open_requests: usize,
 }
 
 static SAMPLER: OnceLock<Option<Mutex<Sampler>>> = OnceLock::new();
 
-/// Whether the gate is open. Resolved once; the unset path allocates nothing.
+/// Whether the gate is open. Resolved once. The unset path allocates nothing.
 fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os(ENV).is_some())
 }
 
-/// The sampler, or `None` when the gate is closed or the file cannot be opened.
+/// The sampler, or `None` with a closed gate or a file that fails to open.
 fn sampler() -> Option<&'static Mutex<Sampler>> {
     SAMPLER
         .get_or_init(|| {
@@ -130,7 +131,7 @@ fn sampler() -> Option<&'static Mutex<Sampler>> {
         .as_ref()
 }
 
-/// The sampler's lock; a sample after a panic on another thread still has to be written.
+/// The sampler's lock. A sample after a panic on another thread still has to be written.
 fn lock(sampler: &Mutex<Sampler>) -> MutexGuard<'_, Sampler> {
     match sampler.lock() {
         Ok(guard) => guard,
@@ -138,8 +139,8 @@ fn lock(sampler: &Mutex<Sampler>) -> MutexGuard<'_, Sampler> {
     }
 }
 
-/// Milliseconds from process start to now, from `/proc/uptime` and field 22 of
-/// `/proc/self/stat`. `None` when either file is unreadable.
+/// Milliseconds from process start to now, from `/proc/uptime` and field 22 of `/proc/self/stat`.
+/// With either file unreadable, returns `None`.
 fn process_start_offset_ms() -> Option<u64> {
     let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
     let uptime_ms = (uptime.split_whitespace().next()?.parse::<f64>().ok()? * 1e3) as u64;
@@ -168,9 +169,9 @@ fn raw_memory_info() -> Option<(usize, usize)> {
     (status == 0).then_some((free, total))
 }
 
-/// The context-level `(free, total)` of the bound context, or `None` when no context is bound
-/// or the call fails (it refuses on a thread that has a graph capture window open). Called on
-/// the engine thread only; the poller does not query the context.
+/// The context-level `(free, total)` of the bound context, or `None` without a bound context or on
+/// a call failure. The call refuses on a thread with an open graph capture window. Only the engine
+/// thread calls this function. The poller does not query the context.
 fn context_memory_info() -> Option<(usize, usize)> {
     slot_memory_info(&CONTEXT_GUARD, &CONTEXT)
 }
@@ -195,14 +196,14 @@ fn slot_memory_info(guard: &RwLock<()>, slot: &AtomicPtr<CudaContext>) -> Option
     Some((info.free, info.total))
 }
 
-/// A loader's binding of its context, whose `memory_info` supplies `free_ctx` and `idle`. The
-/// drop unbinds, so a load that fails after the bind leaves no address for the poller; a loader
-/// that hands the context to a longer-lived owner forgets the binding, and that owner's `Drop`
-/// calls [`unbind_context`] before the context drops. The borrow keeps the owner from moving
-/// while the binding lives.
+/// A loader's binding of its context, whose `memory_info` supplies `free_ctx` and `idle`. Dropping
+/// the binding unbinds the context, so a load that fails after the bind leaves no address for the
+/// poller. A loader that hands the context to a longer-lived owner forgets the binding.
+/// That owner's `Drop` calls [`unbind_context`] before the context drops. The borrow keeps the
+/// owner from moving while the binding lives.
 ///
-/// shortcut: one bound context, the latest bound; a per-engine table when two engines are
-/// sampled in one process.
+/// shortcut: one bound context, the latest bound. Sampling two engines in one process needs a
+/// per-engine table.
 #[must_use = "its drop unbinds; forget it only once an owner that unbinds holds the context"]
 pub(crate) struct Binding<'a> {
     context: &'a CudaContext,
@@ -243,7 +244,7 @@ impl Drop for Binding<'_> {
     }
 }
 
-/// Binds `ctx`; see [`Binding`].
+/// Binds `ctx`. See [`Binding`].
 pub(crate) fn bind_context(ctx: &CudaContext) -> Binding<'_> {
     let binding = Binding::new(ctx, &CONTEXT_GUARD, &CONTEXT);
     if !enabled() {
@@ -252,8 +253,9 @@ pub(crate) fn bind_context(ctx: &CudaContext) -> Binding<'_> {
     binding.bind()
 }
 
-/// Clears the binding when it is `ctx`'s; an owner calls it from its `Drop`, before `ctx` is
-/// dropped. A binding that another engine's context replaced is left alone.
+/// Clears the binding that belongs to `ctx`. An owner calls this function from its `Drop`,
+/// before `ctx` drops. This function leaves alone a binding that another engine's
+/// context replaced.
 pub(crate) fn unbind_context(ctx: &CudaContext) {
     if !enabled() {
         return;
@@ -269,7 +271,7 @@ fn bind_slot(guard: &RwLock<()>, slot: &AtomicPtr<CudaContext>, ptr: *mut CudaCo
     slot.store(ptr, Ordering::Release);
 }
 
-/// Clears `slot` when it holds `ptr`, once every query in flight has finished.
+/// Clears `slot` holding `ptr` after every query in flight finishes.
 fn clear_binding(guard: &RwLock<()>, slot: &AtomicPtr<CudaContext>, ptr: *mut CudaContext) {
     let _write = match guard.write() {
         Ok(write) => write,
@@ -349,8 +351,8 @@ fn set_phase(sampler: &mut Sampler, name: &str) -> bool {
     true
 }
 
-/// Ends one open request. The phase returns to `idle` when the last one ends, so a batch keeps
-/// its `decode` phase until every request of it is done.
+/// Ends one open request. At the end of the last open request, the phase returns to `idle`. Thus a
+/// batch keeps its `decode` phase until every request finishes.
 fn request_ended(sampler: &mut Sampler) {
     sampler.open_requests = sampler.open_requests.saturating_sub(1);
     if sampler.open_requests == 0 {
@@ -358,8 +360,8 @@ fn request_ended(sampler: &mut Sampler) {
     }
 }
 
-/// A request's open sampler lifetime. The value ends it when dropped, whichever way the request
-/// ended: a finished answer, an error, a cancellation or the engine's shutdown.
+/// A request's open sampler lifetime. Dropping the value ends the lifetime, whichever way the
+/// request ended: a finished answer, an error, a cancellation, or the engine's shutdown.
 #[must_use = "the scope ends its request when dropped; keep it for the request's life"]
 pub(crate) struct RequestScope;
 
@@ -372,7 +374,7 @@ impl Drop for RequestScope {
     }
 }
 
-/// Opens a request's sampler lifetime; see [`RequestScope`].
+/// Opens a request's sampler lifetime. See [`RequestScope`].
 pub(crate) fn request_scope() -> RequestScope {
     if let Some(sampler) = sampler() {
         lock(sampler).open_requests += 1;

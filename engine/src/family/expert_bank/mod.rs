@@ -1,12 +1,11 @@
-//! The shared host half of the expert-bank seam: the slot-policy contract, the host places,
-//! the copy plan of a pass, the counters, and (in [`policy`]) the slot policies themselves.
-//! Ungated on purpose — plain host gates compile and run the seam's tests without the card
-//! feature (knowledge: `native-cuda-gated-tests-invisible-to-featureless-lib-gates`). The
+//! The shared host half of the expert-bank seam: the slot-policy contract, the host places, the
+//! copy plan of a pass, and the counters. The [`policy`] submodule holds the slot policies
+//! themselves. Ungated on purpose — plain host gates compile and run the seam's tests without the
+//! card feature (knowledge: `native-cuda-gated-tests-invisible-to-featureless-lib-gates`). The
 //! first family's bank (`family/qwen/flash_next/cuda/bank.rs`) keeps the device owner, the
-//! pinned-store budget and its construction of the seam's [`ReplaceOnMissLru`]; this module
-//! is what a second family's bank can share without adopting that family's pass protocol:
-//! the state types are policy-agnostic, the trait is the four-method contract whose rules
-//! are stated there.
+//! pinned-store budget and its construction of the seam's [`ReplaceOnMissLru`]. A second family's
+//! bank can share this module without adopting that family's pass protocol. The state types are
+//! policy-agnostic. The trait is the four-method contract whose rules are stated there.
 
 pub(crate) mod bank_tier;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -37,9 +36,9 @@ pub(crate) use policy::ReplaceOnMissLru;
 
 use crate::EngError;
 
-/// One expert the cold staging bank serves for a chunk layer: its channel and the byte
-/// ranges of its three stacks in the checkpoint mapping (the fill gathers them
-/// stack-major into the pinned ring and DMAs them into the staging slots).
+/// One expert the cold staging bank serves for a chunk layer: its channel and the byte ranges of
+/// its three stacks in the checkpoint mapping. The fill gathers them stack-major into the pinned
+/// ring and DMAs them into the staging slots.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChunkColdStage {
     pub expert: u16,
@@ -71,8 +70,9 @@ pub(crate) struct BankGeometry {
 }
 
 impl BankGeometry {
-    /// Refuses a bank without `top_k + 1` slots (the filler needs one), more slots than experts,
-    /// expert numbers that do not fit u16 and a record that is not whole floats.
+    /// Refuses a bank without `top_k + 1` slots (the filler needs one) or with more slots
+    /// than experts. Also refuses expert numbers that do not fit u16 and a record that is not
+    /// whole floats.
     pub(crate) fn new(
         layers: usize,
         experts: usize,
@@ -219,7 +219,8 @@ impl HeterogeneousBankGeometry {
         layer_adaptive::LayerCapacityPlan::bytes_for(&self.layer_slots, &self.layer_record_bytes)
     }
 
-    /// Returns `Some(slots)` if every layer has the same slot count, `None` when heterogeneous.
+    /// Returns `Some(slots)` for layers with the same slot count,
+    /// and `None` for heterogeneous layers.
     pub(crate) fn is_uniform(&self) -> Option<usize> {
         let first = *self.layer_slots.first()?;
         self.layer_slots
@@ -349,12 +350,12 @@ pub(crate) trait SlotTable {
 /// The seam a shared policy fills in. Every method keeps the rules in the module doc.
 pub(crate) trait SlotPolicy: SlotTable {
     /// Plans the copies of one layer for the router's picks. `picks` holds every pick of the token
-    /// in this layer, hits included (`-1`, the router fault, is skipped; any other id outside the
-    /// layer is refused; repeats count once). Atomic: an `Err` changes nothing.
+    /// in this layer, hits included. `-1`, the router fault, is skipped. Any other id outside the
+    /// layer is refused, and repeats count once. Atomic: an `Err` changes nothing.
     fn plan_pass(&mut self, layer: usize, picks: &[i32]) -> Result<PassPlan, EngError>;
 
     /// Admits experts without a router pass, oldest use first (a prefill chunk's experts after the
-    /// chunk). The last `slots` distinct experts are kept; the rest are dropped.
+    /// chunk). Keeps the last `slots` distinct experts and drops the rest.
     fn admit(&mut self, layer: usize, experts_by_use: &[u16]) -> Result<PassPlan, EngError>;
 }
 
@@ -574,9 +575,9 @@ impl<P: SlotPolicy> ExpertBankState<P> {
     }
 
     /// Builds an [`ExpertBankState`] around a policy whose per-layer slot capacities and physical
-    /// record byte sizes follow [`HeterogeneousBankGeometry`]. Validates that every layer's initial
-    /// `slot_row` holds exact bijection `0..layer_slots[layer]` with no duplicates or out-of-range
-    /// indices.
+    /// record byte sizes follow [`HeterogeneousBankGeometry`]. Checks that every layer's initial
+    /// `slot_row` holds exact bijection `0..layer_slots[layer]` with no duplicates
+    /// or out-of-range indices.
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "heterogeneous layer-capacity contract")
@@ -633,9 +634,9 @@ impl<P: SlotPolicy> ExpertBankState<P> {
         &self.geometry
     }
 
-    /// Returns the uniform `BankGeometry` only when every layer has identical slot
-    /// capacity and record size; fails closed on heterogeneous geometries so callers
-    /// indexing flat uniform buffers cannot silently truncate larger layers.
+    /// Returns the uniform `BankGeometry` only for layers that all share identical slot capacity
+    /// and record size. Fails closed on heterogeneous geometries so callers indexing flat uniform
+    /// buffers cannot silently truncate larger layers.
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         allow(dead_code, reason = "uniform-only device-bank admission guard")
@@ -726,13 +727,13 @@ impl<P: SlotPolicy> ExpertBankState<P> {
     }
 
     /// Marks the host model as ahead of or apart from the device: every later pass is refused. The
-    /// device owner calls it when the copies of a planned pass failed.
+    /// device owner calls this after the copies of a planned pass failed.
     pub(crate) fn poison(&mut self) {
         self.poisoned = true;
     }
 
     /// Whether the host model may no longer match the device. Readers of the slot row check it
-    /// (`DeviceBank::slot_row` refuses once it is set).
+    /// (`DeviceBank::slot_row` refuses after it is set).
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -837,7 +838,7 @@ impl PartedExpertStacks {
         })
     }
 
-    /// Copy one packed host record into its part-major slot; validation occurs before writes.
+    /// Copy one packed host record into its part-major slot. Validation occurs before writes.
     #[cfg_attr(not(test), allow(dead_code, reason = "parted stack CPU helper"))]
     pub(crate) fn copy_record<R: PartedRecord>(
         &self,

@@ -74,8 +74,8 @@ struct Row<'a> {
     gates: &'a [f32],
 }
 
-/// Newest-first FP64 reference with the unscaled relative logits and zero-value sink in the
-/// same positions as the CPU family; `keys` and `values` are indexed by position.
+/// Newest-first FP64 reference with the unscaled relative logits and zero-value sink in the same
+/// positions as the CPU family. `keys` and `values` use position as their index.
 fn reference(
     row: Row<'_>,
     keys: &[Vec<f32>],
@@ -410,12 +410,12 @@ fn assert_invalid_positions(
     }
 }
 
-/// A query tile against the FP64 reference: rows `first .. first + count` with their own
-/// queries, coefficients, sinks and gates, the older keys in the pre-tile ring (its other rows
-/// NaN, so a wrong row shows) and the tile's own keys staged. The tensor-core kernel rounds Q,
-/// K, V, the probabilities, the coefficients and the bias table to f16; an emulation of that
-/// rounding on these values peaks at 1.1e-3. The commit then publishes the tile's keys and
-/// values to the ring bit for bit.
+/// Compares a query tile against the FP64 reference. Rows `first .. first + count` use their own
+/// queries, coefficients, sinks and gates. The older keys sit in the pre-tile ring (its other rows
+/// hold NaN, so a wrong row shows). The tile's own keys are staged. The tensor-core kernel rounds
+/// Q, K, V, the probabilities, the coefficients and the bias table to f16. An emulation of
+/// that rounding on these values peaks at 1.1e-3. The commit then publishes the tile's keys
+/// and values to the ring bit for bit.
 #[test]
 fn query_tile_matches_the_fp64_reference() {
     if !device_present("relative attention query tile") {

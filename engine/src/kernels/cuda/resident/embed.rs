@@ -3,27 +3,28 @@
 //! The embedding table stays on the device and the token id is read there, so a captured step
 //! needs no host-known token. A host-table variant is deferred.
 //!
-//! [`CudaContext::embed`] queues one kernel on a [`DeviceStream`] and returns when it is queued.
-//! It allocates nothing, copies nothing and never synchronizes; a fault in the queued work
-//! surfaces at the next synchronize of the stream. Row `t` of the output is row `ids[t]` of the
-//! tiled token embedding as f32, bit equal to `crate::weights::dequantize`. The ids are read when
-//! the kernel runs, so a captured graph needs no host-known token and the ids range may be
-//! rewritten between two launches.
+//! [`CudaContext::embed`] queues one kernel on a [`DeviceStream`] and returns after queueing. It
+//! allocates nothing, copies nothing and never synchronizes. A fault in the queued work surfaces at
+//! the next synchronize of the stream. Row `t` of the output is row `ids[t]` of the tiled token
+//! embedding as f32, bit equal to `crate::weights::dequantize`. The kernel reads the ids at run
+//! time. Thus a captured graph needs no host-known token and the ids range may be rewritten between
+//! two launches.
 //!
-//! A bad device id (outside `0..n_rows`: a poisoned token word is -1, an all-NaN argmax row also
-//! gives -1) writes a row of NaN, reads no weight and ORs status bit 4 into `status`. The caller
-//! passes `ResidentState::step_status()` (the status word of the `StepParams` block) as `status`.
-//! The word cannot tell this cause from an invalid step state, so the host message of mask 4
-//! names both. An id that the host knows is refused before it is uploaded by [`check_host_ids`].
+//! A bad device id (outside `0..n_rows`) writes a row of NaN, reads no weight and ORs status bit
+//! 4 into `status`. A poisoned token word is -1, and an all-NaN argmax row also gives -1. The
+//! caller passes `ResidentState::step_status()` (the status word of the `StepParams` block)
+//! as `status`. The word cannot tell this cause from an invalid step state, so the host message of
+//! mask 4 names both. [`check_host_ids`] refuses a host-known id before upload.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from the
-//! native layer other than an allocation failure latches the backend terminal. In order: the
-//! backend is usable; `ids`, `x` and `status` belong to this context; the table is Q4_K or Q8_0 and
-//! a gather shape; `m` is in `1..=4096`; the tiles belong to this context; `ids` holds `4 m` bytes
-//! at a 4-byte offset, `x` `4 m k` bytes at a 16-byte offset and `status` 4 bytes at a 4-byte
-//! offset; `x` and `status`, which the kernel writes, overlap none of the other ranges; every
-//! number fits a C int; the stream belongs to this context. A refused call changes nothing. The
-//! rules mirror `valid()` in `embed.cu`: Rust rejects everything C rejects.
+//! Every refusal is a `BadRequest` and happens before any native call. The reason is that a status
+//! from the native layer other than an allocation failure latches the backend terminal. In order,
+//! these rules apply. The backend is usable. `ids`, `x` and `status` belong to this context. The
+//! table is Q4_K or Q8_0 and a gather shape. `m` is in `1..=4096`. The tiles belong to this
+//! context. `ids` holds `4 m` bytes at a 4-byte offset. `x` holds `4 m k` bytes at a 16-byte
+//! offset. `status` holds 4 bytes at a 4-byte offset. `x` and `status`, which the kernel writes,
+//! overlap none of the other ranges. Every number fits a C int. The stream belongs to this context.
+//! A refused call changes nothing. The rules mirror `valid()` in `embed.cu`: Rust rejects
+//! everything C rejects.
 
 use std::ffi::c_int;
 
@@ -48,11 +49,11 @@ const EMBED_MAX_K: usize = 32768;
 pub(crate) struct EmbedCall<'b> {
     /// The tiled token embedding, Q4_K or Q8_0.
     pub(crate) weight: &'b TiledWeight,
-    /// `m` device ints, read when the kernel runs (4-byte offset, at least `4 m` bytes).
+    /// `m` device ints, read at kernel run time (4-byte offset, at least `4 m` bytes).
     pub(crate) ids: DeviceRange<'b>,
     /// `m` rows of `k` floats, written in full (16-byte offset, at least `4 m k` bytes).
     pub(crate) x: DeviceRange<'b>,
-    /// The step status word (4-byte offset, at least 4 bytes); a bad id ORs bit 4 into it.
+    /// The step status word (4-byte offset, at least 4 bytes). A bad id ORs bit 4 into it.
     pub(crate) status: DeviceRange<'b>,
     pub(crate) m: usize,
 }
@@ -76,7 +77,7 @@ pub(crate) fn check_shape(n_rows: usize, k: usize) -> Result<(), EngError> {
 }
 
 /// `BadRequest` for the first host-known token id outside `0..n_rows`. A prompt id the host knows
-/// is refused here, before it is uploaded; the device path is for ids the host cannot see.
+/// is refused here, before upload. The device path is for ids the host cannot see.
 pub(crate) fn check_host_ids(ids: &[i32], n_rows: usize) -> Result<(), EngError> {
     let table = i64::try_from(n_rows).unwrap_or(i64::MAX);
     match ids.iter().find(|&&id| !(0..table).contains(&i64::from(id))) {
@@ -87,18 +88,18 @@ pub(crate) fn check_host_ids(ids: &[i32], n_rows: usize) -> Result<(), EngError>
     }
 }
 
-/// The table, the token ids, the output rows and the step status word of one gather against the
-/// file's own Q4_K blocks: bitwise equal to [`EmbedCall`] on the same weights, for readers that
-/// hold a [`NativeWeight`]. The table is a PLAIN matrix: a rank-3 stack (`experts() == Some(_)`) is
-/// refused. The ids are read when the kernel runs, as in [`EmbedCall`].
+/// The table, token ids, output rows and step status word of one gather against the file's own Q4_K
+/// blocks. The result is bitwise equal to [`EmbedCall`] on the same weights, for readers that hold
+/// a [`NativeWeight`]. The table is a PLAIN matrix: a rank-3 stack (`experts() == Some(_)`) is
+/// refused. The kernel reads the ids at run time, as in [`EmbedCall`].
 pub(crate) struct EmbedNativeCall<'b> {
     /// The native token embedding, any type with a native kernel.
     pub(crate) weight: &'b NativeWeight,
-    /// `m` device ints, read when the kernel runs (4-byte offset, at least `4 m` bytes).
+    /// `m` device ints, read at kernel run time (4-byte offset, at least `4 m` bytes).
     pub(crate) ids: DeviceRange<'b>,
     /// `m` rows of `k` floats, written in full (16-byte offset, at least `4 m k` bytes).
     pub(crate) x: DeviceRange<'b>,
-    /// The step status word (4-byte offset, at least 4 bytes); a bad id ORs bit 4 into it.
+    /// The step status word (4-byte offset, at least 4 bytes). A bad id ORs bit 4 into it.
     pub(crate) status: DeviceRange<'b>,
     pub(crate) m: usize,
 }
@@ -106,8 +107,8 @@ pub(crate) struct EmbedNativeCall<'b> {
 /// The value format of a dense embedding table.
 pub(crate) use crate::kernels::cuda::native::resident::embed::DenseEmbedType as DenseEmbed;
 
-/// One gather from a dense table: `table` holds `n_rows` rows of `k` values of `ty`, row major
-/// (16-byte offset); the ids, the output rows and the status word are as in [`EmbedCall`]. Each
+/// One gather from a dense table. `table` holds `n_rows` rows of `k` values of `ty`, row major
+/// (16-byte offset). The ids, the output rows and the status word are as in [`EmbedCall`]. Each
 /// value widens to f32 exactly, so row `t` equals the host widening of row `ids[t]` bit for bit.
 pub(crate) struct EmbedDenseCall<'b> {
     pub(crate) table: DeviceRange<'b>,
@@ -120,9 +121,9 @@ pub(crate) struct EmbedDenseCall<'b> {
     pub(crate) m: usize,
 }
 
-/// `BadRequest` unless the native table is a gather shape: `n_rows` any count in
-/// `1..=2^28` (no 8-row rule: the file's rows are what they are) and `k` a positive multiple
-/// of the type's block size, from 32 up to 32768.
+/// `BadRequest` for a native table that is not a gather shape. `n_rows` can be any count in
+/// `1..=2^28` (no 8-row rule: the file's rows are what they are). `k` is a positive multiple of the
+/// type's block size, from 32 up to 32768.
 fn check_native_shape(quant: QuantType, n_rows: usize, k: usize) -> Result<(), EngError> {
     let rows_ok = (1..=EMBED_MAX_ROWS).contains(&n_rows);
     let k_ok = (32..=EMBED_MAX_K).contains(&k) && k.is_multiple_of(quant.block_size());
@@ -147,11 +148,12 @@ fn native_blocks_bytes(quant: QuantType, n_rows: usize, k: usize) -> Result<usiz
 impl CudaContext {
     /// Queues the gather of rows `ids[0..m]` of the tiled table into `call.x` on `stream`.
     ///
-    /// Returns `BadRequest` for a stream or buffer of another adapter, for a table that is not
-    /// Q4_K or Q8_0 or not a gather shape, for `m` outside `1..=4096`, for an `ids`, `x` or
-    /// `status` range that is short or misaligned, and for an `x` or `status` that overlaps
-    /// another range of the call. A bad id on the device is not an error here: it writes a NaN
-    /// row and sets status bit 4, which the caller reads with `StepStatus`.
+    /// Returns `BadRequest` for a stream or buffer of another adapter. Also returns it for a table
+    /// that is not Q4_K or Q8_0 or not a gather shape. Also returns it for `m` outside `1..=4096`
+    /// or a short or misaligned `ids`, `x` or `status` range. Also returns it for
+    /// an `x` or `status` that overlaps another range of the call.
+    /// A bad id on the device is not an error here. It writes a NaN row and sets status bit
+    /// 4, which the caller reads with `StepStatus`.
     pub(crate) fn embed(&self, stream: &DeviceStream, call: EmbedCall<'_>) -> Result<(), EngError> {
         self.ensure_usable()?;
         let raw = self.plan_embed(&call)?;
@@ -159,12 +161,12 @@ impl CudaContext {
     }
 
     /// Queues the native gather of `call` on `stream` for a table of any quantized type with a
-    /// native kernel; for Q4_K it is bitwise equal to [`Self::embed`] on the same weights.
+    /// native kernel. For Q4_K, it is bitwise equal to [`Self::embed`] on the same weights.
     ///
-    /// Returns `BadRequest` for a stream or buffer of another adapter, for a table that is not
-    /// a native gather shape, for a stack rather than a plain matrix, for `m`
-    /// outside `1..=4096`, for an `ids`, `x` or `status` range that is short or misaligned,
-    /// and for an `x` or `status` that overlaps another range of the call. A bad id on the
+    /// Returns `BadRequest` for a stream or buffer of another adapter. Also returns it for a table
+    /// that is not a native gather shape, or a stack rather than a plain matrix. Also returns it
+    /// for `m` outside `1..=4096` or a short or misaligned `ids`, `x` or `status` range. Also
+    /// returns it for an `x` or `status` that overlaps another range of the call. A bad id on the
     /// device writes a NaN row and sets status bit 4, as in [`Self::embed`].
     pub(crate) fn embed_native(
         &self,
@@ -231,11 +233,11 @@ impl CudaContext {
 
     /// Queues the gather of rows `ids[0..m]` of the dense table into `call.x` on `stream`.
     ///
-    /// Returns `BadRequest` for a stream or buffer of another adapter, for `n_rows` outside
-    /// `1..=2^28`, for `k` that is not a multiple of 8 from 8 up to 32768, for `m` outside
-    /// `1..=4096`, for a `table`, `ids`, `x` or `status` range that is short or misaligned, and
-    /// for an `x` or `status` that overlaps another range of the call. A bad id on the device
-    /// writes a NaN row and sets status bit 4, as in [`Self::embed`].
+    /// Returns `BadRequest` for a stream or buffer of another adapter. Also returns it for `n_rows`
+    /// outside `1..=2^28`, `k` not a multiple of 8 from 8 up to 32768, or `m` outside `1..=4096`.
+    /// Also returns it for a short or misaligned `table`, `ids`, `x` or `status` range. Also
+    /// returns it for an `x` or `status` that overlaps another range of the call. A bad id on the
+    /// device writes a NaN row and sets status bit 4, as in [`Self::embed`].
     pub(crate) fn embed_dense(
         &self,
         stream: &DeviceStream,
@@ -375,9 +377,9 @@ fn c_int_of(name: &str, value: usize) -> Result<c_int, EngError> {
 #[cfg(test)]
 mod tests;
 
-/// A token embedding on the device as a GGUF file stores it: blocks of a quantized type with a
-/// native kernel, or rows of F16, BF16 or F32 values. [`Self::gather`] reads either form with the
-/// same contract: a bad id writes a NaN row and ORs status bit 4.
+/// A token embedding on the device as a GGUF file stores it. It holds blocks of a quantized type
+/// with a native kernel, or rows of F16, BF16 or F32 values. [`Self::gather`] reads either form
+/// with the same contract: a bad id writes a NaN row and ORs status bit 4.
 pub(crate) enum EmbedTable {
     Native(NativeWeight),
     Dense {

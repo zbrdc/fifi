@@ -1,7 +1,7 @@
-//! The shared K/V byte arithmetic: one format type that states, per plane and per layer,
-//! what one cache position costs. The families keep their own enums, parsers and
-//! allocation layouts; this module carries only the numbers, so every family that maps
-//! its format onto this type computes the same bytes from the same shape.
+//! The shared K/V byte arithmetic: one format type that states, per plane and per layer, what one
+//! cache position costs. The families keep their own enums, parsers and allocation layouts. This
+//! module carries only the numbers, so every family that maps its format onto this type computes
+//! the same bytes from the same shape.
 //!
 //! Shape table (bytes of ONE plane of one layer for ONE position — `layer_position_bytes`
 //! doubles it for K and V):
@@ -17,8 +17,8 @@
 //! | `Affine8 { group, param_bytes }` | `heads*dim` | `heads*(dim/group)*param_bytes*2` |
 //!
 //! The two Int8 shapes are byte-equal at `{ group: 32, scale_bytes: 1 }` vs
-//! `{ group: 64, param_bytes: 1 }`-style coincidences; the affine form carries a scale
-//! AND a bias per group, so `param_bytes` counts one of the two.
+//! `{ group: 64, param_bytes: 1 }`-style coincidences. The affine form carries a scale AND a bias
+//! per group, so `param_bytes` counts one of the two.
 
 use crate::EngError;
 
@@ -146,7 +146,7 @@ impl KvSignPolicy {
         }
     }
 
-    /// Deterministic non-zero layer seed for `layer_ordinal` (`0` when `Self::None`).
+    /// Deterministic non-zero layer seed for `layer_ordinal` (`0` for `Self::None`).
     pub(crate) const fn layer_seed(self, layer_ordinal: usize) -> u64 {
         match self {
             Self::None => 0,
@@ -388,7 +388,7 @@ impl KvTransformMeta {
         repr: KvStoredRepr::Int4AsymCarrier,
     };
 
-    /// Structural Hadamard native Int8 preset for a given `head_dim`, when implemented.
+    /// Structural Hadamard native Int8 preset for a given `head_dim`, where implemented.
     pub(crate) const fn for_head_dim(head_dim: u64) -> Option<Self> {
         match head_dim {
             128 => Some(Self::FWHT_Q8_D128),
@@ -397,7 +397,7 @@ impl KvTransformMeta {
         }
     }
 
-    /// Strict parser for explicit opt-in switches; unknown names fail closed.
+    /// Strict parser for explicit opt-in switches. Unknown names fail closed.
     pub(crate) fn parse(raw: &str) -> Result<Self, EngError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "none" | "off" | "0" => Ok(Self::NONE),
@@ -466,7 +466,7 @@ impl KvTransformMeta {
         Self::parse_for_geometry(env_name, Some(&raw), head_dim, allow_carriers)
     }
 
-    /// Appends a persisted disk-namespace transform suffix whenever `tx` is active.
+    /// Appends a persisted disk-namespace transform suffix for an active `tx`.
     pub(crate) fn append_disk_tag(tx: Self, path: &mut String) {
         if !tx.is_none() {
             use std::fmt::Write as _;
@@ -598,7 +598,7 @@ impl KvTransformMeta {
         Ok(())
     }
 
-    /// Fixed 16-byte little-endian canonical encoding for chunk namespaces and snapshot checks.
+    /// Fixed 16-byte little-endian canonical encoding for chunk namespaces and snapshot validation.
     pub(crate) fn encode_bytes(self) -> [u8; 16] {
         let mut out = [0u8; 16];
         out[0] = self.basis.code();
@@ -669,7 +669,8 @@ impl KvTransformMeta {
         Ok(meta)
     }
 
-    /// Canonical snapshot label fragment (`None` when [`Self::NONE`] so legacy descriptors stay unchanged).
+    /// Canonical snapshot label fragment (`None` for [`Self::NONE`], so legacy descriptors
+    /// stay unchanged).
     pub(crate) fn canonical_tag(self) -> Option<String> {
         if self.is_none() {
             return None;
@@ -706,7 +707,7 @@ pub(crate) enum KvFormat {
     F16,
     /// 4-byte elements, no scales.
     F32,
-    /// 2-byte elements with reduced mantissa (bfloat16); same payload size as F16.
+    /// 2-byte elements with reduced mantissa (bfloat16). It has the same payload size as F16.
     Bf16,
     /// 1-byte codes, `scale_bytes` of scale per group of `group` elements.
     Int8 { group: u32, scale_bytes: u32 },
@@ -738,7 +739,8 @@ pub(crate) enum KvFormat {
     Int4Asym { group: u32, param_bytes: u32 },
     /// 1-byte affine codes, a scale AND a bias of `param_bytes` each per group.
     Affine8 { group: u32, param_bytes: u32 },
-    /// 1-byte FP8 E4M3 payload with optional `scale_bytes` per `group` (`scale_bytes == 0` when unscaled).
+    /// 1-byte FP8 E4M3 payload with optional `scale_bytes` per `group` (`scale_bytes == 0` for
+    /// unscaled data).
     #[allow(
         dead_code,
         reason = "hardware-conditional FP8 E4M3 representation retained for native sm_89+/sm_120 paths"
@@ -756,8 +758,9 @@ pub(crate) enum KvFormat {
         reason = "hardware-conditional MXFP4 representation retained for native acceleration"
     )]
     MxFp4 { group: u32 },
-    /// NVIDIA NVFP4: 4-bit E2M1 packed (`dim/2`) + 1-byte UE4M3 micro-scale per `group` (typically 16)
-    /// plus `global_scale_bytes` per row (`4` for per-row FP32, `0` when amortized per block in `KvBlockReprDesc`).
+    /// NVIDIA NVFP4: 4-bit E2M1 packed (`dim/2`) + 1-byte UE4M3 micro-scale per `group` (typically
+    /// 16). Adds `global_scale_bytes` per row (`4` for per-row FP32, or `0` for block-amortized
+    /// storage in `KvBlockReprDesc`).
     #[allow(
         dead_code,
         reason = "hardware-conditional NVFP4 representation with explicit second-level scale accounting"
@@ -998,15 +1001,16 @@ impl KvFormat {
         }
     }
 
-    /// Payload bytes (the coded elements themselves) of one plane of one layer for one
-    /// position, checked.
+    /// Payload bytes (the coded elements themselves) of one plane of one layer for one position,
+    /// returning an error on overflow.
     pub(crate) fn payload_bytes(self, row: KvRowShape) -> Result<u64, EngError> {
         let (lo, hi) = self.split_plane_bytes(row)?;
         checked_add2(lo, hi)
     }
 
     /// Scale (or scale-and-bias / second-level global scale) bytes of one plane of one layer for
-    /// one position: zero for the float forms. Checked, and a zero group is a `BadRequest`.
+    /// one position: zero for the float forms. Returns an error on overflow, and a zero group is
+    /// a `BadRequest`.
     pub(crate) fn scale_bytes(self, row: KvRowShape) -> Result<u64, EngError> {
         match self {
             Self::F16 | Self::F32 | Self::Bf16 => Ok(0),
@@ -1043,7 +1047,8 @@ impl KvFormat {
         }
     }
 
-    /// Payload+scale bytes of one plane of one layer for one position, checked.
+    /// Payload+scale bytes of one plane of one layer for one position, returning an error
+    /// on overflow.
     pub(crate) fn plane_position_bytes(self, row: KvRowShape) -> Result<u64, EngError> {
         checked_add2(self.payload_bytes(row)?, self.scale_bytes(row)?)
     }
@@ -1207,8 +1212,8 @@ impl KvPlanePair {
     }
 }
 
-/// The byte span of one group of an 8-bit arm: refused at zero and when the head
-/// dimension does not divide into whole groups.
+/// The byte span of one group of an 8-bit arm. This function refuses zero and any head dimension
+/// that does not divide into whole groups.
 fn group_span(group: u32, head_dim: u64) -> Result<u64, EngError> {
     let span = u64::from(group);
     if span == 0 || !head_dim.is_multiple_of(span) {

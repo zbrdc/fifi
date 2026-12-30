@@ -1,12 +1,12 @@
-//! Seam-1 device tests (3090) of the DeltaNet conv wrapper: the Rust wrapper against the C shim
-//! against the vendored `conv_silu_k`, compared with an f64 host reference written for the
-//! Qwen3.6 GGUF semantics (window `(s0, s1, s2, x)`, tap 0 on the oldest input, then SiLU) and
-//! with the llama.cpp dumps.
+//! Seam-1 device tests (3090) of the DeltaNet conv wrapper. They test the Rust wrapper against the
+//! C shim and against the vendored `conv_silu_k`. They compare the output with an f64 host
+//! reference and with the llama.cpp dumps. The reference follows the Qwen3.6 GGUF semantics:
+//! window `(s0, s1, s2, x)`, tap 0 on the oldest input, then SiLU.
 //!
-//! Every device buffer carries 256 floats of NaN sentinel before and after the used bytes; the
-//! sentinels, the unused pad columns of `proj` and the inputs must be unchanged after a launch.
-//! Each refusal is checked by the text of its error, so a test fails when another check refuses
-//! the call instead of the one under test. The suite runs with `--test-threads=1`.
+//! Every device buffer carries 256 floats of NaN sentinel before and after the used bytes. The
+//! sentinels, the unused pad columns of `proj`, and the inputs must stay unchanged after a launch.
+//! Each refusal is checked by the text of its error. Thus a test fails for a refusal from
+//! another check instead of the one under test. The suite runs with `--test-threads=1`.
 
 use std::path::{Path, PathBuf};
 
@@ -15,17 +15,17 @@ use crate::EngError;
 use crate::kernels::cuda::testkit::{self, Rng};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
-/// Class E1 (frozen): `max|d| <= 2^-20 * max(max|ref|, 1)` per output vector
-/// against an f64 reference; the conv is a 4-term dot plus `x / (1 + __expf(-x))`.
+/// Class E1 (frozen): `max|d| <= 2^-20 * max(max|ref|, 1)` per output vector against an f64
+/// reference. The conv is a 4-term dot plus `x / (1 + __expf(-x))`.
 const E1: f64 = 1.0 / 1_048_576.0;
 const PAD: usize = 256;
 const SENT: u32 = 0x7fc0_dead;
 /// `l2` epsilon of ggml's `build_gdn_l2_norm`.
 const L2_EPS: f64 = 1e-6;
-/// Decode rows of the oracle dump that the Q8_0 emulation of the fixture misses (layer, first
-/// row, last row): the quantization of one `attn_norm` input there differs from llama.cpp's, so
-/// the fixture input is wrong at that step (the propagation fit of `conv_check.py` confirms one
-/// wrong conv input). Only the comparison with the dump skips these rows; the kernel is held to
+/// Decode rows of the oracle dump that the Q8_0 emulation of the fixture misses (layer, first row,
+/// last row). There, the quantization of one `attn_norm` input differs from llama.cpp's, so the
+/// fixture input is wrong at that step. The propagation fit of `conv_check.py` supports one wrong
+/// conv input. Only the comparison with the dump skips these rows. The test holds the kernel to
 /// `ref_conv` on every row, these included.
 const MASKED: &[(usize, usize, usize)] = &[(38, 91, 94)];
 
@@ -632,9 +632,9 @@ fn refusals() -> Vec<Row> {
     ]
 }
 
-/// What one launch attempt gives back: the call's result, the result of draining the stream
-/// (asserted by the caller after the row's own checks, so a mutant dies on its own assertion), and
-/// the hash of every buffer before and after.
+/// What one launch attempt returns: the call's result, the stream-drain result, and the hash of
+/// every buffer before and after. The caller asserts the drain result after the row's own checks,
+/// so a mutant dies on its own assertion.
 struct Attempt {
     result: Result<(), EngError>,
     drain: Result<(), EngError>,

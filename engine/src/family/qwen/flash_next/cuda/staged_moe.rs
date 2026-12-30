@@ -1,11 +1,11 @@
 //! Staged GGUF MoE bridge for `FlashStep`.
 //!
-//! A short-lived binding borrows the step to reuse its checked GGUF projections and arena;
-//! the persistent bank can be stored separately without a self-reference. One-row decode steps
-//! keep the original single-row block; an exact batched window runs the router and shared expert
-//! over its rows and the routed experts one row at a time on the shared banks. Trunk weights and
-//! expert banks come from one opened GGUF model; the caller must still admit the banks, pinned
-//! records and scratch before construction.
+//! A short-lived binding borrows the step to reuse its checked GGUF projections and arena. Thus the
+//! persistent bank can be stored separately without a self-reference. One-row decode steps keep the
+//! original single-row block. An exact batched window runs the router and shared expert over its
+//! rows. It also runs the routed experts one row at a time on the shared banks. Trunk weights
+//! and expert banks come from one opened GGUF model. The caller must still admit the banks, pinned
+//! records, and scratch before construction.
 #![cfg_attr(
     not(test),
     allow(dead_code, reason = "staged for GGUF decode integration")
@@ -112,9 +112,9 @@ impl<'a> GgufStep<'a> {
         self.step.run_layers(range, pos, 1, &mut owner.bind(self)?)
     }
 
-    /// The exact batched layer walk: projections and the router run over `m` rows; every stateful
-    /// mixer kernel and routed expert runs one row at a time with that row's state part swapped
-    /// in, and the routed experts share the owner's banks.
+    /// Runs the exact batched layer walk. Projections and the router run over `m` rows. Every
+    /// stateful mixer kernel and routed expert runs one row at a time with that row's state part
+    /// swapped in. The routed experts share the owner's banks.
     pub(super) fn run_parts_layers(
         &mut self,
         owner: &mut GgufMoeOwner<'a>,
@@ -200,9 +200,9 @@ impl<'a> GgufStep<'a> {
         )
     }
 
-    /// The inner step mutably: the serving device (`cuda/staged_device.rs`) installs a saved state
-    /// through it, the one `StateIo` call that takes `&mut`. Weights and layer window stay the
-    /// trunk's; nothing here rebinds the step to another trunk.
+    /// Returns the inner step mutably. The serving device (`cuda/staged_device.rs`) installs a
+    /// saved state through it. That is the one `StateIo` call that takes `&mut`. Weights and layer
+    /// window stay the trunk's. Nothing here rebinds the step to another trunk.
     pub(super) fn step_mut(&mut self) -> &mut FlashStep<'a> {
         &mut self.step
     }
@@ -258,7 +258,7 @@ pub(super) struct GgufMoeOwner<'a> {
     poisoned: bool,
 }
 
-/// Borrows one step and owner for a call; all operations use the step's stream and arena.
+/// Borrows one step and owner for a call. All operations use the step's stream and arena.
 pub(super) struct GgufMoe<'s, 'a> {
     step: &'s FlashStep<'a>,
     owner: &'s mut GgufMoeOwner<'a>,
@@ -341,7 +341,7 @@ impl<'a> GgufMoeOwner<'a> {
         self.routed.stats()
     }
 
-    /// The record width one refill moves; see `PersistentRouted::record_bytes`.
+    /// The record width one refill moves. See `PersistentRouted::record_bytes`.
     pub(super) fn record_bytes(&self) -> usize {
         self.routed.record_bytes()
     }
@@ -373,8 +373,8 @@ impl<'a> GgufMoeOwner<'a> {
     }
 
     /// Runs the routed part of `layer` for row `row` of a batched step. The router and shared
-    /// expert outputs of every row are already queued; this consumes this row's picks and writes
-    /// its `BlockOut(Mlp)` row.
+    /// expert outputs of every row are already queued. This method consumes this row's picks
+    /// and writes its `BlockOut(Mlp)` row.
     pub(super) fn run_row(
         &mut self,
         bound: &GgufStep<'a>,

@@ -4,25 +4,22 @@
 //! card over card-built [`ChunkRun`]s ([`ChunkModel::card`], the card
 //! geometry, the card's inter slices).
 //!
-//! shortcut: this is a second chunk driver beside family/prefill/chunk_family.rs and
-//! re-does chunk admission outside family/prefill/admission.rs; unify onto those when
-//! the card stack moves past opt-in.
+//! shortcut: this is a second chunk driver beside family/prefill/chunk_family.rs and re-does chunk
+//! admission outside family/prefill/admission.rs. Unify onto those modules after the card stack
+//! moves past opt-in.
 //!
 //! Three ring operations per layer
 //! make the cards' partial rows whole at the exact points a card's view
 //! is narrower than the model's:
 //!
-//! 1. after the mixer stages, `Delta` holds the card's PARTIAL mixer
-//!    output; one `exchange_sum` of `m * hidden` values gives both cards
-//!    the full row `NormF` consumes.
-//! 2. routing runs on card 0 and TWO/THREE small broadcasts carry the
-//!    picks (`TopkId`, `TopkWeight`, `SharedGate`) so the cards can never
-//!    disagree on a pick.
-//! 3. after the MoE block, card 0's combine accumulated its partial into
-//!    `Hidden` (residual included) while card 1 combined `To(Delta)`
-//!    reading the permanent `Zero` row as its residual - one
-//!    `exchange_sum` over the two slots writes
-//!    `residual + sum(partials)` into both cards' `Hidden`.
+//! 1. after the mixer stages, `Delta` holds the card's PARTIAL mixer output. One `exchange_sum` of
+//!    `m * hidden` values gives both cards the full row `NormF` consumes.
+//! 2. routing runs on card 0 and TWO/THREE small broadcasts carry the picks (`TopkId`,
+//!    `TopkWeight`, `SharedGate`). Thus the cards can never disagree on a pick.
+//! 3. after the MoE block, card 0's combine accumulated its partial into `Hidden` (residual
+//!    included). Card 1 combined `To(Delta)`, reading the permanent `Zero` row as its residual.
+//!    One `exchange_sum` over the two slots writes `residual + sum(partials)` into
+//!    both cards' `Hidden`.
 //!
 //! The embedding runs on card 0 (the table lives there) and one broadcast
 //! carries the embedded rows to card 1's `Hidden`.
@@ -86,8 +83,8 @@ fn observed_layers(count: usize) -> Vec<usize> {
     }
 }
 
-/// The experimental path is off when unset or zero. Reject malformed settings
-/// rather than silently starting a different path from the one requested.
+/// The experimental path is off for unset or zero values. Reject malformed settings rather
+/// than silently starting a different path from the one requested.
 pub(super) fn configured_chunk_rows(
     value: Option<&OsStr>,
     hidden: usize,
@@ -142,8 +139,8 @@ fn chunk_budget(free: usize, needed: usize, floor: usize) -> Result<usize, EngEr
     Ok(budget)
 }
 
-/// Admit the full candidate only; no staging is preferable to guessing a
-/// smaller segment size without measurements for this card pair.
+/// Admit the full candidate only. No staging is preferable to guessing a smaller segment size
+/// without measurements for this card pair.
 fn card_staging_plan(
     mode: KvMode,
     rows: usize,
@@ -179,7 +176,7 @@ struct CardChunkCard {
 struct LayerStaging {
     capacity: usize,
     planes: Vec<DeviceBuffer>,
-    /// usize::MAX = invalid (reset or prefix import); fill [0, end) then.
+    /// usize::MAX = invalid (reset or prefix import). Then fill [0, end).
     through: Vec<std::cell::Cell<usize>>,
 }
 
@@ -231,9 +228,8 @@ impl CardChunk {
             .collect()
     }
 
-    /// Whether each card carries the persistent per-layer fp16 staging
-    /// (Q36_P2P_CHUNK_STAGED); the staged-parity test refuses to pass by
-    /// accident when the flag did not take.
+    /// Whether each card carries the persistent per-layer fp16 staging (Q36_P2P_CHUNK_STAGED). The
+    /// staged-parity test refuses to pass by accident for a flag that did not take.
     #[cfg(test)]
     pub(super) fn layer_staged_for_test(&self) -> Vec<bool> {
         self.cards
@@ -243,10 +239,9 @@ impl CardChunk {
     }
 }
 
-/// Builds both cards' chunk arenas and models. `m_chunk` is the chunk row
-/// count (the caller checked `m_chunk <= max_chunk_rows(hidden)`; v1 uses
-/// one fixed size, not the ladder).
-/// The session's 'static weight views the chunk models borrow.
+/// Builds both cards' chunk arenas and models. `m_chunk` is the chunk row count. The caller checked
+/// `m_chunk <= max_chunk_rows(hidden)`. v1 uses one fixed size, not the ladder. The session's
+/// 'static weight views the chunk models borrow.
 pub(crate) struct CardChunkInputs {
     /// The per-card loaded weights, leaked at start (`&'static [&'static CudaWeights]`).
     pub(crate) weights: &'static [&'static crate::family::project::cuda::CudaWeights],
@@ -487,9 +482,9 @@ pub(super) fn build_card_chunk_with_stage_rows(
     })
 }
 
-/// Runs one chunk of `tokens.len()` rows at base position `p0` through
-/// both cards. It synchronizes and folds the status words before committing
-/// the prefill; the caller poisons the session if any part fails.
+/// Runs one chunk of `tokens.len()` rows at base position `p0` through both cards. It synchronizes
+/// and folds the status words before committing the prefill. On any failure, the caller poisons
+/// the session.
 pub(crate) fn run_card_chunk(
     stack: &CardStack,
     states: &mut [ResidentState],
@@ -827,10 +822,9 @@ fn run_card_chunk_local_stage(
     Ok(())
 }
 
-/// Stage 6 with persistent per-layer staging: dequant only the rows the
-/// previous chunks of this job have not staged yet, then run the fp16
-/// flash over the layer's planes. Beyond the staging capacity (or without
-/// per-layer buffers) the legacy `attn_flash` runs instead.
+/// Stage 6 with persistent per-layer staging. Dequant only the rows that previous chunks of this
+/// job have not staged yet. Then run the fp16 flash over the layer's planes. Beyond the staging
+/// capacity (or without per-layer buffers), the legacy `attn_flash` runs instead.
 fn flash_stage(
     drive: &LayerDrive<'_, '_, '_, '_>,
     card: usize,
@@ -877,11 +871,10 @@ fn staging_plane_ranges<'s>(
     Ok([buffer.range(0, half)?, buffer.range(half, half)?])
 }
 
-/// Dequants cache rows [start, end) into the layer's planes AT THE ROW
-/// OFFSET. kv8_dequant_segment's origin shifts only the SOURCE read; its
-/// OUT always writes [0, rows), so the OUT range is sliced to start at
-/// the `start` plane row. A whole-prefix refill when the watermark is
-/// invalid.
+/// Dequants cache rows [start, end) into the layer's planes AT THE ROW OFFSET.
+/// kv8_dequant_segment's origin shifts only the SOURCE read. Its OUT always writes [0, rows),
+/// so the OUT range is sliced to start at the `start` plane row. An invalid watermark triggers a
+/// whole-prefix refill.
 fn stage_new_rows(
     run: &ChunkRun<'_, '_>,
     ctx: &super::prefill::LayerCtx<'_, '_>,

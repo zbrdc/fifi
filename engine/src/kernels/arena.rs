@@ -1,26 +1,22 @@
 //! Static device-arena planning.
 //!
-//! [`plan_arena`] gives every tensor a byte offset inside one allocation.
-//! Tensors that are live in the same step never share an address; tensors
-//! whose lifetimes do not overlap may. It is the greedy-by-size technique:
-//! tensors are placed largest first, each at the lowest [`ARENA_ALIGN`]-aligned
-//! offset that no tensor live at the same time already covers.
+//! [`plan_arena`] gives every tensor a byte offset inside one allocation. Tensors that are live in
+//! the same step never share an address. Tensors whose lifetimes do not overlap may share an
+//! address. It is the greedy-by-size technique. It places tensors largest first. Each tensor takes
+//! the lowest [`ARENA_ALIGN`]-aligned offset uncovered by tensors live at the same time.
 //!
-//! The planner is pure arithmetic and calls no CUDA function, so it runs and
-//! is tested on any host. It lives here, above the backend trees, so every
-//! device plans with the same rule; `kernels::cuda` re-exports it for the
-//! resident decode step.
+//! The planner is pure arithmetic and calls no CUDA function, so it runs and is tested on any host.
+//! It lives here, above the backend trees, so every device plans with the same rule.
+//! `kernels::cuda` re-exports it for the resident decode step.
 
 use std::cmp::Reverse;
 
 use crate::EngError;
 
-/// `cudaMalloc` returns 256-byte aligned memory, so every offset keeps
-/// that alignment in the allocation. The definition lives in
-/// [`crate::kernels`] because host-side planning (the Flint EXL3 pack
-/// placement) places with the same rule without a device; re-exported
-/// here so the historical `kernels::cuda::arena::ARENA_ALIGN` path keeps
-/// resolving inside `kernels::cuda`.
+/// `cudaMalloc` returns 256-byte aligned memory, so every offset keeps that alignment in the
+/// allocation. The definition lives in [`crate::kernels`] because host-side planning (the Flint
+/// EXL3 pack placement) places with the same rule without a device. It is re-exported here so the
+/// historical `kernels::cuda::arena::ARENA_ALIGN` path keeps resolving inside `kernels::cuda`.
 pub(crate) use crate::kernels::ARENA_ALIGN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +35,12 @@ impl ArenaTensor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ArenaPlan {
     pub(crate) offsets: Vec<usize>,
-    /// The end of the highest tensor; 0 for no tensors.
+    /// The end of the highest tensor. This value is 0 for no tensors.
     pub(crate) total: usize,
 }
 
-/// Returns `BadRequest` for a tensor of 0 bytes or one that ends before it
-/// starts, and `MemoryPlan` when an offset or the total overflows `usize`.
+/// Returns `BadRequest` for a tensor of 0 bytes or one that ends before it starts. Returns
+/// `MemoryPlan` for an offset or total that overflows `usize`.
 pub(crate) fn plan_arena(tensors: &[ArenaTensor]) -> Result<ArenaPlan, EngError> {
     for (index, tensor) in tensors.iter().enumerate() {
         if tensor.bytes == 0 || tensor.first > tensor.last {

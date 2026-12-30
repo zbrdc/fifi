@@ -1,12 +1,13 @@
-//! The n-gram memory of a Flash-Next GGUF: `per_layer_token_embd.weight`, one tensor of
-//! `rows x 160` values (320,001,536 rows, 28.8 GB in IQ4_NL) that the hashed n-grams of the
-//! token history index. Rows are read from the shard file in place, one positioned read per
-//! row, and decoded on the host with the same CPU dequantizer the rest of the GGUF code uses.
+//! The n-gram memory of a Flash-Next GGUF is `per_layer_token_embd.weight`. It is one tensor of
+//! `rows x 160` values (320,001,536 rows, 28.8 GB in IQ4_NL). The hashed n-grams of the token
+//! history index this tensor. This module reads rows from the shard file in place with one
+//! positioned read per row. This module decodes them on the host with the same CPU dequantizer
+//! that the rest of the GGUF code uses.
 //!
-//! The table never sits in memory: a row is `160 / 32` blocks of 18 bytes (90 bytes) in IQ4_NL,
-//! and the page cache keeps whatever the access pattern makes hot. The hash constants that pick
-//! the rows come from the metadata ([`NgramHash`](super::config::NgramHash)); the rows are
-//! stored as plain values, with none of the per-head bias and per-row scale the EXL3 table
+//! The table never sits in memory. A row is `160 / 32` blocks of 18 bytes (90 bytes) in IQ4_NL. The
+//! page cache keeps whatever the access pattern makes hot. The metadata
+//! ([`NgramHash`](super::config::NgramHash)) supplies the row hash constants. The table stores rows
+//! as plain values. These rows have none of the per-head bias and per-row scale that the EXL3 table
 //! folds into its decode.
 
 // The read-ahead hint. Only Linux has `posix_fadvise`, and this module is compiled by the test
@@ -43,8 +44,8 @@ pub(in crate::family::qwen::flash_next) struct GgufNgramRows {
     hash: NgramHash,
 }
 
-/// The GGUF n-gram table as the shared step's row source: the rows the host path reads, handed
-/// over as the bytes the card decodes. The storage stays here; the arithmetic is the shared
+/// The GGUF n-gram table as the shared step's row source. It hands over the host path's rows
+/// as the bytes that the card decodes. The storage stays here. The arithmetic is the shared
 /// block's (`family::step::input_rows`).
 pub(in crate::family::qwen::flash_next) struct GgufNgramSource {
     table: GgufNgramRows,
@@ -155,8 +156,8 @@ impl GgufNgramRows {
         self.row_bytes
     }
 
-    /// Where the read of `row` starts and how long it is, for a hint to name: `None` for a row
-    /// outside this table and for an offset that does not fit, so a hint never names another byte.
+    /// Gives the start and length of the read of `row` for a hint to name. Returns `None` for a row
+    /// outside this table or for an offset that does not fit. Thus a hint never names another byte.
     fn hint_range(&self, row: u64) -> Option<(u64, NonZeroU64)> {
         if row >= self.rows {
             return None;
@@ -268,8 +269,8 @@ impl crate::family::step::input_rows::NgramRowSource for GgufNgramSource {
         })
     }
 
-    /// One positioned read per row, in the order asked; the caller hands the rows over sorted and
-    /// distinct, so a file reads them in address order.
+    /// Performs one positioned read per row in the requested order. The caller passes the rows
+    /// sorted and distinct. Thus the file reads them in address order.
     fn read_rows(&self, rows: &[u64], out: &mut Vec<u8>) -> Result<(), EngError> {
         let mut packed = vec![0u8; self.table.row_bytes];
         for &row in rows {

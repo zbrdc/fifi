@@ -19,9 +19,9 @@
 //! group-major like the vendored ones: group `g` of 8 rows starts at
 //! `g * (k / 128) * 704`, which is also where its source blocks start.
 //!
-//! There is no padding. A row length is accepted only when it is a multiple
-//! of 128, so for K = 896 (Mellum `ffn_down_exps`) the tiles end exactly at
-//! block 28 of each row and no guard bytes exist after it.
+//! There is no padding. A row length is accepted only as a multiple of 128. Thus for K = 896
+//! (Mellum `ffn_down_exps`) the tiles end exactly at block 28 of each row. No guard bytes exist
+//! after that block.
 
 use crate::EngError;
 
@@ -45,9 +45,8 @@ fn bad(message: String) -> EngError {
 /// Permutes the ggml Q5_0 blocks `src` of rows of `k` values into tiles in
 /// `dst`. `src` holds whole 8-row groups and `dst` is exactly as long.
 ///
-/// Returns `Checkpoint` when `k` is not a positive multiple of 128, when
-/// `src` is not whole groups, or when `dst` has another length; `dst` is
-/// untouched then.
+/// Returns `Checkpoint` for these errors: `k` is not a positive multiple of 128, `src` is not whole
+/// groups, or `dst` has another length. In those cases, `dst` stays untouched.
 pub(super) fn pack_q5_0(src: &[u8], k: usize, dst: &mut [u8]) -> Result<(), EngError> {
     if k == 0 || !k.is_multiple_of(TILE_COLS) {
         return Err(bad(format!(

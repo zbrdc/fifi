@@ -1,24 +1,21 @@
 //! The M3 CUDA leg (registration v5): one teacher-forced pass per window
 //! of one arm, rows to the sidecar through `resident::m3_store`.
 //!
-//! `#[ignore]`d device entry like its siblings, driven by env (fifi-gpu-run
-//! host legs, no docker at run time). The legs run scrubbed: only the
-//! `M3_*` variables below are read by this crate; the run script starts them from `env -i`.
+//! `#[ignore]`d device entry like its siblings, driven by env (fifi-gpu-run host legs, no docker at
+//! run time). The legs run scrubbed. This crate reads only the `M3_*` variables below. The run
+//! script starts them from `env -i`.
 //!
-//! v5 geometry: every window prefills ids[lo..score_lo) through the ARM'S
-//! PREFILL PATH — chunked arms run MULTIPLE `CHUNK_ROWS` chunks plus a
-//! partial tail (the layout freezes score_lo − lo ≥ 4×1024 + 256, asserted
-//! here) and assert the arena verdict `Ready`, the leg-0 receipt — and the
-//! scored region ids[score_lo..hi) is always one-token `run_token` +
-//! `row_bytes`, the gate's proven readback path. A FRESH `QwenResidentStep`
-//! is built per window: `admit_guard` refuses a second start on a reused
-//! step and `reset_state` does not clear admission, so window isolation
-//! comes from rebuilding the step (weights and resources are shared).
+//! v5 geometry: every window prefills ids[lo..score_lo) through the ARM'S PREFILL PATH. Chunked
+//! arms run MULTIPLE `CHUNK_ROWS` chunks plus a partial tail. The layout freezes score_lo − lo ≥
+//! 4×1024 + 256 (asserted here). Chunked arms also assert the arena verdict `Ready`, the leg-0
+//! receipt. The scored region ids[score_lo..hi) is always one-token `run_token` + `row_bytes`,
+//! the gate's proven readback path. A FRESH `QwenResidentStep` is built per window. `admit_guard`
+//! refuses a second start on a reused step and `reset_state` does not clear admission. Thus window
+//! isolation comes from rebuilding the step, while weights and resources are shared.
 //!
-//! Rows are scored through `resident::m3_rows` (full padded head width
-//! normalization, ties to the lower id), never through a sampler. Windows
-//! whose sidecar chunk already verifies are skipped, so an interrupted leg
-//! resumes; a non-finite row writes a `.failed` marker before the abort.
+//! Rows are scored through `resident::m3_rows` (full padded head width normalization, ties to the
+//! lower id), never through a sampler. Windows whose sidecar chunk already verifies are skipped,
+//! so an interrupted leg resumes. A non-finite row writes a `.failed` marker before the abort.
 
 use super::{
     common_tests::{dims, inventory},
@@ -45,9 +42,9 @@ use std::path::PathBuf;
 /// head width is the normalization universe of every arm.
 pub(super) const HEAD_ROWS: usize = 248_320;
 pub(super) const SAMPLER_VOCAB: usize = 248_077;
-/// The tokenizer's true id space: 248,044 model ids + 26 added tokens, no
-/// overlap (verified against the pinned tokenizer.json). Rows at or above
-/// it are padding; their probability mass is the leg-0 padding report.
+/// The tokenizer's true id space: 248,044 model ids + 26 added tokens, no overlap (verified against
+/// the pinned tokenizer.json). Rows at or above it are padding. Their probability mass is the leg-0
+/// padding report.
 const TRUE_VOCAB: usize = 248_070;
 const EOS: [u32; 2] = [248_046, 248_044];
 const CONTEXT_TOKENS: usize = 8_192;
@@ -95,8 +92,8 @@ struct Arm {
 }
 
 impl Arm {
-    /// The sidecar's arm identity: (gguf, kv-q8, chunked); GGUF is the only weight arm. The build sha
-    /// travels with it in the manifest and the sidecar header.
+    /// The sidecar's arm identity is (gguf, kv-q8, chunked). GGUF is the only weight arm. The build
+    /// sha travels with it in the manifest and the sidecar header.
     fn id(&self) -> [u8; 3] {
         [
             1,
@@ -171,12 +168,11 @@ pub(super) fn stamp(t0: &std::time::Instant) -> String {
     format!("{h:02}:{m:02}:{s:02}Z +{:.0}s", t0.elapsed().as_secs_f64())
 }
 
-/// One window on a FRESH step: prefill ids[lo..score_lo) over the arm's
-/// path (the chunked arena is admitted and its verdict ASSERTED Ready,
-/// because a silently serial 'chunked' arm would score the wrong
-/// hypothesis), then one forced step per scored target. Returns one row
-/// per scored position in target order, plus the padding probability mass
-/// when `mass` is set (window 0 only).
+/// Runs one window on a FRESH step. The chunked arena is admitted and its verdict is ASSERTED
+/// Ready, because a silently serial 'chunked' arm would score the wrong hypothesis. Prefills
+/// ids[lo..score_lo) over the arm's path, then runs one forced step per scored target. Returns one
+/// row per scored position in target order. With `mass` set (window 0 only), also returns
+/// the padding probability mass.
 #[allow(clippy::too_many_arguments)] // test-harness leg: window slice + outputs
 fn run_window(
     step: &mut QwenResidentStep<'_>,
@@ -402,10 +398,9 @@ fn m3_leg() {
     }
 }
 
-/// The leg env contract: no engine/service env reaches a deliberate leg
-/// run. The runner scrubs with env -i, but the harness enforces its own
-/// contract — any Q36_/FIFI_/INFERENCE_ name in the process aborts the
-/// leg with the strays listed.
+/// The leg env contract: no engine/service env reaches a deliberate leg run. The runner scrubs with
+/// env -i, but the harness enforces its own contract. Any Q36_/FIFI_/INFERENCE_ name in the process
+/// aborts the leg with the strays listed.
 fn refuse_stray_env() {
     let strays: Vec<String> = std::env::vars()
         .filter(|(k, _)| {
@@ -419,9 +414,8 @@ fn refuse_stray_env() {
     );
 }
 
-/// The binary sha256 the runner measured (sha256sum of the test binary
-/// itself): 64 hex, recorded in the leg's manifest so every artifact names
-/// the exact binary that produced it.
+/// The binary sha256 that the runner measured (sha256sum of the test binary itself), as 64 hex. The
+/// leg's manifest records this value so every artifact names the exact binary that produced it.
 fn binary_sha_of_env() -> String {
     let sha = env("M3_BIN_SHA").unwrap_or_default();
     assert!(

@@ -2,8 +2,8 @@
 //! the seal of the current row and the add into it.
 //!
 //! A stream state packs the current row and then `blocks` sealed rows, `width` floats each
-//! (`native/resident/depth_attention.h`). `health` is one float per launch: left alone, or quiet
-//! NaN when an input or an output of that launch was not finite.
+//! (`native/resident/depth_attention.h`). `health` is one float per launch. It stays untouched,
+//! or becomes quiet NaN for a nonfinite input or output of that launch.
 
 #[cfg(test)]
 mod tests;
@@ -41,7 +41,7 @@ pub(crate) struct MixJob<'a> {
     pub(crate) blocks: usize,
 }
 
-/// The sealed rows `first_block..blocks` join the mix, newest first; the current row comes last.
+/// The sealed rows `first_block..blocks` join the mix, newest first. The current row comes last.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MixShape {
     pub(crate) first_block: usize,
@@ -72,8 +72,8 @@ pub(crate) struct AddCall<'a> {
     pub(crate) health: DeviceRange<'a>,
 }
 
-/// The ranges of a mix of several states. Without `query` the output is the raw current row;
-/// with `gamma` it is `norm(mix) * gamma` (`CpuForward::norm`).
+/// The ranges of a mix of several states. Without `query`, the output is the raw current row. With
+/// `gamma`, the output is `norm(mix) * gamma` (`CpuForward::norm`).
 pub(crate) struct MixStatesCall<'a> {
     pub(crate) state: DeviceRange<'a>,
     pub(crate) query: Option<DeviceRange<'a>>,
@@ -82,7 +82,7 @@ pub(crate) struct MixStatesCall<'a> {
     pub(crate) health: DeviceRange<'a>,
 }
 
-/// The shape of a mix of several states; output rows are `out_stride` floats apart.
+/// The shape of a mix of several states. Output rows are `out_stride` floats apart.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MixStatesShape {
     pub(crate) first_block: usize,
@@ -188,8 +188,9 @@ impl CudaContext {
         )
     }
 
-    /// [`Self::depth_attention_mix`] of independent jobs in one launch, a block per job: each
-    /// output has the bits of its own mix. The jobs share `health`; several may read one state.
+    /// [`Self::depth_attention_mix`] of independent jobs in one launch, a block per job:
+    /// each output has the bits of its own mix. The jobs share `health`. Several jobs may
+    /// read one state.
     pub(crate) fn depth_attention_mix_jobs(
         &self,
         stream: &DeviceStream,
@@ -421,9 +422,9 @@ impl CudaContext {
         })
     }
 
-    /// The gate halves of the cross-pass controllers: `dst = src * rms_scale(src)` with `eps`
-    /// (the host's `rms_norm_with_scale`) for each row in one launch, a block per row. Agrees
-    /// with the host within rounding; rows may share one health word.
+    /// The gate halves of the cross-pass controllers: `dst = src * rms_scale(src)` with `eps` (the
+    /// host's `rms_norm_with_scale`). Runs for each row in one launch, a block per row. Agrees with
+    /// the host within rounding. Rows may share one health word.
     pub(crate) fn depth_attention_norm_rows(
         &self,
         stream: &DeviceStream,

@@ -1,5 +1,5 @@
-//! Tests of the raw mailbox memory (TCAP C1a). The host-only tests run the accessors over an ordinary
-//! allocation standing in for the mapping; the device test allocates the real thing.
+//! Tests of the raw mailbox memory (TCAP C1a). The host-only tests run the accessors over an
+//! ordinary allocation standing in for the mapping. The device test allocates the real thing.
 
 use super::super::{
     RawRange, copy_d2h_async, pinned_alloc, pinned_free, pinned_read_into, stream_create,
@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The accessors over ordinary host memory, for the host-only tests here and in the context layer: the result must
-/// never reach `mapped_free`, and its device view is never used.
+/// The accessors over ordinary host memory, for the host-only tests here and in the context layer.
+/// The result must never reach `mapped_free`, and its device view is never used.
 pub(in crate::kernels::cuda) fn over_host_memory(words: &mut [u64]) -> RawMapped {
     let ptr = NonNull::new(words.as_mut_ptr().cast::<c_void>()).expect("a slice is not null");
     RawMapped {
@@ -94,10 +94,11 @@ fn the_accessors_round_trip_and_refuse_ranges_outside_the_mapping_or_off_the_wor
     );
 }
 
-/// The host half of the protocol on a real second thread: a payload written before a release store is seen
-/// whole by a reader whose acquire load saw that store. (x86 gives the order anyway; the aarch64 Xavier is
-/// where a weaker implementation would show, which is why the accessors are atomics and not plain stores.)
-/// Two words: the sequence the writer releases at 0 and the acknowledgement the reader releases at 8.
+/// The host half of the protocol on a real second thread. A reader whose acquire load saw a release
+/// store sees the payload written before that store whole. x86 gives the order anyway. The aarch64
+/// Xavier is where a weaker implementation would show, so the accessors are atomics and not plain
+/// stores. Two words: the sequence the writer releases at 0 and the acknowledgement the reader
+/// releases at 8.
 #[test]
 fn a_release_store_publishes_the_words_written_before_it() {
     const ROUNDS: u64 = 20_000;
@@ -153,8 +154,8 @@ struct Aliased {
     freed: bool,
 }
 
-/// Only `?` inside up to the copy; the frees run whatever the copy returned, and nothing asserts
-/// while a handle is alive.
+/// Only `?` runs inside up to the copy. The frees run whatever the copy returned, and nothing
+/// asserts while a handle is alive.
 fn alias_phase(pattern: &[u32]) -> Result<Aliased, DeviceFailure> {
     let empty_refused = mapped_alloc(0).is_err();
     let caps = mailbox_caps()?;

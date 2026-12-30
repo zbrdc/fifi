@@ -3,13 +3,13 @@
 //! `native`, so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants every wrapper here relies on:
-//! - The externs take device ordinals by value and at most one out pointer to a
-//!   live, writable `c_int`; the adapter keeps no pointer after it returns.
+//! - The externs take device ordinals by value and at most one out pointer to a live, writable
+//!   `c_int`. The adapter keeps no pointer after it returns.
 //! - No raw pointer and no unsafe function leaves this module.
-//! - Every call runs under the process dispatch guard; the safe callers in
-//!   `mod.rs` and `context` enter it. `set_device` and `peer_enable` change the
-//!   calling thread's current device, which is why they must never run outside
-//!   the guard: another thread's launches would observe the wrong device.
+//! - Every call runs under the process dispatch guard. The safe callers in `mod.rs` and `context`
+//!   enter the guard. `set_device` and `peer_enable` change the calling thread's current device,
+//!   so they must never run outside the guard. Otherwise another thread's launches would observe
+//!   the wrong device.
 
 use std::ffi::{c_int, c_void};
 
@@ -50,10 +50,9 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// One device's raw placement facts, as the profile query reports them. The
-/// clock is the runtime's memory clock in HZ; the bandwidth derivation
-/// (bus width, double data rate) belongs to the family layer that decides
-/// placement, not to this raw adapter.
+/// One device's raw placement facts, as the profile query reports them. The clock is the runtime's
+/// memory clock in HZ. The bandwidth derivation (bus width, double data rate) belongs to the family
+/// layer that decides placement, not to this raw adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::kernels::cuda) struct RawDeviceProfile {
     pub(in crate::kernels::cuda) name: String,
@@ -64,8 +63,8 @@ pub(in crate::kernels::cuda) struct RawDeviceProfile {
     pub(in crate::kernels::cuda) memory_clock_hz: u64,
 }
 
-/// The placement facts of `device`, or the native status. The free figure is
-/// a snapshot at call time; the entry allocates nothing.
+/// The placement facts of `device`, or the native status. The free figure is a snapshot at call
+/// time. The entry allocates nothing.
 pub(in crate::kernels::cuda) fn device_profile(device: c_int) -> Result<RawDeviceProfile, c_int> {
     if device < 0 {
         return Err(super::STATUS_INVALID_ARGUMENT);

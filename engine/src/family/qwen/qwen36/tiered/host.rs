@@ -1,19 +1,18 @@
-//! The host side of the tiered decode step: classify the routed experts of a
-//! layer against the residency table, start the CPU jobs of the missed ones, and decide
-//! the bank changes of the token boundary.
+//! The host side of the tiered decode step. It classifies the routed experts of a layer against the
+//! residency table and starts the CPU jobs of the missed ones. It also decides the bank changes of
+//! the token boundary.
 //!
-//! WHAT: [`TieredHost`] owns the tier policy, the residency ledger, the expert locator
-//! over the mapped GGUF, the CPU pool and the per-token counters. The device side is a
-//! trait ([`BankDevice`]), so everything here runs and is tested without CUDA. WHY: the
-//! engine must decide, per layer and between the router and the expert launches, which
-//! picks the GPU bank serves and which the CPU serves, without a second place that could
-//! disagree with the ledger.
+//! WHAT: [`TieredHost`] owns the tier policy, the residency ledger, the expert locator over the
+//! mapped GGUF, the CPU pool, and the per-token counters. The device side is a trait
+//! ([`BankDevice`]), so everything here runs and is tested without CUDA. WHY: the engine must
+//! decide which picks the GPU bank serves and which the CPU serves. It makes this decision per
+//! layer, between the router and the expert dispatches, without a second place that could disagree
+//! with the ledger.
 //!
-//! The rules of one layer: a missed pick maps to bank slot 0 with device weight 0.0 so the
-//! existing expert launches stay unchanged, and the router-fault id `-1` passes through.
-//! The rules of the token boundary: every swap goes through the full residency state
-//! machine, and all publication happens here, never inside a layer. Driven by the tiered
-//! step.
+//! The rules of one layer: a missed pick maps to bank slot 0 with device weight 0.0 so the existing
+//! expert dispatches stay unchanged. The router-fault id `-1` passes through. The rules of the
+//! token boundary: every swap goes through the full residency state machine. All publication
+//! happens here, never inside a layer. Driven by the tiered step.
 
 use std::fmt;
 use std::sync::Arc;
@@ -32,9 +31,8 @@ use super::residency::{EventId, ResidencyError, ResidencyTable};
 use super::{PolicyMode, TieredConfig};
 use crate::family::mem::{ExpertLedgerBinding, ExpertResidencyLedgerInput};
 
-/// Why a host operation failed. Every error leaves the ledger consistent; a failed bank
-/// fill additionally desynchronises the policy from the ledger (see
-/// [`HostError::Poisoned`]).
+/// Why a host operation failed. Every error leaves the ledger consistent. A failed bank fill
+/// additionally desynchronises the policy from the ledger (see [`HostError::Poisoned`]).
 #[derive(Debug, PartialEq)]
 pub enum HostError {
     /// The configuration, locator and pool do not describe the same model.
@@ -72,13 +70,12 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
-/// The device half of a bank change: copies the three slices of one expert into a slot.
-/// The real implementation writes them with blocking copies; tests use a mock.
+/// The device half of a bank change: copies the three slices of one expert into a slot. The real
+/// implementation writes them with blocking copies. Tests use a mock.
 pub trait BankDevice {
-    /// Fills `slot` of the bank of `layer` with the expert whose bytes `ranges` locate
-    /// inside `region`. Returns when the fill is QUEUED (a blocking implementation
-    /// returns when the bytes are on the device); completion is observed through
-    /// [`BankDevice::wait_fills`].
+    /// Fills `slot` of the bank of `layer` with the expert whose bytes `ranges` locate inside
+    /// `region`. Returns after the fill is QUEUED (a blocking implementation returns after the
+    /// bytes are on the device). The caller observes completion through [`BankDevice::wait_fills`].
     fn fill_slot(
         &mut self,
         layer: usize,
@@ -87,31 +84,31 @@ pub trait BankDevice {
         region: &Arc<dyn MappedRegion>,
     ) -> Result<(), HostError>;
 
-    /// Waits until every fill queued by [`BankDevice::fill_slot`] has landed, so the
-    /// caller can complete the events and publish. The default says every blocking
-    /// fill already landed; an asynchronous implementation overrides it. `Err` means
-    /// a queued fill failed: the caller poisons exactly as a failed `fill_slot`.
+    /// Waits until every fill queued by [`BankDevice::fill_slot`] lands, so the caller can complete
+    /// the events and publish. The default says every blocking fill already landed. An asynchronous
+    /// implementation overrides it. `Err` means a queued fill failed: the caller poisons exactly
+    /// as a failed `fill_slot`.
     fn wait_fills(&mut self) -> Result<(), HostError> {
         Ok(())
     }
 
-    /// Whether this device copies on a stream of its own, so the token boundary may leave its
-    /// fills in flight while the next token computes. The next boundary then waits them (they
-    /// have long finished by then) and publishes them; a blocking device keeps the default and
-    /// has every fill landed and published when `end_token` returns.
+    /// Whether this device copies on a stream of its own. With a separate stream, the token
+    /// boundary may leave its fills in flight while the next token computes. The next boundary then
+    /// waits them (they have long finished by then) and publishes them. A blocking device keeps the
+    /// default and has every fill landed and published by the return of `end_token`.
     fn defers_publication(&self) -> bool {
         false
     }
 }
 
-/// What the device launches of one layer need: per pick the bank slot to read and the
-/// weight the combine applies.
+/// What the device dispatches of one layer need: per pick the bank slot to read and the weight the
+/// combine applies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerPlanHost {
-    /// Bank slot per pick; `-1` is the router-fault id passed through unchanged; a missed
-    /// expert reads slot 0.
+    /// Bank slot per pick. `-1` is the router-fault id passed through unchanged. A missed expert
+    /// reads slot 0.
     pub slot_ids: Vec<i32>,
-    /// Combine weight per pick; `0.0` for the picks the CPU serves.
+    /// Combine weight per pick. `0.0` for the picks the CPU serves.
     pub device_weights: Vec<f32>,
 }
 
@@ -120,9 +117,9 @@ struct InFlight {
     jobs: Option<LayerJobs>,
 }
 
-/// The decode layer's pool run: whole experts one job each, or the split shape —
-/// the halves on the workers, the down pass on this thread at the join (the
-/// split-job lever; `Q36_TIERED_SPLIT_JOBS=1`).
+/// The decode layer's pool run: whole experts one job each, or the split shape. In the split shape,
+/// the workers run the halves, and this thread runs the down pass at the join. This is the
+/// split-job lever (`Q36_TIERED_SPLIT_JOBS=1`).
 enum LayerJobs {
     Whole(PendingLayer),
     Split {
@@ -132,9 +129,9 @@ enum LayerJobs {
     },
 }
 
-/// The staging cut for one prefill chunk. Limits only reduce admitted capacity.
-/// `short_limit` is an opt-in cap for chunks of at most 2,048 rows; the normal
-/// limit still bounds every chunk, including the larger 4,096-row experiment.
+/// The staging cut for one prefill chunk. Limits only reduce admitted capacity. `short_limit` is an
+/// opt-in cap for chunks of at most 2,048 rows. The normal limit still bounds every chunk,
+/// including the larger 4,096-row experiment.
 pub(crate) fn chunk_cold_cap(
     allocated: usize,
     limit: Option<usize>,
@@ -156,7 +153,7 @@ fn split_jobs() -> bool {
     *SPLIT.get_or_init(|| std::env::var_os("Q36_TIERED_SPLIT_JOBS").is_some_and(|v| v == "1"))
 }
 
-/// A router weight in millionths for the weight-mass counters; a negative weight counts as zero.
+/// A router weight in millionths for the weight-mass counters. A negative weight counts as zero.
 fn weight_ppm(weight: f32) -> u64 {
     (f64::from(weight).max(0.0) * 1e6).round() as u64
 }
@@ -176,16 +173,16 @@ pub struct ChunkRouteRow {
 pub struct ChunkLayerPlanHost {
     pub slot_ids: Vec<i32>,
     pub device_weights: Vec<f32>,
-    /// The cold staging channel per pick: `-1` when the pick is not cold-served (a hit,
-    /// an overflow miss or a router fault), else its channel `0..cold.len()`. A cold
-    /// pick's `slot_ids` entry is unused (0) and its `device_weights` entry carries the
-    /// REAL router weight — the staging launch computes the pick on the device.
+    /// The cold staging channel per pick is `-1` for a pick that is not cold-served (a hit, an
+    /// overflow miss, or a router fault). Otherwise, it is the channel `0..cold.len()`. A cold
+    /// pick's `slot_ids` entry is unused (0). Its `device_weights` entry carries the REAL router
+    /// weight, and the staging dispatch computes the pick on the device.
     pub cold_ids: Vec<i32>,
 }
 
-/// The CPU work of one chunk layer, grouped by expert: one entry per DISTINCT missed
-/// expert, carrying the rows that routed to it with their per-row weights — the shape
-/// the grouped pool job (slice 4) consumes.
+/// The CPU work of one chunk layer, grouped by expert: one entry per DISTINCT missed expert. Each
+/// entry carries the rows that routed to it with their per-row weights. The grouped pool job (slice
+/// 4) consumes this shape.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChunkMissGroup {
     pub expert: u16,
@@ -196,10 +193,10 @@ pub struct ChunkMissGroup {
 pub use crate::family::expert_bank::ChunkColdStage;
 
 /// The picks of every layer of one token as the device logged them: `(id, weight)` in rank order,
-/// exactly `top_k` per layer (`id == -1` is the router-fault value, any other negative id is
-/// refused). WHY: the classification moves onto the device, so the host learns a token's
-/// routes after it ran and accounts for them at the boundary with [`TieredHost::account_token`].
-/// First caller: the mailbox's CUDA adapter.
+/// exactly `top_k` per layer. `id == -1` is the router-fault value, and any other negative id is
+/// refused. WHY: the classification moves onto the device. So the host learns a token's routes
+/// after it ran and accounts for them at the boundary with [`TieredHost::account_token`]. First
+/// caller: the mailbox's CUDA adapter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteLog {
     layers: usize,
@@ -228,13 +225,13 @@ impl RouteLog {
     }
 }
 
-/// The guess side channel of one host: a worker thread that turns a layer's raw residual
-/// into the next layer's ranked expert advice, off the step thread (one guess is a
-/// 2 MiB router matvec, ~0.2 ms — 39 of them would cost a measurable slice of a token).
-/// The worker owns a cheap clone of the (immutable, `Arc`-backed) [`RouterGuess`]; the
-/// host hands it `(layer, resid)` after a layer's route readback and consumes whatever
-/// advice has arrived by the next `begin_layer` of the target layer. Stale advice (the
-/// worker lost the race) is dropped, never queued: advice exists to be early.
+/// The guess side channel of one host. A worker thread runs off the step thread and turns a layer's
+/// raw residual into the next layer's ranked expert advice. One guess is a 2 MiB router matvec
+/// (~0.2 ms), so 39 of them would cost a measurable slice of a token. The worker owns a cheap clone
+/// of the (immutable, `Arc`-backed) [`RouterGuess`]. The host hands it `(layer, resid)` after a
+/// layer's route readback. The host consumes whatever advice arrived by the next `begin_layer` of
+/// the target layer. Stale advice (where the worker lost the race) is dropped, never queued: advice
+/// exists to be early.
 struct GuessWorker {
     k: usize,
     to_worker: mpsc::Sender<(usize, Vec<f32>)>,
@@ -287,15 +284,15 @@ pub struct TieredHost {
 /// `abandon_fills` poisons the slot of a fill the device failed.
 const FILL_DEADLINE_NS: u64 = 1;
 
-/// The per-call cap of evicting guess promotions: a guess has no routed evidence, so at
-/// 77 percent recall a wrong promotion evicts a proven resident and costs the token BOTH
-/// experts on the CPU. Free-slot promotions are uncapped (they evict nothing).
+/// The per-call cap of evicting guess promotions. A guess has no routed evidence. At 77 percent
+/// recall, a wrong promotion therefore evicts a proven resident and costs the token BOTH experts on
+/// the CPU. Free-slot promotions are uncapped (they evict nothing).
 const GUESS_EVICT_CAP: usize = 2;
 
 impl TieredHost {
-    /// Builds the host for an adaptive policy. `Err(Config)` when the config is invalid,
-    /// is not adaptive (a static profile is not wired in v1), or disagrees with the
-    /// locator (layers, experts) or the pool (expert shape).
+    /// Builds the host for an adaptive policy. Returns `Err(Config)` for an invalid or non-adaptive
+    /// config (a static profile is not wired in v1). It also returns that error for a config
+    /// that disagrees with the locator (layers, experts) or the pool (expert shape).
     pub fn new(
         cfg: TieredConfig,
         locator: ExpertLocator,
@@ -357,16 +354,15 @@ impl TieredHost {
 
     /// Classifies the picks of `layer` and starts the CPU jobs of the missed ones.
     ///
-    /// `ids` and `weights` are the router's picks in rank order (`ids[i] == -1` is the
-    /// router-fault value; any other negative id is refused); `hidden` is the normed row the
-    /// CPU experts read; `resid` is the RAW residual before the block's norm, the input the
-    /// router guess of the NEXT layer wants (it applies its own rmsnorm). A resident pick
-    /// maps to its bank slot with its weight; a missed pick maps to slot 0 with weight 0.0
-    /// and one CPU job; the fault id -1 passes through. Nothing is started when the route
-    /// is refused. When a guess worker is set, the advice that arrived for this layer is
-    /// metered against the real route, staged for the runtime's prefetch fills
-    /// ([`TieredHost::take_arrived_advice`]), and the residual is handed to the worker for
-    /// the next layer's advice.
+    /// `ids` and `weights` are the router's picks in rank order. `ids[i] == -1` is the router-fault
+    /// value, and any other negative id is refused. `hidden` is the normed row the CPU experts
+    /// read. `resid` is the RAW residual before the block's norm, the input the router guess of the
+    /// NEXT layer wants (it applies its own rmsnorm). A resident pick maps to its bank slot with
+    /// its weight. A missed pick maps to slot 0 with weight 0.0 and one CPU job. The fault id -1
+    /// passes through. Nothing is started for a refused route. With a guess worker set, the host
+    /// meters the advice that arrived for this layer against the real route. It stages that advice
+    /// for the runtime's prefetch fills ([`TieredHost::take_arrived_advice`]) and hands the
+    /// residual to the worker for the next layer's advice.
     pub fn begin_layer(
         &mut self,
         layer: usize,
@@ -449,16 +445,16 @@ impl TieredHost {
         Ok(plan)
     }
 
-    /// Classifies the picks of `rows.len()` rows of `layer` at once and returns the device
-    /// plan, the cold staging list and the grouped OVERFLOW misses. The M-row twin of
-    /// [`Self::begin_layer`]: validate EVERY row first (the `account_token` pattern — a
-    /// refusal changes nothing), then classify all rows' picks against the table three
-    /// ways — a hit takes its bank slot, a miss of one of the `cold_cap` HOTTEST distinct
-    /// missed experts (by pick count, ties by expert id) takes a cold staging channel
-    /// with its REAL router weight, and every missed expert past `cold_cap` stays a CPU
-    /// pool group with the weight-0.0 dummy of today — then stash the routes per row for
-    /// the chunk boundary. `cold_cap` 0 keeps today's two-way plan exactly.
-    /// The configured pool timeout every join uses (decode and chunk alike).
+    /// Classifies the picks of `rows.len()` rows of `layer` at once. It returns the device plan,
+    /// the cold staging list, and the grouped OVERFLOW misses. This is the M-row twin of
+    /// [`Self::begin_layer`]. Validate EVERY row first (the `account_token` pattern: a refusal
+    /// changes nothing). Then classify all rows' picks against the table three ways. A hit takes
+    /// its bank slot. Rank all distinct missed experts by pick count, breaking ties by expert id. A
+    /// miss in the top `cold_cap` HOTTEST takes a cold staging channel with its REAL router weight.
+    /// Every missed expert past `cold_cap` stays a CPU pool group with the weight-0.0 dummy of
+    /// today. Then stash the routes per row for the chunk boundary. A `cold_cap` value of 0 keeps
+    /// today's two-way plan exactly. The configured pool timeout every join uses (decode
+    /// and chunk alike).
     pub fn pool_timeout(&self) -> Duration {
         self.timeout
     }
@@ -610,8 +606,8 @@ impl TieredHost {
         Ok((plan, misses, cold))
     }
 
-    /// The checkpoint mapping the cold fill gathers its slices from (the same region the
-    /// CPU pool reads; an `Arc` clone, so the fill borrows nothing of the host).
+    /// The checkpoint mapping the cold fill gathers its slices from. This is the same region the
+    /// CPU pool reads. It is an `Arc` clone, so the fill borrows nothing of the host.
     pub fn cold_region(&self) -> Arc<dyn MappedRegion> {
         Arc::clone(&self.region)
     }
@@ -622,10 +618,10 @@ impl TieredHost {
         self.finish_layer(layer)
     }
 
-    /// Starts the grouped pool serving of a chunk layer's misses: one GroupedExpertJob
-    /// per DISTINCT missed expert (the locator names its byte ranges; the region, row
-    /// list and per-row weights come from the miss group). The caller runs the GPU
-    /// stages while the workers serve, then joins via `PendingChunk::finish`.
+    /// Starts the grouped pool serving of a chunk layer's misses: one GroupedExpertJob per DISTINCT
+    /// missed expert. The locator names each expert's byte ranges. The region, row list,
+    /// and per-row weights come from the miss group. The caller runs the GPU stages while the
+    /// workers serve, then joins via `PendingChunk::finish`.
     pub fn start_chunk_pool(
         &mut self,
         layer: usize,
@@ -661,11 +657,11 @@ impl TieredHost {
             .map_err(HostError::Pool)
     }
 
-    /// Accounts for a whole token from the device's route log: the same counters and the same
-    /// `routes` per layer as [`Self::begin_layer`] leaves, without starting any CPU job (the device
-    /// classified and a server ran the jobs). Every layer is validated first, so a refused log
-    /// changes nothing. Refuses while a v1 layer is in flight. A log must hold exactly the config's
-    /// `top_k` picks per layer. First caller: the mailbox's CUDA adapter.
+    /// Accounts for a whole token from the device's route log without starting any CPU job (the
+    /// device classified and a server ran the jobs). It records the same counters and the same
+    /// `routes` per layer as [`Self::begin_layer`] leaves. Every layer is validated first, so a
+    /// refused log changes nothing. Refuses while a v1 layer is in flight. A log must hold exactly
+    /// the config's `top_k` picks per layer. First caller: the mailbox's CUDA adapter.
     pub fn account_token(&mut self, log: &RouteLog) -> Result<(), HostError> {
         if let Some(open) = &self.in_flight {
             return Err(HostError::Order(format!(
@@ -704,9 +700,9 @@ impl TieredHost {
         Ok(())
     }
 
-    /// The device slot table row of `layer`: for every expert its bank slot while it is published,
-    /// else -1 (a miss; never 0, which is a real slot). `Err(BadRoute)` for a layer outside the
-    /// model. First caller: the mailbox's CUDA adapter.
+    /// The device slot table row of `layer`. For every expert, it holds its bank slot
+    /// while published, else -1 (a miss, never 0, which is a real slot). Returns `Err(BadRoute)`
+    /// for a layer outside the model. First caller: the mailbox's CUDA adapter.
     pub fn slot_row(&self, layer: usize) -> Result<Vec<i32>, HostError> {
         if layer >= self.cfg.layers {
             return Err(HostError::BadRoute(format!(
@@ -725,8 +721,8 @@ impl TieredHost {
             .collect()
     }
 
-    /// Validates a route: the layer, the list lengths, every expert id (in range, picked once) and
-    /// its weight (finite). The router-fault id -1 passes through unchecked; any other negative
+    /// Validates a route: the layer, the list lengths, every expert id (in range, picked once),
+    /// and its weight (finite). The router-fault id -1 passes through unchecked. Any other negative
     /// id is outside the layer, as in the device classification (`classify_reference`).
     fn check_route(&self, layer: usize, ids: &[i32], weights: &[f32]) -> Result<(), HostError> {
         let bad = |what: String| Err(HostError::BadRoute(what));
@@ -760,10 +756,10 @@ impl TieredHost {
         Ok(())
     }
 
-    /// Dispatches the layer's misses: the split shape (two half-jobs per expert on
-    /// the workers, the down pass at the join) when the lever is on and the pool is
-    /// a Q8_G pool with a second worker to spare, else the whole-expert run. A
-    /// split refusal falls back to the whole run rather than failing the layer.
+    /// Dispatches the layer's misses. With the lever on and a Q8_G pool with a second worker to
+    /// spare, it uses the split shape. The split shape runs two half-jobs per expert on the workers
+    /// and the down pass at the join. Otherwise, it uses the whole-expert run. A split refusal
+    /// falls back to the whole run rather than failing the layer.
     fn start_jobs(
         &self,
         jobs: Vec<ExpertJob>,
@@ -850,10 +846,10 @@ impl TieredHost {
         }
     }
 
-    /// The join half of the split run: collect the halves, assemble each expert's
-    /// `act`, send the down halves back to the workers and sum `weight * out` in
-    /// job order from +0.0 — bit-identical to the whole-expert run's partial (halves
-    /// compute the same rows, the down pass is the same arithmetic on the same bytes).
+    /// The join half of the split run: collect the halves and assemble each expert's `act`. Send
+    /// the down halves back to the workers and sum `weight * out` in job order from +0.0. This is
+    /// bit-identical to the whole-expert run's partial. The halves compute the same rows, and the
+    /// down pass is the same arithmetic on the same bytes.
     fn finish_split(
         &mut self,
         sides: PendingSides,
@@ -905,24 +901,24 @@ impl TieredHost {
         Ok(Some(acc))
     }
 
-    /// Drops what a token that failed left behind: the layer in flight (nobody joins its CPU
-    /// jobs, the late results go with their channel), the routes and the counters of the layers
-    /// that ran. WHY: a failure between `begin_layer` and `finish_layer` would leave
-    /// `in_flight` set, and every later `begin_layer` would refuse with [`HostError::Order`]
-    /// until the engine was rebuilt. The ledger, the policy and the poison flag are untouched
-    /// (a failed fill stays poisoned: the policy and the ledger still disagree).
+    /// Drops what a failed token left behind: the layer in flight, the routes, and the counters of
+    /// the layers that ran. For that layer in flight, nobody joins its CPU jobs, and the late
+    /// results go with their channel. WHY: a failure between `begin_layer` and `finish_layer` would
+    /// leave `in_flight` set. Every later `begin_layer` would then refuse with [`HostError::Order`]
+    /// until the engine was rebuilt. The ledger, the policy, and the poison flag are untouched (a
+    /// failed fill stays poisoned because the policy and the ledger still disagree).
     pub fn abort_token(&mut self) {
         self.in_flight = None;
         self.routes = vec![Vec::new(); self.cfg.layers];
         self.report = TokenReport::default();
     }
 
-    /// Ends the token: feeds this token's routes to policy P, runs the swaps it decides
-    /// through the residency state machine (unpublish the victim, begin the fill, copy
-    /// through `device`, complete the event) and publishes what landed. Returns the
-    /// token's counters and starts the next token. A failed fill publishes what was
-    /// already filled, poisons the host and returns the error. A device that
-    /// [`defers publication`](BankDevice::defers_publication) keeps this boundary's fills in
+    /// Ends the token: feeds this token's routes to policy P and runs the swaps it decides through
+    /// the residency state machine. Each swap unpublishes the victim, starts the fill, copies
+    /// through `device`, and completes the event. The boundary then publishes what landed, returns
+    /// the token's counters, and starts the next token. A failed fill publishes what was already
+    /// filled, poisons the host, and returns the error. A device
+    /// that [`defers publication`](BankDevice::defers_publication) keeps this boundary's fills in
     /// flight: they publish at the next boundary.
     pub fn end_token(&mut self, device: &mut dyn BankDevice) -> Result<TokenReport, HostError> {
         if self.poisoned {
@@ -970,12 +966,11 @@ impl TieredHost {
         Ok(report)
     }
 
-    /// The prefill warm-up after a chunk commits (Q36_TIERED_PREFILL_WARM=1; the runtime
-    /// runs it once per session): the policy promotes the non-resident picks of each layer's
-    /// last rows
-    /// outside the swap credit ([`ExpertPolicy::prefill_warm_swaps`]), and the fills are
-    /// waited and published here, so the ledger is settled before the next chunk's plan
-    /// reads it. A failed swap or wait poisons the host as in `end_token`. Returns the swaps.
+    /// The prefill warm-up after a chunk commits (Q36_TIERED_PREFILL_WARM=1). The runtime runs it
+    /// once per session. The policy promotes the non-resident picks of each layer's last rows
+    /// outside the swap credit ([`ExpertPolicy::prefill_warm_swaps`]). The fills are waited
+    /// and published here, so the ledger is settled before the next chunk's plan reads it. A failed
+    /// swap or wait poisons the host as in `end_token`. Returns the swaps.
     pub fn warm_prefill(&mut self, device: &mut dyn BankDevice) -> Result<usize, HostError> {
         if self.poisoned {
             return Err(HostError::Poisoned);
@@ -1009,12 +1004,11 @@ impl TieredHost {
         Ok(swaps.len())
     }
 
-    /// Fills the banks before the first token: for `e` in `0..min(slots, experts)` expert `e` goes
-    /// into a slot of every layer, each fill through the full residency state machine, then
-    /// everything is published at once. Returns the number of fills. WHY: a gate that compares
-    /// the tiered step with the plain step bit for bit needs every expert resident from the first
-    /// token, and a start can skip the cold start. A failed fill poisons the host as in
-    /// `end_token`.
+    /// Fills the banks before the first token. For `e` in `0..min(slots, experts)`, expert `e` goes
+    /// into a slot of every layer through the full residency state machine. Then everything is
+    /// published at once. Returns the number of fills. WHY: a gate that compares the tiered step
+    /// with the plain step bit for bit needs every expert resident from the first token. A start
+    /// can also skip the cold start. A failed fill poisons the host as in `end_token`.
     pub fn preload_all(&mut self, device: &mut dyn BankDevice) -> Result<usize, HostError> {
         if self.poisoned {
             return Err(HostError::Poisoned);
@@ -1053,10 +1047,10 @@ impl TieredHost {
         Ok(fills)
     }
 
-    /// Arms the router-guess prefetch: spawns the advice worker (a cheap `Arc` clone of
-    /// `guess`) that ranks `k` experts of the layer AFTER the one whose residual the
-    /// host hands it. Advice is best-effort by design: nothing here can change a
-    /// token's result, only which experts sit in the banks of later tokens.
+    /// Arms the router-guess prefetch by spawning the advice worker (a cheap `Arc` clone of
+    /// `guess`). The worker ranks `k` experts of the layer AFTER the one whose residual the host
+    /// hands it. Advice is best-effort by design. Nothing here can change a token's result, only
+    /// which experts sit in the banks of later tokens.
     pub fn set_guess(&mut self, guess: RouterGuess, k: usize) {
         let (tx_in, rx_in) = mpsc::channel::<(usize, Vec<f32>)>();
         let (tx_out, rx_out) = mpsc::channel::<(usize, Vec<u16>)>();
@@ -1093,18 +1087,18 @@ impl TieredHost {
         self.arrived = Some((layer, advice));
     }
 
-    /// The advice the latest `begin_layer` of its target layer consumed, if any: the
-    /// runtime takes it to issue the prefetch fills. One-shot.
+    /// The optional advice that the latest `begin_layer` of its target layer consumed. The runtime
+    /// takes it to issue the prefetch fills. One-shot.
     pub fn take_arrived_advice(&mut self) -> Option<(usize, Vec<u16>)> {
         self.arrived.take()
     }
 
-    /// Issues the prefetch fills of `advice` for `layer` through the same residency state
-    /// machine as the boundary swaps: free-slot promotions are free, full-bank promotions
-    /// only when the advised expert outscores the lowest resident of the layer, and at most
-    /// [`GUESS_EVICT_CAP`] evicting promotions per call — a guess has no routed evidence,
-    /// so it must not be able to thrash a whole bank. Everything publishes at the token
-    /// boundary like every other fill; a failed fill poisons the host as in `end_token`.
+    /// Issues the prefetch fills of `advice` for `layer` through the same residency state machine
+    /// as the boundary swaps. Free-slot promotions are free. Full-bank promotions happen only for
+    /// an advised expert that outscores the lowest resident of the layer. Each call allows at most
+    /// [`GUESS_EVICT_CAP`] evicting promotions. A guess has no routed evidence, so it must not be
+    /// able to thrash a whole bank. Everything publishes at the token boundary like every other
+    /// fill. A failed fill poisons the host as in `end_token`.
     pub fn prefetch(
         &mut self,
         device: &mut dyn BankDevice,
@@ -1196,13 +1190,12 @@ impl TieredHost {
         Ok(())
     }
 
-    /// Waits the queued fills, completes their events and PUBLISHES what landed.
-    /// Publication still never happens inside a layer — this runs at the token
-    /// boundary (and after preload) — but it must also run BETWEEN the boundary's
-    /// two halves: a victim the boundary is about to unpublish may be a mid-token
-    /// promotee whose slot is Ready (event complete) but not yet Published, and
-    /// `unpublish` refuses anything but a Published slot. A failed wait poisons the
-    /// host exactly like a failed fill.
+    /// Waits the queued fills, completes their events, and PUBLISHES what landed. Publication still
+    /// never happens inside a layer. This runs at the token boundary (and after preload), and it
+    /// must also run BETWEEN the boundary's two halves. A victim the boundary is about to unpublish
+    /// may be a mid-token promotee whose slot is Ready (event complete) but not yet Published.
+    /// `unpublish` refuses anything but a Published slot. A failed wait poisons the host exactly
+    /// like a failed fill.
     fn drain_fills(&mut self, device: &mut dyn BankDevice) -> Result<(), HostError> {
         if let Err(error) = device.wait_fills() {
             self.poisoned = true;

@@ -3,20 +3,20 @@
 //! inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! The math is a byte-for-byte re-expression of the vendored `attn_prep` with `p0` a launch
-//! argument that the device checks again; the wrapper's tests pin the bit equality.
+//! argument that the device checks again. The wrapper's tests pin the bit equality.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that
-//!   owns the context and under the dispatch guard. It only enqueues and returns; the
-//!   stream is live for the call.
-//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. Sizes,
-//!   alignment and disjointness (`super::Span`) are proved again here, on the extents the
-//!   kernel touches, before the call; the C entry repeats the pointer, alignment and shape
-//!   checks on the addresses.
-//! - The C argument struct is built in one `unsafe` block that cites those checks.
-//! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes
-//!   the device before `cudaFree`.
-//! - The `extern` declaration, the `repr(C)` mirror and every raw pointer are private to this
+//! - Callers invoke the launch entry only through `CudaContext::launch_on`, on the thread
+//!   that owns the context and under the dispatch guard. It only enqueues and returns. The stream
+//!   is live for the call.
+//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. This file
+//!   proves sizes, alignment, and disjointness (`super::Span`) again on the extents the kernel
+//!   touches, before the call. The C entry repeats the pointer, alignment, and shape checks on
+//!   the addresses.
+//! - One `unsafe` block builds the C argument struct and cites those checks.
+//! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
+//!   device before `cudaFree`.
+//! - The `extern` declaration, the `repr(C)` mirror, and every raw pointer are private to this
 //!   file. Nothing is re-exported.
 
 use std::ffi::{c_int, c_void};
@@ -113,9 +113,9 @@ pub(in crate::kernels::cuda) struct AttnPrepChunkInts {
     pub(in crate::kernels::cuda) slot_ring: c_int,
 }
 
-/// The KV outputs one launch writes, by mode. The enum is the mode/NULL consistency rule: the
-/// unused pair is absent, so the pointers handed to C are NULL exactly where the mode leaves
-/// them and the C entry's consistency check can never fire through this module.
+/// The KV outputs one launch writes, by mode. The enum is the mode/NULL consistency rule
+/// because the unused pair is absent. Thus the pointers handed to C are NULL exactly where the mode
+/// leaves them. As a result, the C entry's consistency check can never fire through this module.
 pub(in crate::kernels::cuda) enum PrepChunkOut<'a> {
     AppendFp16 {
         k_cache: RawRange<'a>,
@@ -290,9 +290,9 @@ fn c_args(io: &AttnPrepChunkRaw<'_>) -> AttnPrepChunkArgsRaw {
     }
 }
 
-/// Queues the chunk preparation kernel on `stream`: per-head RMSNorm and rope of the q and k
-/// rows at the positions `p0 .. p0 + m`, the f32 `q` output, and the k/v rows written to the
-/// fp16 cache planes or to f32 rows by the mode.
+/// Queues the chunk preparation kernel on `stream`. It runs per-head RMSNorm and rope on the q
+/// and k rows at positions `p0 .. p0 + m`. It writes the f32 `q` output and writes the k/v rows to
+/// the fp16 cache planes or to f32 rows by the mode.
 pub(in crate::kernels::cuda) fn attn_prep_chunk_launch(
     stream: &RawStream,
     io: AttnPrepChunkRaw<'_>,
@@ -312,7 +312,7 @@ pub(in crate::kernels::cuda) fn attn_prep_chunk_launch(
 }
 
 /// Queues the same kernel with a deliberately violated p0 bound, so the kernel's own device
-/// re-check is the code under test; every other rule of the call holds, so the guard's NaN-q write
+/// re-check is the code under test. Every other rule of the call holds, so the guard's NaN-q write
 /// touches valid memory. Qualified fault path only.
 #[cfg(all(test, feature = "cuda-fault-qualification"))]
 pub(in crate::kernels::cuda) fn attn_prep_chunk_fault_bad_bounds(

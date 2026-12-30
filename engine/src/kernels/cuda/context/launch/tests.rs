@@ -1,17 +1,16 @@
 //! Device tests (3090) of the `pack` and `matmul` entries on a stream: the Rust
 //! wrapper against the C entry against the vendored kernels.
 //!
-//! "Bytes equal" means `to_bits()` equality of every f32. The reference is the
-//! blocking path, `CudaContext::linear_rows`, which runs the same kernels on the
-//! default stream. A download or a blocking linear call waits for the whole
-//! device, so the equality tests prove the data, not the ordering; the two
-//! synchronize tests read the pinned word without any other wait for that.
+//! "Bytes equal" means `to_bits()` equality of every f32. The reference is the blocking path,
+//! `CudaContext::linear_rows`, which runs the same kernels on the default stream. A download or a
+//! blocking linear call waits for the whole device, so the equality tests prove the data, not the
+//! ordering. The two synchronize tests read the pinned word without any other wait for that.
 //!
 //! The owner counts and the queued work are process-wide, so these tests assume
 //! `--test-threads=1`, as the device suite is always run.
 //!
-//! Each refusal is checked by the text of its error as well as its variant, so a
-//! test fails when another check refuses the call instead of the one under test.
+//! The tests check each refusal by both error text and variant. Thus a refusal from another check
+//! instead of the one under test fails the test.
 
 use std::time::{Duration, Instant};
 
@@ -55,8 +54,8 @@ const SLACK_OFFSETS: (usize, usize, usize) = (4, 256, 64);
 struct Run<'a> {
     projection: Projection<'a>,
     x: &'a [f32],
-    /// Put x, xf and y at nonzero offsets inside larger buffers, with sentinel
-    /// bytes before and after each range, and check that none of them changed.
+    /// Put x, xf and y at nonzero offsets inside larger buffers, with sentinel bytes
+    /// before and after each range. Check that none of those sentinel bytes changed.
     slack: bool,
     /// Queue this work on the stream first, so the launches sit behind it.
     backlog: Option<&'a PackBacklog>,
@@ -74,9 +73,9 @@ fn assert_untouched(bytes: &[u8], inside: std::ops::Range<usize>, sentinel: u8, 
     );
 }
 
-/// Packs `run.x` and multiplies the rows of `run.projection` on `stream`, waits
-/// for the stream and returns `y`. `xf` starts as 0xAA and `y` as 0xFF, so a
-/// byte the launches did not write shows.
+/// Packs `run.x` and multiplies the rows of `run.projection` on `stream`, waits for the stream
+/// and returns `y`. `xf` holds 0xAA initially and `y` holds 0xFF initially, so a byte the launches
+/// did not write shows.
 fn on_stream(ctx: &CudaContext, stream: &DeviceStream, run: Run<'_>) -> Vec<f32> {
     let Projection {
         weight,
@@ -509,7 +508,7 @@ fn launch_wrappers_reject_bad_ranges_before_any_native_call() {
 }
 
 /// A large matmul to queue on a stream many times. `prepare` does every upload
-/// (an upload waits for the device); `queue` only launches.
+/// (an upload waits for the device). `queue` only launches.
 struct Backlog {
     weight: TiledWeight,
     x: DeviceBuffer,
@@ -571,10 +570,9 @@ impl Backlog {
     }
 }
 
-/// Prints how long the host took to queue a backlog and how long the device was
-/// still busy afterwards. The backlog proves an ordering only while the second
-/// number is far above the time the test needs to queue its own launches, so the
-/// device session reads this line.
+/// Prints how long the host took to queue a backlog and how long the device was still busy
+/// afterwards. The backlog proves an ordering only while the second number is far above the time
+/// the test needs to queue its own launches. Therefore, the device session reads this line.
 fn report_margin(kind: &str, host: Duration, device_after: Duration) {
     println!(
         "backlog margin ({kind}): host queued in {:.2} ms, device busy {:.2} ms after the last launch",
@@ -586,13 +584,12 @@ fn report_margin(kind: &str, host: Duration, device_after: Duration) {
     }
 }
 
-/// Packs queued on a stream, for the wrong-stream test. A pack of 256 tokens of
-/// 32768 values moves about 50 MB, so each one keeps the device busy longer than
-/// the host takes to launch it, and its 256 blocks fill only part of the device.
-/// That second property is what the test needs: when a backlog fills every
-/// multiprocessor, the device starts kernels in the order they were submitted, so
-/// a launch on the wrong stream still starts after the backlog (the first version
-/// of this test used 8192-token packs and both stream mutants survived it).
+/// Packs queued on a stream, for the wrong-stream test. A pack of 256 tokens of 32768 values moves
+/// about 50 MB. Thus each pack keeps the device busy longer than the host takes to launch it. Its
+/// 256 blocks fill only part of the device. That second property is what the test needs.
+/// For a backlog that fills every multiprocessor, the device runs kernels in the order they were
+/// submitted. Thus the device still runs a launch on the wrong stream after the backlog.
+/// The first version of this test used 8192-token packs and both stream mutants survived it.
 struct PackBacklog {
     x: DeviceBuffer,
     xf: DeviceBuffer,
@@ -984,8 +981,8 @@ fn assert_t3(label: &str, device: &[f32], reference: &[f64], rows: usize) -> f64
 }
 
 /// Packs `x` (m rows of the weight's `k` values) and multiplies rows `rows.0..rows.0 + rows.1` of a
-/// Q5_0 `weight` on `stream`, as the kernel contract needs: every staged row is `k` rounded up to
-/// the 256 grid, and its tail repeats `tail` (f32 bit patterns). Waits and returns `y`.
+/// Q5_0 `weight` on `stream`. The kernel contract needs every staged row to be `k` rounded up to
+/// the 256 grid. Each staged row tail repeats `tail` (f32 bit patterns). Waits and returns `y`.
 fn run_q5_0(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -1053,9 +1050,9 @@ fn q5_0_dense_matmul_matches_the_cpu_reference() {
     println!("T3 q5_0 dense: maximum NMSE {worst:.3e} (bound {NMSE_BOUND:e})");
 }
 
-/// The fp16 value of weight `(row, column)` that the kernel must dequantize: one rounding of
-/// `d * (q5 - 16)`, with `d` an fp16 widened to f32 (the product of an 11-bit and a 5-bit integer is
-/// exact in f32, so rounding it to fp16 here is the single rounding of the device).
+/// The fp16 value of weight `(row, column)` that the kernel must dequantize. It is one rounding of
+/// `d * (q5 - 16)`, with `d` an fp16 widened to f32. The product of an 11-bit and a 5-bit integer
+/// is exact in f32. Thus rounding the product to fp16 here is the single rounding of the device.
 fn q5_0_fp16_weight(source: &[u8], k: usize, row: usize, column: usize) -> f32 {
     let block = &source[(row * (k / 32) + column / 32) * Q5_0_BLOCK..][..Q5_0_BLOCK];
     let d = testkit::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));

@@ -1,34 +1,36 @@
 //! The capture window and executable graphs of a CUDA context.
 //!
-//! [`CudaContext::capture`] opens a window on one owned stream, runs a body that queues work through
-//! the ordinary launch wrappers, closes the window and turns what was recorded into a [`GraphExec`]
-//! that replays it. Invariants:
+//! [`CudaContext::capture`] opens a window on one owned stream and runs a body that queues work
+//! through the ordinary launch wrappers. It closes the window and turns the recorded work into a
+//! [`GraphExec`] that replays that work. Invariants:
 //!
-//! - The wrappers are the only launch API. While a window is open they behave as before and only
-//!   enqueue through `launch_on`; every call that is not launch-only (synchronous copies,
-//!   allocations, frees, synchronizes, the workspace grow, a nested capture, a graph launch) is
-//!   refused with a `BadRequest` before any native call ([`ensure_closed`]).
+//! - The wrappers are the only launch API. While a window is open, they behave
+//!   as before and enqueue only through `launch_on`. Before any native call, the window refuses
+//!   every call that is not launch-only with a `BadRequest` ([`ensure_closed`]). Refused calls
+//!   cover synchronous copies, allocations, frees, synchronizes, the workspace grow, a nested
+//!   capture, and a graph launch.
 //! - The window lives on one thread (a `thread_local!` flag) and runs under the dispatch guard for
 //!   its whole length, in `cudaStreamCaptureModeThreadLocal`. It is not reentrant.
-//! - A drop inside a window is deferred ([`run_or_defer`]): the free of a buffer, stream, event,
-//!   pinned word or graph synchronizes, which a capture forbids. The owner's own free path runs
-//!   when the window closes, in order, and applies the terminal-release rule itself (return if
-//!   terminal, latch on a failed free). After a terminal failure inside the body the deferred
-//!   list is dropped without running (the handles are left to the process exit, the counters
-//!   stay).
-//!   Cached buffers retain their backing owner and lease: healthy close frees without
-//!   caching; abandonment runs its terminal Drop to record quarantine, with no native call.
-//! - The closed list of capture statuses (`mod.rs`, `is_capture_status`) is non-terminal; any other
+//! - The window defers any drop inside it ([`run_or_defer`]). The free of a buffer, stream, event,
+//!   pinned word, or graph synchronizes, which a capture forbids. At window close, the owner's own
+//!   free path runs in order and applies the terminal-release rule itself. That rule returns on a
+//!   terminal state and latches on a failed free. After a terminal failure inside the body, the
+//!   window drops the deferred list without running it. The handles remain until process exit,
+//!   and the counters stay. Cached buffers retain their backing owner and lease. A healthy close
+//!   frees them without caching. Abandonment runs their terminal Drop to record quarantine, with no
+//!   native call.
+//! - The closed list of capture statuses (`mod.rs`, `is_capture_status`) is non-terminal. Any other
 //!   status latches the backend. A capture that ends with an error leaves the stream out of capture
-//!   mode (the C entry checks it and reports an adapter failure otherwise).
-//! - A [`GraphExec`] borrows the buffers it was told to pin (`CapturePlan::pins`, a lifetime, not a
-//!   check against the body) and owns the [`ArenaHold`]s it was given, so a pinned buffer cannot be
-//!   dropped and a held workspace cannot be replaced while the graph lives.
+//!   mode. For any stream still in capture mode, the C entry checks that mode and reports an
+//!   adapter failure.
+//! - A [`GraphExec`] borrows the buffers named in `CapturePlan::pins`, which is a lifetime and not
+//!   a check against the body. It also owns the [`ArenaHold`]s given to it. Thus, while the graph
+//!   lives, no pinned buffer can drop and no held workspace can be replaced.
 //! - Drop order of a resident step: graphs, then the arena and step state, then the pinned word,
-//!   then the events, then the stream; the caller then drops the weights and the context.
+//!   then the events, then the stream. The caller then drops the weights and the context.
 //! - Graph update (`cudaGraphExecUpdate`, 12.x form `(exec, graph, &resultInfo)`) is not wrapped: a
-//!   changed address means a new arena and new graphs. It would need a second capture and its
-//!   own closed list of non-terminal statuses.
+//!   changed address means a new arena and new graphs. It would need a second capture and its own
+//!   closed list of non-terminal statuses.
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -71,7 +73,8 @@ pub(crate) fn window_open() -> bool {
     WINDOW.with(|window| window.borrow().open)
 }
 
-/// Runs `free` now when no window is open; keeps it until the window closes otherwise.
+/// Runs `free` now outside an open window. Inside an open window, this defers the callback
+/// until window close.
 pub(super) fn run_or_defer(free: impl FnOnce() + 'static) {
     let kept = WINDOW.with(|window| {
         let mut window = window.borrow_mut();
@@ -106,13 +109,13 @@ pub(super) fn operation_of(failure: &DeviceFailure) -> &'static str {
     stage_operation(failure.stage)
 }
 
-/// Whether `error` is a capture refusal on the closed list: the non-terminal operation `cuda
-/// capture`. A caller that falls back to the eager path after a refused capture records
-/// `captured = false` on this answer, without matching the operation string. A `cuda capture`
-/// error that latched the backend (an unlisted status at the end of the capture) is not a refusal.
-/// A window-policy `BadRequest` from `ensure_closed` is the same refusal: the body queued a
-/// blocking or allocating op a capture forbids, so the caller must degrade to eager, not fail
-/// the token (B2).
+/// Whether `error` is a capture refusal on the closed list: the non-terminal operation
+/// `cuda capture`. After a refused capture, a caller falling back to eager records
+/// `captured = false` on this answer without matching the operation string. A `cuda capture` error
+/// that latched the backend (an unlisted status at the end of the capture) is not a refusal. A
+/// window-policy `BadRequest` from `ensure_closed` is the same refusal. The body queued a blocking
+/// or allocating op that a capture forbids. Thus the caller must degrade to eager instead of
+/// failing the token (B2).
 pub(crate) fn is_capture_refusal(error: &EngError) -> bool {
     if matches!(error, EngError::BadRequest(message) if message.starts_with("cuda capture:")) {
         return true;
@@ -165,11 +168,11 @@ impl Drop for WindowScope {
 /// What a captured graph needs to stay valid.
 pub(crate) struct CapturePlan<'p> {
     /// The weights and every buffer whose address the graph bakes in. The graph borrows them for
-    /// its whole life. They are not compared with the buffers the body uses; the caller lists all.
-    /// This is a convention only - see doc/reference/cuda-conventions.md (rule 2).
+    /// its whole life. Nothing compares this list with the buffers the body uses. The caller lists
+    /// all of them. This is a convention only - see doc/reference/cuda-conventions.md (rule 2).
     pub(crate) pins: &'p [&'p DeviceBuffer],
-    /// Holds on the arenas the graph uses (`workspace_hold`, `DeviceArena::hold`); the graph owns
-    /// them until it is dropped.
+    /// Holds on the arenas the graph uses (`workspace_hold`, `DeviceArena::hold`). The graph owns
+    /// those holds until its drop.
     pub(crate) holds: Vec<ArenaHold>,
 }
 
@@ -197,25 +200,26 @@ impl CudaContext {
         ensure_closed(what)
     }
 
-    /// Runs `body` with a capture window open on `stream` and returns the graph that replays what
-    /// the body queued on it (and on the streams it forked), with the body's result.
+    /// Runs `body` with a capture window open on `stream`. Returns the graph that replays the work
+    /// queued on that stream and any forked streams, and the body's result.
     ///
-    /// The body queues work only through the launch wrappers, `record` and `wait`; any other call
-    /// is a `BadRequest` (see the module doc) and a native refusal from the capture API is the
-    /// non-terminal operation `cuda capture` when its status is on the closed list. A body that
-    /// returns an error ends the capture without a graph and the error is returned unchanged,
-    /// unless the end itself latched the backend. A window that cannot be opened is the same
-    /// error without a body run.
+    /// The body queues work only through the launch wrappers, `record`, and `wait`. Any other call
+    /// returns a `BadRequest` (see the module doc). A native refusal from the capture API reports
+    /// the non-terminal operation `cuda capture` for a status on the closed list. For a body
+    /// returning an error, the call ends the capture without a graph. It returns that error
+    /// unchanged, except where the end itself latched the backend. A window that fails to open
+    /// returns the same error without running the body.
     ///
-    /// A refused capture ([`is_capture_refusal`]) or a failing body leaves the work the body queued
-    /// unrun and these side effects: an event recorded in the body stays marked as recorded inside
-    /// a capture, so a host wait or a wait outside a window on it is a `BadRequest` until the
-    /// caller records it eagerly (an eager record clears the mark); and the enqueue counts of the
-    /// streams it used are inflated by the launches that never ran. The mark is not reset here:
-    /// the event's last native record is a capture-time record, and a host wait on it is an
-    /// unlisted CUDA error (status 1 on the 12.2 runtime) until it is recorded again. A fallback that reruns the body eagerly re-records its
-    /// events, which clears both. The caller warms every kernel it captures first: a first launch
-    /// loads its module, which a capture forbids.
+    /// A refused capture ([`is_capture_refusal`]) or a failing body leaves the queued work unrun
+    /// with two side effects. First, an event recorded in the body stays marked as recorded inside
+    /// a capture. Until an eager record clears that mark, a host wait or an outside-window wait on
+    /// that event returns `BadRequest`. Second, the launches that never ran inflate the enqueue
+    /// counts of the streams used. This call does not reset the mark because the event's last
+    /// native record is a capture-time record. Until the caller records that event again, a host
+    /// wait on it produces an unlisted CUDA error (status 1 on the 12.2 runtime). A fallback
+    /// that reruns the body eagerly re-records its events and clears both side effects. The caller
+    /// warms every kernel it captures first because a first launch loads its module, which a
+    /// capture forbids.
     pub(crate) fn capture<'p, R>(
         &self,
         stream: &DeviceStream,
@@ -247,7 +251,7 @@ impl CudaContext {
     }
 }
 
-/// Begins the native capture, then marks the window open.
+/// Opens the native capture, then marks the window open.
 fn begin_window<'s>(
     stream: &'s RawStream,
     lease: &'s Rc<Lease>,
@@ -260,8 +264,8 @@ fn begin_window<'s>(
     })
 }
 
-/// Ends the capture and closes the window: an `Ok` body gets a graph; an `Err` body gets its own
-/// error back; a latch inside the body makes no native call at all.
+/// Ends the capture and closes the window. An `Ok` body gets a graph. An `Err` body gets its own
+/// error back. A latch inside the body makes no native call at all.
 fn finish_window<'p, R>(
     open: OpenWindow<'_>,
     plan: CapturePlan<'p>,
@@ -313,8 +317,8 @@ fn finish_window<'p, R>(
 }
 
 impl GraphExec<'_> {
-    /// Queues one replay on `stream`. The replay has not finished when the call returns; a fault
-    /// in it surfaces at the next synchronize of the stream and latches the backend there.
+    /// Queues one replay on `stream`. At return, the replay is still unfinished. A fault in the
+    /// replay surfaces at the next synchronize of the stream and latches the backend there.
     ///
     /// Returns `BadRequest` inside a capture window and for a stream of another adapter.
     pub(crate) fn launch(&self, stream: &DeviceStream) -> Result<(), EngError> {
@@ -421,10 +425,10 @@ mod tests;
 
 /// What load-time capability gating decided for an automatic CUDA decode graph, and why.
 ///
-/// Hardware qualification is a mandatory precondition: automatic activation and explicit enable
-/// (`1`/`true`/`on`) arm the graph only when the device matches `qualified`, explicit disable
-/// (`0`/`false`/`off`/`no`) always rolls back to eager, and malformed or non-UTF-8 values fail
-/// closed with `EngError::BadRequest`.
+/// Hardware qualification is a mandatory precondition. Automatic activation and explicit enable
+/// (`1`/`true`/`on`) arm the graph only on a device matching `qualified`. Explicit disable
+/// (`0`/`false`/`off`/`no`) always rolls back to eager. Malformed or non-UTF-8 values fail closed
+/// with `EngError::BadRequest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CudaGraphDeviceGate {
     /// Automatic default armed on a physically qualified compute capability.
@@ -439,7 +443,7 @@ pub(crate) enum CudaGraphDeviceGate {
         qualified: (u32, u32),
         explicit_request: bool,
     },
-    /// Device capability query failed; never enabled for any override setting.
+    /// Device capability query failed. Never enabled for any override setting.
     QueryFailed(String),
 }
 
@@ -452,7 +456,7 @@ impl CudaGraphDeviceGate {
         matches!(self, Self::EnvOn)
     }
 
-    /// One line for the start log naming why the decode graph is armed or eager.
+    /// One line for the startup log naming why the decode graph is armed or eager.
     pub(crate) fn describe(&self, env_var: &str) -> String {
         match self {
             Self::On(maj, min) => format!("on (qualified default on sm_{maj}{min})"),
@@ -480,9 +484,10 @@ impl CudaGraphDeviceGate {
 
     /// Applies a model- or workload-level auto-enable scope on top of the hardware gate.
     ///
-    /// When `auto_eligible` is `true`, delegates directly to `is_on()` and `describe(env_var)`.
-    /// When `auto_eligible` is `false`, requires an explicit environment enable on a qualified
-    /// device and explains the scope restriction in the returned log line.
+    /// With `auto_eligible` set to `true`, this delegates directly to `is_on()`
+    /// and `describe(env_var)`. With `auto_eligible` set to `false`, this requires an explicit
+    /// environment enable on a qualified device and explains the scope restriction in the returned
+    /// log line.
     #[allow(
         dead_code,
         reason = "adopted by shared step graph callers in subsequent slices"
@@ -509,9 +514,9 @@ impl CudaGraphDeviceGate {
     }
 }
 
-/// Parses a strict tri-state graph override: `None` when unset, `Some(true)` for `1`/`true`/`on`,
-/// `Some(false)` for `0`/`false`/`off`/`no`; any other token fails closed with
-/// `EngError::BadRequest`.
+/// Parses a strict tri-state graph override: `None` for unset,
+/// `Some(true)` for `1`/`true`/`on`, and `Some(false)` for `0`/`false`/`off`/`no`. Any other token
+/// fails closed with `EngError::BadRequest`.
 pub(crate) fn parse_graph_override(
     value: Option<&str>,
     context: &str,
@@ -531,9 +536,9 @@ pub(crate) fn parse_graph_override(
 /// Resolves a load-time CUDA graph gate from a parsed override, device compute capability, and
 /// the physically qualified compute capability.
 ///
-/// Explicit rollback (`Some(false)`) always wins. Hardware qualification (`actual == qualified`)
-/// is a mandatory precondition for activation: neither unset nor explicit `Some(true)` can arm on
-/// an unqualified compute capability or when the capability query failed.
+/// Explicit rollback (`Some(false)`) always wins. Hardware qualification (`actual == qualified`) is
+/// a mandatory precondition for activation. Neither unset nor explicit `Some(true)` can arm on an
+/// unqualified compute capability or after a failed capability query.
 pub(crate) fn resolve_graph_device_gate(
     override_val: Option<bool>,
     cc: Result<(u32, u32), String>,

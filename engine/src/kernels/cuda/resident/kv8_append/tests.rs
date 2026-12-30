@@ -1,15 +1,14 @@
-//! Seam-1 device tests (3090) of the KV8 append wrapper: the codes and the fp16 scales the
-//! kernel writes are BIT EQUAL to a host reference quantizer on a fixed case list, the cells
-//! outside the appended window keep their sentinel bytes, and the poison rule of `attn_prep` (no
-//! write, mask 4 OR-ed into the status word) holds for a bad position word.
+//! Seam-1 device tests (3090) of the KV8 append wrapper. The codes and fp16 scales the kernel
+//! writes are BIT EQUAL to a host reference quantizer on a fixed case list. The cells outside the
+//! appended window keep their sentinel bytes. The poison rule of `attn_prep` (no write, mask 4
+//! OR-ed into the status word) holds for a bad position word.
 //!
-//! The reference quantizer uses the explicitly selected code denominator: stored half or
-//! unrounded f32. The frozen table below independently pins both policies, including poison
-//! classification without a portable golden for poisoned code bytes.
-//! Every refusal is checked by the text of its error, so a test fails when another check
-//! refuses the call first.
+//! The reference quantizer uses the explicitly selected code denominator: stored half or unrounded
+//! f32. The frozen table below independently pins both policies, including poison classification
+//! without a portable golden for poisoned code bytes. Every refusal is checked by the text of its
+//! error. Thus another check refusing the call first makes a test fail.
 //!
-//! Each plane carries 32 sentinel bytes of slack past the extent the call needs, so a mutation
+//! Each plane carries 32 sentinel bytes of slack past the extent the call needs. Thus a mutation
 //! that writes past its plane stays inside the allocation.
 
 use super::{GROUP, Kv8CodeScale, Kv8Data, Kv8Shape, MAX_N_KV_HEAD};
@@ -17,7 +16,7 @@ use crate::EngError;
 use crate::kernels::cuda::testkit::{self, Rng, f16_bits, f16_to_f32};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
-/// The fallible upload of `bytes` for the Result-only device phases of this file: the shared
+/// The fallible upload of `bytes` for the Result-only device phases of this file. The shared
 /// `testkit` uploads panic, which must not happen while a device owner is alive.
 fn upload_bytes(ctx: &CudaContext, bytes: &[u8]) -> Result<DeviceBuffer, EngError> {
     ctx.upload(bytes)
@@ -70,9 +69,9 @@ impl Rig {
     }
 }
 
-/// The host reference quantizer of one group of 32 values: `(scale bits, codes)`. A group whose
-/// STORED scale is 0 — an all-zero group, or an amax below what an fp16 scale can carry — has
-/// codes 0, mirroring the kernel's branch: `x / 0` is ±inf or NaN, and the kernel's
+/// The host reference quantizer of one group of 32 values: `(scale bits, codes)`. A group
+/// whose STORED scale is 0 (an all-zero group, or an amax below what an fp16 scale can carry) has
+/// codes 0. This mirrors the kernel's branch: `x / 0` is ±inf or NaN, and the kernel's
 /// `__float2int_rn` of either is undefined.
 fn quant_group(x: &[f32], code_scale: Kv8CodeScale) -> (u16, Vec<i8>) {
     let amax = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
@@ -361,9 +360,9 @@ struct PlanesOutcome {
     status: i32,
 }
 
-/// The device phase of the append cases: every case through the decode entry at its own
-/// position word, the Rig dropped with its buffers before the plain vectors return, so the
-/// asserts never run inside a live backend (a drop while panicking latches it).
+/// The device phase of the append cases runs every case through the decode entry at its own
+/// position word. The phase drops the Rig with its buffers before returning the plain vectors.
+/// Thus the asserts never run inside a live backend (a drop while panicking latches it).
 fn append_phase(cases: &[Case]) -> Result<Vec<PlanesOutcome>, EngError> {
     let rig = Rig::new()?;
     let mut outcomes = Vec::new();
@@ -954,10 +953,10 @@ fn kv8_append_rejects_bad_calls_before_any_launch() {
     }
 }
 
-/// The rows of a zero-scale case: in every row block, group `g % 4 == 0` holds lanes that are
-/// ALL nonzero at an amax about 1e-40 (an f32 subnormal, far below the smallest fp16 scale),
-/// group `g % 4 == 1` mixes tiny nonzero lanes with exact zeros, and the other groups hold an
-/// ordinary scale, so both zero-scale shapes sit beside normal groups in the same planes.
+/// The rows of a zero-scale case hold both zero-scale shapes beside normal groups in the same
+/// planes. In every row block, group `g % 4 == 0` holds lanes that are ALL nonzero at an amax about
+/// 1e-40. That amax is an f32 subnormal, far below the smallest fp16 scale. Group `g % 4 == 1`
+/// mixes tiny nonzero lanes with exact zeros, and the other groups hold an ordinary scale.
 fn zero_scale_rows(rows: usize, n_kv_head: usize, head_dim: usize, sign: f32) -> Vec<f32> {
     let tiny = 1.0e-40_f32;
     let mut out = Vec::with_capacity(rows * n_kv_head * head_dim);
@@ -1086,9 +1085,9 @@ fn assert_zero_scale(label: &str, c: &Case, got: &[Vec<u8>; 4]) {
     }
 }
 
-/// A group whose STORED fp16 scale is 0 (an amax about 1e-40, all lanes nonzero, or tiny lanes
-/// mixed with exact zeros) has codes 0 on the device and in the host reference, through both
-/// entries: `x / 0` is ±inf or NaN, whose `__float2int_rn` is undefined.
+/// A group whose STORED fp16 scale is 0 has codes 0 on the device and in the host reference,
+/// through both entries. Here the group has an amax about 1e-40 with all lanes nonzero, or tiny
+/// lanes mixed with exact zeros. `x / 0` is ±inf or NaN, whose `__float2int_rn` is undefined.
 #[test]
 fn kv8_append_writes_zero_codes_when_the_stored_scale_is_zero() {
     if !testkit::device_present("kv8_append_writes_zero_codes_when_the_stored_scale_is_zero") {
@@ -1139,9 +1138,9 @@ fn kv8_append_writes_zero_codes_when_the_stored_scale_is_zero() {
     }
 }
 
-/// One poisoned group of a scenario: `plane` 0 is K, 1 is V; `row` is the row block whose cell
-/// is `pos + row`. `stamp` is written into the group-local `lanes`, and `scale_nan` says what
-/// the STORED scale must be (an fp16 NaN, or +Inf for the inf case).
+/// One poisoned group of a scenario: `plane` 0 is K, 1 is V. `row` is the row block whose cell is
+/// `pos + row`. `stamp` is written into the group-local `lanes`. `scale_nan` says what the STORED
+/// scale must be (an fp16 NaN, or +Inf for the inf case).
 #[derive(Clone)]
 struct PoisonMark {
     plane: usize,
@@ -1153,8 +1152,8 @@ struct PoisonMark {
     scale_nan: bool,
 }
 
-/// The case with `value` (or every mark's own stamp when `value` is none) written into the
-/// marked lanes; the generated rows stay untouched.
+/// The case with `value` written into the marked lanes, or each mark's own stamp written
+/// for `value` equal to none. The generated rows stay untouched.
 fn stamped_case(c: &Case, marks: &[PoisonMark], value: Option<f32>) -> Case {
     let mut out = c.clone();
     for mark in marks {
@@ -1179,7 +1178,7 @@ struct PoisonScenario {
     label: &'static str,
 }
 
-/// The clean twin of `c` under `marks` holds a finite 0.75 in the marked lanes, so every byte
+/// The clean twin of `c` under `marks` holds a finite 0.75 in the marked lanes. Thus every byte
 /// outside the marked groups must be bit-equal between the two runs.
 fn poison_scenario(
     c: &Case,
@@ -1310,9 +1309,9 @@ fn assert_poison_outcome(o: &PoisonOutcome) {
 }
 
 /// A NaN at dim 0, 17 or 31 of one K group and, separately, of one V group makes that group's
-/// STORED fp16 scale NaN, so every dequantized value of the group is NaN; every other group of
-/// the row, and every other row, is bit-equal to a clean run of the same rows. An all-NaN group
-/// is a NaN scale too. Both policies and entries retain this rule.
+/// STORED fp16 scale NaN. Thus every dequantized value of the group is NaN. Every other group of
+/// the row, and every other row, is bit-equal to a clean run of the same rows. An all-NaN group is
+/// a NaN scale too. Both policies and entries retain this rule.
 #[test]
 fn kv8_append_poisons_a_group_holding_nan() {
     if !testkit::device_present("kv8_append_poisons_a_group_holding_nan") {
@@ -1373,10 +1372,10 @@ fn kv8_append_poisons_a_group_holding_nan() {
     }
 }
 
-/// ±Inf in a group keeps today's behavior: the amax is +Inf, the STORED scale is +Inf and every
-/// dequantized value of the group is non-finite (a finite code times Inf is ±Inf, and the code
-/// of the Inf lane itself is 0, whose 0 * Inf is NaN). Every other byte is bit-equal to the
-/// clean run. Both policies and entries also retain finite half-overflow poison.
+/// ±Inf in a group keeps today's behavior: the amax is +Inf, and the STORED scale is +Inf. Every
+/// dequantized value of the group is non-finite. A finite code times Inf is ±Inf, and the code of
+/// the Inf lane itself is 0, whose 0 * Inf is NaN. Every other byte is bit-equal to the clean run.
+/// Both policies and entries also retain finite half-overflow poison.
 #[test]
 fn kv8_append_keeps_infinity_in_a_group_non_finite() {
     if !testkit::device_present("kv8_append_keeps_infinity_in_a_group_non_finite") {
@@ -1438,9 +1437,9 @@ fn kv8_append_keeps_infinity_in_a_group_non_finite() {
     }
 }
 
-/// The same NaN poison through the chunk entry: both entries enqueue the one `kv8_append_k`
-/// kernel, so a NaN at dim 0, 17 or 31 of one K group makes the group's stored scale NaN and
-/// every dequantized value of it non-finite, with every other byte bit-equal to the clean run.
+/// The same NaN poison through the chunk entry: both entries enqueue the one `kv8_append_k` kernel.
+/// Thus a NaN at dim 0, 17 or 31 of one K group makes the group's stored scale NaN. Every
+/// dequantized value of it is non-finite, with every other byte bit-equal to the clean run.
 #[test]
 fn kv8_chunk_poisons_a_group_holding_nan() {
     if !testkit::device_present("kv8_chunk_poisons_a_group_holding_nan") {
@@ -2122,7 +2121,7 @@ fn frozen_phase() -> Result<Vec<FrozenOutcome>, EngError> {
     Ok(outcomes)
 }
 
-/// Compare only scale classification and reconstruction in poisoned groups; all other bytes
+/// Compare only scale classification and reconstruction in poisoned groups. All other bytes
 /// (including the finite control group, untouched cells and slack) retain exact expectations.
 fn assert_frozen(group: &FrozenGroup, c: &Case, got: &[Vec<u8>; 4]) {
     let label = format!("{} {}", group.name, c.label());

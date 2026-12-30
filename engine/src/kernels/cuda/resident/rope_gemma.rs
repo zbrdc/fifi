@@ -1,17 +1,16 @@
-//! The split-half RoPE of the Gemma 4 Humanizer resident step: one launch rotating
-//! the q and k rows in place at consecutive positions. Local layers use head_dim 256 with base
-//! 1e4 over all pairs; global layers use head_dim 512 with base 1e6 over the first
-//! 64 pairs and zero frequency for the rest. The optional f32 factor table divides
-//! the frequency; a factor of 1e30 or more forces the angle to zero.
+//! The split-half RoPE of the Gemma 4 Humanizer resident step: one launch rotating the q and k rows
+//! in place at consecutive positions. Local layers use head_dim 256 with base 1e4 over all pairs.
+//! Global layers use head_dim 512 with base 1e6 over the first 64 pairs and zero frequency for the
+//! rest. The optional f32 factor table divides the frequency. A factor of 1e30 or more forces the
+//! angle to zero.
 //!
-//! [CudaContext::rope_gemma] queues the kernel on a [DeviceStream] and returns when
-//! it is queued. It allocates nothing, copies nothing and never synchronizes.
+//! [CudaContext::rope_gemma] queues the kernel on a [DeviceStream] and returns after queueing it.
+//! It allocates nothing, copies nothing, and never synchronizes.
 //!
-//! Every refusal is a BadRequest and happens before any native call: the backend is
-//! usable, rows are in 1..=64, query/kv heads (16,1), (16,8), (8,2), (32,16), or (32,4),
-//! head_dim matches
-//! the mode (256 local, 512 global), the ranges hold their rows at 4-byte alignment,
-//! and q shares no byte with k. A refused call changes nothing.
+//! Every refusal is a BadRequest and happens before any native call. The requirements are: the
+//! backend is usable, rows are in 1..=64, and query/kv heads are (16,1), (16,8), (8,2), (32,16),
+//! or (32,4). Also, head_dim matches the mode (256 local, 512 global), the ranges hold their rows
+//! at 4-byte alignment, and q shares no byte with k. A refused call changes nothing.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -19,7 +18,7 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::cuda::native::resident::rope_gemma::{RopeGemmaRaw, rope_gemma_launch};
 
-/// Q and K rows in place; row t uses position word + t and the shared factor table.
+/// Q and K rows in place. Row t uses position word + t and the shared factor table.
 pub(crate) struct RopeGemmaCall<'b> {
     pub(crate) q: DeviceRange<'b>,
     pub(crate) k: DeviceRange<'b>,

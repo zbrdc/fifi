@@ -1,29 +1,29 @@
 //! The block indexer of Qwen3.8 Flash-Next QSA attention on the device. The formulas and layouts
-//! are in `native/resident/qsa_index.h`; they follow the host indexer of
+//! are in `native/resident/qsa_index.h`. They follow the host indexer of
 //! `family::qwen::flash_next::qsa` (`indexer_queries`, `block_key`, `block_scores`).
 //!
-//! QSA keeps, per layer, one pooled indexer key per completed block of `ratio` positions.
-//! [`CudaContext::qsa_index`] queues, for `m` tokens of a chunk, the normed and rotated indexer
-//! queries of every token, the keys of the blocks the chunk completes (pooled from the chunk's raw
-//! keys and the raw-key ring of the open block), and the ring update. [`CudaContext::qsa_score`]
-//! queues the score of every completed block for one token's queries; the host's `1 / sqrt(dim)`
-//! is left out, since the ranking is the only consumer. [`CudaContext::qsa_select`] queues the
-//! choice of the best `budget_blocks` blocks from those scores, a tie going to the lower block as
-//! in the host's ranking, written in ascending block order. The attention over the chosen blocks
-//! and the open tail is the next kernel's job.
+//! QSA keeps, per layer, one pooled indexer key per completed block of `ratio` positions. For `m`
+//! tokens of a chunk, [`CudaContext::qsa_index`] queues the normed and rotated indexer queries of
+//! every token. It also queues the keys of the blocks the chunk completes, and the ring update. The
+//! kernel pools those keys from the chunk's raw keys and the open block's raw-key ring.
+//! [`CudaContext::qsa_score`] queues the score of every completed block for one token's queries.
+//! The score omits the host's `1 / sqrt(dim)`, since the ranking is the only consumer.
+//! [`CudaContext::qsa_select`] queues the choice of the best `budget_blocks` blocks from those
+//! scores, written in ascending block order. A tie goes to the lower block, as in the host's
+//! ranking. The attention over the chosen blocks and the open tail is the next kernel's job.
 //!
-//! The calls allocate nothing, copy nothing and never synchronize; a fault in the queued work
-//! surfaces at the next synchronize of the stream. The outputs are valid only to work queued
-//! later on the same stream, or after it is synchronized.
+//! The calls allocate nothing, copy nothing and never synchronize. A fault in the queued work
+//! surfaces at the next synchronize of the stream. The outputs are valid only to work queued later
+//! on the same stream, or after the stream synchronizes.
 //!
 //! The position of token 0 is either a host value or the device `pos` word of a replayed step
-//! ([`QsaPosition`]). The host value of a device position is advisory: it is the admission
-//! check `position + m <= cap_blocks * ratio` here and never reaches the kernel, which reads the
-//! word. A word outside the cache poisons on the device: no key or ring value is written, the
-//! index queries are NaN, and bits 4 are OR-ed into the status word when one is given.
+//! ([`QsaPosition`]). The host value of a device position is advisory. It is the admission check
+//! `position + m <= cap_blocks * ratio` here and never reaches the kernel, which reads the word. A
+//! word outside the cache poisons on the device: the kernel writes no key or ring value, and the
+//! index queries are NaN. The kernel also ORs bits 4 into any given status word.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from the
-//! native layer other than an allocation failure latches the backend terminal. A refused call
+//! Every refusal is a `BadRequest` and happens before any native call. The reason is that any
+//! native status other than an allocation failure latches the backend terminal. A refused call
 //! changes nothing.
 
 use std::ffi::c_int;
@@ -44,9 +44,9 @@ use crate::kernels::cuda::native::resident::qsa_select::{
 };
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
-/// The constants of one layer's indexer: `heads` query heads of `dim` values, rope over the
-/// first `rotary_dim` values with base `theta`, the rms0 `eps`, blocks of `ratio` positions and a
-/// key cache of `cap_blocks` blocks.
+/// The constants of one layer's indexer. It holds `heads` query heads of `dim` values, rope over
+/// the first `rotary_dim` values with base `theta`, and the rms0 `eps`. It also defines blocks of
+/// `ratio` positions and a key cache of `cap_blocks` blocks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct QsaIndexer {
     pub(crate) heads: usize,
@@ -82,8 +82,8 @@ impl QsaIndexer {
 pub(crate) enum QsaPosition<'b> {
     /// A host value, passed to the kernel.
     Host(usize),
-    /// The device i32 `word`, read by the kernel; `admit` is the host's value of it, used only for
-    /// the admission check.
+    /// The device i32 `word`, read by the kernel. `admit` is the host's value of that word, used
+    /// only for the admission check.
     Device { word: DeviceRange<'b>, admit: usize },
 }
 
@@ -108,7 +108,7 @@ pub(crate) struct QsaIndexCall<'b> {
 }
 
 /// One score call of `m` tokens from the position: `queries` f32 `[m][heads][dim]` (the index
-/// output) against `keys`; row t of `scores` f32 `[m][cap_blocks]` gets
+/// output) against `keys`. Row t of `scores` f32 `[m][cap_blocks]` gets
 /// `[0, (position + t + 1) / ratio)`.
 pub(crate) struct QsaScoreCall<'b> {
     pub(crate) indexer: QsaIndexer,
@@ -120,8 +120,8 @@ pub(crate) struct QsaScoreCall<'b> {
     pub(crate) status: Option<DeviceRange<'b>>,
 }
 
-/// One selection of `m` tokens from the position: `scores` f32 `[m][cap_blocks]` (the score
-/// output) is read; row t of `blocks` i32 `[m][budget_blocks]` gets the chosen block indices in
+/// One selection of `m` tokens from the position reads `scores` f32 `[m][cap_blocks]` (the score
+/// output). Row t of `blocks` i32 `[m][budget_blocks]` gets the chosen block indices in
 /// `[0, min((position + t + 1) / ratio, budget_blocks))`, ascending.
 pub(crate) struct QsaSelectCall<'b> {
     pub(crate) indexer: QsaIndexer,
@@ -155,7 +155,8 @@ pub(super) fn check_tokens(m: usize) -> Result<(), EngError> {
     )))
 }
 
-/// The host value of the position, refused unless `tokens` tokens from it fit the cache.
+/// The host value of the position. Refuses a position for which `tokens` tokens from it do not fit
+/// the cache.
 fn admit(
     indexer: QsaIndexer,
     position: &QsaPosition<'_>,
@@ -205,11 +206,11 @@ pub(super) fn require_all_apart(written: &[Claim<'_>], read: &[Claim<'_>]) -> Re
 impl CudaContext {
     /// Queues the indexer of `call.m` tokens on `stream`.
     ///
-    /// Returns `BadRequest` for a stream or buffer of another adapter, for a geometry outside
-    /// the limits, a row narrower than the indexer columns, a rotary size that is odd or outside
-    /// `2..=dim`, a non-finite or nonpositive `theta`, a negative or non-finite `eps`, a position
-    /// whose tokens do not fit the cache, a short or misaligned range, and a written range that
-    /// overlaps another range.
+    /// Returns `BadRequest` for a stream or buffer of another adapter, a geometry outside the
+    /// limits, or a row narrower than the indexer columns. It also refuses a rotary size that is
+    /// odd or outside `2..=dim`, a non-finite or nonpositive `theta`, or a negative or non-finite
+    /// `eps`. It refuses a position whose tokens do not fit the cache, or a short or misaligned
+    /// range. It refuses a written range that overlaps another range.
     #[cfg(test)]
     pub(crate) fn qsa_index(
         &self,
@@ -235,9 +236,9 @@ impl CudaContext {
 
     /// Queues the block scores of `call.m` tokens on `stream`.
     ///
-    /// Returns `BadRequest` for a stream or buffer of another adapter, a geometry or token count
-    /// outside the limits, a position whose tokens do not fit the cache, a short or misaligned
-    /// range, and a written range that overlaps another range.
+    /// Returns `BadRequest` for a stream or buffer of another adapter, or a geometry or token count
+    /// outside the limits. It refuses a position whose tokens do not fit the cache, or a short
+    /// or misaligned range. It refuses a written range that overlaps another range.
     #[cfg(test)]
     pub(crate) fn qsa_score(
         &self,
@@ -264,8 +265,9 @@ impl CudaContext {
     /// Queues the block selection of `call.m` tokens on `stream`.
     ///
     /// Returns `BadRequest` for a stream or buffer of another adapter, a geometry or token count
-    /// outside the limits, a budget outside `1..=cap_blocks`, a position whose tokens do not fit
-    /// the cache, a short or misaligned range, and a written range that overlaps another range.
+    /// outside the limits, or a budget outside `1..=cap_blocks`. It refuses a position whose tokens
+    /// do not fit the cache, or a short or misaligned range. It refuses a written range
+    /// that overlaps another range.
     pub(crate) fn qsa_select(
         &self,
         stream: &DeviceStream,

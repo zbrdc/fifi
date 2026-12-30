@@ -1,4 +1,5 @@
-//! Operation-scoped page composition; one scratch owner, one stream and one immutable query.
+//! Operation-scoped page composition. It has one scratch owner, one stream, and one
+//! immutable query.
 use super::{
     AttnQ8CombineCall, AttnQ8CombineGroupsCall, AttnQ8PartialCall, AttnQ8PartialRangeCall,
     AttnQ8Shape, PAGED_SPLITS, attn_q8_part_bytes_for, paged_ints, product, rule,
@@ -10,8 +11,8 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::kv8_cpu_attn::Kv8CpuPartial;
 
-/// Only this owner exposes scratch to kernels; a pass borrows it exclusively.
-/// Paged resource planning must replace the old arena part term, not retain both.
+/// Only this owner exposes scratch to kernels. A pass borrows this scratch exclusively. Paged
+/// resource planning must replace the old arena part term, not retain both.
 pub(crate) struct PagedQ8Scratch {
     buffer: DeviceBuffer,
     shape: AttnQ8Shape,
@@ -36,9 +37,9 @@ pub(crate) struct PagedQ8Page<'a> {
     pub(crate) v_scales: DeviceRange<'a>,
 }
 
-/// A ready KV buffer slice `[first_key .. first_key + key_count)` of physical stride `cells`
-/// attended across up to `num_splits` parallel CTAs per KV head (e.g. direct hot-pool VRAM
-/// without D2D copy or a multi-split staged cold wave).
+/// A ready KV buffer slice `[first_key .. first_key + key_count)` has physical stride `cells`. Up
+/// to `num_splits` parallel CTAs per KV head attend this slice. Examples are direct hot-pool VRAM
+/// without D2D copy and a multi-split staged cold wave.
 pub(crate) struct PagedQ8Range<'a> {
     pub(crate) cells: usize,
     pub(crate) first_key: usize,
@@ -51,8 +52,8 @@ pub(crate) struct PagedQ8Range<'a> {
     pub(crate) v_scales: DeviceRange<'a>,
 }
 
-/// Each exclusive borrow starts a fresh generation, even if device bytes remain old.
-/// The query must not be modified until this pass's queued work completes.
+/// Each exclusive borrow starts a fresh generation, whether or not device bytes remain old. The
+/// query must not be modified until this pass's queued work completes.
 pub(crate) struct PagedQ8Pass<'a> {
     scratch: &'a mut PagedQ8Scratch,
     ctx: &'a CudaContext,
@@ -236,9 +237,9 @@ impl PagedQ8Pass<'_> {
     }
 
     /// Uploads one host-computed [`Kv8CpuPartial`] into partial slot `self.next` of the paged
-    /// scratch buffer via `copy_stream` + `part_pinned` (`16.125 KiB` for Qwen3.6 instead of
-    /// streaming hundreds of MiB of cold KV over PCIe), joins `self.stream` to `part_done_ev`,
-    /// and advances `self.next += 1`.
+    /// scratch buffer via `copy_stream` + `part_pinned`. This upload sends `16.125 KiB` for Qwen3.6
+    /// instead of streaming hundreds of MiB of cold KV over PCIe. This method then joins
+    /// `self.stream` to `part_done_ev` and advances `self.next += 1`.
     ///
     /// Caller guarantees `copy_stream` is already ordered after any prior pass's combine on
     /// `self.scratch` (e.g. via the current layer's `q_ready` event) and `part_pinned` is idle.
@@ -317,8 +318,8 @@ impl PagedQ8Pass<'_> {
         Ok(())
     }
 
-    /// Consumes a complete generation; output is valid after the stream drains.
-    /// No other writer may modify the query until the queued work completes.
+    /// Consumes a complete generation. Output is valid after the stream drains. No other writer may
+    /// modify the query until the queued work completes.
     pub(crate) fn finish(
         self,
         proj: Option<DeviceRange<'_>>,

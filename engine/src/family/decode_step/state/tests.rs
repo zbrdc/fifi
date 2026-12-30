@@ -1,15 +1,15 @@
-//! Device tests of the resident state pool: `KvMode::Int8G32` allocates the four KV8 planes of
-//! `state_layout.rs` with codes and scales zeroed, the `Fp16` path is unchanged, and the old
+//! Device tests of the resident state pool. `KvMode::Int8G32` allocates the four KV8 planes of
+//! `state_layout.rs`. Both codes and scales are zeroed. The `Fp16` path is unchanged, and the old
 //! `Int8G32` refusal of `allocate` is gone.
 //!
 //! The prefill status word shares the rig: `clear_prefill_status` zeroes the word at chunk open and
 //! `read_prefill_status` reads it at chunk close, and `revalidate` maps what it read.
 //!
-//! The suite is a device suite in the style of `kernels::cuda::resident::<n>::tests`: a host with
-//! no device skips, `INFERENCE_CUDA_REQUIRE_DEVICE=1` turns the skip into a failure, and it runs
+//! The suite is a device suite in the style of `kernels::cuda::resident::<n>::tests`. A host with
+//! no device skips. `INFERENCE_CUDA_REQUIRE_DEVICE=1` turns the skip into a failure. The suite runs
 //! with `--test-threads=1` on the device. Every test runs its device phase through `?` and reads
-//! plain host data back; the context, its stream and the pool drop with that phase, so the asserts
-//! below never unwind through a live backend.
+//! plain host data back. The context, its stream, and the pool drop with that phase. Thus the
+//! asserts below never unwind through a live backend.
 use crate::family::graph_state::book::Health;
 
 use super::ResidentState;
@@ -149,10 +149,10 @@ fn int8g32_allocates_the_four_planes_zeroed_and_sized_by_the_layout() {
     }
 }
 
-/// The clear ranges must be exactly the blocks the pageable clears wrote: the
-/// record block then the conv block of every layer, per cleared slot, at the
-/// layout's own offsets and sizes (the alignment padding between blocks stays
-/// stale, as before: nothing reads it). Pure host arithmetic: no device needed.
+/// The clear ranges must be exactly the blocks the pageable clears wrote. Those blocks are the
+/// record block then the conv block of every layer, per cleared slot, at the layout's own offsets
+/// and sizes. The alignment padding between blocks stays stale, as before, because nothing reads
+/// it. Pure host arithmetic: no device needed.
 fn assert_delta_ranges(pool: &DeltaPool, first_slot: usize) {
     let ranges = super::delta_clear_ranges(pool, first_slot).expect("the clear ranges");
     let mut expected = Vec::with_capacity((pool.slots - first_slot) * pool.layers * 2);
@@ -208,11 +208,11 @@ fn the_delta_clear_ranges_match_the_pageable_blocks_on_the_host() {
     );
 }
 
-/// The transport pin of the boot fix: allocating and resetting a state must reach the
-/// device as stream-ordered fills (`memsets`) and never as pageable ranged H2D writes -
-/// the per-chunk `cuStreamSynchronize` storm the host copies caused could wedge the
-/// patched libcuda at deep contexts. `zeroed_phase` above keeps the semantic pin (the
-/// planes end zeroed); this keeps the transport pin.
+/// The transport pin of the boot fix. Allocating and resetting a state must reach the device
+/// as stream-ordered fills (`memsets`), never as pageable ranged H2D writes. The per-chunk
+/// `cuStreamSynchronize` storm from the host copies could wedge the patched libcuda at deep
+/// contexts. `zeroed_phase` above keeps the semantic pin (the planes end zeroed). This probe keeps
+/// the transport pin.
 struct TransportProbe {
     kv_total: usize,
     words_total: usize,
@@ -411,9 +411,9 @@ fn int8g32_phase() -> Result<Int8Probe, EngError> {
     })
 }
 
-/// One chunk of the recorded protocol: the word `read_prefill_status` returned, the
-/// `revalidate` verdict of that word, the committed rows and the health after it, and whether
-/// a second read was refused (the host reads the word once per chunk).
+/// One chunk of the recorded protocol. It holds the word `read_prefill_status` returned, the
+/// `revalidate` verdict of that word, the committed rows, and the health after it. It also records
+/// whether a second read was refused. The host reads the word once per chunk.
 #[derive(Debug)]
 struct Phase {
     read: i32,

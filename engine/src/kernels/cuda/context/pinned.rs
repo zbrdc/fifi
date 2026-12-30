@@ -1,18 +1,17 @@
-//! The pinned result word of a resident step: eight bytes of page-locked host
-//! memory that a device-to-host copy on a stream fills with a token and a status.
+//! The pinned result word of a resident step is eight bytes of page-locked host memory. A
+//! device-to-host copy on a stream fills it with a token and a status.
 //!
-//! The host may read the word only after an event recorded behind the copy has
-//! completed. [`PinnedWord::read_after`] enforces it with the pending-work
-//! sequence of [`super::stream`]: the copy remembers the stream id and the
-//! sequence number it was enqueued with, an event remembers the stream id and
-//! the count at its record, and the read is refused unless the event is on the
-//! same stream and was recorded at or after the copy. A read of memory that a
-//! copy may still be writing is therefore a typed error, not a convention.
+//! The host may read the word only after an event recorded behind the copy has completed.
+//! [`PinnedWord::read_after`] enforces this rule with the pending-work sequence of
+//! [`super::stream`]. The copy remembers its stream id and the sequence number it was enqueued
+//! with. An event remembers its stream id and the count at its record. The read is refused for an
+//! event on another stream or recorded before the copy. A read of memory that a copy may still be
+//! writing is therefore a typed error, not a convention.
 //!
-//! Inside a capture window the word can be neither allocated nor copied into, and `read_after`
-//! refuses an event that was last recorded inside a window (the host wait is a CUDA error: status 1 on the 12.2 runtime, 907 in its documentation). A
-//! resident step replays its graph first and queues the word copy, the event record and the host
-//! wait eagerly afterwards.
+//! Inside a capture window, the word can be neither allocated nor copied into. `read_after` refuses
+//! an event that was last recorded inside a window. The host wait is a CUDA error: status 1 on the
+//! 12.2 runtime, 907 in its documentation. A resident step replays its graph first. It then queues
+//! the word copy, the event record, and the host wait eagerly afterwards.
 //!
 //! The word is `!Send` and `!Sync`, shares the lease of its context, and follows
 //! the drop rule of [`super::stream::release`].
@@ -61,12 +60,12 @@ impl CudaContext {
         })
     }
 
-    /// Queues a copy of the 8 bytes at the start of `src` into `word` on
-    /// `stream`. The copy has not finished when the call returns.
+    /// Queues a copy of the 8 bytes at the start of `src` into `word` on `stream`. The copy has not
+    /// finished at return.
     ///
-    /// Returns `BadRequest` when `src` holds fewer than 8 bytes or starts at an
-    /// offset that is not a multiple of 4, when an earlier copy was not read yet,
-    /// and for a stream, buffer or word of another adapter.
+    /// Returns `BadRequest` for `src` holding fewer than 8 bytes, or for a start offset that is not
+    /// a multiple of 4. It also returns that error for an unread earlier copy, or for a stream,
+    /// buffer, or word of another adapter.
     pub(crate) fn copy_word_to_host(
         &self,
         stream: &DeviceStream,
@@ -102,9 +101,9 @@ impl CudaContext {
 impl PinnedWord {
     /// Waits for `event` and reads the word.
     ///
-    /// Returns `BadRequest` unless a copy is pending and `event` was last
-    /// recorded on the stream of that copy at or after the copy was enqueued.
-    /// The word is then free for the next copy.
+    /// Returns `BadRequest` for no pending copy. It also returns that error for an `event` last
+    /// recorded on another stream, or recorded before the copy was enqueued. After a successful
+    /// read, the word is free for the next copy.
     pub(crate) fn read_after(&self, event: &DeviceEvent) -> Result<WordValue, EngError> {
         ensure_usable(&TERMINAL)?;
         same_adapter(&self.lease, event.lease(), "event")?;

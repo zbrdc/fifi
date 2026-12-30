@@ -1,25 +1,30 @@
-//! The fused residual add, RMSNorm and q8_1 quantize of the resident step:
+//! The fused residual add, RMSNorm, and q8_1 quantize of the resident step.
 //! [`CudaContext::add_rmsnorm_q8`] queues ONE kernel on a [`DeviceStream`] for the step's single
-//! row (m = 1) and returns when it is queued. It allocates nothing, copies nothing and never
-//! synchronizes.
+//! row (m = 1). It returns after queuing the kernel. It allocates nothing, copies nothing,
+//! and never synchronizes.
 //!
 //! Outputs: `norm_out` holds the f32 normalized row, byte-identical to what `add_norm_pack` writes
-//! on the same input (the native kernel restates `add_rmsnorm_pack_k`'s strided sum of squares, its
-//! block reduction order, its `rsqrtf` and its expression `row[i] * rstd * w[i]`; the router keeps
-//! reading it). `q8` holds the `block_q8_1` quantization of the same values, one warp per 32-value
-//! block over the row padded to [`MATRIX_ROW_PADDING`] (512) values, the tail past `n` written as
-//! zeros. The quantizer rule is the vendored `quantize_q8_1`'s (`d = amax/127`,
-//! `q = amax == 0 ? 0 : roundf(x/d)`, `ds = half2(d, sum x)` with the warp butterfly sum) computed
-//! in IEEE arithmetic: the native TU is in the warnings-into-errors group WITHOUT `-use_fast_math`
-//! (only the vendored objects use it), so `d` is the IEEE division and the `q8` bytes are
+//! on the same input. The native kernel restates `add_rmsnorm_pack_k`'s strided sum of squares,
+//! block reduction order, `rsqrtf`, and `row[i] * rstd * w[i]`. The router keeps reading that row.
+//! `q8` holds the `block_q8_1` quantization of the same values. It runs one warp per 32-value block
+//! over the row padded to [`MATRIX_ROW_PADDING`] (512) values. The tail past `n` holds zeros. The
+//! quantizer follows the vendored `quantize_q8_1` rule in IEEE arithmetic. That rule computes
+//! `d = amax/127`, `q = amax == 0 ? 0 : roundf(x/d)`, and `ds = half2(d, sum x)` with the warp
+//! butterfly sum. The native TU is in the warnings-into-errors group WITHOUT `-use_fast_math` (only
+//! the vendored objects use it). Thus `d` is the IEEE division, and the `q8` bytes are
 //! bit-checkable against a host reference.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call. In order: the backend is
-//! usable; `n` is a multiple of 32 (one q8_1 block) in `32..=32768`; `eps`
-//! is finite and above 0; `h`, `delta`, `weight` and `norm_out` hold `n` floats and `q8` holds
-//! [`q8_1_bytes`]`(n, 1)` bytes, with `norm_out` 16-byte aligned and the rest 4; the written
-//! ranges (`h`, `norm_out`, `q8`) overlap no other range of the call (`delta` and `weight` may
-//! overlap each other). A refused call changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call. The order is:
+//! - The backend is usable.
+//! - `n` is a multiple of 32 (one q8_1 block) in `32..=32768`.
+//! - `eps` is finite and above 0.
+//! - `h`, `delta`, `weight`, and `norm_out` hold `n` floats, and `q8` holds
+//!   [`q8_1_bytes`]`(n, 1)` bytes.
+//! - `norm_out` is 16-byte aligned, and the rest are 4-byte aligned.
+//! - The written ranges (`h`, `norm_out`, `q8`) overlap no other range of the call (`delta`
+//!   and `weight` may overlap each other).
+//!
+//! A refused call changes nothing.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, CudaContext, DeviceRange, DeviceStream, require_fit};
@@ -36,12 +41,12 @@ pub(crate) const MAX_WIDTH: usize = 32_768;
 /// One fused add, norm and q8_1 quantize call of the resident step's row. All ranges are device
 /// ranges of this context.
 ///
-/// - `h`: f32 `[n]`, 4-byte aligned; read, and written in place with `h + delta` when `delta` is
-///   given. It is the new residual.
+/// - `h`: f32 `[n]`, 4-byte aligned. The kernel reads it and writes `h + delta` in place for a
+///   given `delta`. It is the new residual.
 /// - `delta`: `None`, or f32 `[n]`, 4-byte aligned, read only. It may share bytes with `weight`.
 /// - `weight`: f32 `[n]`, 4-byte aligned, read only (the RMSNorm weight).
-/// - `norm_out`: f32 `[n]`, 16-byte aligned; the normalized row (the router input).
-/// - `q8`: [`q8_1_bytes`]`(n, 1)` bytes, 4-byte aligned; the padded `block_q8_1` row.
+/// - `norm_out`: f32 `[n]`, 16-byte aligned. It is the normalized row (the router input).
+/// - `q8`: [`q8_1_bytes`]`(n, 1)` bytes, 4-byte aligned. It is the padded `block_q8_1` row.
 /// - `eps`: finite and above 0 (GGUF `layer_norm_rms_epsilon`).
 pub(crate) struct AddNormQ8Call<'b> {
     pub(crate) n: usize,
@@ -72,12 +77,12 @@ pub(crate) fn add_rmsnorm_q8_needs(n: usize, rows: usize) -> Option<AddNormQ8Nee
 }
 
 impl CudaContext {
-    /// Queues the fused add, RMSNorm and q8_1 quantize of `call` on `stream`, writing `norm_out`,
-    /// `q8` and (when `delta` is given) `h` in place.
+    /// Queues the fused add, RMSNorm, and q8_1 quantize of `call` on `stream`. It writes
+    /// `norm_out`, `q8`, and (for a given `delta`) `h` in place.
     ///
-    /// Returns `BadRequest` for a stream or buffer of another adapter, for `n` that is not a
-    /// multiple of 32 in `32..=32768`, for `eps` not finite and above 0, for a range that is
-    /// short or misaligned, and for a written range that overlaps another range of the call.
+    /// Returns `BadRequest` for a stream or buffer of another adapter. It also refuses `n` that is
+    /// not a multiple of 32 in `32..=32768`, or `eps` not finite and above 0. Finally, it refuses a
+    /// short or misaligned range, or a written range that overlaps another range of the call.
     pub(crate) fn add_rmsnorm_q8(
         &self,
         stream: &DeviceStream,
@@ -86,8 +91,8 @@ impl CudaContext {
         self.add_rmsnorm_q8_sized(stream, call, 0, 0, true)
     }
 
-    /// [`Self::add_rmsnorm_q8`] that skips the `q8` quantization and writes only `h` (when `delta`
-    /// is given) and `norm_out` when `skip_q8` is true.
+    /// With `skip_q8` set to true, [`Self::add_rmsnorm_q8`] skips the `q8` quantization. It then
+    /// writes only `h` (for a given `delta`) and `norm_out`.
     pub(crate) fn add_rmsnorm_maybe_q8(
         &self,
         stream: &DeviceStream,
@@ -107,7 +112,7 @@ impl CudaContext {
     }
 
     /// [`Self::add_rmsnorm_q8`] over rows of `h` that sit `h_stride` f32 elements apart (0 is `n`,
-    /// dense); `delta`, `norm_out` and `q8` stay dense. The rows of a strided `h` are the slices
+    /// dense). `delta`, `norm_out`, and `q8` stay dense. The rows of a strided `h` are the slices
     /// one layer reads out of a wider per-row plane.
     pub(crate) fn add_rmsnorm_q8_strided(
         &self,
@@ -118,10 +123,10 @@ impl CudaContext {
         self.add_rmsnorm_q8_sized(stream, call, h_stride, 0, true)
     }
 
-    /// [`Self::add_rmsnorm_q8`] with 1024 threads in each row's block: a quarter of the
-    /// strided rounds of the 256-thread form, several times faster per launch on a 4096-wide
-    /// row, at the price of another float summation order (the last bits of the sum of
-    /// squares, so of `norm_out`). For lanes gated by a tolerance, not by a byte-identical row.
+    /// [`Self::add_rmsnorm_q8`] with 1024 threads in each row's block. It runs a quarter of the
+    /// strided rounds of the 256-thread form, several times faster per launch on a 4096-wide row.
+    /// The tradeoff is another float summation order (the last bits of the sum of squares, so of
+    /// `norm_out`). It is for lanes gated by a tolerance, not by a byte-identical row.
     pub(crate) fn add_rmsnorm_q8_wide(
         &self,
         stream: &DeviceStream,

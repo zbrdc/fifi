@@ -1,14 +1,14 @@
 //! The in-house dequantizing prefill GEMM over native quant blocks: [`CudaContext::gemm_dq_q5k`]
-//! queues one launch of `gemm_dq.cu`'s Q5_K instance and returns when it is queued. The kernel
-//! decodes the file's own 176-byte Q5_K blocks into shared memory tile by tile and multiplies
+//! queues one launch of `gemm_dq.cu`'s Q5_K instance and returns after queuing it. The kernel
+//! decodes the file's own 176-byte Q5_K blocks into shared memory tile by tile. It multiplies them
 //! against an f16 activation with f32 accumulation: no repack, no f16 weight copy, no vendored
-//! code. The per-type decoder lives in `native/prefill/gemm_dq_decoders.cuh`; a new quant type
-//! adds a decoder and one launch entry there, not a kernel.
+//! code. The per-type decoder lives in `native/prefill/gemm_dq_decoders.cuh`. A new quant type adds
+//! a decoder and one launch entry there, not a kernel.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call: `k` must be a positive
-//! multiple of 256 (the Q5_K block), `rows` and `ncols` positive, `w`/`x`/`y` exactly the byte
-//! counts of the call and aligned (w to 16, the uint4 staging loads; y to 4; x to 2), and `y` overlaps neither `w` nor `x`.
-//! A refused call changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call. `k` must be a positive
+//! multiple of 256 (the Q5_K block), and `rows` and `ncols` must be positive. `w`/`x`/`y` must hold
+//! exactly the byte counts of the call. They must be aligned: w to 16 (the uint4 staging loads), y
+//! to 4, and x to 2. `y` overlaps neither `w` nor `x`. A refused call changes nothing.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -32,9 +32,9 @@ pub(crate) struct GemmDqTypedCall<'b> {
     pub(crate) k: usize,
     pub(crate) rows: usize,
     pub(crate) ncols: usize,
-    /// 0 keeps x row-major by k; otherwise x holds token rows `[ncols][x_col_stride]`.
+    /// 0 keeps x row-major by k. Otherwise x holds token rows `[ncols][x_col_stride]`.
     pub(crate) x_col_stride: usize,
-    /// 0 keeps y row-major by rows; otherwise y holds token rows `[ncols][y_col_stride]`.
+    /// 0 keeps y row-major by rows. Otherwise y holds token rows `[ncols][y_col_stride]`.
     pub(crate) y_col_stride: usize,
     /// x holds f32 values instead of f16 (the prefill norm-pack buffers).
     pub(crate) x_f32: bool,
@@ -50,9 +50,9 @@ pub(crate) struct GemmDqQ5kCall<'b> {
     pub(crate) k: usize,
     pub(crate) rows: usize,
     pub(crate) ncols: usize,
-    /// 0 keeps x row-major by k; otherwise x holds token rows `[ncols][x_col_stride]`.
+    /// 0 keeps x row-major by k. Otherwise x holds token rows `[ncols][x_col_stride]`.
     pub(crate) x_col_stride: usize,
-    /// 0 keeps y row-major by rows; otherwise y holds token rows `[ncols][y_col_stride]`.
+    /// 0 keeps y row-major by rows. Otherwise y holds token rows `[ncols][y_col_stride]`.
     pub(crate) y_col_stride: usize,
     /// x holds f32 values instead of f16 (the prefill norm-pack buffers).
     pub(crate) x_f32: bool,
@@ -67,9 +67,9 @@ pub(crate) struct GemmDqQ3kCall<'b> {
     pub(crate) k: usize,
     pub(crate) rows: usize,
     pub(crate) ncols: usize,
-    /// 0 keeps x row-major by k; otherwise x holds token rows `[ncols][x_col_stride]`.
+    /// 0 keeps x row-major by k. Otherwise x holds token rows `[ncols][x_col_stride]`.
     pub(crate) x_col_stride: usize,
-    /// 0 keeps y row-major by rows; otherwise y holds token rows `[ncols][y_col_stride]`.
+    /// 0 keeps y row-major by rows. Otherwise y holds token rows `[ncols][y_col_stride]`.
     pub(crate) y_col_stride: usize,
     /// x holds f32 values instead of f16 (the prefill norm-pack buffers).
     pub(crate) x_f32: bool,
@@ -84,16 +84,16 @@ pub(crate) struct GemmDqQ40Call<'b> {
     pub(crate) k: usize,
     pub(crate) rows: usize,
     pub(crate) ncols: usize,
-    /// 0 keeps x row-major by k; otherwise x holds token rows `[ncols][x_col_stride]`.
+    /// 0 keeps x row-major by k. Otherwise x holds token rows `[ncols][x_col_stride]`.
     pub(crate) x_col_stride: usize,
-    /// 0 keeps y row-major by rows; otherwise y holds token rows `[ncols][y_col_stride]`.
+    /// 0 keeps y row-major by rows. Otherwise y holds token rows `[ncols][y_col_stride]`.
     pub(crate) y_col_stride: usize,
     /// x holds f32 values instead of f16 (the prefill norm-pack buffers).
     pub(crate) x_f32: bool,
 }
 
-/// The activation and output spans for either layout: row-major packs the full logical
-/// rectangle, token rows need the last column's full stride head plus its tail.
+/// The activation and output spans for either layout. Row-major packs the full logical rectangle.
+/// Token rows need the last column's full stride head plus its tail.
 pub(in crate::kernels::cuda::prefill) fn gemm_dq_layout_spans(
     k: usize,
     rows: usize,
@@ -128,10 +128,10 @@ pub(in crate::kernels::cuda::prefill) fn gemm_dq_layout_spans(
 }
 
 impl CudaContext {
-    /// The one family-neutral dispatch for the in-house dequantizing GEMM: `quant` picks
-    /// the block decoder, the field checks are the per-type entries' own, and a family
-    /// plan wires this call instead of copying a per-type match. A type without an
-    /// in-house arm is a `BadRequest` before any native call.
+    /// The one family-neutral dispatch for the in-house dequantizing GEMM. `quant` picks the block
+    /// decoder, and the field checks are the per-type entries' own. A family plan wires this call
+    /// instead of copying a per-type match. A type without an in-house arm is a `BadRequest`
+    /// before any native call.
     pub(crate) fn gemm_dq(
         &self,
         stream: &DeviceStream,
@@ -245,10 +245,10 @@ impl CudaContext {
         }
     }
 
-    /// The dequantizing GEMM over the codebook types: the decode matvec's window decoders
-    /// behind the same tile kernel. Checks mirror the per-type entries: `k` a positive
-    /// multiple of the block size and of 64, rows and columns above zero, exact byte counts,
-    /// 2-byte `w`/`x` and 4-byte `y` alignment, `y` apart from `w` and `x`.
+    /// The dequantizing GEMM over the codebook types: the decode matvec's window decoders behind
+    /// the same tile kernel. Checks mirror the per-type entries. `k` is a positive multiple of the
+    /// block size and of 64, and rows and columns are above zero. Byte counts are exact, with
+    /// 2-byte `w`/`x` and 4-byte `y` alignment. `y` is apart from `w` and `x`.
     pub(crate) fn gemm_dq_codebook(
         &self,
         stream: &DeviceStream,

@@ -2,11 +2,11 @@
 //!
 //! It follows the interface of the Flash-Next factory (`flash_next/factory.rs`) and returns the
 //! same `StartedEngine`. The server start-up code (`server/run.rs`) calls it for the entries of
-//! this family with the process-wide `prefix_reuse` flag of the configuration file. Order of
-//! checks: the settings (`settings.rs`), the `prefix_reuse` session-cap rule when the flag is on
-//! and the arm is MLX (`Q36Settings::check_prefix_reuse_cap`), then the backend. A build with
-//! neither `native-mlx` on Apple Silicon nor `native-cuda` on Linux stops at the backend check with
-//! a clear error naming both features and never touches a file.
+//! this family with the process-wide `prefix_reuse` flag of the configuration file. First it checks
+//! the settings (`settings.rs`). For the MLX arm with `prefix_reuse` enabled, it next checks the
+//! session-cap rule (`Q36Settings::check_prefix_reuse_cap`). Then it checks the backend. A build
+//! with neither `native-mlx` on Apple Silicon nor `native-cuda` on Linux stops at the backend
+//! check. That build returns a clear error naming both features and never touches a file.
 
 use super::settings::{Backend, Q36Env, Q36Options, Q36Settings};
 use crate::family::mem::EntryFit;
@@ -73,13 +73,12 @@ pub(crate) fn start_engine_for_family(
     )
 }
 
-/// The settings of an entry with the process-wide `prefix_reuse` flag applied:
+/// Builds the settings of an entry with the process-wide `prefix_reuse` flag applied.
 /// `Q36Settings::new` builds the checked settings and leaves the flag false, because no config
-/// member or environment key carries the process-wide flag, so the flag travels in the settings
-/// from here — the MLX `start` reads it into the `prefix_store` limits of the rules. The
-/// builder is pure: the factory and its test share it, and the server's
-/// effective-configuration parity test resolves through it so the retained
-/// rows cannot drift from what a start resolves.
+/// member or environment key carries the process-wide flag. Thus the flag travels in the settings
+/// from here. The MLX `start` reads it into the `prefix_store` limits of the rules. The builder is
+/// pure: the factory and its test share it. The server's effective-configuration parity test
+/// resolves through it, so the retained rows cannot drift from what a start resolves.
 pub(crate) fn settings_with_prefix_reuse(
     model_dir: &Path,
     tokenizer_dir: &Path,
@@ -106,8 +105,8 @@ pub(crate) fn settings_with_prefix_reuse(
     Ok(settings)
 }
 
-/// The fit of one saved prefix in the budget the settings resolved: `None` when the host memory,
-/// the budget or the entry size is not known. A start that streams its experts counts one stage
+/// Computes the fit of one saved prefix in the budget that the settings resolved. Unknown host
+/// memory, budget, or entry size yields `None`. A start that streams its experts counts one stage
 /// of them, not the whole stacks.
 fn entry_fit(settings: &Q36Settings, env: &Q36Env) -> Option<EntryFit> {
     let (host, budget) = (env.host?, settings.prefill_budget?);
@@ -124,10 +123,11 @@ fn entry_fit(settings: &Q36Settings, env: &Q36Env) -> Option<EntryFit> {
     ))
 }
 
-/// Whether an entry that sets no `prefix_reuse` keeps conversation prefixes on a Mac, and why
-/// not when it does not. Reuse is on when the host memory holds the model, the session reserve
-/// and one saved prefix entry at the context the start will use, and the configuration does not
-/// pin a smaller session cap; otherwise the start keeps the plain full prefill.
+/// Reports whether an entry that sets no `prefix_reuse` keeps conversation prefixes on a Mac. For
+/// a start that skips reuse, it reports the reason. Reuse requires enough host memory for the
+/// model, the session reserve, and one saved prefix entry at the start's context. It also requires
+/// that the configuration does not pin a smaller session cap.
+/// Otherwise, the start keeps the plain full prefill.
 pub(crate) fn mlx_auto_prefix_reuse(
     family: &str,
     model_dir: &Path,
@@ -188,8 +188,8 @@ fn mlx_auto_prefix_reuse_with(
     )
 }
 
-/// The Linux tests reach `settings_with_prefix_reuse` and the rules; the call from this
-/// function is covered by the Mac served smoke (prefix-reuse row).
+/// The Linux tests reach `settings_with_prefix_reuse` and the rules. The Mac served smoke
+/// (prefix-reuse row) covers the call from this function.
 fn start_engine_with(
     model_dir: &Path,
     tokenizer_dir: &Path,

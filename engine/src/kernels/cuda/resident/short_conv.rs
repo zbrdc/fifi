@@ -3,8 +3,8 @@
 //!
 //! `history` packs the `taps - 1` newest past inputs, row 0 the newest, `width` floats each
 //! (`native/resident/short_conv.h`). The launch advances that history in place to
-//! `[raw input, old row 0, ..]`. `health` is left alone, or set to quiet NaN if any input,
-//! weight, history value or output was not finite.
+//! `[raw input, old row 0, ..]`. For any non-finite input, weight, history value or output, the
+//! launch sets `health` to quiet NaN. For all-finite values, the launch leaves health alone.
 
 #[cfg(test)]
 mod tests;
@@ -28,8 +28,8 @@ pub(crate) struct ConvCall<'a> {
     pub(crate) kernel: DeviceRange<'a>,
     pub(crate) history: DeviceRange<'a>,
     pub(crate) out: DeviceRange<'a>,
-    /// The current row of a depth stream, which takes `state[c] += out[c]` (the host's
-    /// add_current of the convolved row) instead of a following add launch; or absent.
+    /// The current row of a depth stream, or absent. This row takes `state[c] += out[c]` (the
+    /// host's add_current of the convolved row) instead of a following add launch.
     pub(crate) state: Option<DeviceRange<'a>>,
     pub(crate) health: DeviceRange<'a>,
 }
@@ -44,8 +44,8 @@ fn check_shape(width: usize, taps: usize) -> Result<(), EngError> {
     )))
 }
 
-/// `require_fit`, then the exact byte count: the extents of a launch are fully determined by
-/// `width` and `taps`, so a range that holds more than the call uses is refused too.
+/// Calls `require_fit`, then matches the exact byte count. `width` and `taps` fully determine the
+/// extents of a launch. Thus the function also refuses a range that holds more than the call uses.
 fn check_exact(name: &'static str, range: &DeviceRange<'_>, bytes: usize) -> Result<(), EngError> {
     require_fit(name, range, bytes, align_of::<f32>())?;
     if range.bytes() == bytes {
@@ -58,12 +58,12 @@ fn check_exact(name: &'static str, range: &DeviceRange<'_>, bytes: usize) -> Res
 }
 
 impl CudaContext {
-    /// The host causal convolution, without dynamic taps: for every channel `c`,
-    /// `out[c] = (acc + input[c]) * (1 / sqrt(taps + 1))` where `acc` is `0 + k[taps - 1] *
-    /// input[c] + k[taps - 2] * history[0][c] + .. + k[0] * history[taps - 2][c]` in that
-    /// order, every operation rounded to nearest even. `history` holds `taps - 1` rows of
-    /// `width`, newest first; zero rows stand for the inputs a fresh sequence lacks.
-    /// `out` may be `input` itself; the history still captures the raw input.
+    /// The host causal convolution, without dynamic taps. For every channel `c`,
+    /// `out[c] = (acc + input[c]) * (1 / sqrt(taps + 1))`. Here `acc` is `0 + k[taps - 1] *
+    /// input[c] + k[taps - 2] * history[0][c] + .. + k[0] * history[taps - 2][c]` in that order,
+    /// every operation rounded to nearest even. `history` holds `taps - 1` rows of
+    /// `width`, newest first. Zero rows stand for the inputs a fresh sequence lacks. `out` may be
+    /// `input` itself. The history still captures the raw input.
     pub(crate) fn short_conv(
         &self,
         stream: &DeviceStream,

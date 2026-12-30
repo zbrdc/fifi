@@ -3,16 +3,16 @@
 //! Child module of `native/resident.rs`, so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns the
-//!   context and under the dispatch guard. It only enqueues and returns.
-//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. Sizes (through
-//!   `super::pack_bytes`), alignment and disjointness (`super::Span`) are proved again here, on
-//!   the extents the kernel touches, before the call; the C entry repeats the alignment and shape
-//!   checks on the addresses.
-//! - The C argument struct is built in one `unsafe` block that cites those checks.
+//! - Only `CudaContext::launch_on` calls the launch entry, on the owning thread and under the
+//!   dispatch guard. The launch entry only enqueues and returns.
+//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. Before the call,
+//!   this file proves sizes (through `super::pack_bytes`), alignment, and disjointness
+//!   (`super::Span`) again on the extents the kernel touches. The C entry repeats the alignment
+//!   and shape checks on the addresses.
+//! - One `unsafe` block builds the C argument struct and cites those checks.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
-//! - The `extern` declaration, the `repr(C)` mirror and every raw pointer are private to this
+//! - The `extern` declaration, the `repr(C)` mirror, and every raw pointer are private to this
 //!   file. Nothing is re-exported.
 
 use std::ffi::{c_int, c_void};
@@ -100,7 +100,7 @@ fn check_fit(io: &AddNormRaw<'_>, need: &Needs) -> bool {
         && io.norm_out.is_none_or(|out| out.fits(need.row, 16))
 }
 
-/// `delta` and `weight` may overlap; every extent the kernel writes must be apart.
+/// `delta` and `weight` may overlap. Every extent the kernel writes must be apart.
 fn check_add_norm(io: &AddNormRaw<'_>) -> Result<(), DeviceFailure> {
     let need = needs(&io.ints)?;
     if !check_fit(io, &need) {
@@ -116,8 +116,9 @@ fn check_add_norm(io: &AddNormRaw<'_>) -> Result<(), DeviceFailure> {
     Ok(())
 }
 
-/// Queues the fused add, RMSNorm and fp16 pack on `stream`: `h += delta` in place when `delta` is
-/// given, the f32 norm row into `norm_out` when given, and the packed fp16 row into `xf`.
+/// Queues the fused add, RMSNorm, and fp16 pack on `stream`. With `delta` present, the kernel runs
+/// `h += delta` in place. With `norm_out` present, it writes the f32 norm row into that buffer. It
+/// writes the packed fp16 row into `xf`.
 pub(in crate::kernels::cuda) fn add_norm_pack_launch(
     stream: &RawStream,
     call: AddNormRaw<'_>,

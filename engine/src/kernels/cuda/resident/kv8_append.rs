@@ -1,27 +1,28 @@
-//! Safe launch wrapper of the KV8 append: quantizes the post-norm, post-rope k rows and the v rows
-//! of one step to the frozen 8-bit KV format (symmetric int8 codes, one fp16 scale per 32 values
-//! stored as f16(amax / 127), codes quantized against the explicitly selected stored-half or
-//! unrounded-f32 scale; a group whose stored scale is 0 stores codes 0) and appends them to the
-//! code and scale planes of `state_layout.rs` (`codes [kv head][cell][head_dim]`,
-//! `scales [kv head][cell][head_dim / 32]`, `cell = position`, separate arrays for K and V).
+//! Safe launch wrapper of the KV8 append. It quantizes the post-norm, post-rope k rows and the v
+//! rows of one step to the frozen 8-bit KV format. The format uses symmetric int8 codes and one
+//! fp16 scale per 32 values stored as f16(amax / 127). Codes are quantized against the explicitly
+//! selected stored-half or unrounded-f32 scale. A group with a stored scale of 0 stores codes 0.
+//! The wrapper appends them to the code and scale planes of `state_layout.rs`
+//! (`codes [kv head][cell][head_dim]`, `scales [kv head][cell][head_dim / 32]`, `cell = position`,
+//! separate arrays for K and V).
 //!
 //! The layout follows Strata's k34-kv8 `laguna_kv8_view.hpp` (int8 variant only).
 //!
-//! [`CudaContext::kv8_append`] queues one kernel on a [`DeviceStream`] and returns;
+//! [`CudaContext::kv8_append`] queues one kernel on a [`DeviceStream`] and returns.
 //! [`CudaContext::kv8_chunk`] is the prefill entry with a host base position. Both allocate
-//! nothing, copy nothing and never synchronize; a fault in the queued work surfaces at the next
+//! nothing, copy nothing, and never synchronize. A fault in the queued work surfaces at the next
 //! synchronize of the stream and latches the backend there.
 //!
 //! The decode entry's `pos` word (`StepParams.pos`) is authoritative: token `t` goes to cell
-//! `*pos + t`. A word outside `0..=cells - m` is refused on the device exactly as `attn_prep`
-//! refuses it: no code and no scale is written and mask 4 is OR-ed into the status word. The
-//! chunk entry's base position is a host value, checked here before any native call.
+//! `*pos + t`. The device refuses a word outside `0..=cells - m`, exactly as `attn_prep` does. No
+//! code or scale is written, and mask 4 is OR-ed into the status word. The chunk entry's base
+//! position is a host value, checked here before any native call.
 //!
-//! Every argument is checked here, before any native call: the rules mirror the `valid_*`
-//! functions of `kv8_append.cu`, so the native entries cannot return `INVALID_ARGUMENT` (which
-//! would latch the backend). Local rules carry the tag `kv8_append: <rule>` or
-//! `kv8_chunk: <rule>`; size, alignment and overlap are refused by `require_fit` and
-//! `require_apart` with their own texts.
+//! This wrapper checks every argument before any native call. The rules mirror the `valid_*`
+//! functions of `kv8_append.cu`, preventing the native entries from returning `INVALID_ARGUMENT`
+//! (which would latch the backend). Local rules carry the tag `kv8_append: <rule>`
+//! or `kv8_chunk: <rule>`. `require_fit` and `require_apart` refuse size, alignment, and overlap
+//! violations with their own texts.
 
 mod paged;
 
@@ -48,7 +49,7 @@ pub(crate) const MAX_DECODE_ROWS: usize = 16;
 pub(crate) const MAX_CHUNK_ROWS: usize = 65_535;
 pub(crate) const MAX_CELLS: usize = (1 << 30) - 1;
 
-/// The denominator used to encode codes; reconstruction always uses the stored fp16 scale.
+/// The denominator used to encode codes. Reconstruction always uses the stored fp16 scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub(crate) enum Kv8CodeScale {
@@ -60,8 +61,9 @@ pub(crate) enum Kv8CodeScale {
     UnroundedF32 = 2,
 }
 
-/// Geometry of one append: `rows` tokens, `n_kv_head` kv heads, `head_dim` values per head (a
-/// multiple of 32, so every group is whole), and `cells` plane cells per head (the KV capacity).
+/// Geometry of one append: `rows` tokens, `n_kv_head` kv heads, and `head_dim` values per
+/// head (a multiple of 32, keeping every group whole). `cells` is the plane cells per head
+/// (the KV capacity).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Kv8Shape {
     pub(crate) rows: usize,
@@ -69,13 +71,14 @@ pub(crate) struct Kv8Shape {
     pub(crate) head_dim: usize,
     pub(crate) cells: usize,
     pub(crate) code_scale: Kv8CodeScale,
-    /// 0: cell = position. R > 0: position p goes to cell p % R, the cache of a sliding layer
-    /// (`window + rows - 1 <= R <= cells` when `window` is known, else `rows <= R <= cells`);
-    /// `pos` is then bounded by the position range, not by `cells`.
+    /// 0: cell = position. R > 0: position p goes to cell p % R, the cache of a sliding layer.
+    /// For a ring, `pos` is bounded by the position range, not by `cells`. The bound on R is
+    /// `window + rows - 1 <= R <= cells` for a known `window`, else `rows <= R <= cells`.
     pub(crate) ring: usize,
-    /// The positions a query reaches in a ring's layer, 0 when unknown (a linear plane, or a
-    /// caller that checks the margin itself). With a window the launch refuses an append wider
-    /// than the ring's margin (`window + rows - 1 <= ring`), the rule attention reads by.
+    /// The positions a query reaches in a ring's layer. It is 0 for an unknown value (a linear
+    /// plane, or a caller that checks the margin itself). With a window, the launch refuses an
+    /// append wider than the ring's margin (`window + rows - 1 <= ring`), the rule attention
+    /// reads by.
     pub(crate) window: usize,
 }
 
@@ -99,9 +102,9 @@ impl Kv8Shape {
         }
     }
 
-    /// The shape of one layer's plane for a context of `context` positions, from the layer's ring
-    /// geometry: the one place a ring's cells and kernel argument are derived. A layer whose
-    /// window covers the whole context is a linear plane.
+    /// Shape of one layer's plane for `context` positions, from the layer's ring geometry. This is
+    /// the single place deriving a ring's cells and kernel argument. A layer whose window covers
+    /// the whole context is a linear plane.
     pub(crate) fn of_layer(
         geometry: crate::family::kv_ring::KvRing,
         context: usize,
@@ -261,8 +264,9 @@ fn check_fit(data: &Kv8Data<'_>, shape: &Kv8Shape) -> Result<(), EngError> {
     require_fit("v_scales", &data.v_scales, scales, 4)
 }
 
-/// Disjointness of the touched extents: the four written ranges (both code arrays, both scale
-/// arrays) pairwise and each against the two read ranges; the read ranges may overlap each other.
+/// Disjointness of the touched extents. The four written ranges (both code arrays, both
+/// scale arrays) must not overlap each other or either read range. The read ranges may
+/// overlap each other.
 fn check_apart(data: &Kv8Data<'_>, shape: &Kv8Shape) -> Result<(), EngError> {
     let (rows, codes, scales) = (shape.row_bytes(), shape.code_bytes(), shape.scale_bytes());
     let written = [
@@ -294,15 +298,15 @@ fn raw_data<'a>(
 
 impl CudaContext {
     /// Queues the KV8 decode append of `data` on `stream`: `shape.rows` tokens (1 to 16) of k
-    /// and v, quantized to the four planes at cells `*pos .. *pos + rows`. Returns when the
-    /// kernel is queued; the planes are valid after the stream drained.
+    /// and v. It quantizes them to the four planes at cells `*pos .. *pos + rows`. Returns
+    /// immediately after queuing. The planes are valid after the stream drains.
     ///
     /// The device word `*pos` is authoritative. A word outside `0..=cells - rows` makes the
     /// launch write nothing and OR mask 4 into the status word (`StepParams.status`).
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a buffer
-    /// or stream of another context, a freed buffer, a shape the kernel refuses, a range that is
-    /// too short or misaligned, and a written range that overlaps another range of the call.
+    /// Returns `BadRequest` before any native call, leaving the backend unchanged. Reasons include
+    /// a buffer or stream of another context, a freed buffer, or a refused shape. Other reasons are
+    /// a short or misaligned range, or a written range overlapping another range of the call.
     pub(crate) fn kv8_append(
         &self,
         stream: &DeviceStream,
@@ -341,13 +345,13 @@ impl CudaContext {
         })
     }
 
-    /// Queues the KV8 chunk append of `data` on `stream`: `shape.rows` prefill tokens (1 to
-    /// 65,535) of k and v, quantized to the four planes at cells `pos0 .. pos0 + rows`.
-    /// Returns when the kernel is queued.
+    /// Queues the KV8 chunk append of `data` on `stream`: `shape.rows` prefill tokens (1 to 65,535)
+    /// of k and v. It quantizes them to the four planes at cells `pos0 .. pos0 + rows`. Returns
+    /// immediately after queuing.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// `pos0` that does not leave `rows` cells, and every refusal of [`Self::kv8_append`] that
-    /// does not concern the device words.
+    /// Returns `BadRequest` before any native call, leaving the backend unchanged. Reasons include
+    /// a `pos0` that does not leave `rows` cells, and every refusal of [`Self::kv8_append`]
+    /// unrelated to device words.
     pub(crate) fn kv8_chunk(
         &self,
         stream: &DeviceStream,

@@ -1,10 +1,10 @@
 //! Staged GGUF token feed for the Flash-Next CUDA driver.
 //!
-//! A token's n-gram rows come from a table of hundreds of millions of rows on local NVMe, at
-//! places a hash picks, so the page cache holds few of them: read one behind the other, each
-//! costs a disk access. The feed plans the token's rows first and asks the kernel for them
-//! ([`NgramRowSource::read_ahead`]), then reads the embedding row while they arrive, then the
-//! rows themselves: one wait for the token instead of sixteen.
+//! A token's n-gram rows come from a table of hundreds of millions of rows on local NVMe. A hash
+//! picks their places, so the page cache holds few of them. Read one behind the other, each costs a
+//! disk access. The feed plans the token's rows first and asks the kernel for them
+//! ([`NgramRowSource::read_ahead`]). It then reads the embedding row while they arrive, then the
+//! rows themselves. The result is one wait for the token instead of sixteen.
 
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
@@ -34,7 +34,7 @@ struct Pending {
     rows: Vec<(u32, Vec<f32>)>,
 }
 
-/// Rows gathered before device work; linear projections still use the mapped projector.
+/// Rows gathered before device work. Linear projections still use the mapped projector.
 struct CachedProjector<'a, 'b> {
     inner: &'a mut HostProjector<'b>,
     table: &'a HostWeight,
@@ -73,9 +73,8 @@ impl Projector for CachedProjector<'_, '_> {
     }
 }
 
-/// The weights and reader shared by every session's GGUF token feed. One card model loads one
-/// copy of the PLE matrices and one projector; sessions own only their PLE state and pending
-/// rows.
+/// The weights and reader shared by every session's GGUF token feed. One card model loads one copy
+/// of the PLE matrices and one projector. Sessions own only their PLE state and pending rows.
 struct GgufFeedShared<'a> {
     weights: GgufPleWeights,
     projector: RefCell<HostProjector<'a>>,

@@ -9,9 +9,9 @@
 //!   admission checks.
 //!
 //! Consumers keep their own specialized decision policies while reading one consistent economic
-//! contract ([`OperationCostEstimate`]) and auditing predicted-vs-actual latency and counterfactual
-//! policy agreement in shadow mode (`FIFI_COST_MODEL_SHADOW=1`, default OFF) before activating
-//! unified cost-based decisions.
+//! contract ([`OperationCostEstimate`]). Before activating unified cost-based decisions, they audit
+//! predicted-vs-actual latency and counterfactual policy agreement in shadow mode
+//! (`FIFI_COST_MODEL_SHADOW=1`, default OFF).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
@@ -32,10 +32,10 @@ const EWMA_ALPHA: f64 = 0.25;
 const OVERLAP_EWMA_ALPHA: f64 = 0.20;
 const MIN_RATE_BPS: f64 = 1.0e6; // 1 MB/s floor to prevent divide-by-zero blowups.
 const MAX_RATE_BPS: f64 = 1.0e12; // 1 TB/s ceiling.
-/// Nominal warm weight-upload rate of an integrated CUDA device (`bytes/sec`). The pinned-DMA
-/// promotion of whole layers ran at 474614000 bytes/sec on the AGX Xavier (11275075584 bytes in
-/// 23756.3 ms), so this prior puts the first estimate 5.1 % below that measurement where the
-/// discrete prior is 32 times faster (wa batch 8, lane 435cf0c8df/decode-slowdown-65).
+/// Nominal warm weight-upload rate of an integrated CUDA device (`bytes/sec`). On the AGX Xavier,
+/// pinned-DMA promotion of whole layers ran at 474614000 bytes/sec (11275075584 bytes in 23756.3
+/// ms). Thus this prior puts the first estimate 5.1 % below that measurement. The discrete prior is
+/// 32 times faster (wa batch 8, lane 435cf0c8df/decode-slowdown-65).
 const INTEGRATED_CUDA_WARM_BPS: f64 = 0.5e9;
 const PRIOR_CONFIDENCE_SCORE: f64 = 0.25;
 const PRIOR_RELATIVE_CI_WIDTH: f64 = 0.50;
@@ -47,14 +47,14 @@ const Z_SCORE_95: f64 = 1.96;
 const SMALL_PAYLOAD_MAX_BYTES: u64 = 4 << 20;
 const MEDIUM_PAYLOAD_MAX_BYTES: u64 = 64 << 20;
 
-/// Returns `Some(x.max(0.0))` only when `x.is_finite()`, failing closed (`None`) on `NaN`/`inf`
-/// so IEEE `NaN.max(0.0) == 0.0` never silently masks corrupted inputs.
+/// Returns `Some(x.max(0.0))` only for a finite value (where `x.is_finite()` is true). Fails closed
+/// (`None`) on `NaN`/`inf` so IEEE `NaN.max(0.0) == 0.0` never silently masks corrupted inputs.
 #[inline]
 fn finite_non_neg(x: f64) -> Option<f64> {
     x.is_finite().then_some(if x > 0.0 { x } else { 0.0 })
 }
 
-/// Parses `FIFI_COST_MODEL_SHADOW` fail-closed (default OFF when unset).
+/// Parses `FIFI_COST_MODEL_SHADOW` fail-closed (default OFF for unset variable).
 pub(crate) fn cost_model_shadow_enabled_from_env() -> Result<bool, EngError> {
     match std::env::var(COST_MODEL_SHADOW_VAR) {
         Err(std::env::VarError::NotPresent) => Ok(false),
@@ -120,8 +120,8 @@ impl HardwareClass {
     }
 }
 
-/// The warm weight-upload prior (`GiB/s`) before any measurement: the negotiated link's rate
-/// when the sysfs read found one, else 6.0 for a discrete device, else the class nominal.
+/// The warm weight-upload prior (`GiB/s`) before any measurement. Uses the negotiated link's rate
+/// for a link found by the sysfs read, else 6.0 for a discrete device, else the class nominal.
 pub(crate) fn warm_upload_prior_gib_s(link: Option<PcieLinkState>, hardware: HardwareClass) -> f64 {
     let gib = (1u64 << 30) as f64;
     link.map(|link| link.estimated_effective_gb_s() * 1e9 / gib)
@@ -216,7 +216,7 @@ pub(crate) enum ContentionState {
 }
 
 impl ContentionState {
-    /// Expected latency multiplier when falling back from an idle calibration to this state.
+    /// Expected latency multiplier for falling back from an idle calibration to this state.
     pub(crate) const fn expected_latency_multiplier(self) -> f64 {
         match self {
             Self::Idle => 1.0,
@@ -272,7 +272,7 @@ pub(crate) struct CalibrationConfidence {
     pub(crate) relative_ci_width: f64,
     /// Normalized confidence score in `[0.0, 1.0]` combining sample support, spread, and freshness.
     pub(crate) score: f64,
-    /// True if the backing storage or interconnect path is currently marked degraded.
+    /// True for a backing storage or interconnect path currently marked degraded.
     pub(crate) degraded: bool,
 }
 
@@ -350,18 +350,19 @@ pub(crate) struct OperationCostEstimate {
     pub(crate) conservative_latency_ms: f64,
     /// Expected energy consumption (`Joules`) including transfer DMA and exposed stall energy.
     pub(crate) expected_energy_j: f64,
-    /// Steady-state net physical memory delta required (`bytes`; `0` for in-place swaps).
+    /// Steady-state net physical memory delta required (`bytes`, `0` for in-place swaps).
     pub(crate) physical_memory_bytes: u64,
     /// Total peak physical memory footprint required during execution (`bytes`, including any
     /// steady-state destination buffer that coexists with temporary staging).
     pub(crate) temporary_peak_memory_bytes: u64,
     /// Total physical data transfer volume (`bytes`).
     pub(crate) transfer_bytes: u64,
-    /// Expected future latency savings (`ms`) if this operation is performed.
+    /// Expected future latency savings (`ms`) from this operation.
     pub(crate) expected_future_savings_ms: f64,
     /// Sample support and uncertainty summary for gating decisions.
     pub(crate) confidence: CalibrationConfidence,
-    /// Age of the freshest backing calibration sample (`seconds`; `f64::INFINITY` if prior only).
+    /// Age of the freshest backing calibration sample (`seconds`, or `f64::INFINITY`
+    /// for prior only).
     pub(crate) measurement_age_secs: f64,
     /// Provenance distinguishing priors from live measured transfer calibration.
     pub(crate) provenance: CostProvenance,
@@ -369,7 +370,7 @@ pub(crate) struct OperationCostEstimate {
 
 impl OperationCostEstimate {
     /// Expected net latency benefit (`T_future_savings - T_operation - T_disruption`) in `ms`.
-    /// Returns `f64::NAN` if `disruption_ms` is non-finite (failing closed).
+    /// Returns `f64::NAN` for non-finite `disruption_ms` (failing closed).
     pub(crate) fn net_benefit_ms(&self, disruption_ms: f64) -> f64 {
         let Some(dis) = finite_non_neg(disruption_ms) else {
             return f64::NAN;
@@ -377,8 +378,8 @@ impl OperationCostEstimate {
         self.expected_future_savings_ms - self.expected_latency_ms - dis
     }
 
-    /// Conservative net latency benefit using `conservative_latency_ms` (`ms`).
-    /// Returns `f64::NAN` if `disruption_ms` is non-finite (failing closed).
+    /// Conservative net latency benefit using `conservative_latency_ms` (`ms`). Returns `f64::NAN`
+    /// for non-finite `disruption_ms` (failing closed).
     pub(crate) fn conservative_net_benefit_ms(&self, disruption_ms: f64) -> f64 {
         let Some(dis) = finite_non_neg(disruption_ms) else {
             return f64::NAN;
@@ -387,10 +388,10 @@ impl OperationCostEstimate {
     }
 
     /// One further pass over a looped core, from measured per-pass latencies (`mean` and `p95`,
-    /// `ms`, over `samples` passes) and the state the pass carries
-    /// (`LayerVisitReport::replay_state_bytes`). The pass transfers no bytes; its energy and the
-    /// saving it would buy are unmeasured, so both read `0` and `net_benefit_ms` stays negative
-    /// until an evaluation supplies the saving. `None` without a measured pass.
+    /// `ms`, over `samples` passes) and the state (`LayerVisitReport::replay_state_bytes`). The
+    /// pass transfers no bytes. Its energy and the saving it would buy are unmeasured. Thus both
+    /// read `0`, and `net_benefit_ms` stays negative until an evaluation supplies the saving.
+    /// Returns `None` without a measured pass.
     pub(crate) fn recurrent_pass(
         mean_pass_ms: f64,
         p95_pass_ms: f64,
@@ -430,7 +431,7 @@ impl OperationCostEstimate {
         })
     }
 
-    /// True when conservative net benefit exceeds `min_margin_ms` and confidence meets
+    /// True for conservative net benefit above `min_margin_ms` and confidence meeting
     /// `min_confidence` (failing closed on non-finite inputs or bounds).
     pub(crate) fn is_economically_beneficial(
         &self,
@@ -510,8 +511,8 @@ struct ChannelCalibration {
     samples_bps: VecDeque<f64>,
     sample_count: u32,
     external_p95_bps: Option<f64>,
-    /// Can be negative relative to `clock_origin` when initialized from a persisted profile older
-    /// than process startup; `f64::NEG_INFINITY` marks unknown/maximally stale age.
+    /// Can be negative relative to `clock_origin` for a persisted profile older than process
+    /// startup. `f64::NEG_INFINITY` marks unknown/maximally stale age.
     last_updated_secs: f64,
     degraded: bool,
 }
@@ -567,8 +568,8 @@ impl ChannelCalibration {
         }
     }
 
-    /// Relative 95% CI half-width of the rolling throughput window (or derived from external F3d
-    /// P95 spread + sample count when populated from a persisted `StorageDeviceProfile`).
+    /// Relative 95% CI half-width of the rolling throughput window, or derived from external F3d
+    /// P95 spread + sample count for a persisted `StorageDeviceProfile`.
     fn relative_ci_width(&self) -> f64 {
         let n = self.samples_bps.len();
         if n >= 2 {
@@ -645,7 +646,7 @@ pub(crate) struct StorageCalibrationInput {
     pub(crate) d2h_bps: Option<f64>,
     pub(crate) learned_overlap: Option<f64>,
     pub(crate) runtime_degraded: bool,
-    /// Representative payload size (`bytes`); `0` defaults to `Medium` (`4 MiB`).
+    /// Representative payload size (`bytes`). `0` defaults to `Medium` (`4 MiB`).
     pub(crate) payload_bytes_hint: u64,
 }
 
@@ -761,9 +762,9 @@ pub(crate) struct ExpertReplacementRequest {
     pub(crate) cold_reloads_per_epoch: f64,
     /// Payback horizon in epochs over which future miss savings are amortized.
     pub(crate) payback_epochs: f64,
-    /// True if the promoted expert is backed by cold NVMe rather than warm page-cache RAM.
+    /// True for a promoted expert backed by cold NVMe rather than warm page-cache RAM.
     pub(crate) backing_is_nvme: bool,
-    /// True when E2 asynchronous double-buffered cold staging overlaps cold reloads with compute.
+    /// True for E2 asynchronous double-buffered cold staging overlapping cold reloads with compute.
     pub(crate) async_cold_staging_active: bool,
     /// Current interconnect/storage contention state.
     pub(crate) contention: ContentionState,
@@ -865,8 +866,8 @@ pub(crate) fn resolve_cuda_cost_estimator(
     estimator
 }
 
-/// Returns the fraction `[0.0, 1.0]` of CUDA device memory currently occupied on `ctx`, failing
-/// safely to `0.0` when memory queries fail.
+/// Returns the fraction `[0.0, 1.0]` of CUDA device memory currently occupied on `ctx`. On a memory
+/// query failure, it fails safely to `0.0`.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn cuda_memory_used_ratio(ctx: &crate::kernels::cuda::CudaContext) -> f64 {
     ctx.memory_info()
@@ -909,9 +910,9 @@ pub(crate) struct ResourceCostEstimator {
     /// Optional end-to-end KV snapshot restore throughput `(bps, synced_at_secs)` mirrored
     /// idempotently from `RestoreCostModel` without polluting raw `NvmeRead` buckets.
     end_to_end_restore_bps: Option<(f64, f64)>,
-    /// True when an ingested F3d storage profile reports active NVMe runtime degradation.
+    /// True for an ingested F3d storage profile reporting active NVMe runtime degradation.
     storage_runtime_degraded: bool,
-    /// Last observed negotiated PCIe link state; changes invalidate stale PCIe H2D/D2H buckets.
+    /// Last observed negotiated PCIe link state. Changes invalidate stale PCIe H2D/D2H buckets.
     observed_pcie_link: Option<PcieLinkState>,
     compute: ComputeThroughputCalibration,
     energy: EnergyProfile,
@@ -1040,8 +1041,8 @@ impl ResourceCostEstimator {
             .or_insert(clamped);
     }
 
-    /// Returns the learned copy/compute overlap ratio for `(channel, bytes)` (defaults to `0.0`
-    /// when unobserved).
+    /// Returns the learned copy/compute overlap ratio for `(channel, bytes)`, defaulting to `0.0`
+    /// without observations.
     pub(crate) fn learned_overlap_ratio(&self, channel: TransferChannel, bytes: u64) -> f64 {
         if bytes == 0 {
             return 0.0;
@@ -1645,11 +1646,12 @@ impl ResourceCostEstimator {
         (est, structural_ms)
     }
 
-    /// Checks whether eagerly pre-seeding `preseed_bytes` of hot experts during an `I -> H`
-    /// decode transition clears breakeven (`expected_miss_savings_ms >= breakeven_margin *
-    /// conservative_h2d_ms + min_net_gain_ms`). Automatically disables pre-seeding on slow PCIe
-    /// links or short decode turns (such as Gen 1 x8 128-token replies) while enabling it on fast
-    /// links or long decode phases when calibrated H2D transfer cost is well amortized.
+    /// Checks whether eagerly pre-seeding `preseed_bytes` of hot experts during an `I -> H` decode
+    /// transition clears breakeven
+    /// (`expected_miss_savings_ms >= breakeven_margin * conservative_h2d_ms + min_net_gain_ms`).
+    /// Automatically disables pre-seeding on slow PCIe links or short decode turns (such as Gen
+    /// 1 x8 128-token replies). Enables pre-seeding on fast links or long decode phases with
+    /// well-amortized calibrated H2D transfer cost.
     pub(crate) fn should_preseed_decode_cache(
         &self,
         preseed_bytes: u64,
@@ -1757,7 +1759,7 @@ impl CostShadowAuditor {
     }
 
     /// Records a shadow decision comparison between an existing legacy policy choice (`legacy_act`)
-    /// and the unified estimator's economic recommendation (`unified_act`) without altering
+    /// and the unified estimator's economic recommendation (`unified_act`) without changing
     /// production behavior.
     pub(crate) fn record_decision_comparison(
         &mut self,
@@ -1848,9 +1850,10 @@ pub(crate) struct RamTierBudget {
 }
 
 impl RamTierBudget {
-    /// Tri-state resolution for host-RAM expert warming: explicit `Some(0)` disables warming for
-    /// rollback, explicit `Some(n)` caps at `n` bytes, and `None` delegates automatically to
-    /// [`plan_host_ram_tier`] bounded by authoritative host spare headroom and ledger admission.
+    /// Tri-state resolution for host-RAM expert warming. Explicit `Some(0)` disables warming
+    /// for rollback. Explicit `Some(n)` caps warming at `n` bytes. `None` delegates automatically
+    /// to [`plan_host_ram_tier`], bounded by authoritative host spare headroom
+    /// and ledger admission.
     pub(crate) const fn resolve_requested_limit(requested: Option<u64>) -> u64 {
         match requested {
             Some(limit) => limit,
@@ -2026,8 +2029,8 @@ pub(crate) fn plan_host_ram_tier(
 }
 
 impl RamTierPlan {
-    /// True when any cold expert stack remains backed by NVMe rather than warmed host RAM
-    /// (including when no stacks were cold at startup so future compacted layers read un-warmed pages).
+    /// True for any cold expert stack still backed by NVMe rather than warmed host RAM. Also true
+    /// with no cold stacks at startup, so future compacted layers read un-warmed pages.
     pub(crate) fn has_cold_nvme_backing(&self, cold_stack_count: usize) -> bool {
         cold_stack_count == 0
             || self.warm_indices.len() < cold_stack_count
@@ -2058,8 +2061,8 @@ impl RamTierPlan {
     }
 }
 
-/// Gates host predictive prefetch once `warmup_samples` have elapsed unless NVMe is not degraded
-/// with zero observed predictions, requiring recall to meet `break_even_precision`.
+/// Gates host predictive prefetch after `warmup_samples` elapse, requiring recall to meet
+/// `break_even_precision`. Skips that gate for non-degraded NVMe with zero observed predictions.
 pub(crate) fn should_issue_predictive_prefetch(
     samples: u64,
     hits: u64,

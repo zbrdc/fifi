@@ -1,4 +1,4 @@
-//! One-shot research entry; ordinary ExecutorOps::decode never arms it.
+//! One-shot research entry. Ordinary ExecutorOps::decode never arms it.
 use super::QwenResidentStep;
 use crate::{
     EngError,
@@ -60,9 +60,9 @@ impl QwenResidentStep<'_> {
     }
 
     /// Performs exactly the normal first decode forward, including its original sampling policy.
-    /// The record is returned only if that whole decode succeeds; every outcome disarms capture.
-    /// A decode that ends without a forward (cancellation, a token limit) is a refusal, not a
-    /// record: capture is only meaningful on the forward that samples the first answer token.
+    /// Only a successful whole decode returns the record. Every outcome disarms capture. A decode
+    /// that ends without a forward (cancellation, a token limit) is a refusal, not a record.
+    /// Capture is only meaningful on the forward that samples the first answer token.
     pub(crate) fn decode_with_activation(
         &mut self,
         session: &mut DecodeSession,

@@ -1,28 +1,26 @@
-//! The card attention core's driver pieces, stage 1: the head-alignment
-//! rule a shard table's K/V deal must satisfy before a card prep exists,
-//! the card prep's shape over the EXISTING rows kernel, and the
-//! both-halves gate between the two K/V gathers and the cache append.
+//! The card attention core's driver pieces, stage 1. This module covers the head-alignment rule
+//! that a shard table's K/V deal must satisfy before a card prep exists. It also covers the card
+//! prep's shape over the EXISTING rows kernel. It also covers the both-halves gate between the two
+//! K/V gathers and the cache append.
 //!
-//! The prep reuses `attn_prep_rows` unchanged: the fused projection row
-//! layout derives from head counts, so the CARD's counts rebuild the
-//! card's own offsets (per q head at column h*512, `[q 256 | gate 256]`,
-//! then the k heads, then the v heads - see resident/attn_prep.h), the norm
-//! weights are one shared `[head_dim]` row every head reads, and the rope
-//! phase is the absolute token position the device word already carries.
-//! Only the row slots are sliced: this card's K and V extents sit at their
-//! GLOBAL rows of the full replicated row buffers, so the gathered row is
-//! assembled in place and the append consumes a complete row or nothing.
+//! The prep reuses `attn_prep_rows` unchanged. The fused projection row layout derives from head
+//! counts. Thus the CARD's counts rebuild the card's own offsets. The fused row holds each q head
+//! at column h*512 with `[q 256 | gate 256]`, then the k heads, then the v heads (see
+//! resident/attn_prep.h). The
+//! norm weights are one shared `[head_dim]` row that every head reads. The rope phase uses the
+//! absolute token position already carried in the device word. Only the row slots are sliced. This
+//! card's K and V extents sit at their GLOBAL rows of the full replicated row buffers. Thus the
+//! gathered row is assembled in place. The append consumes a complete row or nothing.
 use crate::EngError;
 use crate::kernels::cuda::resident::attn_prep::{AttnPrepShape, SlotMode};
 
 use crate::family::decode_step::mixer_geometry::MixerGeometry;
 
-/// The card prep's K/V head count, with the rule that guards it: the shard
-/// table deals K/V rows in 32-row blocks, but the rows kernel's per-head
-/// norm and rope run over WHOLE heads - a range that splits a head has no
-/// card prep. Two cards of the 35B shape (8 KV heads of 256 rows) split
-/// evenly; a table whose deal does not is refused here, in planning, not
-/// mis-prepped mid-token.
+/// The card prep's K/V head count and the rule that guards it. The shard table deals K/V rows in
+/// 32-row blocks. However, the rows kernel's per-head norm and rope run over WHOLE heads. A
+/// range that splits a head has no card prep. Two cards of the 35B shape (8 KV heads of 256
+/// rows) split evenly. Planning refuses a table whose deal does not split evenly, instead of
+/// mis-prepping it mid-token.
 pub(super) fn card_kv_heads(k_range: (usize, usize), head_dim: usize) -> Result<usize, EngError> {
     let (start, end) = k_range;
     if start % head_dim != 0 || end % head_dim != 0 {
@@ -65,13 +63,11 @@ pub(super) fn card_slice_offset(k_range: (usize, usize)) -> usize {
     k_range.0 * 4
 }
 
-/// The both-halves gate: the cache append runs only when every gather
-/// status word read back clean. A timeout on either half must not reach
-/// the append - the token is poisoned, and v1 abandons the session: a
-/// stale-V append (K gathered, V timed out) would write a half-valid row
-/// into a cache a live session could keep serving from. The two halves
-/// share no sequence word, which is exactly why this gate exists (see
-/// `TokenOp::KvGatherV`).
+/// The both-halves gate allows the cache append only with every gather status word read back clean.
+/// A timeout on either half must not reach the append. The token is poisoned, and v1 abandons the
+/// session. A stale-V append (K gathered, V timed out) would write a half-valid row into a cache. A
+/// live session could keep serving from that cache. The two halves share no sequence word, which is
+/// exactly why this gate exists (see `TokenOp::KvGatherV`).
 #[cfg_attr(
     not(test),
     expect(

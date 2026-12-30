@@ -3,13 +3,14 @@
 //! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this module relies on:
-//! - A device range is proved in bounds by `RawRange::new` before it gets here. This module
-//!   proves, again and on the sizes of the call, that `gu` holds the strided footprint
-//!   `(slots - 1) * y_slot_stride + 2 * n_ff` floats, that `q8` holds `slots` padded
-//!   `block_q8_1` rows, that both are 4-byte aligned, and that `q8`, which the kernel writes,
-//!   shares no byte with `gu`. The C entry repeats these checks on the addresses.
-//! - The launch entry only queues one kernel on the stream it is given and returns the launch
-//!   status; a fault in the kernel surfaces at the next synchronize.
+//! - `RawRange::new` proves each device range is in bounds before it gets here. This module proves
+//!   again, on the call sizes, that `gu` holds the strided footprint
+//!   `(slots - 1) * y_slot_stride + 2 * n_ff` floats. It also proves that `q8` holds `slots` padded
+//!   `block_q8_1` rows and that gu and q8 are 4-byte aligned. Finally, it proves that `q8`,
+//!   which the kernel writes, shares no byte with `gu`. The C entry repeats these checks on
+//!   the addresses.
+//! - The launch entry only queues one kernel on the given stream and returns the launch status. A
+//!   fault in the kernel surfaces at the next synchronize.
 //! - The allocations stay valid until the queued launch finishes because `inference_cuda_free`
 //!   synchronizes the whole device before `cudaFree`.
 //! - Every call runs under the process dispatch guard and on the thread that owns the context.
@@ -47,8 +48,8 @@ struct SwigluQ8ArgsRepr {
     n_ff: c_int,
     y_slot_stride: c_int,
     slots: c_int,
-    /// 0 = compute silu(gate)*up from both halves; 1 = the first half of each slot row is
-    /// already the activation (the fused gate+up matvec wrote it), quantize it directly.
+    /// 0 = compute silu(gate)*up from both halves. 1 = quantize the first half of each slot row
+    /// directly (the fused gate+up matvec already wrote the activation there).
     glu_done: c_int,
 }
 
@@ -68,13 +69,13 @@ pub(in crate::kernels::cuda) struct SwigluQ8Raw<'a> {
     pub(in crate::kernels::cuda) n_ff: usize,
     pub(in crate::kernels::cuda) y_slot_stride: usize,
     pub(in crate::kernels::cuda) slots: usize,
-    /// The fused-gate+up flag the kernel gets verbatim: when set, only the quantize runs.
+    /// The fused-gate+up flag the kernel gets verbatim. With this flag set, only the quantize runs.
     pub(in crate::kernels::cuda) glu_done: bool,
 }
 
-/// Bytes of the `block_q8_1` output of one row of `n_ff` values: padded to 512, one 36-byte
-/// block per 32. The safe wrapper's `q8_1_bytes(n_ff, slots)` is the same rule; this copy keeps
-/// the native child free of safe-tree imports.
+/// Bytes of the `block_q8_1` output of one row of `n_ff` values: padded to 512, one 36-byte block
+/// per 32. The safe wrapper's `q8_1_bytes(n_ff, slots)` is the same rule. This copy keeps the
+/// native child free of safe-tree imports.
 fn q8_bytes_native(n_ff: usize, slots: usize) -> Option<usize> {
     let padded = n_ff.checked_add(511)? & !511;
     padded.checked_div(32)?.checked_mul(36)?.checked_mul(slots)

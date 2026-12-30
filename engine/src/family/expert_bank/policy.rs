@@ -1,14 +1,13 @@
-//! The slot policies of the expert-bank seam: the recency-list LRU row and the
-//! replace-on-miss policy the first bank serves. The geometry parameterizes experts,
-//! slots and record size, and the policy keeps the three rules below (the experts of
-//! a pass are never victims, slot 0 is not a victim in a pass with a miss, and the
-//! slot row it publishes is the classifier's table).
+//! The slot policies of the expert-bank seam: the recency-list LRU row and the replace-on-miss
+//! policy the first bank serves. The geometry parameterizes experts, slots, and record size. The
+//! policy keeps the three rules below. The experts of a pass are never victims. Slot 0 is not a
+//! victim in a pass with a miss. The slot row it publishes is the classifier's table.
 //!
-//! Known residue of the move: `dump_usage` still writes the profile in the layout-key
-//! format and stderr label its first caller shipped (`model.language_model.layers.{}.mlp`,
-//! the usage-dump prefix); the next promotion slice moves both to the caller. Beside the
-//! trait-served policies sits the tick-stamp sticky LRU (`LayerSlots`), which runs its own
-//! assign protocol and publishes its slot row without the `SlotPolicy` trait.
+//! Known residue of the move: `dump_usage` still writes the profile in the layout-key format
+//! and stderr label its first caller shipped (`model.language_model.layers.{}.mlp`, the usage-dump
+//! prefix). The next promotion slice moves both to the caller. Beside the trait-served policies
+//! sits the tick-stamp sticky LRU (`LayerSlots`). It runs its own assign protocol and publishes its
+//! slot row without the `SlotPolicy` trait.
 
 use super::{
     BankGeometry, HeterogeneousBankGeometry, PassPlan, SlotMove, SlotPolicy, SlotTable, bank_error,
@@ -62,13 +61,12 @@ impl LayerLru {
             .ok_or_else(|| "outgoing expert holds no slot".to_string())
     }
 
-    /// Gives `incoming` the slot `outgoing` holds; the slot becomes the most recent. Fails on
-    /// exactly the checks of `validate_swap`, in that order, and writes nothing before they
-    /// pass - the recency position is looked up before any write too, so every failure path
-    /// leaves the row untouched. The failure text is the bare detail: the owning family's
-    /// error prefix wraps it. Residue, recorded not fixed: the remove/push after the writes
-    /// cannot fail, but a row invariant broken before the call can still surface as the
-    /// lookup's refusal.
+    /// Gives `incoming` the slot `outgoing` holds. The slot becomes the most recent. Fails on the
+    /// exact checks of `validate_swap`, in that order, and writes nothing before they pass. It also
+    /// reads the recency position before any write, so every failure path leaves the row untouched.
+    /// The failure text is the bare detail. The owning family's error prefix wraps it. Residue,
+    /// recorded not fixed: the remove/push after the writes cannot fail. Still, a row invariant
+    /// broken before the call can still surface as the lookup's refusal.
     pub(crate) fn swap(&mut self, incoming: u16, outgoing: u16) -> Result<u16, String> {
         let slot = self.validate_swap(incoming, outgoing)?;
         let at = self
@@ -84,11 +82,10 @@ impl LayerLru {
         Ok(slot)
     }
 
-    /// Marks `experts` as just used, in the order given and without any copy: the later in the
-    /// list, the more recent. Experts without a slot are skipped. Not atomic on Err: a
-    /// partway run may already have promoted earlier experts; callers that need atomicity run
-    /// it on a scratch copy. Failure text is the bare detail; the owning family's error prefix
-    /// wraps it.
+    /// Marks `experts` as just used, in the order given and without any copy. Later entries in the
+    /// list are more recent. Experts without a slot are skipped. Not atomic on Err: a partway run
+    /// may already have promoted earlier experts. Callers that need atomicity run it on a scratch
+    /// copy. Failure text is the bare detail. The owning family's error prefix wraps it.
     pub(crate) fn touch(&mut self, experts: &[u16]) -> Result<(), String> {
         for &expert in experts {
             let Some(slot) = self.slot_of(expert) else {
@@ -99,7 +96,7 @@ impl LayerLru {
         Ok(())
     }
 
-    /// The slot `expert` holds, if it holds one.
+    /// The slot that `expert` holds, for a resident expert.
     pub(crate) fn slot_of(&self, expert: u16) -> Option<u16> {
         let slot = *self.slot_of.get(usize::from(expert))?;
         u16::try_from(slot).ok()
@@ -110,12 +107,12 @@ impl LayerLru {
         self.slot_of.get(expert).is_some_and(|&slot| slot >= 0)
     }
 
-    /// Runs the experts of `order` through the layer: a hit becomes the most recent, a miss takes
-    /// the least recent slot whose expert `demanded` does not protect. Fails only when everything
-    /// is protected, which the callers' capacity check rules out. Not atomic on Err: a refusal
-    /// after the first miss leaves the row partway applied; callers that need atomicity run it
-    /// on a scratch copy (the caller clones the row first). Failure text is the
-    /// bare detail; the owning family's error prefix wraps it.
+    /// Runs the experts of `order` through the layer. A hit becomes the most recent. A miss takes
+    /// the least recent slot whose expert `demanded` does not protect. Fails only with everything
+    /// protected, which the callers' capacity check rules out. Not atomic on Err: a refusal
+    /// after the first miss leaves the row partway applied. Callers that need atomicity run it on a
+    /// scratch copy (the caller clones the row first). Failure text is the bare detail. The owning
+    /// family's error prefix wraps it.
     pub(crate) fn apply(&mut self, order: &[u16], demanded: &[bool]) -> Result<PassPlan, String> {
         let mut plan = PassPlan {
             distinct: order.len(),
@@ -171,8 +168,8 @@ impl LayerLru {
         Ok((order, plan, next))
     }
 
-    /// Moves `slot` to the most-recent end of the recency order. The one place a row's
-    /// recency is rewritten; a slot missing from the order is the row's own invariant
+    /// Moves `slot` to the most-recent end of the recency order. This is the one place
+    /// that rewrites a row's recency. A slot missing from the order is the row's own invariant
     /// break, not a caller error.
     fn promote(&mut self, slot: u16) -> Result<(), String> {
         let at = self
@@ -193,15 +190,15 @@ impl LayerLru {
     }
 }
 
-/// Per-layer replace-on-miss LRU with the experts of the pass protected, sized by the
-/// geometry. Every miss is admitted; there is no swap limit.
+/// Per-layer replace-on-miss LRU with the experts of the pass protected, sized by the geometry.
+/// Every miss is admitted. There is no swap limit.
 #[derive(Debug, Clone)]
 pub(crate) struct ReplaceOnMissLru {
     geometry: HeterogeneousBankGeometry,
     layers: Vec<LayerLru>,
-    /// Per-layer pick counts, written to `usage_out` on drop so a run can produce the popularity
-    /// profile of its own workload (the read side is the profile path the owning family
-    /// configures, the `expert_stats` engine key). `None` when no write path is set.
+    /// Per-layer pick counts, written to `usage_out` on drop so a run produces the popularity
+    /// profile of its own workload. The read side is the profile path the owning family configures,
+    /// the `expert_stats` engine key. Holds `None` with no write path set.
     usage: Option<Vec<Vec<u64>>>,
     /// Where the dump goes: the profile-path override the owning family configures, or the
     /// engine's `expert_stats` path (which then also feeds the next start's fill).
@@ -449,23 +446,23 @@ impl SlotPolicy for ReplaceOnMissLru {
 /// layer's three banks. Pure — the device copies live one level up, so the policy is testable
 /// without a GPU.
 ///
-/// One slot index addresses member `i` of all three parts' device banks and of the store's
-/// part stores alike, so the table is one array per layer, not per part.
+/// One slot index addresses member `i` of all three parts' device banks and of the store's part
+/// stores alike. Thus the table is one array per layer, not per part.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LayerSlots {
     experts: usize,
     pub(in crate::family) slots: usize,
-    /// How many of the layer's hottest experts (by decayed use count) stay pinned: a miss
-    /// evicts a non-hot slot first, so repeatedly routed experts stop refilling. Zero is
-    /// plain LRU. Clamped to `slots - 1`; ties at the threshold can still mark more experts
-    /// hot than that, and the victim's fallback — not the clamp — guarantees progress.
+    /// Count of the layer's hottest experts (by decayed use count) that stay pinned. A miss evicts
+    /// a non-hot slot first, so repeatedly routed experts stop refilling. Zero is plain LRU.
+    /// Clamped to `slots - 1`. Ties at the threshold can still mark more experts hot than that. The
+    /// victim's fallback — not the clamp — guarantees progress.
     sticky: usize,
-    /// Expert -> slot, [`NO_SLOT`] when absent.
+    /// Expert -> slot, or [`NO_SLOT`] for an absent expert.
     pub(in crate::family) slot_of: Vec<i32>,
-    /// Slot -> expert, [`EMPTY`] when the slot never filled.
+    /// Slot -> expert, or [`EMPTY`] for a slot that never filled.
     pub(in crate::family) expert_of: Vec<u16>,
     last_used: Vec<u64>,
-    /// Decayed use count per expert; the sticky set is its top-`sticky`. Halved every
+    /// Decayed use count per expert. The sticky set is its top-`sticky`. Halved every
     /// [`DECAY_CALLS`] calls so the set tracks a drifting workload.
     counts: Vec<u32>,
     /// Cached top-`sticky` membership, recomputed at each decay.
@@ -473,10 +470,10 @@ pub(crate) struct LayerSlots {
     pub(in crate::family) tick: u64,
 }
 
-/// Calls between use-count halvings. 64 calls ≈ 8 tokens of one layer's routing at top-8:
-/// the replay study on a captured trace (384-token greedy decode) put the adaptive
-/// policy's best miss reduction (9.5% fewer than LRU at k=48) at this interval; longer
-/// intervals only lag a drifting workload, shorter ones thrash the hot set.
+/// Calls between use-count halvings. 64 calls ≈ 8 tokens of one layer's routing at top-8. The
+/// replay study on a captured trace (384-token greedy decode) tested the adaptive policy. Its best
+/// miss reduction (9.5% fewer than LRU at k=48) occurred at this interval. Longer intervals only
+/// lag a drifting workload, and shorter ones thrash the hot set.
 pub(in crate::family) const DECAY_CALLS: u64 = 64;
 
 /// The absent marker of the slot -> expert direction.
@@ -504,9 +501,9 @@ impl LayerSlots {
         }
     }
 
-    /// Halves every use count and rebuilds the hot set from the survivors: the `sticky`
-    /// largest counts, ties included. Called on the decay boundary only; with no sticky
-    /// set the counts are dead weight and the halving is skipped.
+    /// Halves every use count and rebuilds the hot set from the survivors: the `sticky` largest
+    /// counts, ties included. Called on the decay boundary only. With no sticky set, the counts are
+    /// dead weight and the method skips the halving.
     fn decay(&mut self) {
         if self.sticky == 0 {
             return;
@@ -522,11 +519,11 @@ impl LayerSlots {
         }
     }
 
-    /// Maps `picks` (this layer's routed experts of one token, distinct) to slot indices,
-    /// evicting for every miss the least-recently-used slot that no pick of THIS call uses —
-    /// all picks must be resident together, because the launches of one block read them all.
-    /// Returns the slots in pick order and, for each miss, the slot whose device bytes the
-    /// caller must refill from the store.
+    /// Maps `picks` (this layer's routed experts of one token, distinct) to slot indices. For every
+    /// miss, it evicts the least-recently-used slot that no pick of THIS call uses. All picks must
+    /// be resident together because the kernel calls of one block read them all. Returns the slots
+    /// in pick order and, for each miss, the slot whose device bytes the caller must refill from
+    /// the store.
     pub(in crate::family) fn assign(
         &mut self,
         picks: &[usize],
@@ -597,14 +594,13 @@ impl LayerSlots {
         Ok((slots, misses))
     }
 
-    /// The next slot for a miss: an empty one, else the least-recently-used slot no pick
-    /// of this call took. Within that, a slot whose resident expert this call picks is
-    /// evicted only as a last resort — the passes try cold-then-hot among experts the
-    /// call does NOT pick first, so a miss late in the call cannot evict a pick early in
-    /// it. Protection outranks the sticky set: a hot expert the call does not pick is
-    /// evicted before a cold expert it does. Both yield to progress — a hot sticky
-    /// slot is taken when every untouched slot is hot, a protected slot when every
-    /// untouched slot holds a pick of the call — never to a refusal.
+    /// The next slot for a miss: an empty one, else the least-recently-used slot no pick of this
+    /// call took. Within that, a slot whose resident expert this call picks is evicted only as a
+    /// last resort. The passes try cold-then-hot among experts the call does NOT pick first. Thus a
+    /// miss late in the call cannot evict a pick early in it. Protection outranks the sticky set. A
+    /// hot expert the call does not pick is evicted before a cold expert it does. Both yield to
+    /// progress, never to a refusal. The method takes a hot sticky slot with every untouched slot
+    /// hot. It takes a protected slot with every untouched slot holding a pick of the call.
     fn victim(&self, taken: &[usize], protected: &[bool]) -> Result<usize, EngError> {
         if let Some(slot) = (0..self.slots).find(|&slot| self.expert_of[slot] == EMPTY) {
             return Ok(slot);
@@ -642,13 +638,12 @@ impl LayerSlots {
         usize::from(self.expert_of[slot])
     }
 
-    /// The torn-refill response: drop `slots` from both directions of the table so the
-    /// next call treats them as misses and refills. A failed record write leaves a
-    /// slot's bytes untrustworthy while the table still names its incoming expert, and
-    /// restoring the pre-call table would be wrong — an evicted expert's bytes may be
-    /// half overwritten — so the slot simply reads absent in both directions.
-    /// The seam's read of the expert-to-slot row (`SlotTable::slot_row`): exactly the
-    /// `slot_of` array, `NO_SLOT` where a expert is absent.
+    /// The torn-refill response: drop `slots` from both directions of the table so the next call
+    /// treats them as misses and refills. A failed record write leaves a slot's bytes untrustworthy
+    /// while the table still names its incoming expert. Restoring the pre-call table would be wrong
+    /// because an evicted expert's bytes may be half overwritten. Thus the slot simply reads absent
+    /// in both directions. The seam's read of the expert-to-slot row (`SlotTable::slot_row`):
+    /// exactly the `slot_of` array, with `NO_SLOT` where an expert is absent.
     pub(in crate::family) fn slot_row(&self) -> &[i32] {
         self.slot_of.as_slice()
     }

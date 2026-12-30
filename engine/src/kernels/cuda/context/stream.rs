@@ -3,27 +3,25 @@
 //! A [`DeviceStream`] or [`DeviceEvent`] owns one native handle and shares the
 //! lease of the context that made it, like a [`super::DeviceBuffer`]. Invariants:
 //!
-//! - Both are `!Send` and `!Sync` (`PhantomData<*const ()>`), so the creating
-//!   thread is the only one that calls them.
-//! - Every method reports a terminal backend first, then checks its arguments
-//!   (an owner of another adapter is a `BadRequest`, except for the explicit
-//!   cross-device event wait), then enters the dispatch guard and makes the
-//!   one native call. The raw calls stay in `native::resident`; this module
-//!   has none.
-//! - Drop goes through [`release`]: after a terminal failure it makes
-//!   no native call and leaves the owner counted; a failed destroy latches the
-//!   backend. The native destroy of a stream synchronizes it first. Drop never
-//!   panics.
-//! - Inside a capture window ([`super::graph`]) only `record`, `wait`, and the section marks'
-//!   `record_timing` with its `is_capturing` query of this module run: creating a stream or
-//!   event and both synchronizes are refused with `BadRequest`, and a drop is deferred. An event
-//!   records whether its last record was made inside a window (`captured`); a host wait on such
-//!   an event is refused before any native call, because CUDA answers it with an unlisted CUDA
-//!   error (status 1 on the 12.2 runtime; 907 is the documented one), which would latch the
-//!   backend.
-//! - Each stream counts the operations enqueued through the context. An event
-//!   remembers the count at its last record, which lets [`super::pinned`]
-//!   refuse to read memory before the event that follows its copy.
+//! - Both are `!Send` and `!Sync` (`PhantomData<*const ()>`), so only the creating thread
+//!   calls them.
+//! - Every method reports a terminal backend first, then checks its arguments, enters the
+//!   dispatch guard, and makes the one native call. An owner of another adapter is a
+//!   `BadRequest`, except for the explicit cross-device event wait. The raw calls stay in
+//!   `native::resident`. This module has none.
+//! - Drop goes through [`release`]. After a terminal failure, it makes no native call
+//!   and leaves the owner counted. A failed destroy latches the backend. The native destroy of
+//!   a stream synchronizes it first. Drop never panics.
+//! - Inside a capture window ([`super::graph`]), only `record`, `wait`, and the section marks'
+//!   `record_timing` with its `is_capturing` query of this module run. Creating a stream
+//!   or event and both synchronizes are refused with `BadRequest`, and a drop is deferred. An
+//!   event records whether its last record ran inside a window (`captured`). A host wait on
+//!   such an event is refused before any native call. The reason is that CUDA answers that wait
+//!   with an unlisted CUDA error (status 1 on the 12.2 runtime, while 907 is the documented one).
+//!   That error would latch the backend.
+//! - Each stream counts the operations enqueued through the context. An event remembers the
+//!   count at its last record, which lets [`super::pinned`] refuse to read memory before the
+//!   event that follows its copy.
 use std::{
     cell::Cell,
     marker::PhantomData,
@@ -99,8 +97,8 @@ impl CudaContext {
 
     /// Creates an event intended for host synchronization (`DeviceEvent::synchronize`).
     ///
-    /// When `FIFI_CUDA_BLOCKING_SYNC=1` is active, attaches `cudaEventBlockingSync` so
-    /// host waits yield instead of busy-waiting; when disabled, behaves identically to
+    /// With `FIFI_CUDA_BLOCKING_SYNC=1` active, this attaches `cudaEventBlockingSync` so host waits
+    /// yield instead of busy-waiting. With that switch disabled, it behaves identically to
     /// [`Self::event`]. GPU-side `DeviceStream::wait` and CUDA Graph edges are unchanged.
     pub(crate) fn host_sync_event(&self) -> Result<DeviceEvent, EngError> {
         self.create_event(crate::kernels::cuda::blocking_sync_enabled())
@@ -245,7 +243,7 @@ impl DeviceStream {
         &self.lease
     }
 
-    /// Reject exhaustion before DMA; an old saturated event must not cover a new copy.
+    /// Reject exhaustion before DMA. An old saturated event must not cover a new copy.
     pub(super) fn next_enqueue(&self) -> Result<u64, EngError> {
         self.enqueued.get().checked_add(1).ok_or_else(|| {
             EngError::BadRequest("the CUDA stream enqueue sequence is exhausted".to_owned())
@@ -669,11 +667,11 @@ impl DeviceEvent {
         resident::event_synchronize(raw).map_err(device_error)
     }
 
-    /// Asks the completion question without blocking: `true` once the last record's work is
-    /// done, `false` while the stream is still behind it. An event that was never recorded
-    /// would answer `true` (an unrecorded event is already complete), which is exactly the
-    /// wrong answer for a fence, so a record is required here — the callers that need a
-    /// record-then-query pairing cannot build the unrecorded case.
+    /// Asks the completion question without blocking: `true` after the last record's work
+    /// finishes, `false` while the stream is still behind it. An unrecorded event would answer
+    /// `true` because it is already complete, which is the wrong answer for a fence. Thus a record
+    /// is required here, so callers needing a record-then-query pairing cannot build the
+    /// unrecorded case.
     pub(crate) fn query(&self) -> Result<bool, EngError> {
         ensure_usable(&TERMINAL)?;
         ensure_closed("an event query")?;
@@ -688,9 +686,9 @@ impl DeviceEvent {
         resident::event_query(raw).map_err(device_error)
     }
 
-    /// `BadRequest` when the last record was made inside a capture window: that record is a graph
-    /// node that has not run, and a host wait (or a wait outside a window) on it is a CUDA error (status 1 on the
-    /// 12.2 runtime) that latches the backend.
+    /// `BadRequest` for a last record made inside a capture window. That record is a graph node
+    /// that has not run. A host wait (or a wait outside a window) on it is a CUDA error (status
+    /// 1 on the 12.2 runtime) that latches the backend.
     fn ensure_host_waitable(&self) -> Result<(), EngError> {
         if self.captured.get() {
             return Err(EngError::BadRequest(
@@ -700,8 +698,7 @@ impl DeviceEvent {
         Ok(())
     }
 
-    /// The stream id and the enqueue count of the last record, or `None` when
-    /// the event was never recorded.
+    /// The stream id and the enqueue count of the last record, or `None` for an unrecorded event.
     pub(super) fn mark(&self) -> Option<(u64, u64)> {
         self.mark.get()
     }
@@ -717,9 +714,9 @@ impl DeviceEvent {
     }
 }
 
-/// One CUDA timing event of a captured graph's section marks. Timing is enabled,
-/// so an elapsed query works; there is no ordering bookkeeping, because nothing waits on it.
-/// Created before the capture that records it, so its address is stable across replays.
+/// One CUDA timing event of a captured graph's section marks. Timing is enabled, so an elapsed
+/// query works. There is no ordering bookkeeping, because nothing waits on it. It is created
+/// before the capture that records it, so its address is stable across replays.
 pub(crate) struct TimingEvent {
     raw: Option<RawEvent>,
     lease: Rc<Lease>,
@@ -745,11 +742,11 @@ impl CudaContext {
 
 impl DeviceStream {
     /// Records the timing event after the work queued so far, as a mark of the graph timer.
-    /// Inside a capture window the record carries the external-record flag and becomes an
-    /// event-record node of the captured graph, so every replay re-records it; outside a
-    /// window (the warm-up token, the eager fallback of a refused capture) a plain record
-    /// runs, because `cudaEventRecordExternal` is valid only while capturing (CUDA 401,
-    /// found by the device row).
+    /// Inside a capture window, the record carries the external-record flag and becomes an
+    /// event-record node of the captured graph. Every replay thus re-records it. Outside a window
+    /// (the warm-up token, the eager fallback of a refused capture), a plain record runs. The
+    /// reason is that `cudaEventRecordExternal` is valid only while capturing (CUDA 401, found by
+    /// the device row).
     pub(crate) fn record_timing(&self, event: &TimingEvent) -> Result<(), EngError> {
         ensure_usable(&TERMINAL)?;
         same_adapter(&self.lease, &event.lease, "event")?;
@@ -767,11 +764,10 @@ impl DeviceStream {
 }
 
 impl TimingEvent {
-    /// The milliseconds from `self` (earlier) to `later`, after both records completed. A
-    /// query on unfinished or never-recorded events fails (600 not-ready, 400 invalid
-    /// handle), and every failure here propagates through `native_error` and LATCHES the
-    /// backend terminal — so the step reads its sections only after the token's read-back,
-    /// gated by its host-side readiness flag.
+    /// The milliseconds from `self` (earlier) to `later`, after both records completed. A query on
+    /// unfinished or never-recorded events fails (600 not-ready, 400 invalid handle). Every failure
+    /// here propagates through `native_error` and LATCHES the backend terminal. Thus the step reads
+    /// its sections only after the token's read-back, gated by its host-side readiness flag.
     pub(crate) fn elapsed_ms_since(&self, later: &TimingEvent) -> Result<f32, EngError> {
         ensure_usable(&TERMINAL)?;
         same_adapter(&self.lease, &later.lease, "event")?;
@@ -804,7 +800,7 @@ impl Drop for TimingEvent {
     }
 }
 
-/// `BadRequest` unless both owners hold the lease of one adapter.
+/// `BadRequest` for two owners that do not hold the lease of one adapter.
 pub(super) fn same_adapter(
     ours: &Rc<Lease>,
     theirs: &Rc<Lease>,

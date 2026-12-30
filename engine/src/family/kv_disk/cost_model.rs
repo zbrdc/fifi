@@ -1,13 +1,13 @@
 //! Shared confidence-aware storage and memory-tier resource-cost model (F3d / F3d.1).
 //!
 //! Models independent sequential-read, random-read, sequential-write, durable-write, verification,
-//! and PCIe/unified-memory transfer performance across VRAM, host RAM, and local NVMe so
-//! admission, breakeven (restore vs. recompute), and tier-placement policies share one calibrated
-//! foundation across CUDA and MLX.
+//! and PCIe/unified-memory transfer performance across VRAM, host RAM, and local NVMe.
+//! Thus admission, breakeven (restore vs. recompute), and tier-placement policies share one
+//! calibrated foundation across CUDA and MLX.
 //!
 //! Tracks empirical tail-latency quantiles (P50/P95/P99), measurement age, payload-scale
-//! extrapolation uncertainty, recovery trend, and learned pipeline overlap rather than relying
-//! solely on symmetric mean+variance or fixed overlap constants.
+//! extrapolation uncertainty, recovery trend, and learned pipeline overlap. It does not rely solely
+//! on symmetric mean+variance or fixed overlap constants.
 //!
 //! All types here are host-only and platform-agnostic.
 
@@ -32,8 +32,8 @@ pub(crate) const HEALTHY_READ_FLOOR_BPS: f64 = 220_000_000.0;
 const MIN_EFFECTIVE_READ_BPS: f64 = 10_000_000.0;
 /// Lower bound on effective host-to-device throughput (500 MB/s).
 const MIN_EFFECTIVE_H2D_BPS: f64 = 500_000_000.0;
-/// Default ratio of fragmented/random-block read throughput to sequential read throughput when
-/// no separate random-read calibration exists yet.
+/// Default ratio of fragmented/random-block read throughput to sequential read throughput without a
+/// separate random-read calibration.
 const DEFAULT_RAND_READ_RATIO: f64 = 0.65;
 /// Conservative default stage-overlap efficiency before empirical pipelined restores are observed.
 const DEFAULT_PIPELINE_OVERLAP_RATIO: f64 = 0.70;
@@ -49,8 +49,8 @@ pub(crate) const DEFAULT_D2H_BYTES_PER_SEC: f64 =
 const BASE_DISK_OPEN_OVERHEAD_MS: f64 = 10.0;
 /// Lower fixed manifest/open overhead (ms) for small single-object restores (`< 16 MiB`).
 const SMALL_DISK_OPEN_OVERHEAD_MS: f64 = 3.0;
-/// Sustained read ceiling (450 MB/s) toward which optimistic pre-GC read buckets are damped when
-/// `gc_write_degraded()` indicates active NAND write-GC on a nearly-full SSD.
+/// Sustained read ceiling (450 MB/s) toward which optimistic pre-GC read buckets are damped
+/// while `gc_write_degraded()` indicates active NAND write-GC on a nearly-full SSD.
 const GC_SUSTAINED_READ_CEILING_BPS: f64 = 450_000_000.0;
 /// Default fixed H2D launch/synchronization overhead (ms).
 const BASE_H2D_OVERHEAD_MS: f64 = 1.5;
@@ -70,9 +70,9 @@ pub(crate) fn gc_allow_concurrent_reads_override() -> Option<bool> {
 }
 
 /// Resolves GC read-concurrency policy via tri-state `env_override.unwrap_or(qualified_default)`.
-/// Currently `qualified_default = false` pending dedicated serving qualification under NAND GC;
-/// once qualified, `qualified_default` promotes to `true` for calibrated drives while retaining
-/// explicit `=0` rollback.
+/// Currently `qualified_default = false` pending dedicated serving qualification under NAND GC.
+/// After qualification, `qualified_default` promotes to `true` for calibrated drives
+/// while retaining explicit `=0` rollback.
 pub(crate) fn gc_allow_concurrent_reads_from_env() -> bool {
     let qualified_default = false;
     gc_allow_concurrent_reads_override().unwrap_or(qualified_default)
@@ -84,8 +84,8 @@ pub(crate) fn cost_model_shadow_enabled() -> bool {
     crate::family::mem::resource_cost::cost_model_shadow_enabled_from_env().unwrap_or(false)
 }
 
-/// Execution backend class used to scope learned pipeline overlap coefficients so overlap
-/// measured on one backend (e.g. discrete CUDA PCIe) never leaks into another (e.g. unified MLX).
+/// Execution backend class used to scope learned pipeline overlap coefficients. It prevents overlap
+/// measured on one backend (e.g. discrete CUDA PCIe) from leaking into another (e.g. unified MLX).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum OverlapBackend {
     #[default]
@@ -153,10 +153,10 @@ pub(crate) struct BucketReadCalibration {
     pub(crate) samples: u32,
 }
 
-/// Rolling empirical distribution of observed verified read throughputs (`bytes/sec`) and
-/// payload sizes, capturing asymmetric tail latency (P50 / P95 / P99 slow-tail throughput),
-/// payload-bucket separation, noise-resistant recovery trend (2-sample hysteresis), and
-/// context-conditioned pipeline overlap.
+/// Rolling empirical distribution of observed verified read throughputs (`bytes/sec`) and payload
+/// sizes. It captures asymmetric tail latency (P50 / P95 / P99 slow-tail throughput),
+/// payload-bucket separation, noise-resistant recovery trend (2-sample hysteresis),
+/// and context-conditioned pipeline overlap.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReadDistributionTracker {
     /// Recent observed verified read throughputs (bytes/sec), newest at back.
@@ -245,9 +245,9 @@ impl ReadDistributionTracker {
         }
     }
 
-    /// Updates the learned pipeline overlap ratio for `ctx` from an observed pipelined restoration
-    /// where `serial_sum_ms` is the sum of overlapped stage durations, `bottleneck_ms` is the max
-    /// stage duration, and `actual_body_ms` is the observed wall body latency.
+    /// Updates the learned pipeline overlap ratio for `ctx` from an observed pipelined restoration.
+    /// `serial_sum_ms` is the sum of overlapped stage durations. `bottleneck_ms` is the max stage
+    /// duration, and `actual_body_ms` is the observed wall body latency.
     pub(crate) fn record_pipeline_overlap(
         &mut self,
         ctx: OverlapContext,
@@ -280,8 +280,8 @@ impl ReadDistributionTracker {
         Self::quantiles_of(&self.rates_bps)
     }
 
-    /// Size-bucket-scoped read calibration for `bytes`, keeping single-object (`< 512 MiB`) and
-    /// multi-object parallel (`>= 512 MiB`) read regimes isolated when that bucket has samples.
+    /// Size-bucket-scoped read calibration for `bytes`. For a bucket with samples, it isolates
+    /// single-object (`< 512 MiB`) and multi-object parallel (`>= 512 MiB`) read regimes.
     pub(crate) fn bucket_calibration(&self, bytes: u64) -> Option<BucketReadCalibration> {
         let bucket = PayloadSizeBucket::of_bytes(bytes);
         let entry = self.by_bucket.get(&bucket)?;
@@ -329,7 +329,7 @@ impl ReadDistributionTracker {
         self.max_observed_bytes
     }
 
-    /// Returns the learned effective overlap ratio for an exact `OverlapContext`, if measured.
+    /// Returns any measured effective overlap ratio for an exact `OverlapContext`.
     pub(crate) fn learned_overlap_for(&self, ctx: OverlapContext) -> Option<f64> {
         self.learned_overlap
             .get(&ctx)
@@ -339,8 +339,8 @@ impl ReadDistributionTracker {
 }
 
 /// Independent calibrated storage and bus performance profile for a cache directory's backing
-/// device. Keeps read, write, random-read, durable-probe, tail-quantile, age, and scale
-/// measurements separate so asymmetric states (such as SLC write-cache bursts or NAND write-GC
+/// device. It keeps read, write, random-read, durable-probe, tail-quantile, age, and scale
+/// measurements separate. Thus asymmetric states (such as SLC write-cache bursts or NAND write-GC
 /// slowdowns) are modeled explicitly.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StorageDeviceProfile {
@@ -348,9 +348,11 @@ pub(crate) struct StorageDeviceProfile {
     pub(crate) seq_read_bps: f64,
     /// EWMA mean absolute deviation of observed sequential read throughput (bytes/sec).
     pub(crate) seq_read_dev_bps: f64,
-    /// Empirical P95 slow-tail read throughput (5th percentile throughput, bytes/sec), if observed.
+    /// Empirical P95 slow-tail read throughput (5th percentile throughput, bytes/sec), absent
+    /// until observed.
     pub(crate) seq_read_p95_bps: Option<f64>,
-    /// Empirical P99 slow-tail read throughput (1st percentile throughput, bytes/sec), if observed.
+    /// Empirical P99 slow-tail read throughput (1st percentile throughput, bytes/sec), absent
+    /// until observed.
     pub(crate) seq_read_p99_bps: Option<f64>,
     /// Number of observed sequential read samples (`0` means provisional startup prior).
     pub(crate) seq_read_samples: u32,
@@ -370,11 +372,12 @@ pub(crate) struct StorageDeviceProfile {
     pub(crate) seq_write_samples: u32,
     /// Startup 8 MiB `O_DIRECT` + `fsync` durable write probe throughput (bytes/sec).
     pub(crate) probe_write_bps: f64,
-    /// Latest single-sector `O_DIRECT` verification latency (ms), if measured.
+    /// Latest single-sector `O_DIRECT` verification latency (ms), absent until measured.
     pub(crate) sector_verify_ms: Option<f64>,
-    /// Persisted healthy single-sector verification latency baseline EWMA (ms), if established.
+    /// Persisted healthy single-sector verification latency baseline EWMA (ms), absent
+    /// until established.
     pub(crate) sector_baseline_ms: Option<f64>,
-    /// Learned effective pipeline overlap coefficient in `[0.0, 1.0]`, if measured.
+    /// Learned effective pipeline overlap coefficient in `[0.0, 1.0]`, absent until measured.
     pub(crate) learned_overlap_ratio: Option<f64>,
     /// Host-to-device transfer bandwidth (bytes/sec). On unified-memory MLX hosts this reflects
     /// shared-memory copy/map throughput rather than discrete PCIe.
@@ -457,8 +460,8 @@ impl StorageDeviceProfile {
         }
     }
 
-    /// Applies an empirically measured [`crate::capability::probe::MeasuredTransportDesc`] to
-    /// this cost model; leaves existing values unchanged for `ConservativeDefault`.
+    /// Applies an empirically measured [`crate::capability::probe::MeasuredTransportDesc`] to this
+    /// cost model. Leaves existing values unchanged for `ConservativeDefault`.
     pub(crate) fn apply_transport_desc(
         &mut self,
         desc: crate::capability::probe::MeasuredTransportDesc,
@@ -481,8 +484,8 @@ impl StorageDeviceProfile {
             && self.seq_write_bps >= SLOW_DISK_PERIODIC_FLOOR_BPS
     }
 
-    /// True when durable writes are severely degraded (e.g. NAND GC on a nearly-full SSD) while
-    /// calibrated reads have recovered above the healthy read floor.
+    /// True while durable writes are severely degraded (e.g. NAND GC on a nearly-full SSD)
+    /// and calibrated reads stay above the healthy read floor.
     pub(crate) fn gc_write_degraded(&self) -> bool {
         !self.runtime_degraded && !self.write_healthy() && self.read_healthy()
     }
@@ -490,9 +493,9 @@ impl StorageDeviceProfile {
     /// Recommends maximum concurrent background NVMe readers.
     ///
     /// By default (`allow_gc_reads == false`), preserves the conservative GC clamp
-    /// (`min(probe_write_bps, seq_read_bps) >= CONCURRENT_READ_RATE_FLOOR`). When
-    /// `allow_gc_reads == true`, permits concurrent reads if reads are empirically calibrated and
-    /// healthy even while durable writes remain in NAND GC recovery.
+    /// (`min(probe_write_bps, seq_read_bps) >= CONCURRENT_READ_RATE_FLOOR`).
+    /// For `allow_gc_reads == true`, permits concurrent reads given empirically calibrated
+    /// and healthy reads, even while durable writes remain in NAND GC recovery.
     pub(crate) fn recommended_read_concurrency(
         &self,
         max_workers: usize,
@@ -571,7 +574,7 @@ pub(crate) enum RestorePipelineMode {
     /// Verification is already overlapped chunk-by-chunk with `O_DIRECT` reads in `KvDisk::read`.
     Serialized,
     /// Chunk-pipelined restoration (e.g. Honeycomb block pipeline): read, verification, and H2D
-    /// overlap across chunks of `chunk_bytes`, paying fill/drain latency once and scaling ideal
+    /// overlap across chunks of `chunk_bytes`. It pays fill/drain latency once and scales ideal
     /// overlap by the learned (or conservative default) overlap coefficient.
     Pipelined {
         chunk_bytes: u64,
@@ -598,9 +601,9 @@ pub(crate) struct StorageWorkloadLoad {
 pub(crate) struct RestoreCostEstimate {
     /// Expected (EWMA/median) wall-clock restoration latency (ms).
     pub(crate) expected_ms: f64,
-    /// Conservative upper-bound latency (ms) incorporating empirical P95/P99 slow tails,
-    /// variance, small-sample uncertainty, staleness, payload-scale extrapolation, trend, and
-    /// active contention — intended for breakeven and SLO admission decisions.
+    /// Conservative upper-bound latency (ms) for breakeven and SLO admission decisions. It
+    /// incorporates empirical P95/P99 slow tails, variance, small-sample uncertainty, staleness,
+    /// payload-scale extrapolation, trend, and active contention.
     pub(crate) conservative_ms: f64,
     /// Estimator confidence in `[0.0, 1.0]` (higher with more stable, fresh, in-scale samples).
     pub(crate) confidence: f64,
@@ -608,7 +611,7 @@ pub(crate) struct RestoreCostEstimate {
     pub(crate) storage_read_ms: f64,
     /// Estimated CPU integrity verification component (ms).
     pub(crate) verify_ms: f64,
-    /// Estimated host-to-device transfer component (ms; `0.0` when `include_h2d == false`).
+    /// Estimated host-to-device transfer component in ms (`0.0` for `include_h2d == false`).
     pub(crate) h2d_ms: f64,
     /// Estimated queue / contention wait overhead (ms).
     pub(crate) queue_wait_ms: f64,
@@ -998,8 +1001,8 @@ pub(crate) struct BreakevenDecision {
 }
 
 /// Decides whether restoring a cached prefix beats cold prefill recomputation using a
-/// confidence-weighted risk-adjusted restoration cost (hedging more toward `conservative_ms` when
-/// calibration confidence is low) while enforcing full `conservative_ms` against any explicit
+/// confidence-weighted risk-adjusted restoration cost. It hedges more toward `conservative_ms` at
+/// low calibration confidence, while enforcing full `conservative_ms` against any explicit
 /// `ttft_budget_ms` SLO.
 pub(crate) fn evaluate_restore_vs_recompute(
     prefix_tokens: usize,
@@ -1056,7 +1059,7 @@ pub(crate) struct TierHeadroom {
     pub(crate) vram_free_bytes: u64,
     pub(crate) ram_free_bytes: u64,
     pub(crate) nvme_free_bytes: u64,
-    /// True when the active workload needs VRAM immediately for another running session.
+    /// True while the active workload needs VRAM immediately for another running session.
     pub(crate) vram_contended: bool,
 }
 
@@ -1085,7 +1088,8 @@ pub(crate) struct TierPlacementDecision {
 }
 
 /// Evaluates whether to keep a session in VRAM, park in host RAM, spill to local NVMe, or drop
-/// and recompute — favoring GPU and RAM residency whenever capacity and measured costs justify it.
+/// and recompute. It favors GPU and RAM residency as long as capacity and measured costs
+/// justify it.
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit inputs keep the shared tier-placement formula auditable and side-effect free"
@@ -1184,9 +1188,10 @@ fn sanitize_rate(rate: f64, floor: f64) -> f64 {
 
 /// Running shadow-mode accuracy and counterfactual decision accumulator (F3d.3).
 ///
-/// Tracks prediction bias, mean absolute percentage error (MAPE), conservative upper-bound
-/// coverage (`actual_ms <= conservative_ms`), agreement/disagreement counts against existing
-/// production policies, and counterfactual latency savings without modifying runtime behavior.
+/// Tracks prediction bias, mean absolute percentage error (MAPE), and conservative upper-bound
+/// coverage (`actual_ms <= conservative_ms`). It also tracks agreement/disagreement counts
+/// against existing production policies, and counterfactual latency savings without changing
+/// runtime behavior.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ShadowAuditCounters {
     pub(crate) observations: u64,
@@ -1197,9 +1202,11 @@ pub(crate) struct ShadowAuditCounters {
     pub(crate) decision_agreements: u64,
     pub(crate) decision_disagreements: u64,
     pub(crate) counterfactual_savings_ms: f64,
-    /// Latency regret (ms) incurred when F3d proposed Restore but actual restore exceeded recompute.
+    /// Latency regret (ms) incurred for a Restore proposal by F3d where actual restore
+    /// exceeded recompute.
     pub(crate) false_restore_regret_ms: f64,
-    /// Latency regret (ms) incurred when F3d proposed Recompute but actual restore was faster.
+    /// Latency regret (ms) incurred for a Recompute proposal by F3d where actual restore
+    /// was faster.
     pub(crate) false_recompute_regret_ms: f64,
 }
 
@@ -1282,8 +1289,8 @@ impl ShadowAuditCounters {
         }
     }
 
-    /// Mean signed prediction error (`actual_ms - expected_ms`); positive means optimistic
-    /// underestimation, negative means pessimistic overestimation.
+    /// Mean signed prediction error (`actual_ms - expected_ms`). Positive values mean optimistic
+    /// underestimation, and negative values mean pessimistic overestimation.
     pub(crate) fn mean_bias_ms(&self) -> f64 {
         if self.observations == 0 {
             0.0
@@ -1314,8 +1321,8 @@ impl ShadowAuditCounters {
     }
 }
 
-/// Shadow-mode observer for completed restores: updates `audit` and emits a structured
-/// `fifi: cost_model_shadow` JSON line when `FIFI_COST_MODEL_SHADOW=1`.
+/// Shadow-mode observer for completed restores. It updates `audit` and, with
+/// `FIFI_COST_MODEL_SHADOW=1`, emits a structured `fifi: cost_model_shadow` JSON line.
 #[allow(
     clippy::too_many_arguments,
     reason = "shadow telemetry records explicit consumer, payload, prediction, and outcome fields"
@@ -1360,9 +1367,9 @@ pub(crate) fn shadow_observe_restore(
     }
 }
 
-/// Shadow-mode observer for tier placement across VRAM, RAM, and NVMe: updates `audit` and
-/// logs `fifi: cost_model_shadow` when `FIFI_COST_MODEL_SHADOW=1` without altering production
-/// placement.
+/// Shadow-mode observer for tier placement across VRAM, RAM, and NVMe. It updates `audit`
+/// and, with `FIFI_COST_MODEL_SHADOW=1`, logs `fifi: cost_model_shadow` without changing
+/// production placement.
 #[allow(
     clippy::too_many_arguments,
     reason = "shadow tier observer mirrors evaluate_tier_placement inputs plus production choice"

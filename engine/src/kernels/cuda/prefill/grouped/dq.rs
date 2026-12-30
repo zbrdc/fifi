@@ -1,6 +1,6 @@
-//! The grouped (per-expert) dequantizing GEMM behind the ids of a [`GemmQIds`]: the weight is
-//! the file's own blocks of any GGUF type served by `gemm_dq_mmid_type`, the activation is f32
-//! rows, and no q8_1 quantize pass feeds it.
+//! The grouped (per-expert) dequantizing GEMM behind the ids of a [`GemmQIds`]. The weight uses the
+//! file's own blocks of any GGUF type served by `gemm_dq_mmid_type`. The activation is f32 rows,
+//! with no q8_1 quantize pass feeding it.
 //!
 //! Dense launches use a validated [`GemmQIds`] permutation. Sparse launches use a validated
 //! [`GroupedDqRows`] selection that leaves other rows available to a separate kernel.
@@ -19,12 +19,12 @@ use crate::kernels::cuda::resident::matvec_q::QuantType;
 /// One grouped dequantizing GEMM. All ranges are device ranges of this context.
 ///
 /// - `weight`: the expert stack, `weight.n` rows of `weight.k` values per expert, experts
-///   `weight.stride_bytes` apart; its type is one [`gemm_dq_mmid_type`] accepts.
+///   `weight.stride_bytes` apart. Its type is one [`gemm_dq_mmid_type`] accepts.
 /// - `x`: f32 rows of `x_row_stride >= k` floats (a multiple of 4), 16-byte aligned, read only.
-///   With `x_per_slot` false they are the token rows (slot `s` reads row `s / top_k`: the gate
-///   and up input); with it true row `s` itself (the down input, in token-slot order).
-/// - `y`: f32 slot rows of `ld >= n` floats, `(m * top_k - 1) * ld + n` floats, 4-byte aligned:
-///   row `t * top_k + r` receives pick `r` of token `t`.
+///   With `x_per_slot` false they are the token rows (slot `s` reads row `s / top_k`, the gate
+///   and up input). With it true they are row `s` itself (the down input, in token-slot order).
+/// - `y`: f32 slot rows of `ld >= n` floats, `(m * top_k - 1) * ld + n` floats, 4-byte aligned. Row
+///   `t * top_k + r` receives pick `r` of token `t`.
 pub(crate) struct DqMmidCall<'b, 'i> {
     pub(crate) shape: GemmQIdsShape,
     pub(crate) weight: GroupedWeight<'b, QuantType>,
@@ -39,8 +39,8 @@ pub(crate) struct DqMmidCall<'b, 'i> {
     pub(crate) col_tile: usize,
 }
 
-/// Replace only selected expert-major rows. `metadata` holds the plan's IDs followed by
-/// its bounds, enqueued earlier on the same stream as part of a checked arena upload.
+/// Replace only selected expert-major rows. `metadata` holds the plan's IDs followed by its bounds,
+/// enqueued earlier on the same stream as part of a validated arena upload.
 pub(crate) struct SparseDqCall<'b, 'p> {
     pub(crate) weight: GroupedWeight<'b, QuantType>,
     pub(crate) plan: &'p GroupedDqRows,
@@ -63,21 +63,21 @@ struct DqLaunch<'b> {
     col_tile: usize,
 }
 
-/// Whether the grouped dequantizing GEMM decodes `quant` (the family-side check before it
-/// plans a grouped expert stack).
+/// Whether the grouped dequantizing GEMM decodes `quant` (the family-side predicate before it plans
+/// a grouped expert stack).
 pub(crate) fn grouped_dq_serves(quant: QuantType) -> bool {
     gemm_dq_mmid_type(quant)
 }
 
 impl CudaContext {
-    /// Queues one grouped dequantizing GEMM of `call` on `stream` and returns when it is
-    /// queued; `y` holds the products after the stream drained. The ids are read in stream
-    /// order, so their constructor's work must precede this launch on `stream`.
+    /// Queues one grouped dequantizing GEMM of `call` on `stream` and returns after queueing. `y`
+    /// holds the products after the stream drains. The ids are read in stream order, so their
+    /// constructor's work must precede this launch on `stream`.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a type
-    /// the GEMM does not serve, ids made for another shape, a `k` that is not a positive
-    /// multiple of the type's block size and of 64, strides below the row length, a range that
-    /// is too short or misaligned, and `y` overlapping another range of the call.
+    /// Returns `BadRequest` before any native call, with the backend unchanged, for these invalid
+    /// inputs. Rejected cases are an unserved type, ids for another shape, or a `k` not a positive
+    /// multiple of the type's block size and 64. Other rejected cases are strides below the row
+    /// length, a short or misaligned range, and `y` overlapping another call range.
     pub(crate) fn gemm_dq_mmid(
         &self,
         stream: &DeviceStream,

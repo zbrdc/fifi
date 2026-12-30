@@ -2,12 +2,13 @@
 //! `add_rmsnorm_q8_k` kernel). Device tests assume `--test-threads=1`.
 //!
 //! The kernel's group is the warnings-into-errors build WITHOUT `-use_fast_math`, so both outputs
-//! are exact against the right host reference: `norm_out` against the kernel's reduction order
-//! with `rsqrtf` modeled as the IEEE reciprocal square root within its documented 2 ulp (the
-//! byte-exact anchor is `add_norm_pack`'s `norm_out`, same expressions in the same build group),
-//! and `q8` against the host restatement of the block rule (amax over `fabsf` with `fmaxf`
-//! NaN-skipping semantics, `d = amax/127`, `q = amax == 0 ? 0 : roundf(x/d)`, `ds` = half `d`
-//! with zeroed unused `ds.y`) applied to the device-read `norm_out` — byte for byte.
+//! are exact against the right host reference. `norm_out` matches the kernel's reduction order,
+//! with `rsqrtf` modeled as the IEEE reciprocal square root within its documented 2 ulp. The
+//! byte-exact anchor is `add_norm_pack`'s `norm_out`, which uses the same expressions in the same
+//! build group. `q8` matches the host restatement of the block rule applied to the device-read
+//! `norm_out`, byte for byte. That rule computes amax over `fabsf` with `fmaxf` NaN-skipping
+//! semantics, then `d = amax/127`. It sets `q = amax == 0 ? 0 : roundf(x/d)` and `ds` = half `d`
+//! with zeroed unused `ds.y`.
 
 use super::{AddNormQ8Call, add_rmsnorm_q8_needs};
 use crate::kernels::cuda::native::xf_bytes;
@@ -31,12 +32,12 @@ fn butterfly32(lanes: &mut [f32; 32]) {
     }
 }
 
-/// The host restatement of the producer kernels' q8_1 block rule: `amax` over
-/// `fabsf` with `fmaxf` NaN-skipping semantics, `d = amax/127` (IEEE division), `q = amax == 0 ?
-/// 0 : roundf(x/d)` (roundf rounds halfway cases away from zero; a NaN casts to 0 like the PTX
-/// cvt), and `ds` = half `d` with zeroed `ds.y` (no reader consumes `ds.y`). The producers run in
-/// the warnings-into-errors group WITHOUT `-use_fast_math`, so this is byte-exact. Shared with the
-/// swiglu_q8 tests.
+/// The host restatement of the producer kernels' q8_1 block rule. It takes `amax` over `fabsf` with
+/// `fmaxf` NaN-skipping semantics, and `d = amax/127` (IEEE division). It sets
+/// `q = amax == 0 ? 0 : roundf(x/d)`. `roundf` rounds halfway cases away from zero, and a NaN casts
+/// to 0 like the PTX cvt. It stores `ds` = half `d` with zeroed `ds.y`, since no reader consumes
+/// `ds.y`. The producers run in the warnings-into-errors group WITHOUT `-use_fast_math`, so this is
+/// byte-exact. Shared with the swiglu_q8 tests.
 pub(in crate::kernels::cuda) mod q8_ref {
     use super::*;
 
@@ -84,11 +85,12 @@ pub(in crate::kernels::cuda) mod q8_ref {
         out
     }
 
-    /// The row of an all-NaN input, as the device writes it: the LIVE blocks (the first
-    /// `live / 32`) carry a NaN `d` half — ANY pattern with the exponent all ones and a nonzero
-    /// mantissa, because the two producers disagree on the payload — with zeroed unused `ds.y`
-    /// (`0x0000`) and zero codes (a NaN casts to 0 like the PTX cvt), and the TAIL past the live
-    /// width (the padded zeros of a width below the 512 grid, e.g. n_ff 896) is all-zero blocks.
+    /// The row of an all-NaN input, as the device writes it. The LIVE blocks (the first
+    /// `live / 32`) carry a NaN `d` half, meaning ANY pattern with all-ones exponent and a nonzero
+    /// mantissa. That rule allows any payload because the two producers disagree on it. Those
+    /// blocks also hold zeroed unused `ds.y` (`0x0000`) and zero codes, since a NaN casts to 0 like
+    /// the PTX cvt. The TAIL past the live width holds all-zero blocks. That tail holds the padded
+    /// zeros of a width below the 512 grid, e.g. n_ff 896.
     pub(in crate::kernels::cuda) fn assert_nan_row(bytes: &[u8], live: usize, what: &str) {
         let live_blocks = live / 32;
         let blocks = live.next_multiple_of(512) / 32;
@@ -123,10 +125,10 @@ pub(in crate::kernels::cuda) mod q8_ref {
     }
 }
 
-/// The kernel's f32 sum of squares: thread `t` accumulates `v * v` fused (the compiled
-/// `ss += v * v` contracts to one multiply-add) over `i = t, t + 256, ...`, then the block
-/// reduction of `kern::block_sum`: one butterfly per warp, `red[8]`, one butterfly over the
-/// zero-filled lanes 0..8.
+/// The kernel's f32 sum of squares. Thread `t` accumulates `v * v` fused over
+/// `i = t, t + 256, ...`. The compiled `ss += v * v` contracts to one multiply-add. Then
+/// `kern::block_sum` reduces the block: one butterfly per warp, `red[8]`, and one butterfly over
+/// the zero-filled lanes 0..8.
 fn reference_ss(row: &[f32]) -> f32 {
     let mut per_thread = [0f32; 256];
     for (i, value) in row.iter().enumerate() {
@@ -146,9 +148,9 @@ fn reference_ss(row: &[f32]) -> f32 {
     lanes[0]
 }
 
-/// The reference normalized row: the exact reciprocal square root of `ss / n + eps` (the kernel's
-/// `rsqrtf` stays within its documented 2 ulp of this; the caller allows that slack) and the
-/// kernel's expression order `(h * rstd) * w`.
+/// The reference normalized row uses the exact reciprocal square root of `ss / n + eps`. It applies
+/// the kernel's expression order `(h * rstd) * w`. The kernel's `rsqrtf` stays within its
+/// documented 2 ulp of this value. The caller allows that slack.
 fn reference_norm(h_after: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     let ss = reference_ss(h_after);
     let rstd = (1.0 / f64::sqrt(f64::from(ss / h_after.len() as f32 + eps))) as f32;
@@ -168,8 +170,8 @@ pub(in crate::kernels::cuda) fn as_f32(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// The opt-in wide form: 1024 threads add the sum of squares in another float order, so the
-/// row matches the 256-thread form to rounding and every q8 count to one step.
+/// The opt-in wide form uses 1024 threads, which add the sum of squares in another float order.
+/// Thus the row matches the 256-thread form to rounding and every q8 count to one step.
 #[test]
 fn add_rmsnorm_q8_wide_matches_the_256_thread_form() {
     if !testkit::device_present("add_rmsnorm_q8_wide_matches_the_256_thread_form") {
@@ -487,9 +489,9 @@ fn add_rmsnorm_q8_matches_the_host_reference() {
     }
 }
 
-/// The batched launch must produce, per row, exactly the bytes the single-row launch
-/// produces on the same row with the same shared weight: the per-head and per-batch norm
-/// loops collapse into one launch without changing any output.
+/// The batched launch must produce, per row, exactly the bytes the single-row launch produces on
+/// the same row with the same shared weight. The per-head and per-batch norm loops collapse into
+/// one launch without changing any output.
 #[test]
 fn add_rmsnorm_q8_batches_rows_like_single_launches() {
     if !testkit::device_present("add_rmsnorm_q8_batches_rows_like_single_launches") {
@@ -607,8 +609,8 @@ fn add_rmsnorm_q8_batches_rows_like_single_launches() {
     }
 }
 
-/// Rows of `h` that sit a stride apart (a layer's slice of a wider per-row plane) give, per row,
-/// the bytes of the dense launch on that row, and the bytes between the slices stay untouched.
+/// Rows of `h` that sit a stride apart form a layer's slice of a wider per-row plane. Per row, they
+/// give the bytes of the dense launch on that row. The bytes between the slices stay untouched.
 #[test]
 fn add_rmsnorm_q8_reads_rows_of_a_strided_plane_like_dense_rows() {
     if !testkit::device_present("add_rmsnorm_q8_reads_rows_of_a_strided_plane_like_dense_rows") {
@@ -802,9 +804,9 @@ struct Spec {
     stream_of: Owner,
 }
 
-/// Where `norm_out` of a case lies: its own buffer, or inside `weight`'s — an overlap case is an
-/// overlap only when the two ranges share one allocation (`require_apart` compares ranges of
-/// one buffer), the `YIn` pattern of the dense rig.
+/// Where `norm_out` of a case lies: its own buffer, or inside `weight`'s. An overlap case counts
+/// as an overlap only for two ranges sharing one allocation (`require_apart` compares ranges of one
+/// buffer). This matches the `YIn` pattern of the dense rig.
 #[derive(Clone, Copy)]
 enum NormIn {
     Own,
@@ -1100,11 +1102,11 @@ fn parse_block(bytes: &[u8], at: usize) -> (f32, f32, [i8; 32]) {
     (half(0), half(2), qs)
 }
 
-/// The fused producer's q8_1 row against the standalone `quantize_q8_1` on the same f32
-/// `norm_out`: the vendored quantizer is built with `-use_fast_math`, so the rows are NOT
-/// byte-equal; the test asserts the `quantize_q8_1` invariants (d and s within one half code of
-/// the IEEE reference, codes within `d/2 + 0.07 * d` of the input) and reports the bit-equal
-/// share.
+/// Compares the fused producer's q8_1 row against the standalone `quantize_q8_1` on the same f32
+/// `norm_out`. The vendored quantizer uses `-use_fast_math`, so the rows are NOT byte-equal. The
+/// test asserts the `quantize_q8_1` invariants and reports the bit-equal share. The invariants
+/// require d and s within one half code of the IEEE reference. They require codes within
+/// `d/2 + 0.07 * d` of the input.
 #[test]
 fn add_rmsnorm_q8_matches_unfused_quantize() {
     if !testkit::device_present("add_rmsnorm_q8_matches_unfused_quantize") {

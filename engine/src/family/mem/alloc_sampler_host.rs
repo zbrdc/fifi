@@ -1,16 +1,16 @@
 //! The host and Mac builds' sampler: the names the schedulers call, with no sampler behind them.
-//! The CUDA build compiles `alloc_sampler.rs` in their place (`family/mem/mod.rs`). Here no phase
-//! is entered, no request is counted and nothing is written, which is what the sampler does with
-//! `FIFI_ALLOC_SAMPLER` unset: a scheduler that reads `false` from [`phase`] takes no sample.
+//! The CUDA build compiles `alloc_sampler.rs` in their place (`family/mem/mod.rs`). Here the stub
+//! enters no phase, counts no request, and writes nothing, matching the sampler with
+//! `FIFI_ALLOC_SAMPLER` unset. A scheduler that reads `false` from [`phase`] takes no sample.
 //!
-//! Only the entries a host-compiled caller needs are defined; the loader bindings stay with the
-//! CUDA module, whose callers the feature gates as well.
+//! This module defines only the entries a host-compiled caller needs. The loader bindings stay with
+//! the CUDA module, whose callers the feature gates as well.
 
-/// A request's open sampler lifetime; nothing is counted here.
+/// A request's open sampler lifetime. This stub counts nothing here.
 #[must_use = "the scope ends its request when dropped; keep it for the request's life"]
 pub(crate) struct RequestScope;
 
-/// Opens a request's sampler lifetime; see [`RequestScope`].
+/// Opens a request's sampler lifetime. See [`RequestScope`].
 pub(crate) fn request_scope() -> RequestScope {
     RequestScope
 }

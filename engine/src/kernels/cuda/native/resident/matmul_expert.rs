@@ -3,17 +3,17 @@
 //! `native::resident`, so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this module relies on:
-//! - A device range is proved in bounds by `RawRange::new` before it gets here. This module
-//!   proves, again and on the sizes of the call, that the stack holds `count` experts, that
-//!   `ids` holds `slot + 1` ints, that `xf` and `y` hold what `activation_bytes` says, that every
-//!   range is aligned, and that `y`, which the kernel writes, shares no byte with `xf`, the
-//!   experts' tiles or the ids. The C entry repeats these checks on the addresses.
-//! - The ids are not read by the host: the kernel reads `ids[slot]` when it runs, and an id
-//!   outside `[0, count)` makes it write NaN to `y` and read no weight.
+//! - `RawRange::new` proves each device range is in bounds before it gets here. This module proves
+//!   again, on the call sizes, that the stack holds `count` experts and `ids` holds `slot + 1`
+//!   ints. It also proves that `xf` and `y` hold the `activation_bytes` size, and that every range
+//!   is aligned. Finally, it proves that `y`, which the kernel writes, shares no byte with `xf`,
+//!   the experts' tiles, or the ids. The C entry repeats these checks on the addresses.
+//! - The host does not read the ids. The kernel reads `ids[slot]` at execution time. An id outside
+//!   `[0, count)` makes the kernel write NaN to `y` and read no weight.
 //! - The allocations stay valid until the queued launch finishes because `inference_cuda_free`
 //!   synchronizes the whole device before `cudaFree`.
-//! - The launch entry only queues work on the stream it is given and returns the launch status;
-//!   a fault in the kernel surfaces at the next synchronize.
+//! - The launch entry only queues work on the given stream and returns the launch status. A fault
+//!   in the kernel surfaces at the next synchronize.
 //! - Every call runs under the process dispatch guard and on the thread that owns the context.
 //! - No raw pointer and no unsafe function leaves this module.
 
@@ -53,9 +53,9 @@ unsafe extern "C" {
     fn fault_expert_rejections_raw(out_mask: *mut u32, out_stage: *mut c_int) -> c_int;
 }
 
-/// True when `m` tokens against an expert of `rows` x `k` are a shape the launch accepts: `m` in
-/// `1..=8`, a tiled shape, and no split along k. The split rule is the vendored `split_k`; the
-/// adapter asks it, so this crate keeps no copy.
+/// Reports whether `m` tokens against an expert of `rows` x `k` are a shape the launch accepts. The
+/// shape requires `m` in `1..=8`, a tiled shape, and no split along k. The split rule is the
+/// vendored `split_k`. The adapter asks it, so this crate keeps no copy.
 pub(in crate::kernels::cuda) fn expert_shape_ok(m: usize, rows: usize, k: usize) -> bool {
     let (Ok(m), Ok(rows), Ok(k)) = (
         c_int::try_from(m),

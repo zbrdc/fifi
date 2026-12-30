@@ -1,13 +1,13 @@
 //! The head_dim 512 prefill attention as one caller for every family whose global layers have
-//! that head dimension over Q8 affine KV planes (`kv8_chunk` / `kv8_append` layout): the plane
-//! views, the fixed-stride split plan, the partial buffer, the device gate and the override.
-//! A family supplies its geometry and its plane buffers; it keeps its own row path for the
-//! chunks this caller does not take.
+//! that head dimension. It works over Q8 affine KV planes (`kv8_chunk` / `kv8_append` layout). It
+//! holds the plane views, the fixed-stride split plan, the partial buffer, the device gate and the
+//! override. A family supplies its geometry and its plane buffers. It keeps its own row path for
+//! the chunks this caller does not take.
 //!
 //! The kernel packs four query heads of a kv head with eight rows into one tile. A layer with
-//! `n_head / 4` kv heads is read as it is; a layer with a single kv head and `n_head` a multiple
-//! of four is read as `n_head / 4` virtual kv heads whose planes have head stride 0, so every
-//! virtual head reads the one real head.
+//! `n_head / 4` kv heads is read as it is. A layer with a single kv head and `n_head` a multiple of
+//! four is read as `n_head / 4` virtual kv heads. Their planes have head stride 0, so every virtual
+//! head reads the one real head.
 
 use super::{
     AttnBlockTable, AttnKvView, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE,
@@ -74,7 +74,7 @@ impl WideGeometry {
         })
     }
 
-    /// The admission charge of the partial buffer: its bytes when the device gate passed, else 0.
+    /// The admission charge of the partial buffer: its bytes for a passed device gate, else 0.
     pub(crate) fn charge(self, passed: bool) -> Option<u64> {
         if passed {
             self.part_bytes().ok().map(|bytes| bytes as u64)
@@ -108,7 +108,7 @@ pub(crate) enum WideGate {
     EnvOff,
     /// The device or the build cannot run the kernel.
     DeviceCannot,
-    /// The device query failed; the family stays on its row path.
+    /// The device query failed. The family stays on its row path.
     QueryFailed(String),
     /// The family's geometry is not one the kernel serves.
     Geometry(String),
@@ -119,7 +119,7 @@ impl WideGate {
         *self == Self::On
     }
 
-    /// One line for the start log.
+    /// One line for the startup log.
     pub(crate) fn describe(&self) -> String {
         match self {
             Self::On => "on (the device runs the head_dim 512 kernel)".to_owned(),
@@ -131,12 +131,12 @@ impl WideGate {
     }
 }
 
-/// Whether a start with no override takes the wide path. `FIFI_WIDE_PREFILL=0` or `off`
-/// refuses the path, and a card that fails the gate falls back to row attention.
+/// Whether a load with no override takes the wide path. `FIFI_WIDE_PREFILL=0` or `off` refuses the
+/// path, and a card that fails the gate falls back to row attention.
 pub(crate) const WIDE_PREFILL_DEFAULT_ON: bool = true;
 
-/// The override text: `Some(false)` for `0` and `off`, `Some(true)` for `1` and `on`, `None` when
-/// unset; anything else is an error, so a typo does not silently change the path.
+/// The override text: `Some(false)` for `0` and `off`, `Some(true)` for `1` and `on`, `None` for
+/// unset. Anything else is an error, so a typo does not silently change the path.
 pub(crate) fn wide_prefill_override_from(raw: Option<&str>) -> Result<Option<bool>, EngError> {
     match raw {
         None => Ok(None),
@@ -148,12 +148,12 @@ pub(crate) fn wide_prefill_override_from(raw: Option<&str>) -> Result<Option<boo
     }
 }
 
-/// Whether the path starts on: the override, else [`WIDE_PREFILL_DEFAULT_ON`].
+/// Whether the path is initially on: the override, else [`WIDE_PREFILL_DEFAULT_ON`].
 pub(crate) fn wide_prefill_start_on_from(raw: Option<&str>) -> Result<bool, EngError> {
     Ok(wide_prefill_override_from(raw)?.unwrap_or(WIDE_PREFILL_DEFAULT_ON))
 }
 
-/// The start state from the environment.
+/// The initial state from the environment.
 pub(crate) fn wide_prefill_start_on() -> Result<bool, EngError> {
     wide_prefill_start_on_from(std::env::var(WIDE_PREFILL_VAR).ok().as_deref())
 }
@@ -178,8 +178,8 @@ pub(crate) fn wide_gate_from(
 }
 
 /// Reads the override and the device and decides, once, at load. A device query that fails is
-/// reported in the gate and leaves the family on its row path; only a malformed override is an
-/// error.
+/// reported in the gate and leaves the family on its row path. Only a malformed override is
+/// an error.
 pub(crate) fn wide_prefill_gate(
     ctx: &CudaContext,
     geometry: WideGeometry,
@@ -217,10 +217,10 @@ pub(crate) struct WideCall<'a> {
     /// f32 `[rows][n_head * 512]`.
     pub(crate) out: DeviceRange<'a>,
     pub(crate) rows: usize,
-    /// The cell of the first row; its keys are cells `0 ..= p0 + row`.
+    /// The cell of the first row. Its keys are cells `0 ..= p0 + row`.
     pub(crate) p0: usize,
-    /// The cells of each head's plane when this sequence's planes are not the geometry's size: a
-    /// session sized to its request. The key split stays the geometry's, so a row's output does
+    /// The cells of each head's plane for a sequence whose planes are not the geometry's size (a
+    /// session sized to its request). The key split stays the geometry's, so a row's output does
     /// not depend on how many cells its session holds.
     cells: Option<usize>,
     /// Optional explicit `[code_head_stride_bytes, scale_head_stride_bytes]` for strided
@@ -327,8 +327,8 @@ impl<'a> WideCall<'a> {
     }
 }
 
-/// What a family's load decided about the wide prefill attention: the gate, the start state and
-/// the line it logged.
+/// What a family's load decided about the wide prefill attention: the gate, the initial state
+/// and the line it logged.
 pub(crate) struct WideLoad {
     gate: WideGate,
     start_on: bool,
@@ -357,7 +357,7 @@ impl WideLoad {
         self.gate.is_on()
     }
 
-    /// Builds the attention for the geometry the family settled on, when the gate passed.
+    /// Builds the attention for the geometry the family settled on, for a passed gate.
     pub(crate) fn build(
         &self,
         ctx: &CudaContext,
@@ -392,7 +392,7 @@ pub(crate) struct WideAttention {
 }
 
 impl WideAttention {
-    /// Allocates the partial buffer; `on` is the start state. The caller has seen the gate pass.
+    /// Allocates the partial buffer. `on` is the initial state. The caller has seen the gate pass.
     pub(crate) fn new(
         ctx: &CudaContext,
         geometry: WideGeometry,
@@ -421,8 +421,8 @@ impl WideAttention {
         self.launches.load(Ordering::Relaxed)
     }
 
-    /// Runs the attention when `wide` holds one that is on and `take` is true, and says so;
-    /// `false` leaves the family on its own path.
+    /// For a `wide` value that holds an attention that is on and a true `take`, runs the attention
+    /// and says so. `false` leaves the family on its own path.
     pub(crate) fn try_attend(
         wide: Option<&Self>,
         take: bool,
@@ -436,7 +436,7 @@ impl WideAttention {
         }
     }
 
-    /// The gate, the start state and the build in one step, for a family whose cells are fixed.
+    /// The gate, the initial state and the build in one step, for a family whose cells are fixed.
     pub(crate) fn load(
         ctx: &CudaContext,
         family: &str,
@@ -489,7 +489,7 @@ impl WideAttention {
 
     /// Queues the attention of `rows` consecutive rows of one sequence over its KV8 planes in one
     /// launch. The rows' own cells were appended on this stream just before. A row's output is a
-    /// function of its position and the cache alone: the key splits are a fixed stride over the
+    /// function of its position and the cache alone. The key splits are a fixed stride over the
     /// cache, so any grouping of the rows into calls gives the same bytes.
     pub(crate) fn attend(
         &self,

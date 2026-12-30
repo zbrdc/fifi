@@ -151,10 +151,10 @@ pub(crate) enum GgufGate {
 pub(crate) struct GgufMoeSchedule {
     pub(crate) gate: GgufGate,
     pub(crate) exact_q2_down: bool,
-    /// Both products on the q8_1 window matvec: the expert input and the middle rows are
-    /// quantized to q8_1 first, so the output is not bit-identical to the f32 products. The
-    /// wrapper takes it with device picks over stacks when both matrix types have a window or
-    /// vendored case for their row lengths; the native entry never sees it.
+    /// Both products use the q8_1 window matvec. First, this path quantizes the expert input
+    /// and the middle rows to q8_1. Thus the output is not bit-identical to the f32 products. With
+    /// device picks over stacks, the wrapper takes it for matrix types that both have a window
+    /// or vendored case for their row lengths. The native entry never sees it.
     pub(crate) q8_window: bool,
 }
 
@@ -195,7 +195,7 @@ impl GgufMoeSchedule {
 /// One stage of the expert sequence, launched alone between products a caller queues itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::kernels::cuda) enum GgufMoePhase {
-    /// The clipped activation of the gate and up products at the start of the scratch.
+    /// The clipped activation of the gate and up products at the front of the scratch.
     Activate,
     /// Fused clipped activation + `block_q8_1` row packing into the `middles` region (disjoint
     /// from `products`). Callers verify `q8_1_bytes(middle, count) <= count * middle * 4`.
@@ -262,7 +262,7 @@ pub(in crate::kernels::cuda) fn launch_gguf_moe(
     queue(stream, call, bits).map(GgufMoeSchedule::from_bits)
 }
 
-/// Queues `call` with the request `bits`; returns the schedule bits the native entry reports.
+/// Queues `call` with the request `bits`. Returns the schedule bits the native entry reports.
 fn queue(
     stream: &RawStream,
     call: GgufMoeRaw<'_>,

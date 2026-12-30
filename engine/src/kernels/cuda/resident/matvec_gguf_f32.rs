@@ -1,20 +1,21 @@
 //! The exact f32 twins of the in-house GGUF matvec (`native/resident/matvec_gguf.cu`, the
-//! `inference_cuda_matvec_gguf_f32_*` entries): [`CudaContext::matvec_gguf_f32`] queues one
-//! dense launch and [`CudaContext::matvec_gguf_f32_expert`] one launch for the used slots of an
-//! expert stack; both return when the work is queued. The weights are the file's native blocks
-//! of any type the window decoders serve; the activation is the f32 row itself, never
-//! quantized, and every product is the decoded weight times the activation in one fused
+//! `inference_cuda_matvec_gguf_f32_*` entries). [`CudaContext::matvec_gguf_f32`] queues one dense
+//! launch. [`CudaContext::matvec_gguf_f32_expert`] queues one launch for an expert stack.
+//! That launch covers the used slots. Both return after queuing the work. The weights are the
+//! file's native blocks of any type the window decoders serve. The activation is the f32 row
+//! itself, never quantized. Every product is the decoded weight times the activation in one fused
 //! multiply-add. They allocate nothing, copy nothing and never synchronize.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call. In order: the backend
-//! is usable; `k` is a positive multiple of the type's block size; the counts are in range
-//! (`rows` positive and `ncols` 1..=8 for the dense call; `rows` and `n_expert` positive,
-//! `n_used` in `1..=MAX_USED` and at most `n_expert`, and `y_slot_stride >= rows` for the
-//! expert call) and each fits the kernel's `int`; every range holds the bytes the call uses and
-//! starts 4-byte aligned, `x` 16-byte aligned (a lane reads its activation window as 16-byte
-//! words); `y` overlaps none of what the kernel reads. A gate stack needs the shared activation
-//! row. A refused call changes nothing. The ids contract is the one of [`super::matvec_expert`]:
-//! an id outside `[0, n_expert)` writes NaN rows and reads no weight.
+//! Every refusal is a `BadRequest` and happens before any native call. The refusal checks run in
+//! this order. First, the backend is usable. Second, `k` is a positive multiple of the type's block
+//! size. Third, the counts are in range and each fits the kernel's `int`. For the dense call,
+//! `rows` is positive and `ncols` is 1..=8. For the expert call, `rows` and `n_expert` are
+//! positive, `n_used` is in `1..=MAX_USED` and at most `n_expert`, and `y_slot_stride >= rows`.
+//! Fourth, every range holds the bytes the call uses and has a 4-byte-aligned base. Range `x` has a
+//! 16-byte-aligned base (a lane reads its activation window as 16-byte words). Fifth, `y` overlaps
+//! none of what the kernel reads. A gate stack needs the shared activation row. A refused call
+//! changes nothing. The ids contract is the one of [`super::matvec_expert`]. An id outside
+//! `[0, n_expert)` writes NaN rows and reads no weight.
 
 use std::ffi::c_int;
 
@@ -59,10 +60,10 @@ pub(crate) struct DenseF32GluCall<'a> {
     pub(crate) rows: usize,
 }
 
-/// One exact expert projection. Slot `s` computes `y[s * y_slot_stride .. + rows)` from the
-/// weights of expert `ids[s]` (read on the device when the kernel runs) and activation row `s`
-/// (`x_per_slot`) or row 0; with `glu_gate`, each element is `up * silu(gate)` of the gate stack.
-/// The stack layout and the rest of the fields are those of
+/// One exact expert projection. Slot `s` computes `y[s * y_slot_stride .. + rows)` from the weights
+/// of expert `ids[s]` and activation row `s` (`x_per_slot`) or row 0. The kernel reads `ids[s]`
+/// on the device at run time. With `glu_gate`, each element is `up * silu(gate)` of the gate
+/// stack. The stack layout and the rest of the fields are those of
 /// [`super::matvec_expert::ExpertMatvecCall`], with `x` f32.
 pub(crate) struct ExpertF32Call<'a> {
     pub(crate) ty: QuantType,

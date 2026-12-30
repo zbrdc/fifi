@@ -23,7 +23,8 @@ mod steps;
 /// What one GPU call is asked to do. Built only by parsing a JSON object with the keys named in `from_str`.
 pub struct GateSettings {
     gguf: PathBuf,
-    /// SHA-256 of the GGUF as checked by the run script (echoed into the raw file; the binary does not rehash 20 GB).
+    /// SHA-256 of the GGUF as checked by the run script and echoed into the raw file. The binary
+    /// does not rehash 20 GB.
     gguf_sha256: String,
     /// Prompt names, token ids, and (forced mode only) the reference stream and the SHA-256 of its source file.
     names: Vec<String>,
@@ -37,14 +38,13 @@ pub struct GateSettings {
     /// The KV mode of the call: "fp16" (the control) or "int8g32". The legacy boolean `kv_fp16` is
     /// refused with a pointer to this key.
     kv_mode: KvMode,
-    /// Wall-clock budget of the call in seconds (0 = none); on expiry the report is `incomplete`.
+    /// Wall-clock budget of the call in seconds (0 = none). On expiry, the report is `incomplete`.
     deadline_secs: u32,
-    /// The LOAD layout of the call: "native" (the default when the key is absent) or "tiled". It
-    /// chooses only how the tensors are uploaded; the step's layout always follows the loaded
-    /// weights.
+    /// The LOAD layout of the call: "native" (the default for an absent key) or "tiled". It chooses
+    /// only how the tensors are uploaded. The step's layout always follows the loaded weights.
     layout: WeightLayout,
-    /// The tiered expert mode, or `None` for the plain native step; never on without the optional
-    /// `tiered` member.
+    /// The tiered expert mode, or `None` for the plain native step. It is never on without the
+    /// optional `tiered` member.
     tiered: Option<TieredPlan>,
 }
 
@@ -161,10 +161,10 @@ impl FromStr for GateSettings {
     type Err = EngError;
 
     /// Keys: gguf, gguf_sha256, names, prompts, forced, forced_stream_sha256, gen_tokens, runs,
-    /// capture, kv_mode ("fp16", the control, or "int8g32"), deadline_secs, and the optional keys
-    /// `layout` ("native", the default, or "tiled") and `tiered` (absent means off, refused with
-    /// capture and with the tiled layout). A missing or mistyped key is a typed `BadRequest`, never
-    /// a default.
+    /// capture, kv_mode, and deadline_secs. Here kv_mode is "fp16" (the control) or "int8g32".
+    /// Optional keys are `layout` ("native", the default, or "tiled") and `tiered`. An absent
+    /// tiered key means off. The parser refuses tiered with capture and with the tiled layout. A
+    /// missing or mistyped key is a typed `BadRequest`, never a default.
     fn from_str(text: &str) -> Result<Self, EngError> {
         let v: Value = serde_json::from_str(text)
             .map_err(|e| EngError::BadRequest(format!("gate settings: {e}")))?;

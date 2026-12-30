@@ -2,10 +2,9 @@
 //! dequantizer `crate::weights::dequantize`).
 //!
 //! The tolerance is class E1x: every finite element is compared by `f32::to_bits`. The ratio
-//! `|gpu - exact| / max(|exact|, 1)` against the f64 formula is printed as information. Tables are
-//! built from random blocks with normal, subnormal, +0 and -0 scales and fixed `Rng` seeds, so no
-//! test reads an oracle file or an environment variable. The device tests assume
-//! `--test-threads=1`.
+//! `|gpu - exact| / max(|exact|, 1)` against the f64 formula is printed as information. Tables use
+//! random blocks with normal, subnormal, +0, and -0 scales and fixed `Rng` seeds. Thus no test
+//! reads an oracle file or an environment variable. The device tests assume `--test-threads=1`.
 
 use super::{
     EMBED_MAX_TOKENS, EmbedCall, EmbedNativeCall, check_host_ids, check_native_shape, check_shape,
@@ -302,9 +301,9 @@ fn embed_reads_every_row_slot() {
     }
 }
 
-/// One gather of eight ids must write the same rows as eight single-id
-/// gathers: the dense resident's prefill batch feeds m tokens through this kernel, and
-/// the batch and single-step arms compare logits at 2e-5.
+/// One gather of eight ids must write the same rows as eight single-id gathers. The dense
+/// resident's prefill batch feeds m tokens through this kernel. The batch and single-step arms
+/// compare logits at 2e-5.
 #[test]
 fn embed_batch_rows_match_single_token_gathers() {
     if !testkit::device_present("embed_batch_rows_match_single_token_gathers") {
@@ -1166,11 +1165,11 @@ fn no_pins() -> CapturePlan<'static> {
     }
 }
 
-/// T6: one captured `embed` replayed with the id rewritten between replays (7, 511, -1, 300,
-/// 512 over a table of exactly 512 rows) reads the new id every time: each replay equals the
-/// eager launch at that id bit for bit, and the status word (which the rig CLEARS between
-/// replays, because `embed` ORs bit 4 and never clears it) holds bit 4 exactly for the two ids
-/// outside the table, -1 and 512.
+/// T6 replays one captured `embed` with the id rewritten between replays (7, 511, -1, 300, 512 over
+/// a table of exactly 512 rows). The captured embed reads the new id every time, and each replay
+/// equals the eager launch at that id bit for bit. The rig CLEARS the status word between replays
+/// because `embed` ORs bit 4 and never clears it. That status word holds bit 4 exactly for the two
+/// ids outside the table, -1 and 512.
 #[test]
 fn embed_inside_a_capture_reads_the_new_id_between_replays() {
     if !testkit::device_present("embed_inside_a_capture_reads_the_new_id_between_replays") {
@@ -1290,7 +1289,7 @@ fn widen(ty: super::DenseEmbed, bytes: &[u8]) -> f32 {
 }
 
 /// Gathers `ids` from a dense table of `n_rows` x `k`, checking the guards around x and the status
-/// word; returns the rows and the status word.
+/// word. Returns the rows and the status word.
 fn gather_dense(
     rig: &Rig,
     table: &DeviceBuffer,
@@ -1342,9 +1341,9 @@ fn gather_dense(
     )
 }
 
-/// Every value of a dense row widens to the host's f32 bit for bit, for F16, BF16 and F32 tables
-/// whose rows are not a multiple of any tile; a bad id writes a NaN row and ORs bit 4 into the
-/// status word whatever it held, and the rows of valid ids in the same launch stay exact.
+/// Every value of a dense row widens to the host's f32 bit for bit. This holds for F16, BF16,
+/// and F32 tables whose rows are not a multiple of any tile. A bad id writes a NaN row and ORs bit
+/// 4 into the status word whatever it held. The rows of valid ids in the same launch stay exact.
 #[test]
 fn embed_dense_widens_every_value_exactly() {
     use super::DenseEmbed;
@@ -1411,8 +1410,9 @@ fn embed_dense_widens_every_value_exactly() {
     }
 }
 
-/// The dense gather refuses, before any native call, a k off the 8-value grid, a short or
-/// misaligned table, an empty or oversized token count and an x that overlaps the table.
+/// Before any native call, the dense gather refuses a k off the 8-value grid or a short
+/// or misaligned table. It also refuses an empty or oversized token count and an x that overlaps
+/// the table.
 #[test]
 fn embed_dense_refuses_bad_calls_before_any_launch() {
     use super::DenseEmbed;

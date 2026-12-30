@@ -1,22 +1,22 @@
 //! The q8_1 quantize of activation rows for the MMVQ matvec kernels: one launch of the engine's
 //! own kernel per call (the vendored `quantize_q8_1` until 2026-11-28).
 //!
-//! [`CudaContext::quantize_q8_1`] queues the kernel on a [`DeviceStream`] and returns when it is
-//! queued. It allocates nothing, copies nothing and never synchronizes. The output holds one
-//! `block_q8_1` row per input row, padded to [`MATRIX_ROW_PADDING`] (512) values; the kernel
-//! writes the zero tail of the padding itself, so a later matvec over the padded width is
-//! unaffected by stale bytes beyond the live part (test 9 pins this).
+//! [`CudaContext::quantize_q8_1`] queues the kernel on a [`DeviceStream`] and returns
+//! after queueing it. It allocates nothing, copies nothing and never synchronizes. The output holds
+//! one `block_q8_1` row per input row, padded to [`MATRIX_ROW_PADDING`] (512) values. The kernel
+//! writes the zero tail of the padding itself. Thus stale bytes beyond the live part do not affect
+//! a later matvec over the padded width (test 9 pins this).
 //!
 //! The block rule is the engine's own, the writer the fused producers share
-//! (`native/resident/q8_1_store.cuh`), in IEEE arithmetic: per 32 values `d = amax/127` and
-//! `q = roundf(x/d)` (0 when `amax` is 0), stored as halves, and `s` is the raw f32 SUM OF THE
-//! INPUTS reduced by the warp's fixed order (xor offsets 16, 8, 4, 2, 1). The device test asserts
-//! the bytes against the host model of that rule.
+//! (`native/resident/q8_1_store.cuh`), in IEEE arithmetic. Per 32 values, `d = amax/127`
+//! and `q = roundf(x/d)` (0 for `amax` equal to 0), stored as halves. The value `s` is the raw f32
+//! SUM OF THE INPUTS reduced by the warp's fixed order (xor offsets 16, 8, 4, 2, 1). The device
+//! test asserts the bytes against the host model of that rule.
 //!
 //! Every refusal is a `BadRequest` and happens before any native call. In order: the backend is
-//! usable; `k` is a multiple of 32; `ncols` is in `1..=64`; `x` holds `ncols * k` floats and `y`
-//! holds [`q8_1_bytes`] bytes, both 4-byte aligned; `y` overlaps no byte of `x`. A refused call
-//! changes nothing.
+//! usable. Next, `k` is a multiple of 32. Next, `ncols` is in `1..=64`. Next, `x` holds `ncols * k`
+//! floats and `y` holds [`q8_1_bytes`] bytes, both 4-byte aligned. Finally, `y` overlaps no byte of
+//! `x`. A refused call changes nothing.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{

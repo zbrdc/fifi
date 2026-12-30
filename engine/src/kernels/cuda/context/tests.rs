@@ -1,5 +1,5 @@
-//! Host-only tests of the CUDA context checks: the tensor type and shape gates,
-//! the Q6_K and Q8_0 scale ranges, the fp16 decoder, and the linear token count.
+//! Host-only tests of the CUDA context checks. They cover the tensor type and shape gates, the Q6_K
+//! and Q8_0 scale ranges, the fp16 decoder, and the linear token count.
 //!
 //! The fp16 oracle below is written from the bit fields, not from the decoder,
 //! so the exhaustive round trip compares two independent implementations.
@@ -373,9 +373,8 @@ fn chunk_plan_case(ty: GgufType, block_bytes: usize, group_src: usize, group_byt
     }
 }
 
-/// A Q4_K group has the same 2 * 1152 = 2304 bytes as source and as tiles, so
-/// only Q6_K (3360 source bytes against 3584 tile bytes) tells `group_src` from
-/// `group_bytes`.
+/// A Q4_K group has the same 2 * 1152 = 2304 bytes as source and as tiles. Thus only Q6_K (3360
+/// source bytes against 3584 tile bytes) tells `group_src` from `group_bytes`.
 #[test]
 fn chunk_plans_hold_whole_groups_within_the_limit_and_at_least_one() {
     chunk_plan_case(GgufType::Q4K, 144, 2304, 2304);
@@ -603,10 +602,10 @@ fn row_range_rejects_partial_empty_and_overlong_ranges() {
 const Q5_0_BLOCK_BYTES: usize = 22;
 const Q5_0_TILE_BYTES: usize = 704;
 
-/// Source offset of tile byte `at` of tile `tile` (of `k / 128` per group) in
-/// group `group`, derived from the tile diagram alone: the region of `at`
-/// names the field, and the block `b = 4 * row + j` names the source block.
-/// Independent of `pack_q5_0`, which walks the source instead.
+/// Source offset of tile byte `at` of tile `tile` (of `k / 128` per group) in group `group`,
+/// derived from the tile diagram alone. The region of `at` names the field. The block
+/// `b = 4 * row + j` names the source block. Independent of `pack_q5_0`, which walks the
+/// source instead.
 fn q5_0_source_offset(group: usize, tile: usize, at: usize, k: usize) -> usize {
     let (field_start, region_start, width) = match at {
         0..64 => (0, 0, 2),
@@ -620,7 +619,7 @@ fn q5_0_source_offset(group: usize, tile: usize, at: usize, k: usize) -> usize {
     block * Q5_0_BLOCK_BYTES + field_start + byte
 }
 
-/// Tiles of `src` built from the offset table; for every group, tile and byte.
+/// Tiles of `src` built from the offset table, for every group, tile and byte.
 fn q5_0_tiles_by_table(src: &[u8], k: usize) -> Vec<u8> {
     let groups = src.len() / (8 * (k / 32) * Q5_0_BLOCK_BYTES);
     let mut tiles = Vec::new();

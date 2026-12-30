@@ -1,16 +1,16 @@
-//! The PLE feed: the host step that turns a token's n-gram rows and the residual stream into the
-//! stream update that layer `ple_layer` adds before its attention read.
+//! The PLE feed is the host step that turns a token's n-gram rows and residual stream into an
+//! update. Layer `ple_layer` adds that update before its attention read.
 //!
 //! WHAT: [`NgramRows`] takes the pack's n-gram file (opened by `FlashPackFiles` through the
-//! local-storage guard) and reads and decodes global rows (16 per token, 102 bytes each, random
-//! positions in a 30 GiB file on local NVMe). [`PleFeed`] holds the PLE vectors from the pack (the
-//! norms and the convolution, which the device does not hold) and a [`PleProjection`] for the two
-//! projections, and runs the existing host step (`ple::step`) over them, so the numbers are the
-//! host reference's. The update is `branches * hidden` F32 values (40 KiB).
+//! local-storage guard). It reads and decodes global rows: 16 per token, 102 bytes each, at random
+//! positions in a 30 GiB file on local NVMe. [`PleFeed`] holds the pack's PLE vectors (norms
+//! and convolution, which the device omits) and a [`PleProjection`] for the two projections. It
+//! runs the existing host step (`ple::step`) over them, so the numbers match the host reference.
+//! The update is `branches * hidden` F32 values (40 KiB).
 //! WHY three calls ([`PleFeed::plan`], [`PleFeed::gather`], [`PleFeed::update`]): the rows depend
-//! on the token history only, not on the residual stream, so a caller may gather on another thread
-//! while the device runs the layers before `ple_layer`; `gather` takes `&self` and no lock. Only
-//! `update` needs the stream (the query side of the gate) and mutates the convolution ring.
+//! only on token history, not on the residual stream. Thus a caller may gather on another thread
+//! while the device runs layers before `ple_layer`. The `gather` call takes `&self` and no lock.
+//! Only `update` needs the stream (the query side of the gate) and mutates the convolution ring.
 //!
 //! The pack carries no `weight_scale` for the EXL3 n-gram table (the scale is inside each row's
 //! decode), so the step runs with scale 1. Hashing is `ple::plan_rows`, unchanged.
@@ -64,12 +64,12 @@ pub(in crate::family) trait NgramRowSource: Sync {
     fn vocab(&self) -> &[i64];
     /// The first global row of every head.
     fn offsets(&self) -> &[i64];
-    /// Asks for `rows` to be in the page cache by the time they are read, so the reads that
-    /// follow wait together instead of one behind the other. A hint: it changes no value and
-    /// refuses nothing, and a source whose rows are not file pages does nothing.
+    /// Asks the OS to load `rows` into the page cache before reads occur, so later reads wait
+    /// together rather than sequentially. This is only a hint: it changes no value and refuses
+    /// nothing. A source whose rows are not file pages does nothing.
     fn read_ahead(&self, _rows: &[u64]) {}
-    /// A pool that reads many rows at once, for the chunked prefill. A source without one
-    /// refuses; the feed then reads row by row.
+    /// A pool that reads many rows at once for chunked prefill. A source without a pool refuses.
+    /// The feed then reads row by row.
     fn reader(&self, _threads: usize) -> Result<RowReader, EngError> {
         Err(EngError::BadRequest(
             "this n-gram source has no bulk row reader".to_string(),
@@ -101,13 +101,14 @@ pub(in crate::family) struct PleKeyValue {
     pub(in crate::family) value: Vec<f32>,
 }
 
-/// The two projections of the PLE block, `key_proj` (`width x ple_embed`) and `value_proj`
-/// (`hidden x ple_embed`), applied to one embedding of `ple_embed` values. The step needs nothing
-/// else from the weights, so a route plugs in here: [`HostProjection`] is the F32 reference; the
-/// device route runs the same two matvecs on the card (one launch pair, one 44 KiB download).
+/// The two projections of the PLE block: `key_proj` (`width x ple_embed`) and `value_proj`
+/// (`hidden x ple_embed`). Both apply to one embedding of `ple_embed` values. The step needs
+/// nothing else from the weights, so a route plugs in here. [`HostProjection`] is the F32
+/// reference. The device route runs the same two matvecs on the card (one launch pair, one
+/// 44 KiB download).
 ///
-/// Not `Send`: the step runs on one thread, and the device route holds the step's `Rc` handles to
-/// the CUDA context and stream, which cannot move between threads.
+/// Not `Send`: the step runs on one thread. The device route holds the step's `Rc` handles to the
+/// CUDA context and stream, which cannot move between threads.
 pub(in crate::family) trait PleProjection {
     fn project(&mut self, embedding: &[f32]) -> Result<PleKeyValue, EngError>;
 }
@@ -187,12 +188,12 @@ impl HostProjection {
         self.threads
     }
 
-    /// One weight row dotted against four embeddings with the four folds interleaved. Each
-    /// sum still adds its products in index order starting from `-0.0` — the identity `Sum for
-    /// f32` folds from, which [`HostMatrix::matvec`]'s `.sum()` therefore uses — so the values
-    /// are bit-identical, an all-`-0.0` row included; only the interleaving differs, and the
-    /// fold order cannot see it. Interleaving breaks the dependent-add chain that otherwise
-    /// pins one dot to one add per weight load.
+    /// One weight row dotted against four embeddings with the four folds interleaved. Each sum
+    /// still adds its products in index order from `-0.0`, the identity `Sum for f32` folds from.
+    /// [`HostMatrix::matvec`]'s `.sum()` uses that same fold, so the values are bit-identical,
+    /// including an all-`-0.0` row. Only the interleaving differs, and the fold order cannot see
+    /// it. Interleaving breaks the dependent-add chain that otherwise pins one dot to one add per
+    /// weight load.
     fn row_dots(weights: &[f32], quad: [&[f32]; 4], embed: usize) -> [f32; 4] {
         let mut sums = [-0.0f32; 4];
         for column in 0..embed {
@@ -205,21 +206,21 @@ impl HostProjection {
         sums
     }
 
-    /// Tokens a blocked product computes against one weight row before the next weight row
-    /// streams in. A block's embeddings stay in cache while the 131 MB of weights sweep once
-    /// per block; bigger blocks mean fewer sweeps and more residency.
+    /// Tokens a blocked product computes against one weight row before the next weight row streams
+    /// in. A block's embeddings stay in cache while the 131 MB of weights sweep once per block.
+    /// Bigger blocks mean fewer sweeps and more residency.
     const BLOCK: usize = 32;
 
     /// Tokens one [`Self::row_dots`] call interleaves. Four independent folds give the
     /// scheduler four adds per weight load instead of one dependent chain.
     const UNROLL: usize = 4;
 
-    /// Chunk rows up to which [`Self::project_chunk`] takes the slab route. A judgement
-    /// call, not a measured crossover: the slab route streams each matrix's weights once per
-    /// chunk (split into per-thread slabs) for any row count, while the token route streams
-    /// them once per [`Self::BLOCK`]-token block per thread — fewer full sweeps once each
-    /// thread's run fits one block, which serving reaches around this width (serve chunks of
-    /// 16 rows: one sweep against eight).
+    /// Chunk rows up to which [`Self::project_chunk`] takes the slab route. This limit is a
+    /// judgement call, not a measured crossover. The slab route streams each matrix's weights once
+    /// per chunk (in per-thread slabs) for any row count. The token route streams them once per
+    /// [`Self::BLOCK`]-token block per thread. That gives fewer full sweeps after each thread's
+    /// run fits one block. Serving reaches that point around this width (serve chunks of 16 rows:
+    /// one sweep against eight).
     const SLAB_ROWS: usize = 128;
 
     /// Which `project_chunk` route `rows` takes: the slab route at or below [`Self::SLAB_ROWS`],
@@ -228,11 +229,11 @@ impl HostProjection {
         rows <= Self::SLAB_ROWS
     }
 
-    /// One thread's slab of one matrix: `run` weight rows folded against every token, results
-    /// laid out `sums[slab_row * tokens + token]`. Each weight row streams once and serves all
-    /// its tokens while hot; every element still folds its dot exactly as
-    /// [`HostMatrix::matvec`] does — the same sequential sum over the same products, only the
-    /// interleave across tokens differs, which the fold order cannot see.
+    /// One thread's slab of one matrix: `run` weight rows folded against every token. Results lie
+    /// at `sums[slab_row * tokens + token]`. Each weight row streams once and serves all its tokens
+    /// while hot. Every element still folds its dot exactly as [`HostMatrix::matvec`] does, with
+    /// the same sequential sum over the same products. Only the interleave across tokens differs,
+    /// and the fold order cannot see it.
     fn project_slab(
         matrix: &[f32],
         matrix_rows: usize,
@@ -267,15 +268,14 @@ impl HostProjection {
         sums
     }
 
-    /// The projections of a whole chunk in one product: `rows` embeddings of `key.cols`
-    /// values each, flattened. At or below [`Self::SLAB_ROWS`] each matrix's weights stream
-    /// ONCE per chunk, split into per-thread row slabs ([`Self::project_slab`]); above it the
-    /// token runs split over the projection threads (whole rows per thread, so no two threads
-    /// share an output element) and the tokens go [`Self::BLOCK`] at a time inside a run, each
-    /// weight row serving the whole block while hot. Every output element folds its dot
-    /// exactly as [`HostMatrix::matvec`] does — the same sequential `sum` over the same
-    /// products — so the pairs are bit-identical to per-token [`PleProjection::project`] calls
-    /// on both routes.
+    /// The projections of a whole chunk in one product: `rows` flattened embeddings of `key.cols`
+    /// values each. At or below [`Self::SLAB_ROWS`], each matrix's weights stream ONCE per chunk in
+    /// per-thread row slabs ([`Self::project_slab`]). Above that threshold, the token runs split
+    /// over the projection threads with whole rows per thread. No two threads share an output
+    /// element. Inside a run, tokens go [`Self::BLOCK`] at a time, and each weight row serves the
+    /// whole block while hot. Every output element folds its dot exactly as [`HostMatrix::matvec`]
+    /// does, with the same sequential `sum` over the same products. Thus the pairs are
+    /// bit-identical to per-token [`PleProjection::project`] calls on both routes.
     pub(in crate::family) fn project_chunk(
         &self,
         embeddings: &[f32],
@@ -431,7 +431,7 @@ impl PleProjection for HostProjection {
 pub(in crate::family) enum FeedWeight {
     Key,
     Value,
-    /// The table the step's `rows` calls address; the rows themselves are in [`Gathered`].
+    /// The table that the step's `rows` calls address. The rows themselves live in [`Gathered`].
     Table,
 }
 
@@ -451,7 +451,7 @@ impl Gathered {
         }
     }
 
-    /// The decoded values of global row `row`, if it was gathered for this token.
+    /// The decoded values of global row `row`, present for any row gathered for this token.
     pub(in crate::family) fn get(&self, row: u64) -> Option<&[f32]> {
         match self {
             Self::Serial(rows) => rows
@@ -464,9 +464,9 @@ impl Gathered {
     }
 }
 
-/// The projector the host step runs on: the key and value calls go to the [`PleProjection`] (one
-/// `project` call serves both, the step asks for the keys first and the value second on the same
-/// embedding) and table rows are served from a [`Gathered`].
+/// The projector that the host step runs on. Key and value calls go to the [`PleProjection`]. One
+/// `project` call serves both: the step asks for keys first and the value second on the same
+/// embedding. A [`Gathered`] serves table rows.
 struct FeedProjector<'g> {
     gathered: &'g Gathered,
     projection: &'g mut dyn PleProjection,
@@ -615,16 +615,17 @@ pub(in crate::family) struct PleFeed {
     rows: Box<dyn NgramRowSource>,
     vectors: PleVectors,
     projection: Box<dyn PleProjection>,
-    /// The device route's hand-off: when set, [`PleFeed::set_fixed`] installs a precomputed
-    /// key/value pair and `ple_update` returns it instead of running the projection.
+    /// The device route's hand-off. With this field set, [`PleFeed::set_fixed`] installs a
+    /// precomputed key/value pair, and `ple_update` returns that pair instead of running
+    /// the projection.
     fixed: Option<std::rc::Rc<FixedProjection>>,
     table: [FeedWeight; 1],
     table_rows: [u64; 1],
     state: PleState,
 }
 
-/// A [`PleProjection`] that returns pairs set from outside: the device route computes the
-/// chunk's projections on the card and hands each row's pair over before the host step runs.
+/// A [`PleProjection`] that returns pairs set from outside. The device route computes the chunk's
+/// projections on the card. It hands each row's pair over before the host step runs.
 pub(in crate::family) struct FixedProjection {
     pair: std::cell::RefCell<Option<PleKeyValue>>,
 }
@@ -636,7 +637,7 @@ impl FixedProjection {
         }
     }
 
-    /// Installs the pair the next `project` returns; the last write wins.
+    /// Installs the pair that the next `project` returns. The last write wins.
     pub(in crate::family) fn set(&self, pair: PleKeyValue) {
         *self.pair.borrow_mut() = Some(pair);
     }
@@ -751,10 +752,10 @@ impl PleFeed {
         ple::plan_rows(&self.shape, &self.weights(), self.state.history(), token)
     }
 
-    /// The plan for `token` as if `prefix` tokens had been fed after the current history: row
-    /// `i` of a chunk plans against the history it will have when its turn comes. The rows
-    /// depend on the history only, never on the residual stream, so the plans stay valid while
-    /// the device runs.
+    /// The plan for `token` computed as though `prefix` additional tokens followed the current
+    /// history. Row `i` of a chunk plans against the history present at its turn. The rows depend
+    /// only on the history, never on the residual stream, so the plans stay valid while the
+    /// device runs.
     pub(in crate::family) fn plan_after(
         &self,
         prefix: &[u32],
@@ -787,13 +788,13 @@ impl PleFeed {
         gather_rows(self.rows.as_ref(), plan)
     }
 
-    /// The PLE embedding of `token` as the chunk feeds assemble it: planned against the
-    /// history it will have when its turn comes (the `prefix` tokens before it in the
-    /// chunk), gathered, and the gathered rows concatenated in plan order. Returns the
-    /// gathered rows too — `pack_feeds::begin_chunk` keeps them pending for the update
-    /// pass. The per-token step projects the same values (its own `plan` + `gather`, the
-    /// rows unscaled while `WEIGHT_SCALE` is one); the chunk-embeddings test pins the two
-    /// assemblies together bit for bit.
+    /// The PLE embedding of `token` as the chunk feeds assemble it. The feed plans against the
+    /// history at that token's turn (the `prefix` tokens before it in the chunk). It gathers the
+    /// rows and concatenates them in plan order. It also returns the gathered rows:
+    /// `pack_feeds::begin_chunk` keeps them pending for the update pass. The per-token step
+    /// projects the same values using its own `plan` + `gather`, with rows unscaled
+    /// while `WEIGHT_SCALE` is one. The chunk-embeddings test pins the two assemblies together bit
+    /// for bit.
     pub(in crate::family) fn chunk_embedding(
         &self,
         prefix: &[u32],

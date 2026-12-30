@@ -1,13 +1,12 @@
-//! Safe launch wrapper of the sparse-attention sketch append: projects the post-norm, post-rope
-//! k rows of one step onto the fixed per-KV-head orthonormal basis and appends the fp16
-//! projections to the sketch plane of the query-aware sparse KV path
-//! (`sketch [n_kv_head][cells][rank]`, `cell = position`, value
-//! `RNE_f16(sum basis[h][r][d] * k[t][h][d])` accumulated by a fixed f32 shuffle tree;
-//! `basis` is f32 `[n_kv_head][rank][head_dim]`, output-major).
+//! Safe launch wrapper of the sparse-attention sketch append. It projects the post-norm, post-rope
+//! k rows of one step onto the fixed per-KV-head orthonormal basis. It appends the fp16 projections
+//! to the sketch plane of the query-aware sparse KV path (`sketch [n_kv_head][cells][rank]`,
+//! `cell = position`). The value is `RNE_f16(sum basis[h][r][d] * k[t][h][d])`, accumulated by a
+//! fixed f32 shuffle tree. `basis` is f32 `[n_kv_head][rank][head_dim]`, output-major.
 //!
-//! [`CudaContext::sparse_sketch`] queues one kernel on a [`DeviceStream`] and returns;
+//! [`CudaContext::sparse_sketch`] queues one kernel on a [`DeviceStream`] and returns.
 //! [`CudaContext::sparse_sketch_chunk`] is the prefill entry with a host base position. Both
-//! allocate nothing, copy nothing and never synchronize; a fault in the queued work surfaces at
+//! allocate nothing, copy nothing, and never synchronize. A fault in the queued work surfaces at
 //! the next synchronize of the stream and latches the backend there.
 //!
 //! The decode entry's `pos` word (`StepParams.pos`) is authoritative: token `t` goes to cell
@@ -15,11 +14,11 @@
 //! and `kv8_append` refuse it: nothing is written and mask 4 is OR-ed into the status word. The
 //! chunk entry's base position is a host value, checked here before any native call.
 //!
-//! Every argument is checked here, before any native call: the rules mirror the `valid_*`
-//! functions of `sparse_sketch.cu`, so the native entries cannot return `INVALID_ARGUMENT`
-//! (which would latch the backend). Local rules carry the tag `sparse_sketch: <rule>` or
-//! `sparse_sketch_chunk: <rule>`; size, alignment and overlap are refused by `require_fit` and
-//! `require_apart` with their own texts.
+//! Every argument is checked here, before any native call. The rules mirror the `valid_*` functions
+//! of `sparse_sketch.cu`, so the native entries cannot return `INVALID_ARGUMENT` (which would latch
+//! the backend). Local rules carry the tag `sparse_sketch: <rule>`
+//! or `sparse_sketch_chunk: <rule>`. `require_fit` and `require_apart` refuse size, alignment,
+//! and overlap with their own texts.
 
 use std::ffi::c_int;
 
@@ -44,9 +43,9 @@ pub(crate) const MAX_DECODE_ROWS: usize = 16;
 pub(crate) const MAX_CHUNK_ROWS: usize = 65_535;
 pub(crate) const MAX_CELLS: usize = (1 << 30) - 1;
 
-/// Geometry of one sketch append: `rows` tokens, `n_kv_head` kv heads, `head_dim` values per
-/// head (a multiple of 32), `rank` projection outputs per head, and `cells` plane cells per
-/// head (the KV capacity).
+/// Geometry of one sketch append. It holds `rows` tokens, `n_kv_head` kv heads, and `head_dim`
+/// values per head (a multiple of 32). It also holds `rank` projection outputs per head and `cells`
+/// plane cells per head (the KV capacity).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SparseSketchShape {
     pub(crate) rows: usize,
@@ -170,8 +169,8 @@ fn check_fit(data: &SparseSketchData<'_>, shape: &SparseSketchShape) -> Result<(
     require_fit("sketch", &data.sketch, shape.sketch_bytes(), 4)
 }
 
-/// Disjointness of the touched extents: the written sketch plane against the two read ranges;
-/// the read ranges may overlap each other.
+/// Disjointness of the touched extents: the written sketch plane against the two read ranges. The
+/// read ranges may overlap each other.
 fn check_apart(data: &SparseSketchData<'_>, shape: &SparseSketchShape) -> Result<(), EngError> {
     let sketch = Claim::of("sketch", &data.sketch, shape.sketch_bytes());
     for read in [
@@ -198,17 +197,18 @@ fn raw_data<'a>(
 }
 
 impl CudaContext {
-    /// Queues the sparse-attention sketch decode append of `data` on `stream`: `shape.rows`
-    /// tokens (1 to 16) of k, projected onto the basis and stored at cells `*pos .. *pos + rows`
-    /// of the sketch plane. Returns when the kernel is queued; the plane is valid after the
-    /// stream drained.
+    /// Queues the sparse-attention sketch decode append of `data` on `stream`. It projects
+    /// `shape.rows` tokens (1 to 16) of k onto the basis. It stores them at cells
+    /// `*pos .. *pos + rows` of the sketch plane. Returns after queuing the kernel. The plane is
+    /// valid after the stream drained.
     ///
     /// The device word `*pos` is authoritative. A word outside `0..=cells - rows` makes the
     /// launch write nothing and OR mask 4 into the status word (`StepParams.status`).
     ///
     /// Returns `BadRequest`, before any native call and with the backend unchanged, for a buffer
-    /// or stream of another context, a freed buffer, a shape the kernel refuses, a range that is
-    /// too short or misaligned, and a written range that overlaps another range of the call.
+    /// or stream of another context or a freed buffer. It also refuses a shape the kernel refuses,
+    /// or a range that is too short or misaligned. It refuses a written range that overlaps another
+    /// range of the call.
     pub(crate) fn sparse_sketch(
         &self,
         stream: &DeviceStream,
@@ -244,13 +244,13 @@ impl CudaContext {
         })
     }
 
-    /// Queues the sparse-attention sketch chunk append of `data` on `stream`: `shape.rows`
-    /// prefill tokens (1 to 65,535) of k, projected onto the basis and stored at cells
-    /// `pos0 .. pos0 + rows` of the sketch plane. Returns when the kernel is queued.
+    /// Queues the sparse-attention sketch chunk append of `data` on `stream`. It projects
+    /// `shape.rows` prefill tokens (1 to 65,535) of k onto the basis. It stores them at cells
+    /// `pos0 .. pos0 + rows` of the sketch plane. Returns after queuing the kernel.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// `pos0` that does not leave `rows` cells, and every refusal of [`Self::sparse_sketch`]
-    /// that does not concern the device words.
+    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a `pos0`
+    /// that does not leave `rows` cells. It also returns that error for every refusal of
+    /// [`Self::sparse_sketch`] that does not concern the device words.
     pub(crate) fn sparse_sketch_chunk(
         &self,
         stream: &DeviceStream,

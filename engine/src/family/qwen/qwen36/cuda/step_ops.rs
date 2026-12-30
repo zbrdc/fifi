@@ -1,27 +1,27 @@
-//! The launches of one decode token as DATA: the order in which the resident step queues its
-//! kernels, written once so the CPU tests can check it against the phase table of `step_plan.rs`.
-//! Pure host code.
+//! The launches of one decode token as DATA. This is the order in which the resident step queues
+//! its kernels. This order is written once so the CPU tests can check it against the phase table of
+//! `step_plan.rs`. Pure host code.
 //!
-//! One token is: `step_begin`, the embedding, for every layer the mixer block and the MoE block,
-//! the final norm, the `lm_head` projection, `argmax`, `step_advance`. The device runner executes
-//! the list op by op; the same list is what a graph capture records, so eager and captured runs
+//! One token runs `step_begin`, the embedding, and for each layer the mixer and MoE blocks. Then it
+//! runs the final norm, the `lm_head` projection, `argmax`, and `step_advance`. The device runner
+//! executes the list op by op. A graph capture records the same list, so eager and captured runs
 //! share one order.
 //!
 //! # The residual stream
 //!
 //! Two buffers alternate. The embedding writes `ResidA`. Layer `l` reads the residual from
-//! `resid_in(l)`; its mixer block adds its output into that buffer in place; its MoE block writes
+//! `resid_in(l)`. Its mixer block adds its output into that buffer in place. Its MoE block writes
 //! the layer output into `resid_out(l)`, the other buffer, which is `resid_in(l + 1)`. The final
 //! norm reads `final_resid`.
 //!
 //! # Poisoned step words
 //!
-//! The words `pos`, `kv_len` and `kv_slot` are read by a fixed set of kernels
-//! ([`POS_WORD_READERS`]). Each range-checks the word before it touches memory and has a test
-//! that runs the poisoned word (the poison-consumer rule). The Fp16 step reads the words through
-//! `attn_prep` and `attn_decode` alone; the Int8G32 mode adds three readers: the rows entry
-//! `attn_prep_rows` and `kv8_append` read `pos`, and `attn_decode_q8` reads `kv_len`. The
-//! embedding reads `token_id` only and has its own bad-id path (NaN row and status mask 4).
+//! A fixed set of kernels ([`POS_WORD_READERS`]) reads the words `pos`, `kv_len` and `kv_slot`.
+//! Each kernel range-checks the word before it touches memory and has a test that runs the poisoned
+//! word (the poison-consumer rule). The Fp16 step reads the words through `attn_prep`
+//! and `attn_decode` alone. The Int8G32 mode adds three readers. The rows entry `attn_prep_rows`
+//! and `kv8_append` read `pos`, and `attn_decode_q8` reads `kv_len`. The embedding reads `token_id`
+//! only and has its own bad-id path (NaN row and status mask 4).
 
 use super::step_plan::{Phase, Slot, writes_status};
 use crate::family::AttentionKind;
@@ -42,7 +42,7 @@ pub(super) enum StepOp {
     LmHead,
     /// Greedy argmax, the result pair, the LAST status writer.
     Argmax,
-    /// `pos`, `kv_len` and `kv_slot` move on by one; the last kernel.
+    /// `pos`, `kv_len` and `kv_slot` move on by one. This is the last kernel.
     Advance,
 }
 
@@ -146,10 +146,10 @@ pub(super) struct PosReader {
     pub(super) test: &'static str,
 }
 
-/// Every kernel of the step that touches `pos`, `kv_len` or `kv_slot`, in launch order. The
-/// Int8G32 kernels sit beside the Fp16 pair they replace: `attn_prep_rows` and `kv8_append`
-/// read `pos` (the append is never the first or only mask-4 writer: its guard equals the
-/// rows entry's, one launch earlier), and `attn_decode_q8` reads `kv_len`.
+/// Every kernel of the step that touches `pos`, `kv_len` or `kv_slot`, in launch order. The Int8G32
+/// kernels sit beside the Fp16 pair they replace. `attn_prep_rows` and `kv8_append` read `pos`,
+/// and `attn_decode_q8` reads `kv_len`. The append is never the first or only mask-4 writer: its
+/// guard equals the rows entry's, one launch earlier.
 pub(super) const POS_WORD_READERS: [PosReader; 7] = [
     PosReader {
         kernel: "step_begin",

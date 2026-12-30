@@ -1,11 +1,10 @@
 //! Cross-process reservation ledger for [`super::SharedDiskBudget`].
 //!
 //! One ledger directory per backing filesystem. Each live owner publishes
-//! `<pid>.disk.<instance>.json` under the same exclusive flock used by the host
-//! ledger. Admission scans peers, reaps dead owners, and charges only
-//! unmaterialized reservations against physical headroom: committed blocks are
-//! already reflected in the filesystem's free-space counter, so subtracting them
-//! again would double-charge physical backing.
+//! `<pid>.disk.<instance>.json` under the same exclusive flock used by the host ledger. Admission
+//! scans peers, reaps dead owners, and charges only unmaterialized reservations against physical
+//! headroom. The filesystem's free-space counter already reflects committed blocks, so subtracting
+//! them again would double-charge physical backing.
 //!
 //! A record is bound to the filesystem identity (`st_dev` and `statvfs.f_fsid`).
 //! A remount or a replaced path changes that identity and fails closed instead
@@ -49,10 +48,10 @@ pub(crate) fn scope_key_for_path(path: &Path) -> u64 {
     u64::from_le_bytes(head).max(1)
 }
 
-/// One owner's durable accounting record. `reserved_bytes` is unmaterialized
-/// credit; `committed_bytes` is backing already reflected in filesystem usage;
-/// `retained_bytes` is committed backing pinned by active readers; and
-/// `failed_deletion_bytes` is backing whose unlink failed and still needs retry.
+/// One owner's durable accounting record. `reserved_bytes` is unmaterialized credit.
+/// `committed_bytes` is backing already reflected in filesystem usage. `retained_bytes` is
+/// committed backing that active readers pin. `failed_deletion_bytes` is backing whose unlink
+/// failed and still needs retry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DiskLedgerRecord {
     pub pid: u32,
@@ -84,8 +83,8 @@ pub(crate) struct DiskLedgerSnapshot {
     pub committed_bytes: u64,
     pub retained_bytes: u64,
     pub failed_deletion_bytes: u64,
-    /// Backing owned by a dead PID. Its bytes still occupy the filesystem; the
-    /// record is retained until an explicit reconciliation reclaims them.
+    /// Backing owned by a dead PID. Its bytes still occupy the filesystem. The record stays
+    /// until an explicit reconciliation reclaims those bytes.
     pub orphaned_bytes: u64,
     /// Unmaterialized credit that belonged to a dead PID. It is released, never
     /// charged against a live reservation.
@@ -359,8 +358,9 @@ impl DiskLedger {
         Ok(())
     }
 
-    /// Publishes `next` durably BEFORE advancing in-memory state; on write failure, leaves
-    /// `*guard` unchanged and latches `degraded` so subsequent scans and admissions fail closed.
+    /// Publishes `next` durably BEFORE advancing in-memory state. On write failure, this
+    /// method leaves `*guard` unchanged and latches `degraded` so subsequent scans
+    /// and admissions fail closed.
     fn publish_next_record(
         &self,
         _lock: &DiskLedgerLock<'_>,
@@ -522,10 +522,9 @@ impl DiskLedger {
         Ok(snap)
     }
 
-    /// Reads every peer record under the exclusive lock. Dead PIDs with non-zero
-    /// backing or reservations become orphaned evidence instead of silently
-    /// disappearing: their committed backing still occupies the filesystem and
-    /// must be reconciled explicitly.
+    /// Reads every peer record under the exclusive lock. Dead PIDs with non-zero backing
+    /// or reservations become orphaned evidence instead of silently disappearing. Their committed
+    /// backing still occupies the filesystem and requires explicit reconciliation.
     pub(crate) fn scan_locked(
         &self,
         lock: &DiskLedgerLock<'_>,
@@ -602,10 +601,9 @@ impl DiskLedger {
         self.admit_with_peers_locked(lock, &peers, tier, bytes, reserve_bytes)
     }
 
-    /// Settles one reservation exactly once: releases its credit and commits the
-    /// actual durable bytes. The caller's `active` flag makes the in-process
-    /// transition one-shot; the record generation makes the durable transition
-    /// observable.
+    /// Settles one reservation exactly once: releases its credit and commits the actual durable
+    /// bytes. The caller's `active` flag makes the in-process transition one-shot. The record
+    /// generation makes the durable transition observable.
     pub(crate) fn settle_locked(
         &self,
         lock: &DiskLedgerLock<'_>,
@@ -805,8 +803,8 @@ impl Drop for DiskLedger {
     }
 }
 
-/// Process start time from Linux `/proc/<pid>/stat` field 22, or zero when the
-/// platform or process cannot answer. Used to detect PID reuse.
+/// Process start time from Linux `/proc/<pid>/stat` field 22, or zero for a platform or process
+/// that cannot answer. Used to detect PID reuse.
 pub(crate) fn process_start_time(pid: u32) -> u64 {
     #[cfg(target_os = "linux")]
     {
@@ -859,10 +857,10 @@ pub(crate) fn filesystem_identity(dir: &Path) -> Result<(u64, u64), EngError> {
     Ok((device, stat.f_fsid))
 }
 
-/// Physical bytes allocated to `path`: `st_blocks * 512`, so a sparse file is
-/// charged for its blocks rather than its logical length. A hard-linked or
-/// shared-extent file is charged its proportional share by link count; this is
-/// conservative for reflinks whose link count is one, which are charged once.
+/// Physical bytes allocated to `path`: `st_blocks * 512`, charging a sparse file for its blocks
+/// rather than its logical length. The accounting charges a hard-linked or shared-extent file its
+/// proportional share by link count. This accounting is conservative for reflinks whose link count
+/// is one, because it charges them once.
 pub(crate) fn allocated_bytes(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;

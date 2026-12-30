@@ -1,11 +1,12 @@
 //! The step's disk tier for saved prefixes. This is a child of step, so device owners stay private.
 //!
-//! A pinned save is copied to the disk cache behind the request: the engine thread reads the
-//! held pinned slot in chunks while it has nothing else to do (between decode tokens, between
-//! prefill pieces, and while idle), and a writer thread hashes, checksums and stages them. A
-//! pinned-RAM miss looks the prompt up on disk first; a hit is read into a free pinned slot,
-//! verified in full, stored as an ordinary entry, and restored through the existing pinned path,
-//! so the disk tier adds no second restore code. Every failure here is a logged miss.
+//! A pinned save is copied to the disk cache behind the request. While the engine thread has
+//! nothing else to do, it reads the held pinned slot in chunks. These idle windows occur between
+//! decode tokens, between prefill pieces, and during idle time. A writer thread hashes, checksums,
+//! and stages the chunks. A pinned-RAM miss searches disk for the prompt first. A hit is read into
+//! a free pinned slot, verified in full, and stored as an ordinary entry. The existing pinned path
+//! then restores it. Thus the disk tier adds no second restore code. Every failure here is a
+//! logged miss.
 use super::super::{
     prefix::{CudaPrefillPath, CudaSavedPrefix, entry_bytes},
     state::{
@@ -50,11 +51,11 @@ impl SlotBytes for RefCell<PinnedBuf> {
     }
 }
 
-/// The Qwen3.6 engine as the host-store adapter sees it: its entries are pinned slots of the
-/// prefix pool, and a disk read lands in a free slot.
+/// The Qwen3.6 engine as seen by the host-store adapter. Its entries are pinned slots of the prefix
+/// pool. A disk read lands in a free slot.
 pub(crate) struct QwenFamily<'a> {
     layout: StateLayout,
-    /// The pool a disk read takes a slot from; absent when only the saves are in play.
+    /// The pool from which a disk read takes a slot. Absent for save-only operation.
     pool: Option<&'a mut PrefixPinPool>,
     stream: &'a DeviceStream,
     state: &'a ResidentState,
@@ -65,7 +66,7 @@ impl HostFamily for QwenFamily<'_> {
     type Path = (CudaPrefillPath, PrefixIdentity);
     type Landing = PinnedLanding;
 
-    /// A pinned entry offers its slot; a pageable one stays in memory only.
+    /// A pinned entry offers its slot. A pageable entry stays in memory only.
     fn view(&self, saved: &CudaSavedPrefix) -> Option<SnapshotView> {
         let CudaSavedPrefix::Pinned { state, .. } = saved else {
             return None;
@@ -132,9 +133,9 @@ impl HostFamily for QwenFamily<'_> {
     }
 }
 
-/// What a disk entry of this step was built under: the checkpoint, tokenizer and template digests
-/// and the state layout. The KV form (fp16 or int8) is part of the layout and of the numeric path,
-/// so an entry written under one form is never found by a load of the other.
+/// What a disk entry of this step was built under: the checkpoint, tokenizer, and template digests,
+/// and the state layout. The KV form (fp16 or int8) is part of the layout and of the numeric path.
+/// Thus an entry written under one form is never found by a load of the other.
 fn load_identity_of(
     identity: &crate::family::session::PrefixIdentity,
     layout: &StateLayout,
@@ -166,9 +167,9 @@ impl<'s> DiskOwner for QwenResidentStep<'s> {
         self.disk.as_mut()
     }
 
-    /// An entry that reaches storage outside the process names the weights, tokenizer and template
-    /// it was built under; a load that cannot says nothing to the tier. A restore takes a free
-    /// pinned slot from the pool; a write reads the held ones.
+    /// An entry that reaches storage outside the process names the weights, tokenizer, and template
+    /// it was built under. A load that cannot name them reports nothing to the tier. A restore
+    /// takes a free pinned slot from the pool. A write reads the held pinned slots.
     fn disk_parts(&mut self, restore: Option<()>) -> Option<DiskParts<'_, QwenFamily<'_>>> {
         if !self.prefix_identity.is_persistable() {
             return None;
@@ -228,8 +229,8 @@ impl QwenResidentStep<'_> {
         self.log_host_budget();
     }
 
-    /// Before a save takes a slot: when none is free because spills hold them, drops the spills
-    /// (counted) instead of making the save fail or wait.
+    /// Before a save takes a slot, with no free slot because spills hold slots, this method drops
+    /// the spills (counted). This avoids making the save fail or wait for those spills.
     pub(super) fn free_slot_for_save(&mut self) {
         let Some(pool) = self.prefix_pins.as_ref() else {
             return;
@@ -240,9 +241,9 @@ impl QwenResidentStep<'_> {
         }
     }
 
-    /// Logs a failure of the engine's background work, at most once in `BACKGROUND_ERROR_GAP`: the
-    /// worker polls every few milliseconds, and a state that stays failed would otherwise fill
-    /// the log.
+    /// Logs a failure of the engine's background work, at most once in `BACKGROUND_ERROR_GAP`. The
+    /// worker polls every few milliseconds. Without this limit, a state that stays failed would
+    /// fill the log.
     pub(crate) fn note_background_error(&mut self, when: &str, error: &EngError) {
         let now = Instant::now();
         if self
@@ -268,8 +269,8 @@ impl QwenResidentStep<'_> {
     }
 
     /// The tier facts of the restore that just covered `covered` tokens. A restore served from
-    /// pinned memory names its source; one that promoted a disk entry names the disk and what
-    /// the read cost.
+    /// pinned memory names its source. A restore that promoted a disk entry names the disk and the
+    /// read cost.
     pub(super) fn restore_tier(&mut self, covered: usize) -> crate::sched::job::PrefixTier {
         let source = self.restore_source.take();
         self.restore_tier_of(covered, source)

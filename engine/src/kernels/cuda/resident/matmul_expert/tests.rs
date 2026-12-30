@@ -8,8 +8,8 @@
 //! The owner counts and the queued work are process-wide, so these tests assume
 //! `--test-threads=1`, as the device suite is always run.
 //!
-//! Each refusal is checked by the text of its error as well as its variant, so a test fails when
-//! another check refuses the call instead of the one under test.
+//! Each refusal checks both the error text and the error variant. Thus a test fails for a refusal
+//! from another check instead of the one under test.
 
 use super::{ExpertCall, ExpertSelect, ExpertStack};
 use crate::EngError;
@@ -69,8 +69,8 @@ impl Rig {
         Self::with_weight(ctx, weight, testkit::input(m, k), k, ids)
     }
 
-    /// Packs `x` (rows of `k` values) against `weight` and drains the stream; a Q5_0 weight
-    /// stages each row zero-padded to the 256 grid.
+    /// Packs `x` (rows of `k` values) against `weight` and drains the stream. A Q5_0 weight stages
+    /// each row zero-padded to the 256 grid.
     fn with_weight(
         ctx: CudaContext,
         weight: TiledWeight,
@@ -280,7 +280,7 @@ enum Owner {
     Other,
 }
 
-/// One call of the refusal table, as numbers. `VALID` is accepted; each case changes a field.
+/// One call of the refusal table, as numbers. `VALID` is accepted. Each case changes a field.
 #[derive(Clone, Copy)]
 struct Spec {
     experts: usize,
@@ -320,7 +320,8 @@ fn y_sentinel(ctx: &CudaContext) -> DeviceBuffer {
     testkit::upload_filled(ctx, 0xFF, 1024)
 }
 
-/// Runs the call `spec` describes against the rig; nothing here is expected to launch except `VALID`.
+/// Runs the call `spec` describes against the rig. Nothing here is expected to launch
+/// except `VALID`.
 fn attempt(rig: &Rig, y: &DeviceBuffer, other: &Other, spec: Spec) -> Result<(), EngError> {
     let ids_source = match spec.ids_of {
         Owner::Own => &rig.ids,
@@ -355,9 +356,10 @@ fn attempt(rig: &Rig, y: &DeviceBuffer, other: &Other, spec: Spec) -> Result<(),
     rig.ctx.matmul_expert(stream, call)
 }
 
-/// The refusal table against `rig` (one token, ids `[3, 15, 0, 9]`, 16 experts of 64 rows): each
-/// case is a `BadRequest` with the text of its check, nothing is queued, and the backend stays
-/// usable. The other context of the table is dropped on return (two contexts is the process limit).
+/// The refusal table runs against `rig` (one token, ids `[3, 15, 0, 9]`, 16 experts of 64 rows).
+/// Each case returns `BadRequest` with the text of its check, queues nothing, and leaves the
+/// backend usable. The other context of the table is dropped on return (two contexts is the
+/// process limit).
 fn assert_refusals(rig: &Rig) {
     let other_ctx = CudaContext::new().expect("second context");
     let other = Other {
@@ -664,7 +666,7 @@ fn assert_t3(label: &str, device: &[f32], reference: &[f64], rows: usize) -> f64
     worst
 }
 
-/// 4 experts of 2304 rows (Mellum's `ffn_down_exps` shape per expert), expert 2 selected: the
+/// 4 experts of 2304 rows (Mellum's `ffn_down_exps` shape per expert), expert 2 selected. The
 /// output equals the dense matmul of the same rows, bit for bit, and meets T3.
 fn assert_big_q5_0_expert(m: usize) -> f64 {
     const BIG_ROWS: usize = 2304;
@@ -834,9 +836,9 @@ fn the_vendored_entry_rejects_every_bad_shape_without_launching() {
         .expect("rejections leave the backend usable");
 }
 
-/// Host only: a `slot` above `i32::MAX` is refused before the launch. The wrapper path cannot
-/// reach it in a test (the ids range would need 8 GiB), so the check is tested as the pure
-/// function the wrapper calls.
+/// Host only: a `slot` above `i32::MAX` is refused before the launch. The wrapper path cannot reach
+/// that case in a test because the ids range would need 8 GiB. Thus the test exercises the check
+/// as the pure function called by the wrapper.
 #[test]
 fn values_the_native_layer_converts_to_c_int_are_checked_first() {
     let fits = i32::MAX as usize;

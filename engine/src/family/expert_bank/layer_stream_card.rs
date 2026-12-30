@@ -1,27 +1,29 @@
-//! The card half of layer-major expert streaming: an [`ExpertTransport`] that copies a layer's
-//! expert stacks from pinned host memory, or from the model file read in place, into staging
-//! slots on the card, on a copy stream ordered against the compute stream by events.
+//! The card half of layer-major expert streaming. Its [`ExpertTransport`] copies a layer's expert
+//! stacks from pinned host memory, or from the model file, into staging slots on the card. The
+//! transport reads the model file in place and uses a copy stream ordered against the compute
+//! stream by events.
 //!
-//! Layout. A layer has one or more stacks (gate, up, down), each `experts` equal records in the
-//! file's own quantization; the launches address expert `e` of a stack at `e * stack_bytes /
-//! experts`. A staging slot holds, for each distinct (stack index, byte count, shape) of the
-//! model, one device buffer of exactly that size, so a stack the transport staged can be a
-//! [`NativeWeight`] over its own buffer ([`CardTransport::staged`]): the launches that read a
-//! resident stack read the staged one unchanged, and layers of different size or quantization
-//! each get a buffer that fits them. A whole-layer copy and a subset copy both leave expert `e`
-//! at its natural offset, so the router's ids index the staged stack unchanged.
+//! Layout. A layer has one or more stacks (gate, up, down), each holding `experts` equal records in
+//! the file's own quantization. The launches address expert `e` of a stack at
+//! `e * stack_bytes / experts`. For each distinct (stack index, byte count, shape) of the model, a
+//! staging slot holds one device buffer of exactly that size. Thus a staged stack can be a
+//! [`NativeWeight`] over its own buffer ([`CardTransport::staged`]). The launches that read a
+//! resident stack read the staged one unchanged. Layers of different size or quantization each get
+//! a buffer that fits them. A whole-layer copy and a subset copy both leave expert `e` at its
+//! natural offset. Thus the router's ids index the staged stack unchanged.
 //!
-//! Order. `begin` makes the copy stream wait for the slot's `used` event (recorded on the compute
-//! stream by `release`, so a copy never overwrites bytes a launch still reads), queues the
-//! copies, and records the slot's `copied` event. The consumer makes its compute stream wait on
-//! [`CardTransport::copied`] before the first launch that reads the slot. `wait` blocks the host
-//! until the copies finished, so the seconds it reports are the copy stream's own (timing events
-//! around the copies) and the seconds the host spends inside `wait` are the exposed part.
+//! Order. `begin` makes the copy stream wait for the slot's `used` event, queues the copies,
+//! and records the slot's `copied` event. `release` records the used event on the compute stream,
+//! so a copy never overwrites bytes a launch still reads. The consumer makes its compute stream
+//! wait on [`CardTransport::copied`] before the first launch that reads the slot. `wait` blocks
+//! the host until the copies finished. Thus the seconds it reports are the copy stream's own
+//! (from timing events around the copies). The seconds the host spends inside `wait` are the
+//! exposed part.
 //!
-//! Sources. A pinned source is page-locked host memory the caller filled at load (the copy is
-//! one asynchronous transfer per stack, or per coalesced expert run for a subset). A file source is
-//! read in place into the slot's pinned bounce buffer on `begin` (the host is busy for the read,
-//! which the report counts in `read_seconds`) and then copied the same way.
+//! Sources. A pinned source is page-locked host memory the caller filled at load. Its copy is one
+//! asynchronous transfer per stack, or per coalesced expert run for a subset. A file source is read
+//! in place into the slot's pinned bounce buffer on `begin`, and then copied the same way. The host
+//! is busy during the read, which the report counts in `read_seconds`.
 
 use std::{fs::File, os::unix::fs::FileExt, sync::Arc, time::Instant};
 
@@ -46,9 +48,9 @@ fn transport_error(detail: String) -> EngError {
 pub(crate) enum StackHome {
     /// In the pinned buffer `buf` of the transport's store, from `offset`.
     Pinned { buf: usize, offset: usize },
-    /// In a model file, from `offset`. Reads through `direct` (a handle opened for direct reads,
-    /// several threads at once) in sector-aligned extents when there is one — whole layers
-    /// directly, subsets as coalesced overlapping-sector runs; otherwise falls back to `file`.
+    /// In a model file, from `offset`. With a `direct` handle (opened for direct reads, several
+    /// threads at once), reads sector-aligned extents: whole layers directly, and subsets
+    /// as coalesced overlapping-sector runs. Without a direct handle, falls back to `file`.
     File {
         file: Arc<File>,
         direct: Option<Arc<File>>,
@@ -56,7 +58,7 @@ pub(crate) enum StackHome {
     },
 }
 
-/// The quantization and shape of a stack, when the staged copy is read as a [`NativeWeight`].
+/// The quantization and shape of a stack for a staged copy read as a [`NativeWeight`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct StackShape {
     pub(crate) quant: QuantType,
@@ -176,7 +178,7 @@ fn coalesce_expert_runs(
 
 /// Converts sorted, disjoint, in-range contiguous expert runs (as produced by
 /// [`coalesce_expert_runs`]) into sector-aligned direct-read spans
-/// `(bounce_base, file_offset, raw_bytes, span_len)`, merging strictly overlapping sectors so no
+/// `(bounce_base, file_offset, raw_bytes, span_len)`. Merges strictly overlapping sectors so no
 /// physical disk sector is read twice per layer visit.
 fn merge_direct_subset_spans(
     runs: &[(usize, usize)],
@@ -207,10 +209,10 @@ fn merge_direct_subset_spans(
 }
 
 impl<'a> CardTransport<'a> {
-    /// Allocates `slots` staging slots on the card (and a bounce buffer per slot when any layer
-    /// is read from a file). `layers[l]` lists the stacks of layer `l`; every layer has the same
-    /// number of stacks and `experts` equal records per stack. `store` holds the pinned buffers
-    /// the [`StackHome::Pinned`] spans index.
+    /// Allocates `slots` staging slots on the card. With any layer read from a file, each slot also
+    /// gets a bounce buffer. `layers[l]` lists the stacks of layer `l`. Every layer has the same
+    /// number of stacks and `experts` equal records per stack. `store` holds the pinned buffers the
+    /// [`StackHome::Pinned`] spans index.
     pub(crate) fn new(
         ctx: impl Into<Handle<'a, CudaContext>>,
         compute: impl Into<Handle<'a, DeviceStream>>,
@@ -398,8 +400,8 @@ impl<'a> CardTransport<'a> {
         self.read_seconds
     }
 
-    /// Reads `bytes` from `file` at `offset` directly into pinned `bounce` at `at`; returns the
-    /// host seconds it took (zero temporary heap buffer or extra memcpy).
+    /// Reads `bytes` from `file` at `offset` directly into pinned `bounce` at `at`. Returns the
+    /// host seconds the read took, with zero temporary heap buffer or extra memcpy.
     fn read_into(
         bounce: &mut PinnedBuf,
         at: usize,

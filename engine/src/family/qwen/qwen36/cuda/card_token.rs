@@ -1,29 +1,27 @@
 //! The eager two-card token driver: one whole decode token across every
 //! card - the assembly of the passing block drivers into a model step.
 //!
-//! The op order is the single-device `step_ops` list with the ring markers
-//! of `multi.rs` in place: `step_begin`; card 0 embeds and the embedded
-//! row rides ONE broadcast (`EmbedBroadcast`) so every card's residual
-//! stream starts identical; per layer the mixer block (`run_card_block`,
-//! its K/V gathers inside) then the MoE block (`run_card_moe_block`, its
-//! route broadcast and sums inside); optionally the final norm, the head projection
-//! over the card's own vocabulary shard and argmax; then `step_advance` on every card.
+//! The op order follows the single-device `step_ops` list with the ring markers of `multi.rs` in
+//! place. First, `step_begin` runs, and card 0 embeds the token. The embedded row rides one
+//! broadcast (`EmbedBroadcast`) so every card's residual stream starts identical. For each layer,
+//! the mixer block (`run_card_block`, with its K/V gathers inside) runs first. The MoE block
+//! (`run_card_moe_block`, with its route broadcast and sums inside) runs next. Optionally, the
+//! final norm, the head projection over the card's own vocabulary shard, and argmax run. Finally,
+//! `step_advance` runs on every card.
 //!
 //! The residual stream alternates exactly as single-device `resid_in`/
 //! `resid_out` pin: the embedding writes `ResidA`, layer `l`'s mixer adds
 //! into `resid_in(l)` in place, its MoE writes `resid_out(l)`, the final
 //! norm reads `final_resid(layers)`.
 //!
-//! The greedy token is MERGED ON THE HOST: each card's argmax covers its
-//! own `head_rows` shard (the card plan's `Logits` slot holds only those
-//! rows), and [`merge_head_candidates`] reproduces the native argmax
-//! contract over the concatenated shards - largest value, lowest GLOBAL
-//! id on a tie, a NaN never wins, all-NaN gives -1.
+//! The host merges the greedy token. Each card's argmax covers its own `head_rows` shard, and the
+//! card plan's `Logits` slot holds only those rows. [`merge_head_candidates`] reproduces the native
+//! argmax contract over the concatenated shards. It selects the largest value and the lowest global
+//! id on a tie. A NaN never wins, and all-NaN gives -1.
 //!
-//! The v1 failure model of `multi.rs` holds: the K/V gather pair is gated
-//! host-side before the append (inside `run_card_block`); every other
-//! exchange folds at the token's end - the caller reads every card's ring
-//! word and pair before accepting the token.
+//! The v1 failure model of `multi.rs` holds. Inside `run_card_block`, host-side logic gates the K/V
+//! gather pair before the append. Every other exchange folds at the token's end. The caller reads
+//! every card's ring word and pair before accepting the token.
 
 use crate::EngError;
 use crate::family::decode_step::launch::RouteBufs;
@@ -48,12 +46,11 @@ use crate::kernels::cuda::resident::step_params::ArgmaxCall;
 
 const F32: usize = size_of::<f32>();
 
-/// The global greedy token of the cards' head-shard candidates: `shards`
-/// are the shard logits rows in ascending `starts` order. The rule is the
-/// native argmax contract over the concatenated row - largest value, the
-/// lowest index on a tie, a NaN never wins, -1 when no value is
-/// comparable - so a two-card merge equals the one-card argmax whenever
-/// the shard rows equal the reference row's ranges.
+/// The global greedy token of the cards' head-shard candidates. `shards` holds the shard logits
+/// rows in ascending `starts` order. The rule matches the native argmax contract over the
+/// concatenated row. It selects the largest value, the lowest index on a tie, and never lets a NaN
+/// win. With no comparable value, it returns -1. Thus, for shard rows equal to the reference row's
+/// ranges, a two-card merge equals the one-card argmax.
 pub(crate) fn merge_head_candidates(shards: &[&[f32]], starts: &[usize]) -> i32 {
     let mut best: Option<(usize, f32)> = None;
     for (shard, &start) in shards.iter().zip(starts) {
@@ -83,20 +80,17 @@ pub(crate) enum CardHeadMode {
     Argmax,
 }
 
-/// Runs one whole decode token on every card. `kinds`/`ordinals` are the
-/// layer table's kinds and state ordinals in layer order; `mixers[card]`
-/// holds that card's mixer parts for every layer; `moe[layer][card]` its
-/// MoE weights; `block_ops[layer][card]` its mixer card op list
-/// (`CardKindOps::of`); `kv_runs[card]` its absolute K/V row range;
-/// `embed` card 0's native table; `output_norms[card]` and `heads[card]`
-/// the replicated final-norm row and the card's vocabulary-shard head;
-/// `admit_pos` the caller's committed row count (the token book is the
-/// CALLER's: write the step params of token 0 with
-/// `CardStack::write_step_params` before the first call, and for every
-/// later token write the merged token id into card 0's `TokenId` word -
-/// each card's own argmax writes its LOCAL id, which is not the global
-/// one - and let `step_advance`, run at each token's end, keep `pos` and
-/// `kv_len` moving). `head_mode` controls head projection and argmax.
+/// Runs one whole decode token on every card. `kinds`/`ordinals` holds the layer table's kinds
+/// and state ordinals in layer order. `mixers[card]` holds that card's mixer parts for every layer.
+/// `moe[layer][card]` holds that card's MoE weights. `block_ops[layer][card]` holds that card's
+/// mixer card op list (`CardKindOps::of`). `kv_runs[card]` holds that card's absolute K/V row
+/// range. `embed` holds card 0's native table. `output_norms[card]` and `heads[card]` hold the
+/// replicated final-norm row and the card's vocabulary-shard head. `admit_pos` is the caller's
+/// committed row count, and the caller owns the token book. Write the step params of token 0 with
+/// `CardStack::write_step_params` before the first call. For every later token, write the merged
+/// token id into card 0's `TokenId` word. Each card's own argmax writes its local id, which is not
+/// the global id. Let `step_advance`, run at each token's end, keep `pos` and `kv_len` moving.
+/// `head_mode` controls head projection and argmax.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_card_token(
     stack: &CardStack,

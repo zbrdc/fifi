@@ -5,7 +5,8 @@
 //! the same dual-regime prefill/restore EWMA admission policy without duplicating cost math.
 
 /// Opt-out switch for latency-aware NVMe restore admission (`T_restore + T_delta <= T_cold`).
-/// Default ON; set `FIFI_KV_DISK_COST_GATE=0`/`false`/`off`/`no` to force unconditional disk hits.
+/// Default is ON. Set `FIFI_KV_DISK_COST_GATE=0`/`false`/`off`/`no` to force unconditional
+/// disk hits.
 pub(crate) const KV_DISK_COST_GATE_VAR: &str = "FIFI_KV_DISK_COST_GATE";
 
 /// Minimum prefill rows required before recording a throughput sample into the prefill EWMA so
@@ -83,12 +84,12 @@ pub(crate) struct RestoreCostEstimate {
 }
 
 impl RestoreCostEstimate {
-    /// Estimated total prefill-completion latency when restoring the disk checkpoint.
+    /// Estimated total prefill-completion latency for restoring the disk checkpoint.
     pub(crate) fn total_restored_ms(self) -> f64 {
         self.restore_ms + self.delta_prefill_ms
     }
 
-    /// True when restoring from disk plus delta prefill is faster than or equal to recomputation.
+    /// Reports whether disk restore plus delta prefill is faster than or equal to recomputation.
     pub(crate) fn favors_restore(self) -> bool {
         self.total_restored_ms() <= self.cold_prefill_ms
     }
@@ -172,12 +173,12 @@ impl RestoreCostModel {
         push_restore_sample_for_test(bytes, ms);
     }
 
-    /// Estimates `T_restore + T_delta_prefill` vs `T_cold_prefill` once restore byte throughput
-    /// and the applicable prefill throughput regime have been measured.
+    /// Estimates `T_restore + T_delta_prefill` vs `T_cold_prefill` after measuring restore byte
+    /// throughput and the applicable prefill throughput regime.
     ///
-    /// Both arms execute `delta_rows` at the delta regime rate; cold recomputation replaces
-    /// `T_restore` with `bypassed_rows / bulk_rate` (requiring a bulk sample whenever
-    /// `bypassed_rows >= BULK_PREFILL_ROWS` so weight-bound MoE deltas never inflate `T_cold`).
+    /// Both arms execute `delta_rows` at the delta regime rate. Cold recomputation replaces
+    /// `T_restore` with `bypassed_rows / bulk_rate`. For `bypassed_rows >= BULK_PREFILL_ROWS`, cold
+    /// recomputation requires a bulk sample so weight-bound MoE deltas never inflate `T_cold`.
     pub(crate) fn estimate_restore_cost(
         &self,
         total_prompt_tokens: usize,

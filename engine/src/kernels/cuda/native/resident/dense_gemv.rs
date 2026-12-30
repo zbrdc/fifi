@@ -3,16 +3,16 @@
 //! Child of `native::resident`, so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The entry is called only through `CudaContext::launch_on`, on the owning thread and under
-//!   the dispatch guard. It only enqueues and returns the launch status.
+//! - The entry is called only through `CudaContext::launch_on`, on the owning thread and under the
+//!   dispatch guard. It only enqueues and returns the launch status.
 //! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. Sizes,
 //!   alignment and disjointness (`super::Span`) are proved again here on the extents the kernel
-//!   touches; the C entry repeats the checks on the addresses.
+//!   touches. The C entry repeats the checks on the addresses.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
 //! - The argument struct is a live local that the entry reads only during the call. Its `repr(C)`
-//!   mirror is private here and pinned by `const` asserts to the field order of `dense_gemv.h`.
-//!   No raw pointer and no unsafe function leaves this module.
+//!   mirror is private here and pinned by `const` asserts to the field order of `dense_gemv.h`. No
+//!   raw pointer and no unsafe function leaves this module.
 
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
@@ -226,7 +226,7 @@ pub(in crate::kernels::cuda) struct GemvDims {
     pub(in crate::kernels::cuda) ld_y: usize,
 }
 
-/// What one launch touches; see `dense_gemv.h` for the layouts.
+/// What one launch touches. See `dense_gemv.h` for the layouts.
 pub(in crate::kernels::cuda) struct DenseGemvRaw<'a> {
     pub(in crate::kernels::cuda) dims: GemvDims,
     pub(in crate::kernels::cuda) dtype: DenseDtype,
@@ -237,7 +237,7 @@ pub(in crate::kernels::cuda) struct DenseGemvRaw<'a> {
     pub(in crate::kernels::cuda) weight_visit: bool,
     /// The context's split-kernel choice (`DenseGroupPolicy::decode_split`).
     pub(in crate::kernels::cuda) decode_split: bool,
-    /// Ampere TF32 Tensor Core prefill GEMM (default on; `FIFI_CUDA_GEMM_FP_TC=0` rolls back).
+    /// Ampere TF32 Tensor Core prefill GEMM (default on, `FIFI_CUDA_GEMM_FP_TC=0` rolls back).
     pub(in crate::kernels::cuda) fp_tc: bool,
     /// Pre-Ampere (`sm_70`..`sm_75`) WMMA FP16->FP32 prefill GEMM (`FIFI_CUDA_GEMM_FP_WMMA=1`).
     pub(in crate::kernels::cuda) fp_wmma: bool,
@@ -251,8 +251,8 @@ pub(crate) struct DenseGemvBytes {
     pub(crate) y: usize,
 }
 
-/// `None` outside the limits of `dense_gemv.h` or when a size overflows. The last activation row
-/// and the last result row hold only `cols` and `rows` values: the strides pad between rows.
+/// `None` outside the limits of `dense_gemv.h` or on size overflow. The last activation row and the
+/// last result row hold only `cols` and `rows` values: the strides pad between rows.
 #[cfg(test)]
 pub(in crate::kernels::cuda) fn gemv_need(dims: GemvDims) -> Option<DenseGemvBytes> {
     typed_gemv_need(dims, DenseDtype::F16)
@@ -319,7 +319,7 @@ fn projection_need(dims: GemvDims, dtype: DenseDtype) -> Option<DenseGemvBytes> 
     })
 }
 
-/// The result is apart from both inputs; the inputs may share bytes.
+/// The result is apart from both inputs. The inputs may share bytes.
 fn check(call: &DenseGemvRaw<'_>, need: DenseGemvBytes) -> Result<(), DeviceFailure> {
     let sized = call.w.fits(need.w, call.dtype.weight_alignment())
         && call.x.fits(need.x, FLOAT)

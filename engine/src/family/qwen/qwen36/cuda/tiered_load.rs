@@ -1,11 +1,12 @@
-//! The load path of the tiered step: which tensors a tiered load uploads, what the bank sizes are
-//! checked against, and the host side built over the mapped GGUF.
+//! The load path of the tiered step. It covers which tensors a tiered load uploads. It also covers
+//! what bank sizes are checked against and the host side built over the mapped GGUF.
 //!
-//! WHAT: [`names_without_experts`] drops the routed expert stacks from the device tensor list (the
-//! banks hold the hot experts instead), [`plan_tiered_demand_summary`] solves hot banks and cold
-//! staging jointly through `family::tier_budget`, and [`build_tiered`] allocates the banks and
-//! builds the [`TieredHost`] over a read-only mapping of the checkpoint.
-//! WHY: the 20 GB checkpoint cannot be resident in 6 GiB; everything but the experts still is.
+//! WHAT: [`names_without_experts`] drops the routed expert stacks from the device tensor list,
+//! because the banks hold the hot experts instead. [`plan_tiered_demand_summary`] solves hot banks
+//! and cold staging jointly through `family::tier_budget`. [`build_tiered`] allocates the banks
+//! and builds the [`TieredHost`] over a read-only mapping of the checkpoint.
+//! WHY: the 20 GB checkpoint cannot be resident in 6 GiB. Everything but the experts is still
+//! resident.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -34,12 +35,12 @@ use crate::kernels::expert_cpu::ExpertShape;
 use crate::kernels::expert_cpu_q8k::DotBackend;
 use crate::weights::{GgufExpertIndex, GgufHeader, GgufType, LocatorError};
 
-/// The expert kernel of the tier's CPU pool: the per-32 group grid of the device path, not llama.cpp's
-/// Q8_K. Gate (b) failed with Q8_K at 80 percent CPU-served picks (p95 0.686 against the bound 0.651) and
-/// passed with this grid (0.478). The quantization policy mirrors CUDA's active `block_q8_1` writer
-/// (`FIFI_CUDA_Q8_1_ROUNDED`: fp16-rounded scale + ties-to-even by default, legacy f32-scale on rollback).
-/// The choice is pinned by the pure test below and, on the device, by the rule-C bounds; [`tier_pool`]
-/// is where the load and those tests share it.
+/// The expert kernel of the tier's CPU pool: the per-32 group grid of the device path, not
+/// llama.cpp's Q8_K. Gate (b) failed with Q8_K at 80 percent CPU-served picks (p95 0.686 against
+/// the bound 0.651) and passed with this grid (0.478). The quantization policy mirrors CUDA's
+/// active `block_q8_1` writer (`FIFI_CUDA_Q8_1_ROUNDED`: fp16-rounded scale + ties-to-even by
+/// default, legacy f32-scale on rollback). The pure test below pins the choice. On the device, the
+/// rule-C bounds pin it. The load and those tests share it through [`tier_pool`].
 fn tier_kernel() -> ExpertKernel {
     ExpertKernel::Q8g(
         DotBackend::detect(),
@@ -79,8 +80,9 @@ pub(super) fn geometry_of(dims: &StepDims, quant: [GgufType; 3]) -> ExpertBankGe
     }
 }
 
-/// The record types of the gate, up and down stacks of every layer, read from the header through
-/// the shared expert index; a type without a native kernel is refused with the tensor named.
+/// The record types of the gate, up, and down stacks of every layer. The function reads them from
+/// the header through the shared expert index. It refuses a type without a native kernel and names
+/// the tensor.
 pub(super) fn expert_quant(
     header: &GgufHeader,
     dims: &StepDims,
@@ -106,8 +108,8 @@ pub(super) fn expert_quant(
         .collect()
 }
 
-/// The geometry that sizes the plan: the layer whose three records are largest, so the bank and
-/// staging budgets hold for every layer of a file that mixes types.
+/// The geometry that sizes the plan is the layer whose three records are largest. Thus the bank
+/// and staging budgets hold for every layer of a file that mixes types.
 pub(super) fn planning_geometry(
     dims: &StepDims,
     quants: &[[GgufType; 3]],
@@ -136,8 +138,8 @@ pub(super) fn bank_slot_bytes(geometry: ExpertBankGeometry) -> Result<u64, EngEr
     Ok(minimum_bank / geometry.top_k as u64)
 }
 
-/// Refuses a plan whose banks do not fit `free` device bytes (legacy standalone helper kept for
-/// unit tests; runtime loads use [`plan_tiered_demand_summary`]).
+/// Refuses a plan whose banks do not fit `free` device bytes. This legacy standalone helper stays
+/// for unit tests. Runtime loads use [`plan_tiered_demand_summary`].
 #[cfg(test)]
 pub(super) fn admit_banks(
     free: u64,
@@ -210,7 +212,8 @@ pub(super) fn cold_cap_for(
     COLD_TARGET.min(usize::try_from(spare / per_depth.max(1)).unwrap_or(0))
 }
 
-/// Whether the tiered session takes the chunked prefill arm: always, unless `Q36_TIERED_CHUNK=0`.
+/// Whether the tiered session takes the chunked prefill arm. It always does, except
+/// with `Q36_TIERED_CHUNK=0`.
 pub(super) fn tiered_chunk_arm() -> bool {
     super::super::tiered::tiered_chunk_arm()
 }
@@ -331,9 +334,9 @@ pub(super) fn build_tiered(
     Ok((banks, host, cold))
 }
 
-/// Admits the banks against the free device memory (the weights, the KV cache and the step state
-/// are resident), builds the banks and the host and attaches them to `step`: the one tail shared by
-/// the serve start and the gate. `source` is the checkpoint header and its path.
+/// Admits the banks against free device memory while the weights, KV cache, and step state are
+/// resident. It builds the banks and the host and attaches them to `step`. This is the one tail
+/// shared by the serve start and the gate. `source` is the checkpoint header and its path.
 pub(super) fn attach_tiered_parts(
     step: &mut QwenResidentStep<'_>,
     ctx: &CudaContext,
@@ -376,8 +379,8 @@ pub(super) fn attach_tiered_parts(
     Ok(slots)
 }
 
-/// A page-locked copy of the checkpoint for the CPU pool and the bank fills to read, when the
-/// host budget admits one; `None` keeps them on the mapping. The line says which one serves.
+/// A page-locked copy of the checkpoint for the CPU pool and bank fills to read, subject to host
+/// budget admission. `None` keeps them on the mapping. The line says which source serves.
 fn pinned_copy(mapped: &MappedFile) -> Option<PinnedRegion> {
     let label = "q36 cuda: tiered expert store";
     let facts = match HostFacts::read(label, label) {
@@ -407,10 +410,10 @@ fn pinned_copy(mapped: &MappedFile) -> Option<PinnedRegion> {
 /// The device bytes kept free beside the banks: the loader's headroom (1 GiB).
 const ADMISSION_RESERVE: u64 = crate::family::mem::DEVICE.load_headroom;
 
-/// Builds the [`RouterGuess`] of the whole model straight from the checkpoint mapping:
-/// every layer's `ffn_gate_inp` router matrix and `post_attention_layernorm` weight are
-/// plain F32 in this family's files, so no dequantization is involved. `Err` names the
-/// first tensor that is missing or not the expected F32 `[experts, hidden]` shape.
+/// Builds the [`RouterGuess`] of the whole model straight from the checkpoint mapping. Every
+/// layer's `ffn_gate_inp` router matrix and `post_attention_layernorm` weight are plain F32 in this
+/// family's files. Thus no dequantization is involved. `Err` names the first tensor that is missing
+/// or not the expected F32 `[experts, hidden]` shape.
 fn build_router_guess(
     header: &GgufHeader,
     region: &Arc<dyn MappedRegion>,

@@ -1,23 +1,23 @@
 //! Safe wrapper of the pack kernel of a K-row verify window: [`CudaContext::pack_rows`].
 //!
-//! The rows kernel of the EXL3 projections writes each role's `m` output rows tight, `[m][n_i]`
+//! The rows kernel of the EXL3 projections writes each role's `m` output rows tight as `[m][n_i]`
 //! f32. The kernels that read a layer's projections read ONE row of `ld` floats with the roles at
-//! fixed column offsets: the delta rule reads z, beta and alpha at `z_off`, `beta_off` and
-//! `alpha_off` of one `proj` row; `attn_prep` and `attn_decode` read q, k and v at `0`, `k_off`
-//! and `v_off`. One launch per layer copies the tight sources into that row layout: z of a
-//! DeltaNet layer (beta and alpha are written straight into the row by the strided logits launch of
-//! `router_logits_rows_strided`, and the conv kernel reads the qkv output in place through its own
-//! `ld`), or q, k and v of an attention layer.
+//! fixed column offsets. The delta rule reads z, beta and alpha at `z_off`, `beta_off`
+//! and `alpha_off` of one `proj` row. `attn_prep` and `attn_decode` read q, k and v at `0`, `k_off`
+//! and `v_off`. One launch per layer copies the tight sources into that row layout. Those sources
+//! are z of a DeltaNet layer, or q, k and v of an attention layer. In a DeltaNet layer, the strided
+//! logits launch of `router_logits_rows_strided` writes beta and alpha straight into the row. The
+//! conv kernel reads the qkv output in place through its own `ld`.
 //!
-//! The copy is bit-exact: every element moves as one 32-bit word that no float instruction
-//! touches, so a NaN payload, a negative zero or a denormal arrives as it left, and a pack is
-//! equal to the single-row projections writing their outputs at the same columns. Columns of the
-//! destination that no segment covers are not written (the beta/alpha columns are another
-//! launch's).
+//! The copy is bit-exact: every element moves as one 32-bit word that no float instruction touches.
+//! Thus a NaN payload, a negative zero or a denormal arrives as it left. A pack equals the
+//! single-row projections that write their outputs at the same columns. The kernel does not write
+//! destination columns that no segment covers. The beta/alpha columns belong to another launch.
 //!
 //! Refused as `BadRequest` before any native call: a stream or range of another context, `m`
-//! outside 1..=16, 1..=3 segments, a segment of 0 or more than 65536 columns, a column range that
-//! ends past `ld` or overlaps another segment's, a range that is short or not 4-byte aligned, and a
+//! outside 1..=16, or a segment count outside 1..=3. Also refused: a segment of 0 or more
+//! than 65536 columns. Also refused: a column range that ends past `ld` or overlaps another
+//! segment's range. Also refused: a range that is short or not 4-byte aligned. Also refused: a
 //! source that overlaps the destination.
 
 use crate::EngError;

@@ -1,13 +1,12 @@
 //! Process-wide serialization and adapter leases of the CUDA backend.
 //!
-//! The CUDA backend follows the dispatch and lease rules of the other native
-//! backends: one dispatch guard serializes every native call across threads,
-//! and the process admits at most two adapter leases at once. Device buffers
-//! share their adapter's lease, so a slot stays held until the last buffer is
-//! freed.
+//! The CUDA backend follows the dispatch and lease rules of the other native backends. One dispatch
+//! guard serializes every native call across threads. The process admits at most two adapter leases
+//! at once. Device buffers share their adapter's lease, so a slot stays held until the last buffer
+//! is freed.
 //!
-//! The failure flag is passed in, not global here, so the tests can use their
-//! own flag and counter while other tests run native calls in parallel.
+//! The caller supplies the failure flag instead of using a global here. Thus the tests can use
+//! their own flag and counter while other tests run native calls in parallel.
 
 use std::{
     cell::Cell,
@@ -97,8 +96,8 @@ impl Lease {
     /// Admits one more adapter on `device` against `slots`, or reports why it
     /// cannot.
     ///
-    /// A terminal backend admits nothing, even when a slot is free. The caller
-    /// has already proved `device` is a visible ordinal; this records it.
+    /// A terminal backend admits nothing, even with a free slot. The caller has already proved
+    /// `device` is a visible ordinal. This method records the ordinal.
     pub(super) fn acquire_on(
         slots: &'static AtomicUsize,
         failed: &'static AtomicBool,

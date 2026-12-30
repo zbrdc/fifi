@@ -564,8 +564,8 @@ fn norm_is_the_lane_order_scale_and_refuses_to_normalize_in_place() {
     );
 }
 
-/// One launch over several states, `stride` rows apart with gaps between them, gives each state
-/// the bits of its own single-state launch: mix, then seal, then add.
+/// One launch over several states, `stride` rows apart with gaps between them, gives each state the
+/// bits of its own single-state launch. It runs mix, then seal, then add.
 #[test]
 fn states_in_one_launch_match_one_launch_each_bit_for_bit() {
     if !device_present("depth stream states") {
@@ -707,8 +707,8 @@ fn states_in_one_launch_match_one_launch_each_bit_for_bit() {
     assert_eq!(download(&health, &stream, 0, 1)[0], 0.0);
 }
 
-/// Six gate halves in one launch, each with its own health word, give each row the bits of its
-/// own one-row launch; then the refusals.
+/// Six gate halves in one launch, each with its own health word, give each row the bits of its own
+/// one-row launch. Then this test checks the refusals.
 #[test]
 fn norm_rows_match_one_row_each_bit_for_bit() {
     if !device_present("depth stream norm rows") {
@@ -796,8 +796,9 @@ fn norm_rows_match_one_row_each_bit_for_bit() {
     }]));
 }
 
-/// The mixes of a visit in one launch: four queries on one state (the bank) and one on another
-/// (the depth), each output the bits of its own single launch; then the refusals.
+/// The mixes of a visit run in one launch: four queries on one state (the bank) and one on
+/// another (the depth). Each output gets the bits of its own single launch. Then this test checks
+/// the refusals.
 #[test]
 fn mix_jobs_match_one_launch_each_bit_for_bit() {
     if !device_present("depth stream mix jobs") {

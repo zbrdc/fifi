@@ -158,11 +158,11 @@ fn plan_lifetimes_are_pinned() {
     assert_eq!(got, want);
 }
 
-/// The MoE block's contract, phase ordered on one stream: (1) router; (2) all expert gate/up
-/// matmuls and the shared gate/up; (3) shared swiglu; (4) per slot s: swiglu_pack(s) into the one
-/// `XfDown`, then down(s); (5) shared down; (6) combine. Every buffer's real first and last use is
-/// derived from this list; the plan must cover it, and buffers whose uses overlap in time must not
-/// share bytes.
+/// The MoE block's contract, phase ordered on one stream: (1) router. (2) all expert gate/up
+/// matmuls and the shared gate/up. (3) shared swiglu. (4) per slot s: swiglu_pack(s) into the one
+/// `XfDown`, then down(s). (5) shared down. (6) combine. Every buffer's real first and last use
+/// derives from this list. The plan must cover this list. Buffers whose uses overlap in time must
+/// not share bytes.
 #[test]
 fn phase_ordered_expert_buffers_never_alias() {
     use Phase as P;

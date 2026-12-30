@@ -1,23 +1,23 @@
-//! Safe launch wrapper of the sparse-attention relevance score: for every KV head, the softmax
-//! mass over the candidate range `[sink, kv_len - recent)` summed over the head's query lanes,
-//! from the F16 sketch plane and the basis (`scores f32 [n_kv_head][cells]`, candidates only;
-//! the exact contract is in the module docs of `sparse_reference.rs` and
-//! `native/resident/sparse_score.h`).
+//! Safe launch wrapper of the sparse-attention relevance score. For every KV head, the kernel sums
+//! the softmax mass over the candidate range `[sink, kv_len - recent)` across the head's query
+//! lanes. It reads the F16 sketch plane and the basis, and writes only candidate entries to
+//! `scores f32 [n_kv_head][cells]`. The exact contract is in the module docs of
+//! `sparse_reference.rs` and `native/resident/sparse_score.h`.
 //!
-//! [`CudaContext::sparse_score`] queues one kernel on a [`DeviceStream`] and returns; it
-//! allocates nothing, copies nothing and never synchronizes; a fault in the queued work
-//! surfaces at the next synchronize of the stream and latches the backend there.
+//! [`CudaContext::sparse_score`] queues one kernel on a [`DeviceStream`] and returns. It allocates
+//! nothing, copies nothing, and never synchronizes. A fault in the queued work surfaces at the next
+//! synchronize of the stream and latches the backend there.
 //!
-//! The decode entry's `pos` word (`StepParams.pos`) is authoritative: the scored kv length is
-//! `*pos + 1`. A word outside `0..cells` is refused on the device exactly as `attn_prep` and
-//! `kv8_append` refuse it: nothing is written and mask 4 is OR-ed into the status word. A kv
-//! length that leaves no candidates (`*pos + 1 <= sink + recent`) writes nothing and raises no
-//! mask; the caller takes the dense fallback.
+//! The decode entry's `pos` word (`StepParams.pos`) is authoritative. The scored kv length is
+//! `*pos + 1`. The device refuses a word outside `0..cells`, exactly as `attn_prep`
+//! and `kv8_append` refuse it. For such a word, the device writes nothing and ORs mask 4
+//! into the status word. A kv length that leaves no candidates (`*pos + 1 <= sink + recent`)
+//! writes nothing and raises no mask. The caller takes the dense fallback.
 //!
-//! Every argument is checked here, before any native call: the rules mirror the `valid_args`
-//! function of `sparse_score.cu`, so the native entry cannot return `INVALID_ARGUMENT` (which
-//! would latch the backend). Local rules carry the tag `sparse_score: <rule>`; size, alignment
-//! and overlap are refused by `require_fit` and `require_apart` with their own texts.
+//! Every argument is checked here before any native call. The rules mirror the `valid_args`
+//! function of `sparse_score.cu`, so the native entry cannot return `INVALID_ARGUMENT` (which would
+//! latch the backend). Local rules carry the tag `sparse_score: <rule>`. `require_fit`
+//! and `require_apart` refuse size, alignment, and overlap with their own texts.
 use std::ffi::c_int;
 
 use crate::EngError;
@@ -83,7 +83,7 @@ impl SparseScoreShape {
 /// - `q`: f32 `[n_q_head][head_dim]`, 4-byte aligned (post-norm, post-rope rows).
 /// - `basis`: f32 `[n_kv_head][rank][head_dim]`, 4-byte aligned, output-major.
 /// - `sketch`: fp16 `[n_kv_head][cells][rank]`, 4-byte aligned, `cell = position`.
-/// - `scores`: f32 `[n_kv_head][cells]`, 4-byte aligned; candidate cells only are written.
+/// - `scores`: f32 `[n_kv_head][cells]`, 4-byte aligned. The kernel writes candidate cells only.
 pub(crate) struct SparseScoreData<'b> {
     pub(crate) q: DeviceRange<'b>,
     pub(crate) basis: DeviceRange<'b>,
@@ -189,17 +189,18 @@ fn check_shape(shape: &SparseScoreShape) -> Result<SparseScoreInts, EngError> {
 }
 
 impl CudaContext {
-    /// Queues the sparse-attention relevance scoring of `data` on `stream`: one block of 256
+    /// Queues the sparse-attention relevance scoring of `data` on `stream`. One block of 256
     /// threads per KV head scores the candidate cells `[sink, *pos + 1 - recent)` of the sketch
-    /// plane. Returns when the kernel is queued; `scores` is valid after the stream drained.
+    /// plane. Returns after queuing the kernel. `scores` is valid after the stream drained.
     ///
     /// The device word `*pos` is authoritative (`kv_len = *pos + 1`). A word outside `0..cells`
     /// makes the launch write nothing and OR mask 4 into the status word. A kv length that
     /// leaves no candidates writes nothing and raises no mask.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a buffer
-    /// or stream of another context, a freed buffer, a shape the kernel refuses, a range that is
-    /// too short or misaligned, and a written range that overlaps another range of the call.
+    /// Returns `BadRequest` before any native call, with the backend unchanged. This applies to a
+    /// buffer or stream of another context, a freed buffer, or a shape the kernel refuses. It also
+    /// applies to a range that is too short or misaligned. It also applies to a written range
+    /// that overlaps another range of the call.
     pub(crate) fn sparse_score(
         &self,
         stream: &DeviceStream,

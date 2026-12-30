@@ -1,39 +1,42 @@
-//! The device router of the resident decode step: logits against the F32 router matrix, softmax,
-//! the top `k` probabilities, weights renormalized over the selected set, the sigmoid of the
-//! shared-expert gate (when the model has one) and a status bit for a faulty row.
+//! The device router of the resident decode step computes logits against the F32 router matrix. It
+//! computes softmax, the top `k` probabilities, and weights renormalized over the selected set. It
+//! also computes a status bit for a faulty row, plus the sigmoid of the shared-expert gate for
+//! models that have one.
 //!
-//! Routing runs on the device so that the expert ids never reach the host; the expert kernel
-//! reads them from device memory.
+//! Routing runs on the device so that the expert ids never reach the host. The expert kernel reads
+//! them from device memory.
 //!
 //! [`CudaContext::router`] queues two kernels on a [`DeviceStream`] and returns. It allocates
-//! nothing, copies nothing and never synchronizes; a fault in the queued work surfaces at the next
-//! synchronize of the stream and latches the backend there. The caller owns the order: `x` must
-//! hold its data before the call is queued, and `ids`, `weights`, `shared_gate` and `status` are
-//! read only behind the stream (an event, or a synchronize).
+//! nothing, copies nothing, and never synchronizes. A fault in the queued work surfaces at the next
+//! synchronize of the stream and latches the backend there. The caller owns the order. `x` must
+//! hold its data before the call is queued. Any read of `ids`, `weights`, `shared_gate`,
+//! and `status` must happen behind the stream (an event or a synchronize).
 //!
-//! The rule is the one of `route_experts` with `Router::SoftmaxTopK { renorm: true }`:
-//! `p = softmax(x . W^T)` over all `n_expert` logits, rank by `p` descending and then by the
-//! lower expert index, `weights = p / (sum of the selected p in rank order)`, and
+//! The rule is the one of `route_experts` with `Router::SoftmaxTopK { renorm: true }`. It
+//! computes `p = softmax(x . W^T)` over all `n_expert` logits. It ranks by `p` descending
+//! and then by the lower expert index. It sets
+//! `weights = p / (sum of the selected p in rank order)`. It sets
 //! `shared_gate = sigmoid(dot(x, w_shared))`. The device does the exp and the sums in f32 with a
-//! fixed order, so the values equal the host rule within the class R1 tolerance, not bit for bit.
-//! The order of the logits does not depend on the launch: a call of 8 or more rows (a prefill
-//! chunk) shares each load of the router matrix across a tile of tokens, a smaller one (decode)
-//! uses one warp per dot product, and the two give the same logit bits for every row (but for the
-//! sign of an exact zero when `hidden / 4` is not a multiple of 512, see `router.cu`).
+//! fixed order. Thus the values equal the host rule within the class R1 tolerance, not bit for
+//! bit. The order of the logits does not depend on the launch. A call of 8 or more rows (a
+//! prefill chunk) shares each load of the router matrix across a tile of tokens. A smaller call
+//! (decode) uses one warp per dot product. Both give the same logit bits for every row. The sole
+//! exception is the sign of an exact zero for any `hidden / 4` that is not a multiple of 512
+//! (see `router.cu`).
 //!
-//! Fault convention: a row is faulty when a logit is not finite, when the softmax denominator or
-//! the selected sum is not a finite positive number, or when the gate dot is not finite. The
-//! faulty row gets ids -1 in every slot (an id outside `[0, n_expert)` makes the expert kernel
-//! write NaN), weights 0, gate 0, and [`ROUTER_STATUS_BIT`] is OR-ed into `status`. The router
-//! never clears `status`; the step start zeroes it. A router fault read after an invalid step
+//! Fault convention: a row is faulty for a non-finite logit or a non-finite gate dot. A row is also
+//! faulty for a softmax denominator or selected sum that is not a finite positive number. The
+//! faulty row gets ids -1 in every slot, weights 0, and gate 0. An id outside `[0, n_expert)` makes
+//! the expert kernel write NaN. The router also ORs [`ROUTER_STATUS_BIT`] into `status`. The router
+//! never clears `status`. The step zeroes it at entry. A router fault read after an invalid step
 //! state (status mask 4) is not a model fault.
 //!
-//! Every range is a checked [`DeviceRange`]. Before any native call the wrapper proves that the
-//! stream and every buffer belong to this context, the shape limits, that each range holds the
-//! bytes the call uses and is aligned, and that the ranges the launch writes overlap no other
-//! range of the call. `native::resident::router` and the C entry repeat these checks, so a
-//! rejection is always a `BadRequest` here and never a terminal adapter failure. A refused call
-//! changes nothing.
+//! Every range is a checked [`DeviceRange`]. Before any native call, the wrapper proves that the
+//! stream and every buffer belong to this context. It also proves the shape limits and that each
+//! range is aligned and holds the bytes the call uses. It proves that the ranges the launch writes
+//! overlap no other range of the call. `native::resident::router` and the C entry repeat these
+//! checks. Thus a rejection is always a `BadRequest` here and never a terminal adapter failure. A
+//! refused call changes nothing.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "staged for the resident decode step")
@@ -56,7 +59,7 @@ const MAX_HIDDEN: usize = 65536;
 const MAX_EXPERTS: usize = 512;
 const MAX_TOP_K: usize = 32;
 
-/// Qwen3.6 is `hidden` 2048, `n_expert` 256, `top_k` 8, `m` 1; Flash-Next is `hidden` 2560,
+/// Qwen3.6 is `hidden` 2048, `n_expert` 256, `top_k` 8, `m` 1. Flash-Next is `hidden` 2560,
 /// `n_expert` 512, `top_k` 10.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RouterShape {
@@ -75,15 +78,15 @@ pub(crate) struct RouterWeights<'b> {
 }
 
 pub(crate) struct RouterOut<'b> {
-    /// i32 `[m][top_k]` in rank order; -1 in every slot of a faulty row.
+    /// i32 `[m][top_k]` in rank order. It holds -1 in every slot of a faulty row.
     pub(crate) ids: DeviceRange<'b>,
-    /// f32 `[m][top_k]`, `p_i / sum(p)` over the selected set; 0 on a faulty row.
+    /// f32 `[m][top_k]`, `p_i / sum(p)` over the selected set. It is 0 on a faulty row.
     pub(crate) weights: DeviceRange<'b>,
-    /// f32 `[m]`, `sigmoid(dot(x, w_shared))`; 0 on a faulty row. `Some` exactly when
-    /// `w_shared` is.
+    /// f32 `[m]`, `sigmoid(dot(x, w_shared))`. It is 0 on a faulty row. This field is `Some` for
+    /// the exact same calls as `w_shared`.
     pub(crate) shared_gate: Option<DeviceRange<'b>>,
-    /// One device i32 word; [`ROUTER_STATUS_BIT`] is OR-ed in when any row is faulty. At least 4
-    /// bytes, 4-aligned.
+    /// One device i32 word. The router ORs in [`ROUTER_STATUS_BIT`] for any faulty row. It holds at
+    /// least 4 bytes and is 4-aligned.
     pub(crate) status: DeviceRange<'b>,
 }
 
@@ -92,7 +95,7 @@ pub(crate) struct RouterCall<'b> {
     /// f32 `[m][hidden]`, 16-byte aligned: the normalized row, not its fp16 pack.
     pub(crate) x: DeviceRange<'b>,
     pub(crate) weights: RouterWeights<'b>,
-    /// f32 scratch `[m][n_expert + 1]` ([`router_logits_bytes`] bytes); the last column holds the
+    /// f32 scratch `[m][n_expert + 1]` ([`router_logits_bytes`] bytes). The last column holds the
     /// shared-gate dot.
     pub(crate) logits: DeviceRange<'b>,
     pub(crate) out: RouterOut<'b>,
@@ -254,10 +257,10 @@ impl CudaContext {
         })
     }
 
-    /// Queues the router of `call` on `stream`: the logits kernel, then the selection kernel (a
-    /// warp per token row: softmax, the top `top_k` by probability then lower index,
-    /// renormalization, the gate, the fault check). Returns when both are queued; it does not
-    /// wait.
+    /// Queues the router of `call` on `stream`. It queues the logits kernel, then the selection
+    /// kernel. The selection kernel runs one warp per token row. It computes softmax, the top
+    /// `top_k` by probability then lower index, renormalization, the gate, and the fault check. The
+    /// call returns after both kernels are queued. It does not wait.
     pub(crate) fn router(
         &self,
         stream: &DeviceStream,
@@ -269,8 +272,8 @@ impl CudaContext {
     }
 }
 
-/// Split router dot product. Input and weight rows are BF16-precision F32 storage;
-/// output is tightly packed F32 [m,n_expert], for shared BF16 publication next.
+/// Split router dot product. Input and weight rows are BF16-precision F32 storage. Output is
+/// tightly packed F32 [m,n_expert], for shared BF16 publication next.
 pub(crate) struct RouterLogitsCall<'a> {
     pub(crate) shape: RouterShape,
     pub(crate) x: DeviceRange<'a>,
@@ -368,8 +371,8 @@ impl CudaContext {
         self.launch_on(stream, move |raw| router_logits_launch(raw, io))
     }
 
-    /// Enqueues F32 sigmoid selection for every row. All raw logits are checked;
-    /// faulty rows set status bit0, IDs -1 and zero gates. Status is never cleared.
+    /// Enqueues F32 sigmoid selection for every row. The kernel checks all raw logits. Faulty rows
+    /// set status bit0, IDs -1, and zero gates. The kernel never clears status.
     pub(crate) fn router_sigmoid_select_rows(
         &self,
         stream: &DeviceStream,

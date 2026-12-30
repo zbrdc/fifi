@@ -1,27 +1,26 @@
 //! The persistent words of the resident step, shared by the families.
 //!
-//! `Word` names the three small regions that live in their own block (not in a
-//! step arena) because their address must be the same for every captured graph
-//! of every row count and for the prefill path: `StepParams` (32 bytes, the
-//! step parameters), `ResultPair` (8 bytes, `{token, status}`, copied by the
-//! host after a step) and `PrefillStatus` (4 bytes, zeroed by the host at chunk
-//! open). Every family state layout reads the same ABI from here; the offsets
-//! and sizes stay the contract the kernels, the attention path and
-//! `export_state` / `import_state` share.
+//! `Word` names three small regions in their own block, outside a step arena. The reason is
+//! that their address must stay the same for every captured graph of every row count and for the
+//! prefill path. The regions are `StepParams` (32 bytes, the step parameters), `ResultPair` (8
+//! bytes, `{token, status}`), and `PrefillStatus` (4 bytes). The host copies the result pair
+//! after a step and zeroes the prefill status at chunk open. Every family state layout reads the
+//! same ABI from here. The offsets and sizes stay the contract that the kernels, the attention
+//! path, and `export_state` / `import_state` share.
 
 use crate::kernels::cuda::resident::step_params::{RESULT_PAIR_BYTES, STEP_PARAMS_BYTES};
 
-/// Offsets inside a state pool are multiples of this many bytes (the `cudaMalloc` alignment, as
-/// in the arena planner); one slot per word, so a later word never lands inside an earlier
+/// Offsets inside a state pool are multiples of this many bytes (the `cudaMalloc` alignment, as in
+/// the arena planner). Each word gets one slot, so a later word never lands inside an earlier
 /// word's alignment padding.
 pub(in crate::family) const STATE_ALIGN: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Word {
     StepParams,
-    /// The result pair `{token, status}`; the host copies these 8 bytes after a step.
+    /// The result pair `{token, status}`. The host copies these 8 bytes after a step.
     ResultPair,
-    /// The prefill status word; the host zeroes it at chunk open
+    /// The prefill status word. The host zeroes it at chunk open
     /// (`ResidentState::clear_prefill_status`), not the first kernel of the chunk.
     PrefillStatus,
 }

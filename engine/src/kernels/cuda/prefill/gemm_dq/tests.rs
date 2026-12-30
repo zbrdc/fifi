@@ -1,7 +1,7 @@
-//! The Q5_K dequantizing GEMM against the CPU oracle: `weights::dequantize` of the same
-//! native blocks times an f32 matmul of the same activation, in the tolerance style of
-//! `resident/matvec_q/tests.rs` (the tolerance scales with the sum of absolute terms, so a
-//! random matrix cannot pass by accident).
+//! The Q5_K dequantizing GEMM against the CPU oracle: `weights::dequantize` of the same native
+//! blocks times an f32 matmul of the same activation. This uses the tolerance style of
+//! `resident/matvec_q/tests.rs`. The tolerance scales with the sum of absolute terms, so a random
+//! matrix cannot pass by accident.
 
 use super::*;
 use crate::kernels::cuda::testkit;
@@ -16,8 +16,8 @@ fn f16_of(bits: u16) -> f32 {
     testkit::f16_to_f32(bits)
 }
 
-/// Random-but-valid Q5_K blocks: sane d/dmin halves, random scales, qh and qs (the layout
-/// decodes any bits; the oracle reads the same bytes).
+/// Random-but-valid Q5_K blocks: sane d/dmin halves, random scales, qh, and qs. The layout decodes
+/// any bits, and the oracle reads the same bytes.
 fn build_weight(rows: usize, k: usize, seed: u64) -> Vec<u8> {
     let mut rng = testkit::Rng::new(seed);
     let mut bytes = vec![0u8; rows * (k / 256) * 176];
@@ -34,8 +34,8 @@ fn build_weight(rows: usize, k: usize, seed: u64) -> Vec<u8> {
 }
 
 /// y_ref[r][n] = sum_k dequant(w)[r][k] * f16(x[k][n]), with the absolute-term sum for the
-/// tolerance. The weight side is exact f32 dequant; the activation is the same f16 the kernel
-/// reads, so the only rounding is the kernel's f16 staging of the weight tile and f32
+/// tolerance. The weight side is exact f32 dequant. The activation is the same f16 the kernel
+/// reads. Thus the only rounding is the kernel's f16 staging of the weight tile and f32
 /// accumulation order.
 fn reference(w: &[u8], x: &[u16], rows: usize, k: usize, ncols: usize) -> (Vec<f64>, Vec<f64>) {
     let mut dequant_row = vec![0.0f32; k];
@@ -247,8 +247,8 @@ fn gemm_dq_q5k_matches_the_cpu_dequant_matmul() {
     println!("gemm dq q5k: max tolerance ratio {max_ratio:.3}");
 }
 
-/// One wrong group multiplier in one block must move an output past the tolerance: this
-/// pins that the bound above is tight enough to catch a single sub-block scale error.
+/// One wrong group multiplier in one block must move an output past the tolerance. This pins
+/// that the bound above is tight enough to catch a single sub-block scale error.
 #[test]
 fn gemm_dq_q5k_catches_one_wrong_group_scale() {
     if !testkit::device_present("gemm_dq_q5k_catches_one_wrong_group_scale") {
@@ -361,9 +361,9 @@ fn gemm_dq_q5k_is_deterministic_and_refuses_bad_shapes() {
     }
 }
 
-/// Kernel-only timing rig for the load-path follow-ups: builds the buffers once and
-/// times [queue + sync] of the GEMM alone on one prefill-shaped problem
-/// (rows 4096, k 4096, ncols 512 => 17.2 GFLOP per launch). `--ignored` only.
+/// Kernel-only timing rig for the load-path follow-ups. It builds the buffers once and times
+/// [queue + sync] of the GEMM alone on one prefill-shaped problem. The problem shape is rows
+/// 4096, k 4096, ncols 512 => 17.2 GFLOP per launch. `--ignored` only.
 #[test]
 #[ignore = "profile timing rig"]
 fn gemm_dq_q5k_profile_timing() {
@@ -416,10 +416,9 @@ fn gemm_dq_q5k_profile_timing() {
     );
 }
 
-/// The Q4_0 decoder of the same GEMM against the CPU oracle: the same GGUF
-/// blocks through `weights::dequantize`, whose Q4_0 arm is written from the
-/// ggml reference layout (low nibbles of `qs[0..16]` are values 0..16,
-/// high nibbles values 16..32).
+/// The Q4_0 decoder of the same GEMM against the CPU oracle. It decodes the same GGUF blocks
+/// through `weights::dequantize`, whose Q4_0 arm comes from the ggml reference layout. Low nibbles
+/// of `qs[0..16]` are values 0..16, and high nibbles are values 16..32.
 fn build_weight_q40(rows: usize, k: usize, seed: u64) -> Vec<u8> {
     let mut rng = testkit::Rng::new(seed);
     let mut bytes = vec![0u8; rows * (k / 32) * 18];
@@ -519,8 +518,8 @@ fn gemm_dq_q40_matches_the_cpu_dequant_matmul() {
     println!("gemm dq q40: max tolerance ratio {max_ratio:.3}");
 }
 
-/// One flipped code nibble in one block must move an output past the tolerance: the value
-/// shifts by 8 * d * x, which the absolute-term bound cannot hide.
+/// One flipped code nibble in one block must move an output past the tolerance. The value shifts by
+/// 8 * d * x, which the absolute-term bound cannot hide.
 #[test]
 fn gemm_dq_q40_catches_one_flipped_code() {
     if !testkit::device_present("gemm_dq_q40_catches_one_flipped_code") {
@@ -643,9 +642,9 @@ fn gemm_dq_q40_is_deterministic_and_refuses_bad_shapes() {
     assert!(ctx.gemm_dq_q40(&stream, short_w).is_err());
 }
 
-/// The Q3_K reference decodes the same GGUF blocks through `weights::dequantize`'s
-/// Q3_K arm, written from the ggml reference layout of the vendored `block_q3_K`
-/// (packed 6-bit group scales, low-2-bit codes, high-bit plane, f16 super scale).
+/// The Q3_K reference decodes the same GGUF blocks through `weights::dequantize`'s Q3_K arm.
+/// That arm comes from the ggml reference layout of the vendored `block_q3_K`. The layout stores
+/// packed 6-bit group scales, low-2-bit codes, high-bit plane, and f16 super scale.
 fn build_weight_q3k(rows: usize, k: usize, seed: u64) -> Vec<u8> {
     let mut rng = testkit::Rng::new(seed);
     let mut bytes = vec![0u8; rows * (k / 256) * 110];
@@ -969,8 +968,8 @@ fn gemm_dq_iq4xs_matches_the_cpu_dequant_matmul() {
     println!("gemm dq iq4xs: max tolerance ratio {max_ratio:.3}");
 }
 
-/// One wrong group scale in one block must move an output past the tolerance: this pins
-/// that the bound above is tight enough to catch a single sub-block scale error.
+/// One wrong group scale in one block must move an output past the tolerance. This pins that the
+/// bound above is tight enough to catch a single sub-block scale error.
 #[test]
 fn gemm_dq_q3k_catches_one_wrong_group_scale() {
     if !testkit::device_present("gemm_dq_q3k_catches_one_wrong_group_scale") {
@@ -1019,7 +1018,7 @@ fn gemm_dq_q3k_catches_one_wrong_group_scale() {
     );
 }
 
-/// One wrong sub-block scale in one block must move an output past the tolerance: this pins
+/// One wrong sub-block scale in one block must move an output past the tolerance. This pins
 /// that the bound above is tight enough to catch a single sub-block scale error.
 #[test]
 fn gemm_dq_iq4xs_catches_one_wrong_group_scale() {
@@ -1133,10 +1132,10 @@ fn gemm_dq_q3k_is_deterministic_and_refuses_bad_shapes() {
     }
 }
 
-/// The serve-path offsets: the fused in-projection reads its weight SEGMENT at a
-/// non-zero row offset and writes its output at a non-zero column offset inside the
-/// destination slot, with the f32 activation rows (x_f32) the family caller feeds.
-/// Both in-house dense types must match the CPU reference there.
+/// The serve-path offsets. The fused in-projection runs with the f32 activation rows (x_f32) the
+/// family caller feeds. It reads its weight SEGMENT at a non-zero row offset and writes its output
+/// at a non-zero column offset inside the destination slot. Both in-house dense types must match
+/// the CPU reference there.
 #[test]
 fn gemm_dq_inhouse_matches_the_reference_at_serve_offsets() {
     const NAME: &str = "gemm_dq_inhouse_matches_the_reference_at_serve_offsets";
@@ -1266,7 +1265,7 @@ fn gemm_dq_inhouse_matches_the_reference_at_serve_offsets() {
     println!("{NAME}: q5k and q40 match the CPU reference at serve offsets");
 }
 
-/// One K-quant block type behind the geometry-parameterised entry: its oracle entry, its
+/// One K-quant block type behind the geometry-parameterised entry. It records the oracle entry, the
 /// block size, and the offsets of the f16 halves a random block must keep sane.
 #[derive(Clone, Copy)]
 struct KType {
@@ -1289,8 +1288,8 @@ const Q6K: KType = KType {
     f16_at: &[208],
 };
 
-/// Random-but-valid blocks of a [`KType`]: sane scales at `f16_at`, every other byte random
-/// (the layout decodes any bits; the oracle reads the same bytes).
+/// Random-but-valid blocks of a [`KType`]: sane scales at `f16_at`, every other byte random. The
+/// layout decodes any bits, and the oracle reads the same bytes.
 fn build_weight_k(ty: KType, rows: usize, k: usize, seed: u64) -> Vec<u8> {
     let mut rng = testkit::Rng::new(seed);
     let mut bytes: Vec<u8> = (0..rows * (k / 256) * ty.block_bytes)
@@ -1339,9 +1338,9 @@ fn reference_k(
     (y, abs)
 }
 
-/// Q4_K and Q6_K through the geometry-parameterised entry, against the oracle, with the
-/// activations as f16 and as the f32 rows a prefill hands over (the kernel rounds those to the
-/// same f16, so one reference serves both). One column is the decode step's row.
+/// Q4_K and Q6_K through the geometry-parameterised entry, against the oracle. Tests pass
+/// activations as f16 and as the f32 rows a prefill hands over. The kernel rounds those rows to
+/// the same f16, so one reference serves both. One column is the decode step's row.
 #[test]
 fn gemm_dq_q4k_q6k_match_the_cpu_dequant_matmul() {
     if !testkit::device_present("gemm_dq_q4k_q6k_match_the_cpu_dequant_matmul") {

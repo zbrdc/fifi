@@ -1,17 +1,17 @@
-//! The device loop of the stage 1 gate: one `QwenResidentStep` per call, one untimed prompt pass
-//! (the warm-up), then the 128 timed decode steps of every run. The loop is thin:
-//! `rows`/`steps`/`phases`/`raw` compute the numbers, and the step's own `RunReport` supplies the
+//! The device loop of the stage 1 gate runs one `QwenResidentStep` per call. It runs one untimed
+//! prompt pass (the warm-up), then the 128 timed decode steps of every run. The loop is thin:
+//! `rows`/`steps`/`phases`/`raw` compute the numbers. The step's own `RunReport` supplies the
 //! capture outcome and the per-token sync and host-write counts, never the setting. On the step
-//! API, `replay` brackets the `run_token` call (the device step with its ONE synchronize; the pair
-//! and row copies the same call performs sit inside it), `readback` the copy of the 993 KB row into
-//! the preallocated host buffer, `host` the loop bookkeeping; the top-32, hash and log-sum-exp run
-//! after the clock stops (`analysis_ns`). The ~127 MB row buffers are allocated BEFORE the timer
-//! starts, so no allocation sits inside a timed region. The tokenizer bundle beside the GGUF
-//! supplies `QwenRules`: the eos ids and the sampler vocabulary come from the SAME loaded bundle,
-//! and the bundle is loaded BEFORE any device work (a missing tokenizer file fails in seconds, not
-//! after a 20 GB upload). The raw identities echo the settings' full-file `gguf_sha256` for the
-//! evaluator, and `INFERENCE_CUDA_SYNC_EACH=1` is refused unconditionally: it changes the timing
-//! the gate measures.
+//! API, `replay` brackets the `run_token` call (the device step with its ONE synchronize). The pair
+//! and row copies the same call performs sit inside that call. `readback` brackets the copy of the
+//! 993 KB row into the preallocated host buffer. `host` brackets the loop bookkeeping. The top-32,
+//! hash and log-sum-exp run after the clock stops (`analysis_ns`). The ~127 MB row buffers are
+//! allocated BEFORE the timer starts, so no allocation sits inside a timed region. The tokenizer
+//! bundle beside the GGUF supplies `QwenRules`. The eos ids and the sampler vocabulary come from
+//! the SAME loaded bundle. The bundle is loaded BEFORE any device work (a missing tokenizer file
+//! fails in seconds, not after a 20 GB upload). The raw identities echo the settings' full-file
+//! `gguf_sha256` for the evaluator. `INFERENCE_CUDA_SYNC_EACH=1` is refused unconditionally
+//! because it changes the timing the gate measures.
 
 use super::{
     GateReport, GateSettings,
@@ -129,9 +129,9 @@ fn row_values(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// The per-run capture flags from the step's own outcome, never the setting: only a captured
-/// run says `captured` and had a graph before the timed region; Eager with graph mode requested
-/// never ran the mode at all (the capture setting did not reach the step), which stops the call.
+/// The per-run capture flags from the step's own outcome, never the setting. Only a captured run
+/// says `captured` and had a graph before the timed region. Eager with graph mode requested never
+/// ran the mode at all (the capture setting did not reach the step). That case stops the call.
 fn capture_flags(outcome: CaptureOutcome, requested: bool) -> Result<(bool, bool), EngError> {
     match outcome {
         CaptureOutcome::Captured => Ok((true, true)),
@@ -144,7 +144,7 @@ fn capture_flags(outcome: CaptureOutcome, requested: bool) -> Result<(bool, bool
     }
 }
 
-/// The top-level raw document of schema `cuda-rd-raw/2`; the binary adds the identities only it
+/// The top-level raw document of schema `cuda-rd-raw/2`. The binary adds the identities only it
 /// knows (pid, exe, commit, GPU, driver).
 fn gate_doc(mode: Mode, identities: Value, prompts: Vec<Value>) -> Value {
     json!({
@@ -195,10 +195,10 @@ fn report(doc: Value) -> Result<GateReport, EngError> {
     })
 }
 
-/// The session options of the call: the settings' KV mode, one committed DeltaNet slot, no forked
-/// experts, a cache that holds every prompt plus the decode rows, and the layout DERIVED from the
-/// loaded weights (`CudaWeights::layout()`), never configured twice: the settings' `layout` chose
-/// the load, the step follows what landed.
+/// The session options of the call: the settings' KV mode, one committed DeltaNet slot, and no
+/// forked experts. The cache holds every prompt plus the decode rows. The layout is DERIVED from
+/// the loaded weights (`CudaWeights::layout()`), never configured twice. The settings' `layout`
+/// chose the load, and the step follows what landed.
 fn session_options(s: &GateSettings, layout: WeightLayout) -> Result<StepOptions, EngError> {
     Ok(StepOptions {
         kv_mode: s.kv_mode,
@@ -221,9 +221,9 @@ fn build_resources(
     StepResources::new(context, dims, &inventory, &session_options(s, layout)?)
 }
 
-/// The directory the pinned tokenizer bundle sits in: the GGUF's parent directory, never the
-/// GGUF path itself (the settings carry no tokenizer path; the pinned files sit beside the
-/// GGUF on the run host).
+/// The directory the pinned tokenizer bundle sits in: the GGUF's parent directory, never the GGUF
+/// path itself. The settings carry no tokenizer path. The pinned files sit beside the GGUF on the
+/// run host.
 fn bundle_dir(gguf: &Path) -> Result<PathBuf, EngError> {
     gguf.parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -231,9 +231,9 @@ fn bundle_dir(gguf: &Path) -> Result<PathBuf, EngError> {
         .ok_or_else(|| bad("the gguf path has no directory to read the tokenizer from"))
 }
 
-/// The pure seam of the tokenizer wiring: the eos ids and the sampler vocabulary come from the SAME
-/// loaded bundle — never hard-coded ids, never the padded head width. `device_gate` calls this
-/// seam with the loaded bundle's own numbers.
+/// The pure seam of the tokenizer wiring. The eos ids and the sampler vocabulary come from the SAME
+/// loaded bundle. The seam never uses hard-coded ids or the padded head width. `device_gate` calls
+/// this seam with the loaded bundle's own numbers.
 fn rules_from_bundle(
     eos: &[u32],
     vocab_size: usize,
@@ -246,10 +246,10 @@ fn rules_from_bundle(
     ))
 }
 
-/// The resident step over the loaded weights and the rules built from the tokenizer bundle BEFORE
-/// any device work (same bundle, no constants). `tokenizer_pin` checked the bundle's digests when
-/// it was loaded. The gate's capture setting is handed to the step here, before its first token, so
-/// a graph-mode call actually captures.
+/// The resident step over the loaded weights and the rules built from the tokenizer bundle
+/// BEFORE any device work (same bundle, no constants). `tokenizer_pin` checked the bundle's digests
+/// at load time. The gate's capture setting is handed to the step here, before its first token,
+/// so a graph-mode call actually captures.
 fn build_step<'a>(
     projector: &'a CudaProjector,
     res: &'a StepResources,
@@ -321,16 +321,16 @@ fn prefill(step: &mut QwenResidentStep<'_>, x: &RunInputs<'_>) -> Result<u32, En
 }
 
 /// The row buffers and `fed`, allocated BEFORE `PhaseTimer::start` so no allocation sits inside a
-/// timed region: one zeroed logits row per timed step and the fed vector at its full capacity. The
-/// caller passes the row length (`step.row_bytes()`), so the helper runs and is checked on the CPU,
-/// with no device.
+/// timed region. These are one zeroed logits row per timed step and the fed vector at its full
+/// capacity. The caller passes the row length (`step.row_bytes()`). So the helper runs and is
+/// checked on the CPU, with no device.
 fn alloc_rows(row_len: usize) -> (Vec<Vec<u8>>, Vec<u32>) {
     let rows: Vec<Vec<u8>> = (0..N_STEPS).map(|_| vec![0u8; row_len]).collect();
     (rows, Vec::with_capacity(N_STEPS))
 }
 
-/// One run: the prefill, then the 128 timed steps; on deadline expiry the region reports how
-/// many steps completed and the caller writes the incomplete document.
+/// One run: the prefill, then the 128 timed steps. On deadline expiry, the region reports how many
+/// steps completed and the caller writes the incomplete document.
 fn timed_region(
     step: &mut QwenResidentStep<'_>,
     x: &RunInputs<'_>,
@@ -413,8 +413,8 @@ fn run_json_of(t: &Timed, x: &RunInputs<'_>) -> Result<Value, EngError> {
     Ok(run)
 }
 
-/// The tiered counters of one run for the raw document: present only on a tiered call, so the
-/// run object of a plain call keeps its keys byte for byte.
+/// The tiered counters of one run for the raw document. They are present only on a tiered call,
+/// so the run object of a plain call keeps its keys byte for byte.
 fn tiered_json(sum: Option<&TokenReport>) -> Option<Value> {
     sum.map(|sum| {
         json!({
@@ -473,9 +473,9 @@ fn run_all(
     report(gate_doc(mode, identities, prompts))
 }
 
-/// Runs the whole gate call: the settings checks and the sync-each refusal, the tokenizer
-/// bundle and its rules (before any device work), the context, the load, the memory admission,
-/// the step, the prompt and run loop, and the raw JSON of schema `cuda-rd-raw/2`.
+/// Runs the whole gate call. First come the settings checks, the sync-each refusal, and the
+/// tokenizer bundle and its rules (before any device work). Then come the context, the load, the
+/// memory admission, the step, the prompt and run loop, and the raw JSON of schema `cuda-rd-raw/2`.
 pub(super) fn device_gate(s: &GateSettings) -> Result<GateReport, EngError> {
     let mode = check_settings(s)?;
     let sync_each = parse_sync_each(std::env::var(SYNC_EACH_VAR).ok().as_deref())?;

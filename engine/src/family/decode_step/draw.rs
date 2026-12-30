@@ -1,9 +1,9 @@
 //! Which device sampler a request's settings take, and the arguments each one is given.
 //!
-//! A request whose `top_k` is within the ranked width draws from the shortlist the card ranked
-//! (exact: nothing below the width can be drawn); greedy is the same draw at temperature 0. Any
-//! other request (no `top_k`, or one wider than the ranking) draws from the whole row. Both use the
-//! Philox uniform of the seed and the position, so a request replays the same tokens.
+//! A request whose `top_k` is within the ranked width draws from the shortlist the card ranked.
+//! This is exact: nothing below the width can be drawn. Greedy is the same draw at temperature 0.
+//! Any other request (no `top_k`, or one wider than the ranking) draws from the whole row. Both use
+//! the Philox uniform of the seed and the position, so a request replays the same tokens.
 
 use crate::EngError;
 use crate::family::sampler::{Sampler, SamplingParams};
@@ -30,10 +30,10 @@ pub(crate) enum DrawRoute {
     FullRow(SampleParams),
 }
 
-/// The `top_k` and `top_p` a device draw runs with for `params`, over rows of `vocab` logits, so
-/// that the device keeps the tokens the host sampler keeps. A `top_k` that reaches the vocabulary
-/// keeps every token (0). A `top_p` of zero, or one that casts to zero in f32, keeps the top
-/// token alone, which is `top_k` 1; the device refuses a zero `top_p` mid-generation.
+/// The `top_k` and `top_p` a device draw runs with for `params`, over rows of `vocab` logits. This
+/// lets the device keep the tokens the host sampler keeps. A `top_k` that reaches the vocabulary
+/// keeps every token (0). A `top_p` of zero, or one that casts to zero in f32, keeps the top token
+/// alone (`top_k` 1). The device refuses a zero `top_p` mid-generation.
 pub(crate) fn filters(params: SamplingParams, vocab: usize) -> (usize, f32) {
     let top_p = params.top_p() as f32;
     if top_p.is_nan() || top_p <= 0.0 {
@@ -65,8 +65,8 @@ pub(crate) fn kept_params(params: SamplingParams, vocab: usize) -> SamplingParam
     .unwrap_or(params)
 }
 
-/// Draws the next token on the host from one logits row, for a request whose sampler records its
-/// draws: only the host walk has the candidates to record.
+/// Draws the next token on the host from one logits row for a request whose sampler records its
+/// draws. Only the host walk has the candidates to record.
 pub(crate) fn host_draw(
     operation: &'static str,
     logits: &[f32],
@@ -83,9 +83,9 @@ pub(crate) fn host_draw(
     sampler.sample(visible)
 }
 
-/// Runs `draw` via the bitmask-fused device shortlist when `sampler` allows masked device
-/// sampling and supplies a grammar bitmask covering `vocab`, then notifies the sampler via
-/// `observe_external_token`. Returns `Ok(None)` without invoking `draw` when ineligible.
+/// Runs `draw` via the bitmask-fused device shortlist for a `sampler` that allows masked device
+/// sampling and supplies a grammar bitmask covering `vocab`. Then notifies the sampler via
+/// `observe_external_token`. Returns `Ok(None)` without invoking `draw` for an ineligible sampler.
 pub(crate) fn try_draw_masked(
     sampler: &mut Sampler,
     vocab: usize,
@@ -117,9 +117,9 @@ pub(crate) fn try_draw_masked_opt(
     Ok(Some(drawn))
 }
 
-/// Runs `draw` via the unmasked device shortlist (176–240 B readback) when `sampler` is
-/// unconstrained and eligible for [`can_shortlist_sample`]. Returns `Ok(None)` without invoking
-/// `draw` when ineligible or when the device path declines.
+/// Runs `draw` via the unmasked device shortlist (176–240 B readback) for an unconstrained
+/// `sampler` eligible for [`can_shortlist_sample`]. Returns `Ok(None)` without invoking `draw` for
+/// an ineligible sampler or after the device path declines.
 pub(crate) fn try_draw_shortlist_opt(
     sampler: &mut Sampler,
     draw: impl FnOnce(&mut Sampler) -> Result<Option<u32>, EngError>,
@@ -130,9 +130,9 @@ pub(crate) fn try_draw_shortlist_opt(
     draw(sampler)
 }
 
-/// Lazily allocated `(shortlist_mass_scratch, bitmask)` buffers for resident shortlist and
-/// constrained/JSON GPU sampling (`0 B` bitmask VRAM when unconstrained; `0 B` total when greedy
-/// or host-sampled; reused across subsequent tokens).
+/// Lazily allocated `(shortlist_mass_scratch, bitmask)` buffers for resident shortlist
+/// and constrained/JSON GPU sampling. Uses `0 B` bitmask VRAM for unconstrained sampling. Uses
+/// `0 B` total for greedy or host-sampled requests. Reused across subsequent tokens.
 #[derive(Default)]
 pub(crate) struct LazyMaskedDraw {
     scratch: RefCell<Option<DeviceBuffer>>,
@@ -180,8 +180,8 @@ impl LazyMaskedDraw {
     }
 
     /// Draws one grammar-masked token from a pre-sliced device logits range via
-    /// [`sample_shortlist_masked_range`], keeping the constant-size mass scratch allocated once
-    /// and growing the cached bitmask buffer only when `sampler_vocab` exceeds its capacity.
+    /// [`sample_shortlist_masked_range`]. Keeps the constant-size mass scratch allocated once.
+    /// Grows the cached bitmask buffer only for `sampler_vocab` exceeding its capacity.
     pub(crate) fn draw_range(
         &self,
         ctx: &CudaContext,
@@ -216,7 +216,7 @@ impl LazyMaskedDraw {
     }
 }
 
-/// The route of the next token of `sampler`, drawn at `position`, when the card ranks `width`
+/// The route of the next token of `sampler`, drawn at `position`, with the card ranking `width`
 /// candidates per row of `vocab` logits.
 pub(crate) fn route(sampler: &Sampler, position: u64, width: usize, vocab: usize) -> DrawRoute {
     let params = sampler.params();
@@ -246,22 +246,22 @@ pub(crate) fn route(sampler: &Sampler, position: u64, width: usize, vocab: usize
     })
 }
 
-/// Bytes of the words of one row of a draw (token, log probability, status; padded to 16).
+/// Bytes of the words of one row of a draw (token, log probability, and status, padded to 16).
 const WORD_BYTES: usize = 16;
 
 /// The device buffers of a token draw for up to `rows` rows of `vocab` logits each, ranked at
-/// `width` candidates: the partials and the records of the ranking, the words the sampler writes,
-/// and the probability row of a draw over the whole row.
+/// `width` candidates. Holds the partials and records of the ranking, the words the sampler writes,
+/// and the probability row of a whole-row draw.
 pub(crate) struct DrawBuffers {
     scratch: DeviceBuffer,
     records: DeviceBuffer,
     words: DeviceBuffer,
     probs: DeviceBuffer,
     /// Lazily allocated `(shortlist_mass_scratch, bitmask)` for constrained/JSON GPU sampling
-    /// (`0 B` allocated when unconstrained).
+    /// (`0 B` allocated for unconstrained sampling).
     masked: LazyMaskedDraw,
     /// Lazily allocated `(pinned_host, event)` for coalescing `words` and extra 4-byte device
-    /// status reads into a single event wait (`0` pinned pages when unused).
+    /// status reads into a single event wait (`0` pinned pages while unused).
     pinned: RefCell<Option<(PinnedBuf, DeviceEvent)>>,
     rows: usize,
     vocab: usize,
@@ -279,8 +279,8 @@ impl DrawBuffers {
         Self::new_strided(ctx, rows, vocab, vocab, width)
     }
 
-    /// As [`Self::new`] when the head matrix has padded rows (`ld >= vocab`): each logits row is
-    /// `ld` floats apart while the sampler ranks and draws only from `0..vocab`.
+    /// As [`Self::new`] for a head matrix with padded rows (`ld >= vocab`). Each logits row is `ld`
+    /// floats apart, and the sampler ranks and draws only from `0..vocab`.
     pub(crate) fn new_strided(
         ctx: &CudaContext,
         rows: usize,
@@ -358,9 +358,9 @@ impl DrawBuffers {
         self.draw_at(ctx, stream, base, routes)
     }
 
-    /// As [`Self::draw`] while also coalescing `extra_status` (4-byte `i32` device words) into the
-    /// same single pinned D2H event wait, avoiding extra `cuStreamSynchronize` round-trips, D2D
-    /// staging copies, and heap staging allocations on batched decode windows.
+    /// As [`Self::draw`], also coalescing `extra_status` (4-byte `i32` device words) into the same
+    /// single pinned D2H event wait. Avoids extra `cuStreamSynchronize` round-trips, D2D staging
+    /// copies, and heap staging allocations on batched decode windows.
     pub(crate) fn draw_with_statuses(
         &self,
         ctx: &CudaContext,

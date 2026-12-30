@@ -1,13 +1,15 @@
-//! Device tests (3090) of the PLE projections and the token-start sink. They skip when no device
-//! is present. Run with `--test-threads=1` under a GPU lease.
+//! Device tests (3090) of the PLE projections and the token-start sink. With no device present,
+//! they skip. Run with `--test-threads=1` under a GPU lease.
 //!
-//! - The projections at the real shapes (`key_proj` 10,240 x 2,560, `value_proj` 2,560 x 2,560,
-//!   once as F16 and once as BF16) against an f64 evaluation of the same stored half-precision
-//!   values, within twice a first-order f32 rounding bound per output (a lane adds `cols / 32`
-//!   terms, then a butterfly). Any other stored dtype is refused.
+//! - The projections at the real shapes (`key_proj` 10,240 x 2,560, `value_proj` 2,560 x
+//!   2,560, once as F16 and once as BF16). They compare against an f64 evaluation of the
+//!   same stored half-precision values. Agreement holds within twice a first-order f32
+//!   rounding bound per output (a lane adds `cols / 32` terms, then a butterfly). Any other
+//!   stored dtype is refused.
 //! - A second `project` with another embedding must not return the first one's results.
-//! - The start sink writes the `StepParams` block, the stream and the PLE embedding to their
-//!   offsets and nothing around them; a negative token or position is refused with nothing written.
+//! - The start sink writes the `StepParams` block, the stream and the PLE embedding to
+//!   their offsets and nothing around them. A negative token or position is refused with
+//!   nothing written.
 
 use super::{DevicePle, DevicePleRoute, DeviceStart, PleDeviceShape, f32_bytes, f32_values};
 use crate::{

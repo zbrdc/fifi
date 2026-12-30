@@ -4,22 +4,21 @@
 //! A [`DeviceArena`] is ONE device allocation, planned once from a list of
 //! [`ArenaTensor`]s by [`plan_arena`]. Invariants:
 //!
-//! - It never grows. A call that needs more builds a new arena (and, for a
-//!   captured graph, new graphs); nothing here moves or resizes an allocation.
-//! - Every view is a checked [`DeviceRange`]: inside the allocation and, for
-//!   [`DeviceArena::view`], a multiple of `ARENA_ALIGN` bytes from its start, so
-//!   it is aligned for every kernel (the allocation base is 256-byte aligned).
-//!   [`DeviceArena::tensor`] returns the planned range of one tensor.
-//! - An [`ArenaHold`] is a runtime token, not a borrow: the holder (a graph that
-//!   lives as long as the resident step) cannot keep a Rust borrow of the owner,
-//!   which sits behind a `RefCell`. While a hold lives, `reserve_workspace`
-//!   refuses to replace the allocation (see `workspace`). The counter is `Rc`
-//!   based, so holds are `!Send` like the context.
-//! - Dropping the arena drops its `DeviceBuffer`, which follows the terminal-release
-//!   rule (after a terminal failure nothing is freed). The arena has no `Drop` of its
-//!   own and does not look at the hold count: the holder keeps the arena alive by
-//!   borrowing it, so the step cannot drop an arena that a graph still uses. The
-//!   counter protects the one path that replaces an allocation behind a borrow.
+//! - It never grows. A call that needs more builds a new arena (and, for a captured graph, new
+//!   graphs). Nothing here moves or resizes an allocation.
+//! - Every view is a checked [`DeviceRange`] inside the allocation. For [`DeviceArena::view`], it
+//!   is a multiple of `ARENA_ALIGN` bytes from the arena start. With the 256-byte aligned
+//!   allocation base, that offset rule aligns each view for every kernel. [`DeviceArena::tensor`]
+//!   returns the planned range of one tensor.
+//! - An [`ArenaHold`] is a runtime token, not a borrow. The holder (a graph that lives as long
+//!   as the resident step) cannot keep a Rust borrow of the owner behind a `RefCell`. While a hold
+//!   lives, `reserve_workspace` refuses to replace the allocation (see `workspace`). The counter is
+//!   `Rc` based, so holds are `!Send` like the context.
+//! - Dropping the arena drops its `DeviceBuffer`, which follows the terminal-release rule: after a
+//!   terminal failure nothing is freed. The arena has no `Drop` of its own and does not look at the
+//!   hold count. The holder keeps the arena alive by borrowing it. Thus the step cannot drop an
+//!   arena that a graph still uses. The counter protects the one path that replaces an allocation
+//!   behind a borrow.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "staged for the resident decode step")
@@ -39,7 +38,7 @@ use crate::kernels::cuda::arena::{ARENA_ALIGN, ArenaPlan, ArenaTensor, plan_aren
 pub(super) struct HoldCount(Rc<Cell<usize>>);
 
 impl HoldCount {
-    /// Takes one hold; it counts until the returned token is dropped.
+    /// Takes one hold. It counts until the returned token is dropped.
     pub(super) fn take(&self) -> ArenaHold {
         self.0.set(self.0.get().saturating_add(1));
         ArenaHold {
@@ -180,9 +179,9 @@ impl CardShard {
 impl CudaContext {
     /// Plans `tensors` with [`plan_arena`] and allocates the arena that holds them.
     ///
-    /// Returns `BadRequest` for no tensors, a tensor of 0 bytes or one that ends
-    /// before it starts, and `MemoryPlan` when the planned bytes overflow or the
-    /// device cannot hold them (nothing is kept then).
+    /// Returns `BadRequest` for no tensors, a tensor of 0 bytes, or a tensor that ends before it
+    /// starts. Returns `MemoryPlan` for planned bytes that overflow or exceed what the device can
+    /// hold. Nothing is kept on error.
     pub(crate) fn arena(&self, tensors: &[ArenaTensor]) -> Result<DeviceArena, EngError> {
         self.ensure_usable()?;
         if tensors.is_empty() {
@@ -242,9 +241,9 @@ impl DeviceArena {
 
     /// The `bytes` bytes of the arena from `offset` on.
     ///
-    /// Returns `BadRequest` unless `offset` is a multiple of `ARENA_ALIGN`,
-    /// `bytes` is not 0 and the range ends inside the arena (an offset sum that
-    /// overflows is outside).
+    /// Returns `BadRequest` for an `offset` that is not a multiple of `ARENA_ALIGN`. It also
+    /// returns that error for `bytes` equal to 0, or for a range that ends outside the arena. An
+    /// offset sum that overflows is outside.
     pub(crate) fn view(&self, offset: usize, bytes: usize) -> Result<DeviceRange<'_>, EngError> {
         if !offset.is_multiple_of(ARENA_ALIGN) {
             return Err(EngError::BadRequest(format!(

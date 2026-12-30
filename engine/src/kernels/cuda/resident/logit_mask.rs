@@ -1,15 +1,17 @@
 //! On-device packed-bitmask logit masking for grammar and structured-output constraints.
 //!
 //! [`CudaContext::logit_mask`] queues one kernel on a [`DeviceStream`] that masks `rows` rows of
-//! `vocab` f32 logits in place using `rows * ceil(vocab / 32)` packed `u32` bitmask words matching
-//! [`crate::tokenizer::lazy_grammar::LogitBitmask`] (`bit = col & 31` of word `col >> 5`; `1` keeps
-//! the logit bits untouched, `0` writes `-inf`). It allocates nothing, copies nothing, and never
-//! synchronizes, so it is safe inside CUDA graph capture.
+//! `vocab` f32 logits in place. The kernel uses `rows * ceil(vocab / 32)` packed `u32` bitmask
+//! words matching [`crate::tokenizer::lazy_grammar::LogitBitmask`]. That layout stores
+//! `bit = col & 31` of word `col >> 5`. Bit `1` keeps the logit bits untouched, and bit `0` writes
+//! `-inf`. The call allocates nothing, copies nothing, and never synchronizes, so it is safe inside
+//! CUDA graph capture.
 //!
-//! Every refusal is a `BadRequest` before any native call: the backend is usable, `rows >= 1`,
-//! `vocab >= 1`, byte sizes do not overflow, `logits` holds `rows * vocab` f32 values at 4-byte
-//! alignment, `bitmask` holds `rows * ceil(vocab / 32)` u32 words at 4-byte alignment, and the
-//! written `logits` extent shares no byte with the read `bitmask` extent.
+//! Every refusal is a `BadRequest` before any native call. The requirements are a usable backend,
+//! `rows >= 1`, `vocab >= 1`, and byte sizes that do not overflow. `logits` must hold
+//! `rows * vocab` f32 values at 4-byte alignment. `bitmask` must hold `rows * ceil(vocab / 32)` u32
+//! words at 4-byte alignment. The written `logits` extent must share no byte with the read
+//! `bitmask` extent.
 
 use std::mem::size_of;
 
@@ -38,7 +40,8 @@ pub(crate) struct LogitMaskGeometry {
     pub(crate) mask_bytes: usize,
 }
 
-/// Validates dimensions and computes exact word and byte counts for `rows` rows of `vocab` logits.
+/// Verifies that dimensions are positive and computes exact word and byte counts for `rows` rows of
+/// `vocab` logits.
 pub(crate) fn plan_geometry(rows: usize, vocab: usize) -> Result<LogitMaskGeometry, EngError> {
     if rows == 0 {
         return Err(EngError::BadRequest(

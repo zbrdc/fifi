@@ -1,23 +1,29 @@
-//! The batched SwiGLU + q8_1 quantize of the expert slots: [`CudaContext::swiglu_q8`] queues
-//! ONE kernel on a [`DeviceStream`] for all `slots` rows and returns when it is queued. It
-//! allocates nothing, copies nothing, memsets nothing and never synchronizes (the old
-//! `swiglu_pack` needed tail memsets; this producer quantizes the padded width directly, so its
-//! input is read only).
+//! This module performs the batched SwiGLU + q8_1 quantize of the expert slots.
+//! [`CudaContext::swiglu_q8`] queues ONE kernel on a [`DeviceStream`] for all `slots` rows
+//! and returns after queuing it. The call allocates nothing, copies nothing, memsets nothing,
+//! and never synchronizes. The old `swiglu_pack` needed tail memsets. This producer quantizes the
+//! padded width directly, so it only reads its input.
 //!
-//! `gu` holds the step's `ExpertGu` rows, the strided layout: slot `s` at `gu + s * y_slot_stride`
-//! ELEMENTS, gate at columns `0..n_ff` and up at `n_ff..2*n_ff` of that row. `q8` holds `slots`
-//! padded `block_q8_1` rows back to back (`q8_1_bytes(n_ff, slots)` bytes); the shared expert is
-//! the same call with `slots = 1` on its own buffer. The activation is `silu(gate) * up` with
-//! `swiglu_pack_k`'s fast form `x / (1 + __expf(-x))` — `__expf` kept on purpose, the numerics
-//! domain of the `swiglu_pack` doc is the stated tolerance basis — and the block rule is the
-//! vendored `quantize_q8_1`'s computed in IEEE arithmetic (the native TU is in the
-//! warnings-into-errors group WITHOUT `-use_fast_math`), so given the kernel's silu values the `q8`
-//! bytes are bit-checkable against a host reference.
+//! `gu` holds the step's `ExpertGu` rows in a strided layout. Slot `s` sits at
+//! `gu + s * y_slot_stride` ELEMENTS. In that row, gate occupies columns `0..n_ff` and up occupies
+//! `n_ff..2*n_ff`. `q8` holds `slots` padded `block_q8_1` rows back to back
+//! (`q8_1_bytes(n_ff, slots)` bytes). The shared expert uses the same call with `slots = 1` on its
+//! own buffer. The activation is `silu(gate) * up` with `swiglu_pack_k`'s fast form
+//! `x / (1 + __expf(-x))`. The kernel keeps `__expf` on purpose, and the numerics domain of the
+//! `swiglu_pack` doc is the stated tolerance basis. The block rule is the vendored
+//! `quantize_q8_1`'s rule computed in IEEE arithmetic. The native TU is in the warnings-into-errors
+//! group WITHOUT `-use_fast_math`. Thus, given the kernel's silu values, the `q8` bytes are
+//! bit-checkable against a host reference.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call. In order: the backend is
-//! usable; `n_ff` is a multiple of 32 in `32..=32768`; `slots` is in `1..=8`; `y_slot_stride` is at
-//! least `2 * n_ff`; `gu` holds the strided footprint and `q8` the padded rows, both 4-byte
-//! aligned; `q8` overlaps no byte of `gu`. A refused call changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call. In order, the call checks:
+//! - The backend is usable.
+//! - `n_ff` is a multiple of 32 in `32..=32768`.
+//! - `slots` is in `1..=8`.
+//! - `y_slot_stride` is at least `2 * n_ff`.
+//! - `gu` holds the strided footprint and `q8` holds the padded rows, both 4-byte aligned.
+//! - `q8` overlaps no byte of `gu`.
+//!
+//! A refused call changes nothing.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{

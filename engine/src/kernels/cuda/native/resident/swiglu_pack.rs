@@ -3,17 +3,17 @@
 //! the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns the
-//!   context and under the dispatch guard. It only enqueues and returns.
-//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. Sizes, alignment
-//!   and disjointness (`super::Span`, `super::pack_bytes`) are proved again here, on the extents
-//!   the kernel touches, before the call; the C entry repeats the alignment, shape and overlap
+//! - Callers invoke the launch entry only through `CudaContext::launch_on`, on the thread that owns
+//!   the context and under the dispatch guard. It only enqueues and returns.
+//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. Before the call,
+//!   this file proves sizes, alignment, and disjointness (`super::Span`, `super::pack_bytes`) again
+//!   on the extents the kernel touches. The C entry repeats the alignment, shape, and overlap
 //!   checks on the addresses.
-//! - The C argument struct is built in one `unsafe` block that cites those checks.
+//! - One `unsafe` block builds the C argument struct and cites those checks.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
-//! - The `extern` declaration, the `repr(C)` mirror and every raw pointer are private to this
-//!   file. Nothing is re-exported.
+//! - The `extern` declaration, the `repr(C)` mirror, and every raw pointer are private to this
+//!   file. This file re-exports nothing.
 
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
@@ -95,9 +95,9 @@ fn check_swiglu(call: &SwigluRaw<'_>) -> Result<(), DeviceFailure> {
     Ok(())
 }
 
-/// Queues the SwiGLU + pack on `stream`: the zero tails of `gu` when `n_ff < k_pad`, and the
-/// kernel (which writes the shared zero tail of a fragment-order `xf` itself). Returns when it
-/// is queued.
+/// Queues the SwiGLU + pack on `stream`: the zero tails of `gu` for `n_ff < k_pad`, and the kernel.
+/// The kernel writes the shared zero tail of a fragment-order `xf` itself. Returns after queueing
+/// the work.
 pub(in crate::kernels::cuda) fn swiglu_pack_launch(
     stream: &RawStream,
     call: SwigluRaw<'_>,

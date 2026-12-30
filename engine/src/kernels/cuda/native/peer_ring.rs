@@ -3,19 +3,17 @@
 //! inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants every wrapper here relies on:
-//! - Local ranges are proved in bounds by `RawRange::new` in the safe layer
-//!   and re-checked here for the byte counts the kernels read and write.
-//! - A peer slot is a bare device address (`u64`) of another device's live
-//!   mailbox allocation. It cannot be a `RawRange`: no local handle describes
-//!   it. The safe layer records these addresses once, at ring construction,
-//!   from the owning contexts' live allocations, and the ring owns every
-//!   mailbox allocation for the ring's whole life, so the addresses stay
-//!   valid until queued work finishes (the free path synchronizes the whole
-//!   device first). Peer access between every pair was enabled before the
-//!   ring was built (`peer::enable_peer_access`).
-//! - Every call queues work on the caller's stream under the dispatch guard
-//!   and returns the launch status only; a timeout or overflow in queued
-//!   work is reported in the caller's status word, not here.
+//! - Local ranges are proved in bounds by `RawRange::new` in the safe layer and re-checked here
+//!   for the byte counts the kernels read and write.
+//! - A peer slot is a bare device address (`u64`) of another device's live mailbox allocation. It
+//!   cannot be a `RawRange`: no local handle describes it. At ring construction, the safe layer
+//!   records these addresses once from the owning contexts' live allocations. The ring owns every
+//!   mailbox allocation for the ring's whole life. The free path synchronizes the whole device
+//!   first, so the addresses stay valid until queued work finishes. Peer access between every pair
+//!   was enabled before the ring was built (`peer::enable_peer_access`).
+//! - Every call queues work on the caller's stream under the dispatch guard and returns the launch
+//!   status only. A timeout or overflow in queued work is reported in the caller's status word,
+//!   not here.
 //! - No raw pointer and no unsafe function leaves this module.
 
 #![cfg_attr(
@@ -157,8 +155,8 @@ fn slot_ptr(address: u64) -> *mut c_void {
     address as usize as *mut c_void
 }
 
-/// Element offset of the second region inside a paired slot, aligned to 8 values
-/// (16 B in f16, 32 B in f32) so both regions maintain 16-byte alignment.
+/// Element offset of the second region inside a paired slot, aligned to 8 values (16 B in f16, 32 B
+/// in f32). This alignment keeps both regions 16-byte aligned.
 pub(in crate::kernels::cuda) const fn pair_b_offset(count_a: usize) -> Option<usize> {
     match count_a.checked_add(7) {
         Some(v) => Some(v & !7usize),
@@ -337,8 +335,8 @@ pub(in crate::kernels::cuda) fn wait_sum_pair(
     checked(status, super::STAGE_NONE)
 }
 
-/// Queues the publish of `count` f32 values of `src` into the peer slot at
-/// device address `dst_slot`, converted to fp16 unless `f32_payload`.
+/// Queues the publish of `count` f32 values of `src` into the peer slot at device address
+/// `dst_slot`. With `f32_payload` set to false, the publish converts the values to fp16.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::kernels::cuda) fn publish(
     stream: &RawStream,

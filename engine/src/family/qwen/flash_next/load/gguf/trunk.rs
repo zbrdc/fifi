@@ -1,16 +1,16 @@
-//! The device trunk of a Flash-Next GGUF: the tensors the decode step keeps resident, uploaded
-//! under the names the step reads (the pack names of `exl3_pack`), each in the form the kernel
-//! that reads it takes.
+//! The device trunk of a Flash-Next GGUF: the tensors the decode step keeps resident. They are
+//! uploaded under the names the step reads (the pack names of `exl3_pack`). Each tensor has the
+//! form the kernel that reads it takes.
 //!
 //! - Quantized matrices stay as stored blocks (`CudaWeight::Native`) for the matvec kernels.
-//! - The hyper-connection tensors are widened to F16 (the kernels read half-precision weights); the
+//! - The hyper-connection tensors are widened to F16 (the kernels read half-precision weights). The
 //!   gamma is stored `1 + w` and the kernel adds the 1, so the upload subtracts it.
-//! - The vectors the scan, the router and the norms read are widened to F32; the indexer gammas
+//! - The vectors the scan, the router and the norms read are widened to F32. The indexer gammas
 //!   lose their 1 as well. The query and key norm gammas are stored `1 + w`, the form the attention
 //!   prep reads, and go up as stored. `ssm_a` is `-exp(A_log)`, the decay the scan reads.
 //! - The two BF16 indexer projections stay BF16 (the dense matvec reads them).
-//! - The embedding, the PLE block and the n-gram table are read on the host; the routed experts
-//!   go up as native stacks when asked (a small model), and are the expert tiers' otherwise.
+//! - The embedding, the PLE block and the n-gram table are read on the host. On request (a small
+//!   model), the routed experts go up as native stacks. Otherwise, they belong to the expert tiers.
 //!
 //! The DeltaNet value heads stay in the file's tiled order: the scan runs in its tiled form and
 //! no tensor is reordered.
@@ -99,7 +99,7 @@ const QSA: [&str; 10] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Upload {
     Native,
-    /// Widened to F16; `minus_one` returns a `1 + w` gamma to `w`.
+    /// Widened to F16. `minus_one` returns a `1 + w` gamma to `w`.
     Half {
         minus_one: bool,
     },
@@ -125,8 +125,8 @@ fn site_prefix(site: Site, layer: Option<usize>) -> String {
     }
 }
 
-/// The pack name of one tensor of a hyper-connection site and how it goes up: the norm gamma is
-/// stored `1 + w` and goes up as `w` in F16, the down, up and inject matrices as F16.
+/// The pack name of one tensor of a hyper-connection site and how it goes up. The norm gamma is
+/// stored `1 + w` and goes up as `w` in F16. The down, up and inject matrices go up as F16.
 fn hyper_plan(site: Site, part: SiteTensor, layer: Option<usize>) -> (String, Upload) {
     let prefix = site_prefix(site, layer);
     match part {
@@ -256,7 +256,7 @@ struct Planned {
     how: Upload,
 }
 
-/// The part of the routed-expert stack `role` is a tensor of, when it is one.
+/// The part of the routed-expert stack that `role` is a tensor of, for a matching role.
 fn expert_part(role: Slot) -> Option<&'static str> {
     match role {
         Slot::Layer(Wanted::ExpertGate) => Some("gate"),
@@ -292,8 +292,8 @@ fn plan(model: &GgufModel, resident_experts: &dyn Fn(usize) -> bool) -> Vec<Plan
     out
 }
 
-/// The pack names the step reads outside the layers and in each of the model's layers of its
-/// kind, the routed expert stacks of the layers `resident_experts` names included.
+/// The pack names the step reads outside the layers and in each of the model's layers of its kind.
+/// This includes the routed expert stacks of the layers `resident_experts` names.
 fn required(model: &GgufModel, resident_experts: &dyn Fn(usize) -> bool) -> Vec<String> {
     let mut out: Vec<String> = vec!["lm_head".to_string()];
     out.extend(MIXER_TAILS.iter().map(|tail| format!("{MIXER}.{tail}")));
@@ -309,9 +309,9 @@ fn required(model: &GgufModel, resident_experts: &dyn Fn(usize) -> bool) -> Vec<
     out
 }
 
-/// Whether `how` carries `entry` to the form its kernel reads: a role stored as the device
-/// reads it goes up as stored, and a `1 + w` gamma goes up less one for a kernel that reads
-/// `w` and as stored for the one that adds the 1 itself ([`Form::NormPlusOne`]).
+/// Whether `how` carries `entry` to the form its kernel reads. A role stored as the device reads it
+/// goes up as stored. A `1 + w` gamma goes up less one for a kernel that reads `w`. It goes up
+/// as stored for the kernel that adds the 1 itself ([`Form::NormPlusOne`]).
 fn convention_applied(entry: &Mapped, how: Upload) -> bool {
     match (entry.convention, how) {
         (Convention::AsStored, Upload::Native | Upload::Raw) => true,
@@ -325,11 +325,11 @@ fn convention_applied(entry: &Mapped, how: Upload) -> bool {
     }
 }
 
-/// Refuses a plan the step could not run on, before any upload: every name the step reads
-/// outside the layers and in layers `0..layers` must be planned (the first missing one is
-/// named), and every planned tensor must reach the form its kernel reads. The map already
-/// refuses a file without a tensor; these catch a role the plan does not cover, or covers
-/// without the value convention of its file.
+/// Refuses a plan the step could not run on, before any upload. Every name the step reads outside
+/// the layers and in layers `0..layers` must be planned (the first missing one is named). Every
+/// planned tensor must reach the form its kernel reads. The map already refuses a file without a
+/// tensor. These checks catch a role the plan does not cover, or covers without the value
+/// convention of its file.
 fn check_plan(
     model: &GgufModel,
     planned: &[Planned],
@@ -454,7 +454,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_trunk(
     CudaWeights::from_weights(out)
 }
 
-/// The tensor decoded to F32, with a `1 + w` gamma returned to `w` when `minus_one`.
+/// The tensor decoded to F32. With `minus_one` set, a `1 + w` gamma returns to `w`.
 fn widened(
     weights: &crate::weights::GgufWeights,
     entry: &Mapped,

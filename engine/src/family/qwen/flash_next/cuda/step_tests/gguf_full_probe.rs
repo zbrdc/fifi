@@ -1,4 +1,4 @@
-//! Exploratory full-model staged GGUF probe; not production admission or startup.
+//! Exploratory full-model staged GGUF probe. It is not production admission or startup.
 #[path = "gguf_full_probe/admission.rs"]
 mod admission;
 #[path = "gguf_full_probe/router_replay.rs"]
@@ -31,8 +31,9 @@ fn greedy(values: &[f32]) -> usize {
     best
 }
 
-/// The checkpoint a run is bound to. `FIFI_QWEN4_GGUF` selects the published Qwen4 shards, every
-/// file of which is verified; without it the run is the Flash-Next pin exactly as before.
+/// The checkpoint a run is bound to. `FIFI_QWEN4_GGUF` selects the published Qwen4 shards,
+/// and every file is verified. Without that variable, the run is the Flash-Next pin exactly
+/// as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Artifact {
     FlashNext,
@@ -49,9 +50,9 @@ fn pinned_artifact() -> (Artifact, std::ffi::OsString) {
     }
 }
 
-/// Opens the pinned checkpoint, refusing any file that is not the verified artifact. The
-/// Flash-Next file is verified before it is opened; the Qwen4 set can only be verified once the
-/// model names the shards it opened, so every one of those is checked afterwards.
+/// Opens the pinned checkpoint and refuses any file that is not the verified artifact. It verifies
+/// the Flash-Next file before opening it. The Qwen4 set can only be verified after the model names
+/// the shards it opened. Thus every one of those shards is verified afterwards.
 fn open_pinned_model(artifact: Artifact, path: &std::ffi::OsStr) -> GgufModel {
     if artifact == Artifact::FlashNext {
         assert_pinned_file(
@@ -82,9 +83,9 @@ fn host_rss_bytes() -> u64 {
 }
 
 /// The expert slots per layer this run admits. The default is the smallest bank the router can
-/// serve (`top_k + 1`: the filler rule needs one spare); `FIFI_FLASH_GGUF_PROBE_EXPERT_SLOTS`
-/// raises it so a run measures what device capacity buys. `routed_budget` refuses a count outside
-/// `top_k + 1 ..= experts`, and the budget still decides whether the bank fits.
+/// serve (`top_k + 1`). The filler rule needs one spare slot. `FIFI_FLASH_GGUF_PROBE_EXPERT_SLOTS`
+/// raises the count so a run measures what device capacity buys. `routed_budget` refuses a count
+/// outside `top_k + 1 ..= experts`, and the budget still decides whether the bank fits.
 fn expert_slots(top_k: usize) -> usize {
     let default = top_k.checked_add(1).expect("slots overflow");
     match std::env::var("FIFI_FLASH_GGUF_PROBE_EXPERT_SLOTS") {
@@ -168,12 +169,12 @@ enum TraceWindow {
     StatefulAll,
 }
 
-/// One definition of what a full-model probe compares: the prompt comes from the oracle
-/// file, never from a literal here, so a second fixture needs no source change.
+/// One definition of what a full-model probe compares. The prompt comes from the oracle file, never
+/// from a literal here. Thus a second fixture needs no source change.
 struct ProbeInput {
     prompt: Vec<u32>,
     expected: Vec<f32>,
-    /// `None` reports the logits error; `Some(b)` fails the test above `b`.
+    /// `None` reports the logits error. `Some(b)` fails the test above `b`.
     bound: Option<f64>,
     /// Greedy steps generated after the prompt (0 = prompt only).
     continuation: usize,
@@ -184,8 +185,8 @@ struct ProbeInput {
 
 impl ProbeInput {
     /// The pinned oracle keeps its content hash. Any other oracle must be paired with its own
-    /// prompt by construction (the prompt is read from it), so it is accepted by shape only;
-    /// `FIFI_FLASH_GGUF_HOST_ORACLE_SHA256` may pin it explicitly.
+    /// prompt by construction, because the prompt is read from it. Thus it is accepted by shape
+    /// only. `FIFI_FLASH_GGUF_HOST_ORACLE_SHA256` may pin it explicitly.
     fn open(artifact: Artifact) -> Self {
         let oracle_path = std::env::var_os("FIFI_FLASH_GGUF_HOST_ORACLE").expect("host oracle");
         if let Some(expected) = std::env::var_os("FIFI_FLASH_GGUF_HOST_ORACLE_SHA256") {
@@ -241,13 +242,14 @@ impl ProbeInput {
         }
     }
 
-    /// One oracle row covers the prompt's own logits; each continuation step needs one more.
+    /// One oracle row covers the prompt's own logits. Each continuation step needs one more.
     fn continuation_fits_oracle(continuation: usize, oracle_steps: usize) -> bool {
         continuation < oracle_steps
     }
 
-    /// The token a position consumes: the prompt's own, or once the prompt is exhausted the
-    /// token the device chose at the previous position (recorded in step order).
+    /// The token a position consumes is the prompt's own token during the prompt. After the prompt
+    /// is exhausted, the position consumes the token the device chose at the previous position.
+    /// That choice is recorded in step order.
     fn fed_token(prompt: &[u32], generated: &[u32], position: usize) -> u32 {
         match prompt.get(position) {
             Some(token) => *token,
@@ -256,8 +258,9 @@ impl ProbeInput {
     }
 
     /// Whether this step's row is the same computation on both sides. Each step consumes the
-    /// device's own previous choice, so the first differing choice ends comparability for this
-    /// step and every later one, even if the two happen to agree again.
+    /// device's own previous choice. Thus the first differing choice ends comparability for this
+    /// step and every later step. That remains true even for later steps where the two happen to
+    /// agree again.
     fn comparable_so_far(diverged: &mut bool, actual: usize, expected: usize) -> bool {
         *diverged |= actual != expected;
         !*diverged
@@ -284,8 +287,8 @@ impl ProbeInput {
         Ok(Some(bound))
     }
 
-    /// `FIFI_FLASH_GGUF_PROBE_PRECISION`: absent is the production default
-    /// ([`GgufDecodePrecision::default()`]); `exact` names it and `q8` selects the earlier
+    /// `FIFI_FLASH_GGUF_PROBE_PRECISION`: an absent value selects the production default
+    /// ([`GgufDecodePrecision::default()`]). `exact` names that default. `q8` selects the earlier
     /// 8-bit-activation arithmetic for a comparison.
     fn parse_precision(value: Option<&str>) -> Result<GgufDecodePrecision, &'static str> {
         match value {

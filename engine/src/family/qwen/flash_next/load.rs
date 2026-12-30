@@ -892,18 +892,15 @@ impl FlashWeights {
     }
 }
 
-/// The capability preflight's facts-in-rows-out entry for this family: the
-/// same settings resolution, open, walk and plan the loader runs, fed by
-/// probed facts instead of the live card, rendered as the shared decision
-/// rows with a one-line note the report appends. `context` and `kv_dtype`
-/// are the candidate's values; the settings resolution accepts and refuses
-/// exactly what the loader would, with its own texts and key names. The
-/// ring budget is read from the same environment variable and clamped the
-/// same way; the prefill arena is start-only policy, so the expert row is
-/// taken before it — the note says so. When the probed facts cannot carry
-/// a plan (no free-bytes or host reading), the entry answers with no rows
-/// and the reason: a fact the probe could not read is not the pack's
-/// fault.
+/// The capability preflight's facts-in-rows-out entry for this family. It runs the same settings
+/// resolution, open, walk, and plan as the loader, fed by probed facts instead of the live card. It
+/// renders the result as the shared decision rows with a one-line note that the report appends.
+/// `context` and `kv_dtype` are the candidate's values. The settings resolution accepts and refuses
+/// exactly what the loader would, with its own texts and key names. This entry reads the ring
+/// budget from the same environment variable and clamps it the same way. The prefill arena is
+/// start-only policy, so the entry takes the expert row before that arena. The note says so.
+/// For probed facts that cannot carry a plan (no free-bytes or host reading), the entry answers
+/// with no rows and the reason. A fact the probe could not read is not the pack's fault.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn preflight_rows(
     request: &crate::family::plan_rows::RowsRequest,
@@ -1025,8 +1022,8 @@ pub(crate) fn preflight_rows(
     )))
 }
 
-/// The decision rows of `plan` at `requested` positions, or, when the plan refuses that
-/// context, the rows of the largest context it admits with the refusal's context kept as the
+/// Returns the decision rows of `plan` at `requested` positions. For a refused context, returns
+/// the rows of the largest context that the plan admits. Keeps the refusal's context as the
 /// configured truth.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 fn context_rows(
@@ -1097,9 +1094,9 @@ fn context_rows(
     }
 }
 
-/// The largest multiple-of-1024 context below `requested` the plan still admits at `min_slots`:
-/// the shared context search over the same refusal the loader raises (the plan's fit is monotone
-/// in the context). The caller already knows `requested` does not fit.
+/// Returns the largest multiple-of-1024 context below `requested` that the plan still admits at
+/// `min_slots`. Uses the shared context search over the same refusal the loader raises. The plan's
+/// fit is monotone in the context. The caller already knows `requested` does not fit.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 fn largest_fitting_context(
     plan: &crate::family::qwen::flash_next::moe::load_plan::FlashLoadPlan,

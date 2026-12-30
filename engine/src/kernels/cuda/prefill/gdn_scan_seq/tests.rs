@@ -1,6 +1,6 @@
-//! Tests of `gdn_scan_seq`: tests 1, 2 and the host row of 16 (pure sizing, host only), and the
-//! refusal table of test 14 with the head_dim row of test 16 (device tests: the device phase is
-//! Result-only, owners drop, then asserts on host Vecs).
+//! Tests of `gdn_scan_seq` cover tests 1, 2, and the host row of 16 (pure sizing, host only).
+//! They also cover the refusal table of test 14 and the head_dim row of test 16. Those two are
+//! device tests: the device phase is Result-only, owners drop, then asserts run on host Vecs.
 
 use super::{
     CpfDnGeometry, GDN_SCAN_EPS, GdnScanSeqCall, ScanShape, ScanWeights, cpf_dn_chunk_bytes,
@@ -94,9 +94,9 @@ fn cpf_dn_chunk_bytes_is_exact_and_linear() {
     );
 }
 
-/// The composition takes its geometry as arguments: a Qwen3.8-style geometry inside the
-/// same bounds computes, it is not refused (the host row of test 16; sizing is generic
-/// where the kernel is compiled).
+/// The composition takes its geometry as arguments. A Qwen3.8-style geometry inside the same
+/// bounds computes and is not refused (the host row of test 16). Sizing is generic wherever the
+/// kernel compiles.
 #[test]
 fn cpf_dn_chunk_bytes_takes_the_geometry_as_arguments() {
     let qwen38_like = CpfDnGeometry {
@@ -162,8 +162,8 @@ fn cpf_dn_chunk_bytes_refuses_overflow() {
 // ---- refusal table (test 14; the head_dim row is also test 16) ---------------------------
 
 const D: usize = 128;
-/// Slack after every range, so a short/shifted/moved slot still builds a range inside its
-/// buffer and the case reaches its own guard, not the range boundary.
+/// Slack sits after every range. Thus a short/shifted/moved slot still builds a range inside its
+/// buffer. Each case reaches its own guard, not the range boundary.
 const SLACK: usize = 1 << 20;
 const CONV: usize = 0;
 const PROJ: usize = 1;
@@ -277,8 +277,8 @@ fn row(label: &str, text: &str, edit: impl Fn(&mut Fx) + 'static) -> Row {
     (label.to_owned(), text.to_owned(), Box::new(edit))
 }
 
-/// One fixture: the base call proven good, every row collected, a good call at the end.
-/// Owners drop before any assertion; no read buffer may change across the refusals.
+/// One fixture: the base call proven good, every row collected, a good call at the end. Owners drop
+/// before any assertion. No read buffer may change across the refusals.
 fn refusal_phase(rows: Vec<Row>) -> Result<(), EngError> {
     let mut fx = Fx::new()?;
     let base_shape = fx.shape;
@@ -458,9 +458,9 @@ fn gdn_scan_seq_refuses_p0() {
     refusal_phase(rows).expect("the device phase");
 }
 
-/// The wrapper's ctx_tokens range (1 to 2^30 - 1) at both ends. The text pins the range rule,
-/// not the p0 + m rule that would also refuse ctx 0; without the rule, ctx 2^30 would pass
-/// p0 + m and reach the C entry, whose INVALID_ARGUMENT latches the backend.
+/// The wrapper's ctx_tokens range (1 to 2^30 - 1) at both ends. The text pins the range rule, not
+/// the p0 + m rule that would also refuse ctx 0. Without the rule, ctx 2^30 would pass p0 + m
+/// and reach the C entry. That C entry's INVALID_ARGUMENT latches the backend.
 #[test]
 fn gdn_scan_seq_refuses_ctx_tokens() {
     if !testkit::device_present("gdn_scan_seq_refuses_ctx_tokens") {
@@ -619,16 +619,15 @@ const U: f64 = 1.0 / 16_777_216.0;
 const C_DOTS: f64 = 8.0;
 /// The derived bound of tests 3, 7, 8, 9, 10, 11: `2·C·2^-17 = 2^-13`.
 const E3: f64 = 2.0 * C_DOTS * 128.0 * U;
-/// Test 4's derived bound (the three sources below, compounded by the same decay lemma): the
-/// L2-norm form difference `rsqrt(s + eps)` vs `rsqrt(fmax(s, eps^2))` is at most
-/// `eps / (2·s_min) = 5e-5` at the asserted `s_min >= 1e-2` (the binomial expansion of
-/// rsqrt(s + eps)), the reduction-order difference of the two kernels is at most
-/// `2·128·u = 2^-16` per dot, over the same `C_DOTS` dots per step as E3, and the
-/// transcendental difference (`expf`/`log1pf(expf)` here against the decode kernel's
-/// `__expf`/`log1pf(__expf)`, ops.cu:31-33/127) is at most ~1e-6 relative on decay and beta
-/// after the `|a|·softplus` multiply; with decay <= 0.5 asserted (sum <= 2):
-/// `E4 = 2·(5e-5 + C_DOTS·2^-16 + 1e-6)`, about 3.46e-4. An earlier derivation stated the
-/// order term per dot but applied it once per step (`E4 = 1.325e-4`); the measured value is
+/// Test 4's derived bound compounds the three sources below by the same decay lemma. The L2-norm
+/// form difference `rsqrt(s + eps)` vs `rsqrt(fmax(s, eps^2))` is at most `eps / (2·s_min) = 5e-5`
+/// at the asserted `s_min >= 1e-2`. That term comes from the binomial expansion of rsqrt(s + eps).
+/// The reduction-order difference of the two kernels is at most `2·128·u = 2^-16` per dot, over the
+/// same `C_DOTS` dots per step as E3. The transcendental difference compares `expf`/`log1pf(expf)`
+/// here against the decode kernel's `__expf`/`log1pf(__expf)` (ops.cu:31-33/127). It is at most
+/// ~1e-6 relative on decay and beta after the `|a|·softplus` multiply. With decay <= 0.5 asserted
+/// (sum <= 2), `E4 = 2·(5e-5 + C_DOTS·2^-16 + 1e-6)`, about 3.46e-4. An earlier derivation stated
+/// the order term per dot but applied it once per step (`E4 = 1.325e-4`). The measured value is
 /// 1.220e-6, so no test outcome depends on the difference.
 const E4: f64 = 2.0 * (5e-5 + C_DOTS * 2.0 * 128.0 * U + 1e-6);
 /// The row sum-of-squares floor the data asserts for q and k rows (test 4's `s_min`).
@@ -666,8 +665,8 @@ impl ScanLayout {
     }
 }
 
-/// Host inputs of one scan run: `conv` holds the conv OUTPUT rows (q | k | v planes), `proj`
-/// the projection rows holding z, the beta logits and the alpha logits.
+/// Host inputs of one scan run. `conv` holds the conv OUTPUT rows (q | k | v planes). `proj` holds
+/// the projection rows for z, the beta logits, and the alpha logits.
 #[derive(Clone)]
 struct ScanInputs {
     nk: usize,
@@ -700,10 +699,12 @@ fn unit_row(rng: &mut Rng, target: f64) -> Vec<f32> {
         .collect()
 }
 
-/// The constrained generator: `a` in [-3, -0.5] (negative, as stored), q/k rows with
-/// sum-of-squares uniform in [0.5, 2], v uniform in [-3, 3] (so |v| <= 4), z ~ N(0, 3^2),
-/// beta logits ~ N(0, 2.5^2), and alpha logits built from a softplus target `c` uniform in
-/// [0.8, 2.8] so that `decay = exp(-c)` lies in [0.061, 0.45] <= 0.5 on every step.
+/// The constrained generator uses `a` in [-3, -0.5] (negative, as stored).
+/// It builds q/k rows with sum-of-squares uniform in [0.5, 2] and v uniform in [-3, 3] (so
+/// |v| <= 4).
+/// It draws z ~ N(0, 3^2) and beta logits ~ N(0, 2.5^2).
+/// Alpha logits come from a softplus target `c` uniform in [0.8, 2.8].
+/// Thus `decay = exp(-c)` lies in [0.061, 0.45] <= 0.5 on every step.
 fn generate_scan(nk: usize, nv: usize, m: usize, lay: ScanLayout, seed: u64) -> ScanInputs {
     let mut rng = Rng::new(seed);
     let mut inp = ScanInputs {
@@ -777,9 +778,9 @@ impl ScanInputs {
     }
 }
 
-/// The data constraints of tests 3 and 4, asserted on the host BEFORE the launch: the f64
-/// decay is at most 0.5 on every step, every q row and every k row except the exempt key
-/// heads has sum-of-squares at least `S_MIN`, and every |v| is at most 4.
+/// The data constraints of tests 3 and 4, asserted on the host BEFORE the launch. The f64 decay is
+/// at most 0.5 on every step. Every q row and every k row except the exempt key heads has
+/// sum-of-squares at least `S_MIN`. Every |v| is at most 4.
 fn assert_constraints(inp: &ScanInputs, k_exempt: &[usize]) {
     for t in 0..inp.m {
         for h in 0..inp.nv {
@@ -847,8 +848,8 @@ fn ref_l2(x: &[f32], eps: f64, scale: f64, decode_form: bool) -> Vec<f64> {
     normalize(x, eps, scale, form)
 }
 
-/// The scan in f64: the ggml L2 norms (or the decode form), the tiled key map (or MLX's),
-/// the gates, the decay-first update, and the gated RMSNorm (or sigmoid).
+/// The scan in f64 runs the ggml L2 norms (or the decode form) and the tiled key map (or MLX's). It
+/// also runs the gates, the decay-first update, and the gated RMSNorm (or sigmoid).
 fn scan_reference(inp: &ScanInputs, opts: RefOpts) -> RefRun {
     let (eps, lay, nk) = (f64::from(GDN_SCAN_EPS), inp.lay, inp.nk);
     let mut run = RefRun {
@@ -902,8 +903,8 @@ fn scan_reference(inp: &ScanInputs, opts: RefOpts) -> RefRun {
     run
 }
 
-/// The reference's pre-norm rows `(t, h)` with mean(o^2) below `4·eps`: the rows where K2's
-/// eps term does not cancel a uniform pre-norm scale, so the gated row exposes it (M6).
+/// The reference's pre-norm rows `(t, h)` with mean(o^2) below `4·eps`. On these rows, K2's eps
+/// term does not cancel a uniform pre-norm scale, so the gated row exposes it (M6).
 fn eps_dominated_rows(inp: &ScanInputs) -> usize {
     let eps = f64::from(GDN_SCAN_EPS);
     let pre = scan_reference(inp, RefOpts::default()).pre;
@@ -941,11 +942,11 @@ fn m6_reference_gap(inp: &ScanInputs) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// Asserts that every value of one buffer read back from a device phase is finite, before any
-/// bound is checked: the judges fold with `f64::max`, which drops NaN, and the output buffers
-/// start as NaN (0xFF bytes), so an unwritten value would otherwise pass every bound. `axes`
-/// are the buffer's row-major axes with their lengths; the failure names the test, the buffer
-/// and the coordinates of the first non-finite value.
+/// Asserts that every value of one buffer read back from a device phase is finite, before any bound
+/// is checked. The judges fold with `f64::max`, which drops NaN. The output buffers hold NaN (0xFF
+/// bytes) at allocation, so an unwritten value would otherwise pass every bound. `axes` gives the
+/// buffer's row-major axes with their lengths. The failure names the test, the buffer, and the
+/// coordinates of the first non-finite value.
 fn assert_finite(label: &str, what: &str, values: &[f32], axes: &[(&str, usize)]) {
     let len: usize = axes.iter().map(|(_, n)| n).product();
     assert_eq!(
@@ -1055,8 +1056,8 @@ impl ScanRig {
         Ok(())
     }
 
-    /// Queues one scan call of `m` tokens whose input and output rows start at `row0` (for
-    /// chunked runs); does not synchronize.
+    /// Queues one scan call of `m` tokens with input and output rows offset by `row0` (for chunked
+    /// runs). It does not synchronize.
     fn run(
         &self,
         inp: &ScanInputs,
@@ -1180,8 +1181,8 @@ fn judge_scan_with(
     (worst.0, state_err)
 }
 
-/// `M` decode steps through the decode `gdn_delta` (m = 1 per call) on the same conv and proj
-/// rows and a copied state; returns the gated rows and the final state.
+/// `M` decode steps run through the decode `gdn_delta` (m = 1 per call) on the same conv and proj
+/// rows and a copied state. Returns the gated rows and the final state.
 fn run_decode(rig: &Rig, inp: &ScanInputs) -> Result<(Vec<f32>, Vec<f32>), EngError> {
     let lay = inp.lay;
     let shape = DeltaShape {
@@ -1238,16 +1239,16 @@ fn seed_of(nk: usize, nv: usize, m: usize, tag: u64) -> u64 {
     0x5ca1_0000 ^ tag ^ ((nk as u64) << 36) ^ ((nv as u64) << 20) ^ m as u64
 }
 
-/// Test 3: the entry against the host f64 reference of the recurrence in the ggml L2 form,
-/// per-token order exactly the kernel's (norms, gates, decay-first update, o, gate). The bound
-/// is the derived E3 (the module comment above states the derivation); a measured value above
-/// it is STOP and report, never widened. The pre-norm rows are not observable through this
-/// entry (K2 rewrites them in place and its RMSNorm cancels a uniform scale of them up to the
-/// eps term); the gated rows and the state are, and the measured maxima are reported. The
-/// eps-dominated rows of its data are M6's kill and are pinned on the host before the device
-/// phase (the module comment above): at least one such row, and the reference with the q scale
-/// dropped more than 2·E3 from the reference (the gap that guarantees the kill by the triangle
-/// inequality; measured 5.332).
+/// Test 3 compares the entry against the host f64 reference of the recurrence in the ggml L2
+/// form. Per-token order matches the kernel exactly (norms, gates, decay-first update, o, gate).
+/// The bound is the derived E3 (the module comment above states the derivation). A measured value
+/// above it is STOP and report, never widened. The pre-norm rows are not observable through this
+/// entry. K2 rewrites them in place, and its RMSNorm cancels a uniform scale of them up to the
+/// eps term. The gated rows and the state are observable, and the measured maxima are reported.
+/// The eps-dominated rows of its data are M6's kill. The host pins them before the device phase
+/// (the module comment above): at least one such row. The reference with the q scale dropped is
+/// more than 2·E3 from the reference. That gap guarantees the kill by the triangle inequality
+/// (measured 5.332).
 #[test]
 fn gdn_scan_seq_matches_the_f64_sequential_reference() -> Result<(), EngError> {
     let cases = [(16, 32, 8), (2, 4, 9), (4, 8, 17), (1, 1, 3)];
@@ -1307,10 +1308,10 @@ fn gdn_scan_seq_matches_the_f64_sequential_reference() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Test 4: one chunk call against `m` decode steps of `gdn_delta` on the same rows and a copied
-/// state. NOT bit-exact by design (the L2-norm forms differ, the reduction orders differ, and
-/// this kernel's `expf`/`log1pf(expf)` differs from the decode kernel's `__expf` forms); the
-/// derived bound E4 (its three terms and the decay lemma in the module comment above) holds at
+/// Test 4 compares one chunk call against `m` decode steps of `gdn_delta` on the same rows and a
+/// copied state. It is NOT bit-exact by design. The L2-norm forms differ, the reduction orders
+/// differ, and this kernel's `expf`/`log1pf(expf)` differs from the decode kernel's `__expf` forms.
+/// The derived bound E4 (its three terms and the decay lemma in the module comment above) holds at
 /// every M under the same asserted constraints.
 #[test]
 fn gdn_scan_seq_chunk_equals_m_decode_steps() -> Result<(), EngError> {
@@ -1355,9 +1356,9 @@ fn gdn_scan_seq_chunk_equals_m_decode_steps() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Test 4b: the same entry at m = M against M calls at m = 1 with the state carried in its
-/// buffer: bit-exact (same expression, same order; the state round-trips through f32 either
-/// way). Kills t-loop indexing and cross-token contamination.
+/// Test 4b compares the same entry at m = M against M calls at m = 1 with the state carried in its
+/// buffer. It is bit-exact (same expression, same order). The state round-trips through f32 either
+/// way. It kills t-loop indexing and cross-token contamination.
 #[test]
 fn gdn_scan_seq_one_chunk_equals_itself_token_by_token() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_one_chunk_equals_itself_token_by_token") {
@@ -1387,9 +1388,9 @@ fn gdn_scan_seq_one_chunk_equals_itself_token_by_token() -> Result<(), EngError>
     Ok(())
 }
 
-/// Bound of a routed `gdn_scan_seq` / `gdn_scan_seq_form` launch of `m` rows on `ctx`:
-/// `chunk::EC_S` when the chunk-parallel WY kernel runs (`m >= SCAN_MIN_ROWS`, switch enabled,
-/// `sm_80+`), `E3` when the sequential kernel runs.
+/// Bound of a routed `gdn_scan_seq` / `gdn_scan_seq_form` launch of `m` rows on `ctx`. It is
+/// `chunk::EC_S` for the chunk-parallel WY kernel (`m >= SCAN_MIN_ROWS`, switch enabled, `sm_80+`).
+/// It is `E3` for the sequential kernel.
 fn routed_bound(ctx: &CudaContext, m: usize) -> f64 {
     if m >= super::SCAN_MIN_ROWS && super::scan_chunk_setting().is_some() && ctx.chunk_scan_hosted()
     {
@@ -1399,10 +1400,10 @@ fn routed_bound(ctx: &CudaContext, m: usize) -> f64 {
     }
 }
 
-/// Test 7: the M edges (1, 7, 8, 9, 63, 65, 127 and 512) against the f64 reference with the
-/// active kernel's derived bound (`E3` for sequential, `EC_S` for chunk-parallel WY at
-/// `m >= SCAN_MIN_ROWS` on `sm_80+`), plus an explicit sequential check at `m >= SCAN_MIN_ROWS`
-/// against `E3` so both paths stay pinned across the threshold.
+/// Test 7 tests the M edges (1, 7, 8, 9, 63, 65, 127, and 512) against the f64 reference with the
+/// active kernel's derived bound. That bound is `E3` for sequential and `EC_S` for chunk-parallel
+/// WY at `m >= SCAN_MIN_ROWS` on `sm_80+`. It also runs an explicit sequential check at
+/// `m >= SCAN_MIN_ROWS` against `E3` so both paths stay pinned across the threshold.
 #[test]
 fn gdn_scan_seq_m_edges() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_m_edges") {
@@ -1464,12 +1465,12 @@ fn gdn_scan_seq_m_edges() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Test 8: a near-zero k row `[1e-5, 0, ...]` (sum-of-squares 1e-10, above eps^2 = 1e-12 but
-/// far below eps): the ggml form gives `khat[0] = 1e-5 * rsqrt(1e-10) = 1`, the decode form
-/// `rsqrt(1e-10 + 1e-6) * 1e-5` gives ~0.01 — a 100x scale difference. The kernel must match
-/// the f64 reference IN THE GGML FORM (E3) and must NOT match the decode-form reference
-/// (which kills the `rsqrt(sum + eps)` mutant). An all-zero k row (both forms give 0) is the
-/// documented no-discrimination case.
+/// Test 8 uses a near-zero k row `[1e-5, 0, ...]` (sum-of-squares 1e-10, above eps^2 = 1e-12
+/// but far below eps). The ggml form gives `khat[0] = 1e-5 * rsqrt(1e-10) = 1`. The decode form
+/// `rsqrt(1e-10 + 1e-6) * 1e-5` gives ~0.01 — a 100x scale difference. The kernel must match the
+/// f64 reference IN THE GGML FORM (E3). It must NOT match the decode-form reference (which kills
+/// the `rsqrt(sum + eps)` mutant). An all-zero k row (both forms give 0) is the documented
+/// no-discrimination case.
 #[test]
 fn gdn_scan_seq_near_zero_k_uses_the_ggml_l2_form() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_near_zero_k_uses_the_ggml_l2_form") {
@@ -1547,11 +1548,11 @@ fn gdn_scan_seq_near_zero_k_uses_the_ggml_l2_form() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Test 9: the tiled key-head mapping `kh = h % n_k` with n_k != n_v (4 key heads tiled over
-/// 8 value heads, distinct q/k per key head): the outputs match the f64 reference with the
-/// tiled mapping and do NOT match the MLX mapping `h / rep` (rep = 2) — value head 1 reads
-/// key head 0 under it, key head 1 under ours — asserted explicitly, so a tree mutated to
-/// `h / rep` fails.
+/// Test 9 tests the tiled key-head mapping `kh = h % n_k` with n_k != n_v (4 key heads tiled over
+/// 8 value heads, distinct q/k per key head). The outputs match the f64 reference with the tiled
+/// mapping. They do NOT match the MLX mapping `h / rep` (rep = 2). Value head 1 reads key head
+/// 0 under that mapping and key head 1 under ours. The test asserts this explicitly, so a tree
+/// mutated to `h / rep` fails.
 #[test]
 fn gdn_scan_seq_tiled_key_head_mapping() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_tiled_key_head_mapping") {
@@ -1600,9 +1601,9 @@ fn gdn_scan_seq_tiled_key_head_mapping() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Test 10: z rows at -10 (silu = -10·sigmoid(-10) = -4.54e-4, sigmoid = +4.54e-5 — a sign
-/// flip and a 10x magnitude) and at 4 (silu = 3.93, sigmoid = 0.982): the kernel matches
-/// the silu reference (E3) and not the sigmoid reference, so a `sigmoid(z)` tree fails.
+/// Test 10 uses z rows at -10 (silu = -10·sigmoid(-10) = -4.54e-4, sigmoid = +4.54e-5 — a sign flip
+/// and a 10x magnitude). It also uses z rows at 4 (silu = 3.93, sigmoid = 0.982). The kernel
+/// matches the silu reference (E3) and not the sigmoid reference, so a `sigmoid(z)` tree fails.
 #[test]
 fn gdn_scan_seq_applies_silu_z_not_sigmoid() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_applies_silu_z_not_sigmoid") {
@@ -1658,10 +1659,10 @@ fn gdn_scan_seq_applies_silu_z_not_sigmoid() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Test 11: `a` = ssm_a AS STORED (already `-exp(A_log)`): with `a = -2` the decay is
-/// `exp(softplus(...)·(-2))`; a tree that computes `exp(a)` (treating it as A_log) uses
-/// `0.1353` and its decay differs by ~4x or more. The alpha logits are rebuilt so the
-/// decay target of every step is preserved exactly under the new `a`.
+/// Test 11 uses `a` = ssm_a AS STORED (already `-exp(A_log)`). With `a = -2` the decay is
+/// `exp(softplus(...)·(-2))`. A tree that computes `exp(a)` (treating it as A_log) uses `0.1353`.
+/// Its decay differs by ~4x or more. The alpha logits are rebuilt so the decay target of every step
+/// is preserved exactly under the new `a`.
 #[test]
 fn gdn_scan_seq_reads_ssm_a_as_stored() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_reads_ssm_a_as_stored") {
@@ -1717,12 +1718,12 @@ fn gdn_scan_seq_reads_ssm_a_as_stored() -> Result<(), EngError> {
 
 // ---- tests 5, 6, 12, 13, the device re-check and the drift row ----------------------------
 
-/// Test 5: the conv ring across chunk boundaries, through the decode conv wrapper with `m = M`
-/// (the K0 reuse): chunk m = 3 then m = 2 on the carried ring, against one m = 5 call and five
-/// m = 1 calls — the out rows and the final ring bytes are bit-equal, because the ring update
-/// is pure data movement (`s0 = s1; s1 = s2; s2 = x`, ops.cu:90-92), for a first chunk of fewer
-/// than 3 rows at the sequence start (the older slots keep the zeroed state) and for a
-/// mid-sequence tail of 2 rows after 3.
+/// Test 5 tests the conv ring across chunk boundaries, through the decode conv wrapper with `m = M`
+/// (the K0 reuse). It runs chunk m = 3 then m = 2 on the carried ring, against one m = 5 call
+/// and five m = 1 calls. The out rows and the final ring bytes are bit-equal. This holds
+/// because the ring update is pure data movement (`s0 = s1; s1 = s2; s2 = x`, ops.cu:90-92). It
+/// covers a first chunk of fewer than 3 rows at the front of the sequence (the older slots keep the
+/// zeroed state). It also covers a mid-sequence tail of 2 rows after 3.
 #[test]
 fn gdn_conv_ring_carries_across_a_chunk_boundary() -> Result<(), EngError> {
     if !testkit::device_present("gdn_conv_ring_carries_across_a_chunk_boundary") {
@@ -1807,9 +1808,9 @@ fn gdn_conv_ring_carries_across_a_chunk_boundary() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Test 6: the scan math is position independent (no cache, no rope), so identical inputs
-/// and state at p0 = 0 and p0 = 971 (prime: not a multiple of 2, 3, 4, 5, 7, 8 or 64) give
-/// bit-equal outputs and state, proving `p0` is read only by the guard.
+/// Test 6 checks that the scan math is position independent (no cache, no rope). Identical inputs
+/// and state at p0 = 0 and p0 = 971 give bit-equal outputs and state. That value is prime: not a
+/// multiple of 2, 3, 4, 5, 7, 8, or 64. This proves `p0` is read only by the guard.
 #[test]
 fn gdn_scan_seq_is_position_invariant_and_p0_not_a_multiple() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_is_position_invariant_and_p0_not_a_multiple") {
@@ -1845,8 +1846,8 @@ fn gdn_scan_seq_is_position_invariant_and_p0_not_a_multiple() -> Result<(), EngE
     Ok(())
 }
 
-/// Test 12 (the determinism row): two runs at fixed (M, p0, inputs), each from the same
-/// start state, are bit-identical.
+/// Test 12 (the determinism row): two runs at constant (M, p0, inputs), each from the same initial
+/// state, are bit-identical.
 #[test]
 fn gdn_scan_seq_is_deterministic() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_is_deterministic") {
@@ -1915,9 +1916,9 @@ impl Padded {
     }
 }
 
-/// Test 13: the scan writes only its ranges. Canary floats sit around `state` and `o_out`
-/// (and around the read-only `conv`); the in-place rewrite of K2 must not touch the
-/// neighbours, and no byte of `conv` may change.
+/// Test 13: the scan writes only its ranges. Canary floats sit around `state` and `o_out` (and
+/// around the read-only `conv`). The in-place rewrite of K2 must not touch the neighbours, and no
+/// byte of `conv` may change.
 #[test]
 fn gdn_scan_seq_writes_only_its_ranges() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_writes_only_its_ranges") {
@@ -1992,11 +1993,11 @@ fn gdn_scan_seq_writes_only_its_ranges() -> Result<(), EngError> {
     Ok(())
 }
 
-/// The device re-check of the launch arguments: reached through the `cuda-fault-qualification`
-/// bypass entry, which validates every rule of the call and then forces `p0 = ctx_tokens`, so
-/// the KERNELS' own guard is the code under test and the C entry's validation stays intact. The
-/// guard must load no state (the state bytes unchanged), NaN every o_out element, OR mask 8 of
-/// the prefill status word, and leave the backend usable.
+/// The device re-check of the launch arguments runs through the `cuda-fault-qualification` bypass
+/// entry. That entry checks every rule of the call and then forces `p0 = ctx_tokens`. Thus the
+/// KERNELS' own guard is the code under test, and the C entry's validation stays intact. The guard
+/// must load no state (the state bytes unchanged) and NaN every o_out element. It must also OR mask
+/// 8 of the prefill status word and leave the backend usable.
 #[cfg(feature = "cuda-fault-qualification")]
 #[test]
 fn gdn_scan_seq_fault_bad_bounds_reports_bit_8() -> Result<(), EngError> {
@@ -2089,23 +2090,23 @@ fn gdn_scan_seq_fault_bad_bounds_reports_bit_8() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Test 16: the chunk-vs-decode drift of the chunked path against token-by-token decode on a
-/// realistic 512-token chunk, one layer, the scales of test 3 (not the near-zero rows of test
-/// 8). The chunk side runs the real chunk path (K0 conv m = 512 then this scan m = 512 from the
-/// same starting ring and state); the decode side runs 512 steps of the decode conv and the
+/// Test 16 measures the chunk-vs-decode drift of the chunked path against token-by-token decode on
+/// a realistic 512-token chunk. It uses one layer and the scales of test 3 (not the near-zero rows
+/// of test 8). The chunk side runs the real chunk path (K0 conv m = 512 then this scan m = 512 from
+/// the same initial ring and state). The decode side runs 512 steps of the decode conv and the
 /// decode delta, each with m = 1, on the carried ring. The conv rows are bit-identical on both
-/// sides either way (test 5 pins it), so the drift measured is the scan's own: the ggml L2-norm
+/// sides either way (test 5 pins it). Thus the drift measured is the scan's own: the ggml L2-norm
 /// form against the decode HF form, the reduction order, and `expf` against `__expf`.
 ///
-/// The drift numbers are REPORT ONLY, not a gate; the finiteness of every row and state
-/// value on both sides IS a gate (the test panics on a non-finite value before reporting).
+/// The drift numbers are REPORT ONLY, not a gate. The finiteness of every row and state value on
+/// both sides IS a gate (the test panics on a non-finite value before reporting).
 ///
-/// Report scope: one layer, one seed, synthetic data, so this drift does not freeze a drift
-/// tolerance; that stays PROVISIONAL until a run on real inputs. The next-token logits
-/// difference is NOT reported: this rig ends at the gated rows, and the output projection and
-/// LM head belong to the prefill driver, not to the scan. The chunk and per-token paths are
-/// not bit-comparable, so end-to-end prefill checks against reference outputs are the
-/// authority on prefill correctness, not this drift.
+/// Report scope covers one layer, one seed, and synthetic data, so this drift does not freeze a
+/// drift tolerance. That tolerance stays PROVISIONAL until a run on real inputs. The next-token
+/// logits difference is NOT reported: this rig ends at the gated rows. The output projection and LM
+/// head belong to the prefill driver, not to the scan. The chunk and per-token paths are not
+/// bit-comparable. Thus end-to-end prefill checks against reference outputs are the authority on
+/// prefill correctness, not this drift.
 #[test]
 #[ignore = "the reported drift row of test 16; run by name"]
 fn gdn_chunk_vs_decode_state_drift_is_reported() -> Result<(), EngError> {
@@ -2380,18 +2381,18 @@ impl TimingRig {
     }
 }
 
-/// Test 15, the timing row (a reported target, not a gate): on the 3090 in release, the median
-/// of 11 launches after 2 warm-ups on a single-layer rig (state 2 MiB + conv_out + scan_out,
-/// ~26 MiB of kernel-side scratch at M = 512). The rows: the conv us (K0) and the scan+out-gate
-/// us (ONE `gdn_scan_seq` call — the entry enqueues K1 and K2 on one stream, so their split is
-/// not directly measurable through the entry), printed x30 for the per-chunk figure, next to
-/// llama.cpp's 58.5 ms per 1,024 tokens and 130.8 ms per 2,048 (the DeltaNet bucket of the
-/// pinned nsys profile, 30 layers), plus the raw entry time at nv = 1 (the sweep point of the
-/// failed K1/K2 split attempt; see the body for why the split's assumption is refuted). The
-/// events of this tree are timing-free, so the wall clock around a drained stream stands in (a
-/// printed deviation). A correctness spot check on 4 rows against the f64 reference runs in the
-/// same process so the timed entry is the correct one. In a debug build the timing rows are
-/// skipped and the correctness rows stand.
+/// Test 15 is the timing row (a reported target, not a gate). On the 3090 in release, it times the
+/// median of 11 launches after 2 warm-ups on a single-layer rig. That rig holds state 2 MiB +
+/// conv_out + scan_out, ~26 MiB of kernel-side scratch at M = 512. The rows report the conv us (K0)
+/// and the scan+out-gate us (ONE `gdn_scan_seq` call). The entry enqueues K1 and K2 on one stream,
+/// so their split is not directly measurable through the entry. The rows print x30 for the
+/// per-chunk figure, next to llama.cpp's 58.5 ms per 1,024 tokens and 130.8 ms per 2,048. Those
+/// llama.cpp figures are the DeltaNet bucket of the pinned nsys profile (30 layers). Another row
+/// reports the raw entry time at nv = 1, the sweep point of the failed K1/K2 split attempt. See the
+/// body for why the split's assumption is refuted. The events of this tree are timing-free, so the
+/// wall clock around a drained stream stands in (a printed deviation). A correctness spot check on
+/// 4 rows against the f64 reference runs in the same process so the timed entry is the correct one.
+/// In a debug build the timing rows are skipped and the correctness rows stand.
 #[test]
 fn gdn_scan_seq_report_ms() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_report_ms") {
@@ -2493,9 +2494,10 @@ fn gdn_scan_seq_report_ms() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Test 12, the capture row: one `gdn_scan_seq` call captured on a one-layer graph and replayed
-/// twice equals the eager run bit for bit (out rows and state). Expected trivially equal — the
-/// entry queues two launches and opts into no dynamic shared memory — and still run.
+/// Test 12 is the capture row. One `gdn_scan_seq` call captured on a one-layer graph and replayed
+/// twice equals the eager run bit for bit (out rows and state). This is expected trivially equal
+/// and still run. The reason is that the entry queues two launches and opts into no dynamic
+/// shared memory.
 #[test]
 fn gdn_scan_seq_inside_a_capture_equals_eager() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_inside_a_capture_equals_eager") {
@@ -2561,20 +2563,19 @@ fn gdn_scan_seq_inside_a_capture_equals_eager() -> Result<(), EngError> {
 
 // ---- test 17 and test 18 (the token-tile edges and the speed row) --------------------------
 
-/// Test 17: rows across the token-tile edges of the tiled scan kernel K1. The kernel stages the
-/// tokens of one chunk in tiles of `kTile = 16` (the `.cu` constant of `gdn_scan_seq.cu`); the
-/// arithmetic of a token must not depend on its tile slot, its tile index, `m` or `p0`, and a
-/// partial last tile must neither overread its inputs nor leave an output row unwritten. The
-/// test also passes on the earlier sequential kernel (which has no tiles): it pins the tiled
-/// rewrite, it does not only follow it.
-/// (a) The f64 reference with E3 (the `judge_scan` path) at `(nk, nv, m)` = (16,32,15),
-/// (16,32,16), (16,32,17), (16,32,31), (16,32,32), (16,32,33), (4,8,48), (1,1,17): one below,
-/// at and above every multiple of `kTile` inside the tested range, plus two non-Qwen
-/// geometries (a finer head tiling and the single-head scan).
-/// (b) Bit-exact self-split across tile boundaries: (16,32,40) as one call against three calls
-/// m = 16, 7, 17 at `row0` = 0, 16, 23 with p0 = `row0` and the state carried in its buffer
-/// (the test 4b pattern, which m = 9 never crosses a tile): the gated rows and the state must
-/// be bit-equal. Prints its measured maxima.
+/// Test 17 covers rows across the token-tile edges of the tiled scan kernel K1. The kernel stages
+/// the tokens of one chunk in tiles of `kTile = 16` (the `.cu` constant of `gdn_scan_seq.cu`). The
+/// arithmetic of a token must not depend on its tile slot, its tile index, `m`, or `p0`. A partial
+/// last tile must neither overread its inputs nor leave an output row unwritten. The test also
+/// passes on the earlier sequential kernel (which has no tiles). Thus it pins the tiled rewrite
+/// and does not only follow it. (a) The f64 reference with E3 (the `judge_scan` path) runs at
+/// `(nk, nv, m)` = (16,32,15), (16,32,16), (16,32,17), (16,32,31), (16,32,32), (16,32,33),
+/// (4,8,48), (1,1,17). Those shapes sit one below, at, and above every multiple of `kTile` inside
+/// the tested range. They also include two non-Qwen geometries: a finer head tiling and the
+/// single-head scan. (b) Bit-exact self-split across tile boundaries tests (16,32,40) as one call
+/// against three calls. Those three calls run m = 16, 7, 17 at `row0` = 0, 16, 23 with p0 = `row0`
+/// and the state carried in its buffer. This follows the test 4b pattern, whose m = 9 never crosses
+/// a tile. The gated rows and the state must be bit-equal, and the test prints its measured maxima.
 #[test]
 fn gdn_scan_seq_tile_edges() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_tile_edges") {
@@ -2648,18 +2649,19 @@ fn gdn_scan_seq_tile_edges() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Test 18: the speed qualification row of the tiled kernel (B) against the sequential kernel
-/// (A). A PRINTED REPORT ONLY — never a wall-clock assert (the tree has no SM-count or
-/// device-name query, `kernels/cuda/mod.rs:111-125`, so an assert cannot be limited to the
-/// 3090; a 1,104-us line from one run would fail correct code on the Xavier (8 waves) or the
-/// 4050 (~3.2 waves)). Release-only and `#[ignore]`d: run by name on an otherwise idle GPU next
-/// to the executable of kernel A. The speed judgement itself — B >= 1.67x A in the same run —
-/// is made from the paired A/B medians, not in this test; what the test prints is B's rows next
-/// to A's MEASURED rows (single-run timings of this entry moved 1,256-1,578 us under
-/// contention, so the printed A/B ratio is indicative, the paired run's is the judgement).
-/// Rows: the entry (one `gdn_scan_seq` call, K1+K2) at M = 512/1,024/2,048 next to the x30 path
-/// figures; the tail-chunk rows M = 1, 16, 17 (the tile overhead); the entry at nv = 1, M = 512
-/// (the latency floor; A 442.4 us). The correctness spot check of test 15 runs in the same
+/// Test 18 is the speed qualification row of the tiled kernel (B) against the sequential kernel
+/// (A). It is a PRINTED REPORT ONLY, never a wall-clock assert. The tree has no SM-count
+/// or device-name query (`kernels/cuda/mod.rs:111-125`), so an assert cannot be limited
+/// to the 3090. A 1,104-us line from one run would fail correct code on the Xavier (8 waves)
+/// or the 4050 (~3.2 waves). It is release-only and `#[ignore]`d: run by name on an otherwise idle
+/// GPU next to the executable of kernel A. The speed judgement itself (B >= 1.67x A
+/// in the same run) comes from the paired A/B medians, not from this test. The test prints B's
+/// rows next to A's MEASURED rows.
+/// Single-run timings of this entry moved 1,256-1,578 us under contention. Thus the printed A/B
+/// ratio is indicative, and the paired run's ratio is the judgement. The rows cover the entry (one
+/// `gdn_scan_seq` call, K1+K2) at M = 512/1,024/2,048 next to the x30 path figures. They also cover
+/// the tail-chunk rows M = 1, 16, 17 (the tile overhead). They also cover the entry at nv = 1, M =
+/// 512 (the latency floor, A 442.4 us). The correctness spot check of test 15 runs in the same
 /// process in BOTH profiles, so the timed kernel is the correct one.
 #[test]
 #[ignore = "timing rows; run by name on an otherwise idle GPU"]
@@ -2791,10 +2793,11 @@ fn gdn_scan_seq_speed_rows() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Verifies `gdn_scan_seq_form_dev_pos` matches host-`p0` output (form 0 and `FLASH_NEXT`) with
-/// `shape.p0 = 0` at admission and non-zero `*pos_dev`, poisons `o_out` + status mask 8 without
-/// mutating state on bad `*pos_dev` (`-1` and `ctx_tokens`), and refuses malformed/overlapping
-/// `pos_dev` ranges on the host without latching `TERMINAL`.
+/// Checks that `gdn_scan_seq_form_dev_pos` matches host-`p0` output (form 0 and `FLASH_NEXT`) with
+/// `shape.p0 = 0` at admission and non-zero `*pos_dev`. It also checks that bad `*pos_dev` (`-1`
+/// and `ctx_tokens`) poisons `o_out` + status mask 8 without mutating state. Finally, it checks
+/// that the call refuses malformed/overlapping `pos_dev` ranges on the host without
+/// latching `TERMINAL`.
 #[test]
 fn gdn_scan_seq_dev_pos_matches_host_p0_guards_and_refuses_bad_pos() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_dev_pos_matches_host_p0_guards_and_refuses_bad_pos") {

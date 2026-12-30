@@ -1,24 +1,24 @@
 //! Raw FFI to the entries of `native/resident/matvec_gguf.cu` (declared in
-//! `native/resident/matvec_gguf.h`): the dense and the expert decode matvec of the codebook and
-//! 2-bit GGUF types, their exact f32 twins (unquantized activation), and the device dequant the
-//! tests compare against the CPU oracle. Child of
-//! `native::resident`, so it inherits the `allow(unsafe_code)` of `native.rs`.
+//! `native/resident/matvec_gguf.h`). These entries cover the dense and expert decode matvec of the
+//! codebook and 2-bit GGUF types. They also cover their exact f32 twins (unquantized activation)
+//! and the device dequant the tests compare against the CPU oracle. Child of `native::resident`,
+//! so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this module relies on (mirrors the other native matvec adapters):
-//! - A device range is proved in bounds by `RawRange::new` before it gets here. This module
-//!   proves, again and on the sizes of the call, that `w` holds `rows` rows of whole native
-//!   blocks, that the activation (`x_q8`: the padded q8_1 blocks, or the packed f32 rows of
-//!   the exact entries) holds the rows the call reads, that `y` holds the floats the kernel
-//!   writes, that every range is aligned as its kernel needs, and that `y`,
-//!   which the kernel writes, shares no byte with a range the kernel reads. The C entry repeats
-//!   the checks on the addresses.
-//! - The launch entries only queue work on the stream they are given; a fault in the kernel
+//! - `RawRange::new` proves each device range in bounds before it reaches this module. This module
+//!   proves again, on the call sizes, that `w` holds `rows` rows of whole native blocks. It proves
+//!   that the activation (`x_q8`: the padded q8_1 blocks, or the packed f32 rows of the exact
+//!   entries) holds the rows the call reads. It proves that `y` holds the floats the kernel
+//!   writes, and that every range is aligned as its kernel needs. It proves that `y`, which the
+//!   kernel writes, shares no byte with a range the kernel reads. The C entry repeats the checks
+//!   on the addresses.
+//! - The launch entries only queue work on the stream they are given. A fault in the kernel
 //!   surfaces at the next synchronize.
 //! - The allocations stay valid until the queued launch finishes because `inference_cuda_free`
 //!   synchronizes the whole device before `cudaFree`.
-//! - The lookup table of a type is read from a `'static` table of `weights/gguf_tables.rs` and
-//!   copied by the C entry into the kernel arguments before the entry returns, so the host
-//!   pointer is not kept.
+//! - The Rust wrapper reads a type's lookup table from a `'static` table of
+//!   `weights/gguf_tables.rs` and passes it to the C entry. The C entry copies that table into the
+//!   kernel arguments before it returns, so it does not keep the host pointer.
 //! - No raw pointer and no unsafe function leaves this module.
 
 use std::ffi::{c_int, c_void};
@@ -42,7 +42,7 @@ pub(in crate::kernels::cuda) const MAX_USED: usize = 32;
 const Q8_1_BLOCK: usize = 36;
 
 /// Mirror of `inference_cuda_matvec_gguf_args` and of the layout-identical
-/// `inference_cuda_matvec_gguf_f32_args` (`matvec_gguf.h`), field for field; `x_q8` is the
+/// `inference_cuda_matvec_gguf_f32_args` (`matvec_gguf.h`), field for field. `x_q8` is the
 /// activation: the q8_1 rows, or the packed f32 rows for the exact entry.
 #[repr(C)]
 struct DenseArgsRepr {
@@ -246,9 +246,9 @@ pub(in crate::kernels::cuda) fn table_of(ty: QuantType) -> &'static [u8] {
     }
 }
 
-/// The activation a matvec entry multiplies: the padded `quantize_q8_1` rows (`x_row_bytes`
-/// each, at least 36 bytes per 32 values) or the packed f32 rows of the exact entries (`4 * k`
-/// bytes each).
+/// The activation a matvec entry multiplies. It is the padded `quantize_q8_1` rows (`x_row_bytes`
+/// each, at least 36 bytes per 32 values). For the exact entries, it is the packed f32 rows
+/// (`4 * k` bytes each).
 #[derive(Clone, Copy)]
 enum Activation {
     Q8 { x_row_bytes: usize },
@@ -256,7 +256,7 @@ enum Activation {
 }
 
 impl Activation {
-    /// The bytes of `rows` activation rows; `None` for an invalid row size or an overflow.
+    /// The bytes of `rows` activation rows. Returns `None` for an invalid row size or an overflow.
     fn bytes(self, k: usize, rows: usize) -> Option<usize> {
         match self {
             Self::Q8 { x_row_bytes } => {
@@ -272,7 +272,7 @@ impl Activation {
         }
     }
 
-    /// Where the kernel needs the activation rows to start.
+    /// The alignment the kernel needs for the first byte of each activation row.
     fn alignment(self) -> usize {
         match self {
             Self::Q8 { .. } => 4,
@@ -294,8 +294,8 @@ struct DenseView<'r, 'a> {
     glu_gate: Option<&'r RawRange<'a>>,
 }
 
-/// The guard of both dense entries: the ranges hold the call's blocks, activation rows and
-/// output floats, start aligned, and the output shares no byte with what the kernel reads.
+/// The guard of both dense entries. The ranges hold the call's blocks, activation rows, and output
+/// floats, and each range is aligned. The output shares no byte with what the kernel reads.
 fn check_dense(call: &DenseView<'_, '_>, act: Activation) -> Result<(), DeviceFailure> {
     let (k, rows, ncols) = (call.k, call.rows, call.ncols);
     gguf_type_id(call.ty).ok_or_else(invalid_argument)?;
@@ -414,9 +414,9 @@ pub(in crate::kernels::cuda) fn matvec_gguf_launch(
     checked(status, stage)
 }
 
-/// The in-house expert matvec call: slot `s` multiplies the matrix of expert `ids[s]` (read on
-/// the device when the kernel runs) with activation row `s` (or row 0). Fields as in
-/// `matvec_expert`'s call, with `n_used` up to [`MAX_USED`].
+/// The in-house expert matvec call. Slot `s` multiplies the matrix of expert `ids[s]` (read on the
+/// device by the running kernel) with activation row `s` (or row 0). Fields match `matvec_expert`'s
+/// call, with `n_used` up to [`MAX_USED`].
 pub(in crate::kernels::cuda) struct ExpertGgufRaw<'a> {
     pub(in crate::kernels::cuda) ty: QuantType,
     pub(in crate::kernels::cuda) w_stack: RawRange<'a>,
@@ -542,9 +542,9 @@ fn check_expert_optional<'a>(
     Ok(())
 }
 
-/// The guard of both expert entries: as the dense guard, for the stack, the ids and the slots
-/// of the output; a gate stack, when given, has the stack's size and stays apart from the
-/// output, and only the shared-activation view may take it.
+/// The guard of both expert entries, matching the dense guard for the stack, the ids, and the slots
+/// of the output. Any given gate stack has the stack's size and stays apart from the output. Only
+/// the shared-activation view may take a gate stack.
 fn check_expert(call: &ExpertView<'_, '_>, act: Activation) -> Result<(), DeviceFailure> {
     gguf_type_id(call.ty).ok_or_else(invalid_argument)?;
     let need = expert_sizes(call, act).ok_or_else(invalid_argument)?;

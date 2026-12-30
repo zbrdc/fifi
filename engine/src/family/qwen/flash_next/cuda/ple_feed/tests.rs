@@ -5,8 +5,8 @@
 //!   decoded rows of a five-token prompt. Hashing the prompt must land on the recorded global rows,
 //!   and the gathered rows must match the recorded decoded bits.
 //! - Numbers: the update of five tokens on small synthetic projections must agree with an fp64
-//!   reimplementation of the step written from the design (not from `ple::step`), history and
-//!   convolution ring included.
+//!   reimplementation of the step written from the design (not from `ple::step`). That includes
+//!   history and the convolution ring.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -257,9 +257,10 @@ fn widen(v: &[f32]) -> Vec<f64> {
     v.iter().map(|&x| f64::from(x)).collect()
 }
 
-/// The PLE step of the design, from the formulas: the gated key/query score per branch, the value
-/// gated by it, RMS over the branch, then a causal convolution of kernel 4 with dilation `ngram`
-/// whose taps read the normed values `(taps - k) * ngram` steps back (zeros before the start).
+/// The PLE step of the design, from the formulas. Each branch computes the gated key/query score,
+/// gates the value by that score, and takes RMS over the branch. A causal convolution of kernel
+/// 4 with dilation `ngram` follows. Its taps read the normed values `(taps - k) * ngram` steps back
+/// (zeros before the start).
 struct Reference {
     normed: Vec<Vec<f64>>,
 }
@@ -823,8 +824,8 @@ fn a_chunk_row_plans_against_the_history_the_step_gives_it_wherever_eos_falls() 
     }
 }
 
-/// A `PackFeeds` over a fixture n-gram table and a zero BF16 embedding table, with the row pool
-/// when `reader` is set. The checkpoint is leaked: the feeds borrow it for the process.
+/// A `PackFeeds` over a fixture n-gram table and a zero BF16 embedding table, with the row pool for
+/// a set `reader`. The checkpoint is leaked because the feeds borrow it for the process.
 fn pack_feeds(hidden: u32, reader: Option<RowReader>) -> PackFeeds {
     let vocab = EOS + 1;
     let source = Box::leak(Box::new(checkpoint(&[(
@@ -851,9 +852,9 @@ fn assert_same_bits(left: &[f32], right: &[f32], what: &str) {
     );
 }
 
-/// Runs `chunk` through all three feeds and requires every start vector, every PLE update and
-/// the final PLE state to agree bit for bit: `stepped` begins one token at a time, `serial`
-/// takes the whole chunk through the serial chunk path, `bulk` through the row pool.
+/// Runs `chunk` through all three feeds. It requires every start vector, every PLE update and the
+/// final PLE state to agree bit for bit. `stepped` starts one token at a time. `serial` takes the
+/// whole chunk through the serial chunk path, and `bulk` takes it through the row pool.
 fn feed_chunk_three_ways(
     stepped: &mut PackFeeds,
     serial: &mut PackFeeds,

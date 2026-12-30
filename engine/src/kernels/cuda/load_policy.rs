@@ -1,62 +1,56 @@
 //! Load policy of the CUDA model loads on an integrated GPU: the qwen36
 //! projector and the Inkling-2 GGUF loader share it.
 //!
-//! On a Jetson the device memory is system RAM. `cudaMemGetInfo` counts the
-//! page cache as free, yet the allocator must reclaim that cache while it
-//! allocates, and a warm cache of a 20 GiB checkpoint made a whole-model load
-//! fail once in two runs on the Xavier (`cuda allocate: out of memory`).
-//! A discrete GPU has its own memory, so none of this applies to it.
+//! On a Jetson, the device memory is system RAM. `cudaMemGetInfo` counts the page cache as free,
+//! yet the allocator must reclaim that cache while allocating. A warm cache of a 20 GiB checkpoint
+//! made a whole-model load fail once in two runs on the Xavier (`cuda allocate: out of memory`). A
+//! discrete GPU has its own memory, so none of this applies to it.
 //!
 //! An integrated device therefore gets four rules:
-//! 1. evict the model file before admission, and again after the scale scan
-//!    (the scan reads every Q6_K and Q8_0 tensor and refills the cache);
-//! 2. drop each tensor's pages right after its upload, even when the caller
-//!    passed no file (a file the caller did pass wins, so its choice and its
-//!    failures stay visible);
-//! 3. retry one tensor's upload at most [`OOM_RETRIES`] times after a device
-//!    out-of-memory, evicting the file and pausing before each retry;
-//! 4. nothing else: no thread and no timer, and no native call besides
-//!    `posix_fadvise` plus `madvise(MADV_DONTNEED)` for a mapped checkpoint.
+//! 1. Evict the model file before admission, and again after the scale scan. The scan reads every
+//!    Q6_K and Q8_0 tensor and refills the cache.
+//! 2. Drop each tensor's pages right after its upload, even without a caller-passed file. A
+//!    caller-passed file wins, so its choice and failures stay visible.
+//! 3. Retry one tensor's upload at most [`OOM_RETRIES`] times after a device out-of-memory. Evict
+//!    the file and pause before each retry.
+//! 4. Do nothing else: no thread, no timer, and no native call besides `posix_fadvise` plus
+//!    `madvise(MADV_DONTNEED)` for a mapped checkpoint.
 //!
 //! A discrete GPU keeps the caller's options and never retries.
 //!
-//! Which of the two a load gets is the device class's answer (`for_device`), or, when the
-//! Inkling-2 switch leaves it to the load (the unset name or `auto`, the row's default), the
-//! host's: the discrete rules while the stock procedure's peak (the device bytes it uploads
-//! beside the file's pages, and the tier's reserve) fits the host's memory at the load
-//! (`HostFacts::window`: the budget less the other engines' promises), the integrated rules once
-//! it does not ([`LoadRequirement`]). `0` is the stock procedure and `1` the rules of the device
-//! class, by the switch ([`LoadMode`], [`decide`]). The rule reads figures their owners already
-//! hold and keeps none of its own; a load that cannot read them takes the integrated rules and
-//! says so.
+//! The device class selects the rule set (`for_device`), except for an Inkling-2 switch left to the
+//! load (unset or `auto`, the row's default). In that case, the host selects the rule set
+//! ([`LoadRequirement`]). The discrete rules apply while the stock procedure's peak fits
+//! `HostFacts::window` (the budget less the other engines' promises). That peak sums the uploaded
+//! device bytes, the file's pages, and the tier's reserve. Otherwise, the integrated rules apply.
+//! Under the switch ([`LoadMode`], [`decide`]), `0` selects the stock procedure and `1` selects the
+//! device class rules. The rule reads figures their owners already hold and keeps none of its own.
+//! A load that cannot read them takes the integrated rules and says so.
 //!
-//! The Inkling-2 loader reads its checkpoint through a whole-file mapping.
-//! `posix_fadvise` leaves a page that a process maps in place, so for a mapped
-//! checkpoint rule 2 unmaps the range first, after the synchronous upload that
-//! read it returned (the order of the load; the mapping is read-only and shared,
-//! so a reader of the range re-faults the file's bytes, not zeros). A
-//! measured load on the 30.26 GiB Xavier kept 12 to 13 GiB of mapped file
-//! pages beside 17 to 19 GiB of device copies and was refused once in two.
+//! The Inkling-2 loader reads its checkpoint through a whole-file mapping. `posix_fadvise` leaves a
+//! mapped page in place. For a mapped checkpoint, rule 2 therefore unmaps the range first,
+//! after the synchronous upload that read it returned. That is the order of the load. Because the
+//! mapping is read-only and shared, a reader of the range re-faults the file's bytes, not zeros. On
+//! the 30.26 GiB Xavier, a measured load kept 12 to 13 GiB of mapped file pages beside 17 to 19 GiB
+//! of device copies. That load was refused once in two.
 //!
-//! Ownership of a retried attempt: the device buffer of a tensor is allocated
-//! once, before any read of that tensor, so the out-of-memory happens at the
-//! start of the upload. The failed attempt's `DeviceBuffer` drops on the error
-//! path (it frees and `LIVE_BYTES` returns), the native allocation leaves
-//! nothing on failure, and the weights under construction hold only completed
-//! tensors. Only `MemoryPlan` errors of the allocate stage are retried; a
-//! `Backend` error is terminal or a caller fault and never is.
+//! Ownership of a retried attempt: the loader allocates a tensor's device buffer once, before any
+//! read of that tensor. Thus the out-of-memory happens at the start of the upload. The failed
+//! attempt's `DeviceBuffer` drops on the error path, which frees it and decrements `LIVE_BYTES`
+//! back. The native allocation leaves nothing on failure. The weights under construction hold only
+//! completed tensors. Only `MemoryPlan` errors of the allocate stage are retried. A `Backend` error
+//! is terminal or a caller fault and is never retried.
 
 use std::{cell::Cell, fs::File, time::Duration};
 
 use super::drop_page_cache;
 use crate::EngError;
 
-/// Device out-of-memory retries per tensor on an integrated GPU. Warm/keep
-/// failed once in two Xavier loads and the rerun passed; the failing request
-/// was one tensor while about 17 GiB of cache was reclaimable, so the cause is
-/// a race with reclaim. After the whole-file eviction one retry is the expected
-/// recovery and the second covers a race with other files' cache. More retries
-/// mostly hide real exhaustion. The budget is per tensor, not per load.
+/// Device out-of-memory retries per tensor on an integrated GPU. Warm/keep failed once in two
+/// Xavier loads, and the rerun passed. The failing request was one tensor while about 17 GiB of
+/// cache was reclaimable, so the cause is a race with reclaim. After the whole-file eviction, one
+/// retry is the expected recovery, and the second covers a race with other files' cache. More
+/// retries mostly hide real exhaustion. The budget is per tensor, not per load.
 pub(crate) const OOM_RETRIES: u32 = 2;
 /// Pause before a retry: a fraction of one tensor's upload time (0.2 to 0.6
 /// GiB/s on the Xavier), enough for reclaim to make progress.
@@ -66,7 +60,7 @@ pub(crate) const OOM_RETRY_PAUSE: Duration = Duration::from_millis(100);
 pub(crate) struct LoadPolicy {
     /// Evict the whole model file before admission and after the scale scan.
     pub(crate) evict_file: bool,
-    /// Drop each tensor's pages after its upload even when the caller passed no file.
+    /// Drop each tensor's pages after its upload even without a caller-passed file.
     pub(crate) drop_each_tensor: bool,
     pub(crate) oom_retries: u32,
     pub(crate) retry_pause: Duration,
@@ -112,51 +106,50 @@ impl LoadPolicy {
     }
 }
 
-/// What the two load procedures keep in the unified memory of an integrated device, and the
-/// bytes they are chosen against. Every figure comes from the authority that already holds it:
-/// the plan's bytes from the loader, the reserve from the expert tier, what a plan may spend
-/// from `HostFacts` (the reader every admission refuses against).
+/// What the two load procedures keep in the unified memory of an integrated device, and the bytes
+/// they are chosen against. Every figure comes from its existing authority. The loader supplies the
+/// plan's bytes, the expert tier supplies the reserve, and `HostFacts` supplies what a plan may
+/// spend. Every admission refuses against that reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LoadRequirement {
     /// Device bytes the stock plan uploads: every expert layer's bytes inside the expert budget.
     pub(crate) planned_device_bytes: u64,
-    /// Bytes of the mapped file: what the stock procedure leaves in the page cache once every
+    /// Bytes of the mapped file: what the stock procedure leaves in the page cache after every
     /// tensor is read (`posix_fadvise` leaves a mapped page in place).
     pub(crate) file_bytes: u64,
-    /// Bytes later allocations need once the load is done (the expert tier's device headroom).
+    /// Bytes later allocations need after the load finishes (the expert tier's device headroom).
     pub(crate) reserve_bytes: u64,
-    /// What a plan may spend on this host (`HostFacts::spare`): `MemAvailable` above the OS
-    /// floor, less the promises of the other live engines inside their load window. The figure
-    /// every admission refuses against; printed with the selection beside the window.
+    /// What a plan may spend on this host (`HostFacts::spare`). That figure is `MemAvailable` above
+    /// the OS floor, less the other live engines' promises inside their load window. Every
+    /// admission refuses against it, and logs print it beside the window with the selection.
     pub(crate) host_spare: u64,
-    /// The host's memory at the load (`HostFacts::window`): the budget less the other engines'
-    /// promises, which is the spare and the bytes the floor keeps from a plan while those
-    /// promises fit the spare, and less once they do not. The stock procedure keeps every file
-    /// page it reads beside the copies it uploads until reclaim takes the pages, and on the
-    /// unified pool the pages and the copies are one memory: its peak is measured against the
-    /// whole of it.
-    /// A sweep on the AGX Xavier (three files, natural points to 70 % of the device total; three
-    /// of its cells were re-run under this rule) found every stock load accepted at its first
-    /// attempt with every layer full in the seven cell runs where this peak fit the window, though
-    /// it spent the reserve in four of them (one in the sweep, the three re-runs), and none keeping
-    /// the reserve where the peak did not fit: there four were refused, two ended with fewer
-    /// layers (four counting the two 60 % cells run later under this rule) and seven kept every
-    /// layer full beside a spent reserve.
+    /// The host's memory at the load (`HostFacts::window`), equal to the budget less the other
+    /// engines' promises. While those promises fit the spare, this equals the spare plus the bytes
+    /// the floor keeps from a plan. Otherwise, it is less. The stock procedure keeps every file
+    /// page it reads beside the uploaded copies until reclaim takes the pages. On the unified pool,
+    /// the pages and the copies share one memory, so its peak is measured against the whole pool.
+    /// An AGX Xavier sweep tested three files across natural points up to 70 % of the device total.
+    /// Three of its cells were re-run under this rule. In the seven cell runs where this peak fit
+    /// the window, every stock load succeeded on its first attempt with every layer full. However,
+    /// four of those seven runs spent the reserve (one in the sweep and the three re-runs).
+    /// Where the peak did not fit, no run kept the reserve. There, four runs were refused, and two
+    /// ended with fewer layers (four counting the two 60 % cells run later under this rule). Seven
+    /// runs kept every layer full beside a spent reserve.
     pub(crate) host_window: u64,
 }
 
 impl LoadRequirement {
-    /// The stock procedure's peak in the unified pool: the device copies beside the file's
-    /// pages, with the reserve kept. `None` when the sum is beyond `u64` (it does not fit).
+    /// The stock procedure's peak in the unified pool: the device copies beside the file's pages,
+    /// with the reserve kept. Returns `None` for a sum beyond `u64` (it does not fit).
     pub(crate) fn stock_peak_bytes(&self) -> Option<u64> {
         self.planned_device_bytes
             .checked_add(self.file_bytes)?
             .checked_add(self.reserve_bytes)
     }
 
-    /// The rules of an integrated device for this load: the discrete rules (those of every load
-    /// before the policy was shared) while the stock peak fits the host's memory at the load,
-    /// else the integrated rules. This chooses between two procedures and admits nothing: the
+    /// The rules of an integrated device for this load. While the stock peak fits the host's memory
+    /// at the load, the discrete rules apply (those of every load before the policy was shared).
+    /// Else the integrated rules apply. This chooses between two procedures and admits nothing. The
     /// load's own checks still refuse what does not fit.
     pub(crate) fn select(&self) -> LoadPolicy {
         if self
@@ -169,8 +162,8 @@ impl LoadRequirement {
         }
     }
 
-    /// The line that records a selection made from these figures: the rules of the load and what
-    /// made them, the host's own selection, then the figures. `label` names the load.
+    /// The line that records a selection made from these figures. It lists the load's rules
+    /// and their cause, the host's own selection, and then the figures. `label` names the load.
     pub(crate) fn selection_line(&self, label: &str, chosen: LoadPolicy, source: &str) -> String {
         format!(
             "{}: {} rules by {}; the host selects the {} rules; stock peak {} bytes (expert plan \
@@ -213,17 +206,17 @@ impl LoadMode {
     }
 }
 
-/// The rules of an integrated device for a load that records its choice. A stock load asks
-/// nothing and prints nothing; on a discrete device every mode runs the discrete rules and prints
-/// nothing (`integrated` is the only question asked). On an integrated device the host's pair is
-/// read (`host`: [`LoadRequirement::host_spare`] and [`LoadRequirement::host_window`]) and the
-/// rule's figures are built from it (`requirement`, which reads the device's reserve); the
-/// host's own selection is recorded beside the rules taken. A forced load takes the rules of the
-/// device class whatever the host selects; a load that cannot read the host's figures takes the
-/// integrated rules and says so, whichever mode asked (in the sweep they never did worse than
-/// the stock procedure, and without the host's figures nothing says the stock one fits). A
-/// `requirement` error propagates: the reserve is the device's own figure and ends the load when
-/// it cannot be read.
+/// The rules of an integrated device for a load that records its choice. A stock load asks nothing
+/// and prints nothing. On a discrete device, every mode runs the discrete rules and prints nothing
+/// (`integrated` is the only question asked). On an integrated device, the function reads the
+/// host's pair (`host`: [`LoadRequirement::host_spare`] and [`LoadRequirement::host_window`]). It
+/// builds the rule's figures from that pair via `requirement`, which reads the device's reserve. It
+/// records the host's own selection beside the rules taken. A forced load takes the rules of the
+/// device class whatever the host selects. A load that cannot read the host's figures takes the
+/// integrated rules and says so, whichever mode asked. In the sweep, those rules never did worse
+/// than the stock procedure. Without the host's figures, nothing shows that the stock procedure
+/// fits. A `requirement` error propagates because the reserve is the device's own figure and an
+/// unreadable reserve ends the load.
 pub(crate) fn decide(
     mode: LoadMode,
     label: &str,

@@ -2,21 +2,21 @@
 //! event-record node swaps of executable graphs.
 //!
 //! Safety invariants this file relies on:
-//! - A graph handle (`RawGraphExec`) is opaque. It is created once, by `capture_end`, and consumed
-//!   once, by `exec_destroy`. It has no `Drop`: the owner in `context::graph` calls the destroy so
-//!   that a failed destroy is reported and latches the backend.
+//! - A graph handle (`RawGraphExec`) is opaque. `capture_end` creates it once, and `exec_destroy`
+//!   consumes it once. It has no `Drop`. The owner in `context::graph` calls the destroy so that a
+//!   failed destroy is reported and latches the backend.
 //! - For captured graphs with external event-record nodes, `capture_end` returns an opaque
-//!   `event_table` retaining the template `cudaGraph_t` and node handles alongside `initial_events`
-//!   so `exec_set_events` can update nodes without re-capturing. Zero-event graphs destroy their
-//!   template graph immediately in C and return `event_table = None`.
-//! - A capture is begun and ended on one thread, on a stream that this thread owns, under the
-//!   process dispatch guard; `capture_begin` uses thread-local capture mode, so the other threads
-//!   of the process are unaffected. The guard of the caller keeps a window from interleaving with a
-//!   native call of another thread.
-//! - `graph_launch` only queues the replay and returns; a fault in the replay surfaces at the next
+//!   `event_table`. That table retains the template `cudaGraph_t` and node handles alongside
+//!   `initial_events` so `exec_set_events` can update nodes without a new capture. Zero-event
+//!   graphs destroy their template graph immediately in C and return `event_table = None`.
+//! - One thread opens and ends a capture on a stream that it owns, under the process dispatch
+//!   guard. `capture_begin` uses thread-local capture mode, so the other threads of the process are
+//!   unaffected. The guard of the caller keeps a window from interleaving with a native call of
+//!   another thread.
+//! - `graph_launch` only queues the replay and returns. A fault in the replay surfaces at the next
 //!   synchronize. The executable graph and everything its nodes address stay alive until the
 //!   replays finish because `exec_destroy` and `inference_cuda_free` synchronize the device first.
-//! - No raw pointer and no unsafe function leaves this module; handles are opaque.
+//! - No raw pointer and no unsafe function leaves this module. Handles are opaque.
 //!
 //! `cudaGraphExecUpdate` (12.x form `(exec, graph, &resultInfo)`) is a possible future option and is
 //! not declared here: what changes between replays is buffer content, never an address.
@@ -26,8 +26,8 @@ use std::ptr::NonNull;
 
 use super::{DeviceFailure, RawEvent, RawStream, STAGE_NONE, checked, invalid_argument};
 
-/// Matches `INFERENCE_CUDA_STAGE_CAPTURE` in `graph.h`: the stage of a failure in begin or end of a
-/// capture, or in instantiating it.
+/// Matches `INFERENCE_CUDA_STAGE_CAPTURE` in `graph.h`: the stage of a failure in opening or ending
+/// a capture, or in instantiating it.
 pub(in crate::kernels::cuda) const STAGE_CAPTURE: c_int = 5;
 
 #[derive(Debug)]
@@ -101,8 +101,8 @@ unsafe extern "C" {
     fn fault_null_write_warm_raw(stream: *mut c_void, out_stage: *mut c_int) -> c_int;
 }
 
-/// Begins a thread-local capture on `stream`. Work queued on the stream is recorded, not run, until
-/// [`capture_end`].
+/// Opens a thread-local capture on `stream`. Work queued on the stream is recorded, not run,
+/// until [`capture_end`].
 pub(in crate::kernels::cuda) fn capture_begin(stream: &RawStream) -> Result<(), DeviceFailure> {
     let mut stage = STAGE_NONE;
     // SAFETY: `stream` is a live handle for the whole call and `stage` is a live, writable c_int.
@@ -110,9 +110,9 @@ pub(in crate::kernels::cuda) fn capture_begin(stream: &RawStream) -> Result<(), 
     checked(status, stage)
 }
 
-/// Ends the capture of `stream`. With `instantiate` the captured graph becomes an executable graph
-/// and its node count is returned; without it nothing is kept and the result is `Ok(None)`.
-/// After an `Ok` or an `Err` that is not an adapter failure the stream is no longer capturing.
+/// Ends the capture of `stream`. With `instantiate`, the captured graph becomes an executable graph
+/// and the call returns its node count. Without it, nothing is kept and the result is `Ok(None)`.
+/// After an `Ok` or an `Err` that is not an adapter failure, the stream is no longer capturing.
 pub(in crate::kernels::cuda) fn capture_end(
     stream: &RawStream,
     instantiate: bool,
@@ -241,8 +241,8 @@ pub(in crate::kernels::cuda) fn graph_launch(
     checked(status, stage)
 }
 
-/// Waits for the device, then destroys `exec` and any retained event table. When the wait fails
-/// nothing is destroyed and the failure is returned.
+/// Waits for the device, then destroys `exec` and any retained event table. For a failed wait,
+/// this call destroys nothing and returns the failure.
 pub(in crate::kernels::cuda) fn exec_destroy(exec: RawGraphExec) -> Result<(), DeviceFailure> {
     let mut stage = STAGE_NONE;
     let table_ptr = exec

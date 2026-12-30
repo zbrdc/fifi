@@ -2,9 +2,10 @@ use super::*;
 use crate::kernels::cuda::context::DeviceBuffer;
 use crate::weights::{GgufType, dequantize};
 
-/// The kernel type and the host type of each block layout the native dispatcher serves: the
-/// seven layouts of the pinned Flash-Next checkpoint's matrices (Q6_K, Q8_0, IQ2_S, IQ3_XXS,
-/// IQ4_NL, IQ4_XS and Q2_0) and every other type a checkpoint may carry into these kernels.
+/// This table lists the kernel type and host type of each block layout the native dispatcher
+/// serves. That covers the seven layouts of the pinned Flash-Next checkpoint's matrices (Q6_K,
+/// Q8_0, IQ2_S, IQ3_XXS, IQ4_NL, IQ4_XS, and Q2_0). It also covers every other type a checkpoint
+/// may carry into these kernels.
 pub(in crate::kernels::cuda) const CASES: [(QuantType, GgufType); 19] = [
     (QuantType::Q6K, GgufType::Q6K),
     (QuantType::Q80, GgufType::Q80),
@@ -242,8 +243,8 @@ fn reference(weight_row: &[f32], x: &[f32]) -> (f64, f64) {
         })
 }
 
-/// The error bound of one output: a lane's chain of `k / 32` fused multiply-adds and the
-/// five-step warp reduction round a running sum of that size by half an ulp at a time.
+/// Computes the error bound of one output. A lane's chain of `k / 32` fused multiply-adds and the
+/// five-step warp reduction round a running sum of that size. Each rounding adds half an ulp.
 fn bound(k: usize, absolute: f64) -> f64 {
     2e-7 * (k / 32 + 8) as f64 * absolute + 1e-30
 }
@@ -306,8 +307,8 @@ fn a_column_of_a_wide_launch_is_bit_identical_to_a_one_column_launch() {
     }
 }
 
-/// Runs one exact expert launch into a guarded output range; returns the output bytes whole
-/// (guard bytes included), for the caller to check the slot padding.
+/// Runs one exact expert launch into a guarded output range. Returns the output bytes whole (guard
+/// bytes included) so the caller can check the slot padding.
 #[allow(clippy::too_many_arguments)] // test helper: the kernel's inputs go in one by one
 fn run_expert(
     ctx: &CudaContext,

@@ -1,32 +1,33 @@
 //! The host feeds of the Flash-Next CUDA step: batched n-gram row reads and the token-start write.
 //!
 //! WHAT:
-//! - [`RowReader`] reads and decodes global n-gram rows for a token (16 rows) or a prefill chunk
-//!   (16 per token). It sorts and de-duplicates the row ids, splits the sorted run over a pool of
-//!   reader threads, and each thread calls the existing [`NgramFile::read_row`] (a buffered
-//!   positioned read) and [`NgramDecoder::decode_row`]. [`RowReader::submit`] returns a
-//!   [`PendingRows`] at once so the caller can overlap the reads with device work and
-//!   [`PendingRows::wait`] for the [`RowBlock`] later.
-//! - [`plan_chunk`] hashes a chunk of tokens with the existing `ple::plan_chunk_rows` and returns
-//!   the global row ids of each token; [`global_rows`] maps one `RowPlan` of `ple::plan_rows` the
-//!   same way.
-//! - [`write_start`] validates one token start and hands it to a [`StartSink`] in the order of the
-//!   Qwen3.6 `write_start` (`qwen36/cuda/step.rs`): the step parameters (token and position), then
-//!   the initial hyper stream and the PLE embedding. The device sink is in `device`.
-//! - `device` (native CUDA builds) runs the PLE `key_proj` and `value_proj` on the card through
-//!   `CudaContext::dense_gemv` and writes the start block to the device words.
+//! - [`RowReader`] reads and decodes global n-gram rows for a token (16 rows) or a prefill
+//!   chunk (16 per token). It sorts and de-duplicates the row ids and splits the sorted run
+//!   over a pool of reader threads. Each thread calls the existing [`NgramFile::read_row`] (a
+//!   buffered positioned read) and [`NgramDecoder::decode_row`]. [`RowReader::submit`] returns
+//!   a [`PendingRows`] at once so the caller can overlap the reads with device work
+//!   and [`PendingRows::wait`] for the [`RowBlock`] later.
+//! - [`plan_chunk`] hashes a chunk of tokens with the existing `ple::plan_chunk_rows`
+//!   and returns the global row ids of each token. [`global_rows`] maps one `RowPlan` of
+//!   `ple::plan_rows` the same way.
+//! - [`write_start`] validates one token start and hands it to a [`StartSink`] in the order of
+//!   the Qwen3.6 `write_start` (`qwen36/cuda/step.rs`). The order is the step parameters
+//!   (token and position), then the initial hyper stream and the PLE embedding. The device
+//!   sink is in `device`.
+//! - `device` (native CUDA builds) runs the PLE `key_proj` and `value_proj` on the card
+//!   through `CudaContext::dense_gemv` and writes the start block to the device words.
 //!
-//! WHY a pool and a sorted run: the table is 30.4 GiB on local NVMe and a row is 102 bytes that
-//! cost one 4 KiB page. Measured on the real file (`doc/flash-next-ngram-latency.md`), a buffered
-//! read costs about 52 us cold and 1 us warm per row at queue depth 1, and a 16-row token costs
-//! 837 us cold on one thread against 160-200 us p50 (p99 238-323 us) through this reader on 32
-//! threads. A prefill chunk of 4096 tokens (65,528 distinct rows) costs 242-244 ms through
-//! `RowReader::read` plus `embedding()` for every token; the raw read without decode took 142 ms on 32 threads in the bench.
-//! One thread would need seconds. Sorting by id sorts by file offset, so each thread reads a
-//! contiguous run. The pool lives as long as the reader, so a decode token pays a channel
-//! hand-off and no thread spawn.
+//! WHY a pool and a sorted run: the table is 30.4 GiB on local NVMe. Each row is 102 bytes
+//! and costs one 4 KiB page. Measured on the real file (`doc/flash-next-ngram-latency.md`), a
+//! buffered read costs about 52 us cold and 1 us warm per row at queue depth 1. A 16-row token
+//! costs 837 us cold on one thread against 160-200 us p50 (p99 238-323 us) through this reader on
+//! 32 threads. A prefill chunk of 4096 tokens (65,528 distinct rows) costs 242-244 ms through
+//! `RowReader::read` plus `embedding()` for every token. The raw read without decode took 142 ms on
+//! 32 threads in the bench. One thread would need seconds. Sorting by id sorts by file offset,
+//! so each thread reads a contiguous run. The pool lives as long as the reader, so a decode token
+//! pays a channel hand-off and no thread spawn.
 //!
-//! Hashing and the history stay in `ple.rs`; this file adds no second hash, row planner or decoder.
+//! Hashing and the history stay in `ple.rs`. This file adds no second hash, row planner or decoder.
 //! No user-space row cache: the page cache holds the rows, and a cache is justified only by a
 //! measured low hit rate.
 
@@ -52,25 +53,25 @@ use crate::{
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family) mod device;
 
-/// Reader threads when the caller does not choose. They wait on the drive, not on the CPU, so the
-/// count may exceed the cores. A 4096-token chunk was read faster on 32 threads than on 16 (142
-/// against 226 ms, read only); more than 32 was not measured.
+/// Default reader thread count for callers that do not choose one. The threads wait on the drive,
+/// not on the CPU, so the count may exceed the cores. A 4096-token chunk was read faster on 32
+/// than on 16 (142 against 226 ms, read only). More than 32 was not measured.
 pub(in crate::family) const DEFAULT_THREADS: usize = 32;
 const MAX_THREADS: usize = 128;
 
 /// Page cache the n-gram table needs reserved in the host budget (`HostPinPlan::page_cache_left`):
-/// none. Measured on the real file (`doc/flash-next-ngram-latency.md`), a decode
-/// token with all 16 rows cold costs 160-200 us p50 and 238-323 us p99 through [`RowReader`] on 32
-/// threads (three runs, 400 tokens each, machine under load), about 1% of a token, and the reads can
-/// start before layer 0; a prefill chunk reads one chunk ahead of its
-/// compute. A warm page is a bonus, not a requirement, so the pinned expert store may take the RAM
-/// and the kernel keeps whatever rows fit. A reserve is justified only by a measured low hit rate
-/// on real transcripts (the access-distribution study was not run).
+/// none. Measured on the real file (`doc/flash-next-ngram-latency.md`), a decode token with all
+/// 16 rows cold costs 160-200 us p50 and 238-323 us p99. That uses [`RowReader`] on 32 threads
+/// (three runs, 400 tokens each, machine under load), about 1% of a token. The reads can start
+/// before layer 0. A prefill chunk reads one chunk ahead of its compute. A warm page is a bonus,
+/// not a requirement, so the pinned expert store may take the RAM and the kernel keeps whatever
+/// rows fit. A reserve is justified only by a measured low hit rate on real transcripts (the
+/// access-distribution study was not run).
 pub(in crate::family) const NGRAM_PAGE_CACHE_RESERVE_BYTES: u64 = 0;
 
-/// Host memory a read of `rows` distinct rows holds while in flight: the decoded F32 block and its
-/// ids, plus the per-thread copies of the sorted runs. 4096 tokens at 16 rows is 65,536 rows and
-/// 42 MB of values; a double-buffered chunk worker holds two such blocks.
+/// Host memory a read of `rows` distinct rows holds while in flight. It holds the decoded F32
+/// block, its ids, and the per-thread copies of the sorted runs. 4096 tokens at 16 rows is
+/// 65,536 rows and 42 MB of values. A double-buffered chunk worker holds two such blocks.
 pub(in crate::family) fn ngram_staging_bytes(rows: u64) -> u64 {
     rows * (ROW_DIM as u64 * 4 + 8 + 8)
 }
@@ -93,7 +94,7 @@ impl RowBlock {
         &self.ids
     }
 
-    /// The decoded values of global row `row`, if the read included it.
+    /// The decoded values of global row `row` for a row included in the read.
     pub(in crate::family) fn get(&self, row: u64) -> Option<&[f32]> {
         let at = self.ids.binary_search(&row).ok()?;
         Some(&self.values[at * ROW_DIM..(at + 1) * ROW_DIM])
@@ -163,15 +164,15 @@ pub(in crate::family) type ReadRun = dyn Fn(&[u64]) -> Result<Vec<f32>, EngError
 
 /// Batched reads of the n-gram table through a pool of reader threads.
 ///
-/// Parts of one read go to consecutive workers starting at a rotating counter, so reads in flight
-/// together (a decode token behind a chunk, a double-buffered chunk worker) spread over the pool
-/// instead of queuing on the same first workers.
+/// Parts of one read go to consecutive workers starting at a rotating counter. Thus concurrent
+/// reads spread over the pool instead of queuing on the same first workers. Examples are a decode
+/// token behind a chunk or a double-buffered chunk worker.
 ///
-/// A read that fails or panics in a worker fails the request that submitted it: the error comes
-/// back from [`PendingRows::wait`] (a panic as a `Checkpoint` error naming the panic) and the
-/// worker goes on to the next job, so later reads on the same reader are served. Dropping the
-/// reader closes the queues; the workers finish the jobs already queued and exit, so a
-/// [`PendingRows`] still waits to a complete block after the reader is dropped.
+/// A read that fails or panics in a worker fails the request that submitted it. The error comes
+/// back from [`PendingRows::wait`] (a panic as a `Checkpoint` error naming the panic). The worker
+/// goes on to the next job, so later reads on the same reader are served. Dropping the reader
+/// closes the queues. The workers finish the jobs already queued and exit. Thus a [`PendingRows`]
+/// still waits to a complete block after the reader is dropped.
 pub(in crate::family) struct RowReader {
     workers: Vec<mpsc::Sender<Job>>,
     next: AtomicUsize,
@@ -215,7 +216,8 @@ impl RowReader {
 
     /// Queues the read of `rows` (any order, repeats allowed) and returns at once. The distinct
     /// rows are split into `min(rows, threads)` consecutive runs whose lengths differ by at most
-    /// one, so every thread of the pool gets work when there are rows for it.
+    /// one. Thus every thread of the pool gets work for a read with at least one distinct row
+    /// per thread.
     pub(in crate::family) fn submit(&self, rows: &[u64]) -> Result<PendingRows, EngError> {
         let mut ids = rows.to_vec();
         ids.sort_unstable();
@@ -253,7 +255,7 @@ impl RowReader {
     }
 }
 
-/// The message of a caught panic, when it carried text.
+/// The message of a caught panic that carried text.
 fn panic_text(payload: &(dyn Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
@@ -299,7 +301,8 @@ pub(in crate::family) struct ChunkRows {
 }
 
 impl ChunkRows {
-    /// Every row of the chunk, repeats included; [`RowReader::submit`] sorts and de-duplicates.
+    /// Every row of the chunk, repeats included. [`RowReader::submit`] sorts
+    /// and de-duplicates them.
     pub(in crate::family) fn all(&self) -> Vec<u64> {
         self.per_token.concat()
     }
@@ -324,8 +327,8 @@ pub(in crate::family) fn plan_chunk<W>(
     })
 }
 
-/// Where a token start lands. The device sink writes the words block and two buffers of the
-/// Flash state, ordered on the step stream; a test sink records.
+/// Where a token start lands. The device sink writes the words block and two buffers of the Flash
+/// state, ordered on the step stream. A test sink records.
 pub(in crate::family) trait StartSink {
     /// The step parameters: the token to embed and its position. The sink builds and validates the
     /// block (`StepParams::new`: a negative token or an out-of-range position is refused).
@@ -336,11 +339,11 @@ pub(in crate::family) trait StartSink {
     fn write_ple_embedding(&mut self, embedding: &[f32]) -> Result<(), EngError>;
 }
 
-/// The sizes a token start is checked against.
+/// The sizes a token start is validated against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::family) struct StartShape {
     /// The sampler vocabulary, the largest id the argmax can draw plus one. It is NOT the width of
-    /// the embedding table: the table has padding rows above it that would embed and run, so ids
+    /// the embedding table. The table has padding rows above it that would embed and run. Thus ids
     /// from here up to the table width are refused like the Qwen3.6 `check_token_id`.
     pub(in crate::family) sampler_vocab: usize,
     /// `branches * hidden`.
@@ -351,8 +354,8 @@ pub(in crate::family) struct StartShape {
 
 /// Writes the start block of the token at position `pos`.
 ///
-/// Every check comes before the first write, so a refused token changes nothing (the rule of the
-/// Qwen3.6 `write_start`): the token is inside the sampler vocabulary, both vectors have their
+/// Every validation comes before the first write, so a refused token changes nothing (the rule of
+/// the Qwen3.6 `write_start`). The token is inside the sampler vocabulary, both vectors have their
 /// width, and the token and position fit an `i32`.
 pub(in crate::family) fn write_start<S: StartSink>(
     sink: &mut S,

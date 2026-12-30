@@ -1,6 +1,6 @@
-//! Host-only tests of the raw wait-add entry (TCAP C3): the C entry refuses every bad argument
-//! before any CUDA call, and `check_wait_add` refuses the same terms on the Rust side. No device is
-//! needed.
+//! Host-only tests of the raw wait-add entry (TCAP C3). The C entry refuses every bad argument
+//! before any CUDA call. On the Rust side, `check_wait_add` refuses the same terms. No device
+//! is needed.
 
 use super::super::super::{RawDevice, STATUS_INVALID_ARGUMENT};
 use super::*;
@@ -21,9 +21,9 @@ const MBOX_ANS: usize = 2;
 const MBOX_PARTIAL: usize = 3;
 const RESID: usize = 4;
 
-/// A Qwen3.6-sized call (2048 hidden, a 2-second wait budget) on made-up addresses 4 GiB apart;
-/// each case changes one thing so that the entry refuses before it reaches the device, and a valid
-/// call is never made.
+/// A Qwen3.6-sized call (2048 hidden, a 2-second wait budget) uses made-up addresses 4 GiB apart.
+/// Each case changes one thing so the entry refuses before it reaches the device. No case makes a
+/// valid call.
 const BASE: Numbers = Numbers {
     at: [1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32],
     hidden: 2048,
@@ -61,9 +61,10 @@ fn run_entry(numbers: Numbers, null_args: bool) -> (c_int, c_int) {
     (status, stage)
 }
 
-/// Host only: every case is refused by the entry's own checks before any CUDA call. It covers the C
-/// half of the defence in depth: a NULL pointer or stream, every limit, every alignment and every
-/// overlap of a written range, all of which the Rust wrapper already refuses.
+/// Host only: the entry's own checks refuse every case before any CUDA call. This test covers
+/// the C half of the defence in depth. That includes a NULL pointer or stream, every limit,
+/// every alignment, and every overlap of a written range. The Rust wrapper already refuses all
+/// of those cases.
 #[test]
 fn the_native_wait_add_entry_refuses_bad_arguments_before_any_device_call() {
     let refused = (STATUS_INVALID_ARGUMENT, STAGE_NONE);

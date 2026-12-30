@@ -1,72 +1,72 @@
-//! The step plan: which activation tensors one resident decode step needs, how big they are, and
-//! when each is live.
+//! The step plan lists the activation tensors one resident decode step needs, their sizes, and the
+//! lifetime of each tensor.
 //!
-//! Pure host arithmetic. Every size comes from the layout record (`HostShape`), from the output
-//! rows of a tensor role in the inventory, or from a [`KernelScratch`] that the caller fills with
-//! the byte counts of the kernel wrappers; no model number is written here. The lifetimes are in
-//! phases of ONE layer. All layers reuse the same offsets, so a layer is a single time axis: a
-//! DeltaNet layer runs the phases `DELTA_IN` to `DELTA_OUT`, an attention layer `ATTN_IN` to
-//! `ATTN_OUT`, and the tensors of the two mixers may share addresses because a layer runs only one
-//! of them. `StepParams`, the result pair and the prefill status word are NOT in this plan: they
-//! live in the words block of `state_layout.rs`, so every plan (every row count) and the prefill
-//! path see the same addresses. Prefill has its own plan and arena; nothing here is a prefill size.
+//! Pure host arithmetic. Each size comes from the layout record (`HostShape`), an inventory tensor
+//! role's output rows, or a caller-filled [`KernelScratch`] with kernel wrapper byte counts. No
+//! model number is written here. The lifetimes are in phases of ONE layer. All layers reuse the
+//! same offsets, so a layer is a single time axis. A DeltaNet layer runs phases `DELTA_IN` to
+//! `DELTA_OUT`, and an attention layer runs `ATTN_IN` to `ATTN_OUT`. Tensors of the two mixers may
+//! share addresses because a layer runs only one of them. `StepParams`, the result pair, and the
+//! prefill status word are NOT in this plan. They live in the words block of `state_layout.rs`,
+//! so every plan (every row count) and the prefill path see the same addresses. Prefill has its own
+//! plan and arena. Nothing here is a prefill size.
 //!
 //! # The two layouts
 //!
-//! [`StepOptions::layout`] selects the pack slots: the `Tiled` plan (fp16 `Xf*` packs, pinned by
-//! the existing tests) or the `Native` plan, whose `Q8*` slots are the padded `block_q8_1` rows of
-//! `q8_1_bytes` at the SAME lifetimes (`Q8Down` holds the `top_k` rows of the expert slots in ONE
-//! pack). Every non-pack slot is shared but `NormRow`, which the NATIVE plan holds live across the
-//! whole step because the fused `add_rmsnorm_q8` always writes the f32 normalized row (the MIXER
-//! PROLOGUE writes it as scratch beside Q8Mix; the final norm writes its own FinalNormRow instead).
-//! The Native plan exists at one row only (`check_layout_rows`).
+//! [`StepOptions::layout`] selects the pack slots for the `Tiled` or `Native` plan. The Tiled plan
+//! uses fp16 `Xf*` packs, pinned by the existing tests. In the Native plan, `Q8*` slots are padded
+//! `block_q8_1` rows of `q8_1_bytes` at the SAME lifetimes. `Q8Down` holds the `top_k` rows of the
+//! expert slots in ONE pack. Every non-pack slot is shared except `NormRow`, which the NATIVE plan
+//! holds live across the whole step. The reason is that the fused `add_rmsnorm_q8` always writes
+//! the f32 normalized row. The MIXER PROLOGUE writes it as scratch beside Q8Mix, and the final
+//! norm writes its own FinalNormRow instead. The Native plan exists at one row only
+//! (`check_layout_rows`).
 //!
 //! # Rows
 //!
-//! A plan is built for `rows` in `1..=MAX_STEP_ROWS` (8): plain decode is 1, a verify window is
-//! 2..=8, and the merged `matmul_expert` takes `m` in `1..=8` (`resident/matmul_expert.rs:36`). The
-//! tensors that grow with the row count are the residual and mixer rows, the router and top-k
-//! tensors, the expert tensors, `AttnPart` (about 1.06 MB per row), `Logits` (993,280 bytes per
-//! row) and, once a per-row argmax exists, the `argmax_part`. The `Xf*` packs are one fixed
-//! fragment-order buffer up to 16 rows. A session that runs several row counts keeps one
-//! `DeviceArena` sized for its largest plan and reaches the smaller plans through
-//! `DeviceArena::view` at their own offsets.
+//! A plan covers `rows` in `1..=MAX_STEP_ROWS` (8). Plain decode is 1 row, and a verify window is
+//! 2..=8 rows. The merged `matmul_expert` takes `m` in `1..=8` (`resident/matmul_expert.rs:36`).
+//! Row-scaling tensors are residual and mixer rows, router and top-k tensors, expert tensors,
+//! `AttnPart` (about 1.06 MB per row), and `Logits` (993,280 bytes per row). They also include
+//! `argmax_part` after a per-row argmax exists. The `Xf*` packs are one fixed fragment-order buffer
+//! up to 16 rows. A session that runs several row counts keeps one `DeviceArena` sized for its
+//! largest plan. It reaches the smaller plans through `DeviceArena::view` at their own offsets.
 //!
 //! # Streams
 //!
-//! The lifetimes are one time axis and assume stream order. Where work runs on branch streams
-//! (`forked_experts`), the branches must join the main stream with events at the phase boundaries
-//! the table states, or the aliasing is unsafe (the same holds for `AttnPart`).
+//! The lifetimes are one time axis and assume stream order. For work on branch streams
+//! (`forked_experts`), the branches must join the main stream with events at the table's phase
+//! boundaries. Otherwise the aliasing is unsafe. The same rule holds for `AttnPart`.
 //!
 //! # Order of the status writers
 //!
-//! The status word (mask 1 router fault, 2 non-finite logit, 4 invalid step state; a prefill chunk
-//! has its own word with mask 8) is written by `step_begin` (first kernel: clears it, then sets 4),
-//! by the embedding (ORs 4 for a token id outside the vocabulary), by `attn_prep` (ORs 4 on a
-//! refused launch), by the router (ORs 1) and by `argmax` (ORs 2; its `atomicOr` return value is
-//! the status half of the result pair). `argmax` MUST be the last kernel that writes status in the
-//! step; any later writer breaks the pair. Under Int8G32 the rows entry of `attn_prep` holds the
-//! `ATTN_PREP` phase for the same mask-4 rule, and `kv8_append` (phase `KV8_APPEND`) also ORs 4 on
-//! a bad pos word — but the rows entry has already refused that same word against the same cell
-//! bound one launch earlier, so the append can never be the first to set a bit; the writer list of
-//! the composed step now names `KV8Append` itself (`writes_status` is true for it), still before
-//! `argmax`.
+//! The status word holds mask 1 (router fault), 2 (non-finite logit), and 4 (invalid step state). A
+//! prefill chunk has its own word with mask 8. `step_begin` runs first, clears the word,
+//! and sets 4. The embedding ORs 4 for a token id outside the vocabulary, and `attn_prep` ORs 4
+//! on a refused launch. The router ORs 1, and `argmax` ORs 2. Its `atomicOr` return value is the
+//! status half of the result pair. `argmax` MUST be the last kernel that writes status in the
+//! step. Any later writer breaks the pair. Under Int8G32, the rows entry of `attn_prep` holds the
+//! `ATTN_PREP` phase for the same mask-4 rule. `kv8_append` (phase `KV8_APPEND`) also ORs 4 on a
+//! bad pos word. However, the rows entry already refused that same word against the same cell
+//! bound one launch earlier. Thus the append can never be the first to set a bit. The writer list
+//! of the composed step now names `KV8Append` itself (`writes_status` is true for it), still
+//! before `argmax`.
 //!
-//! What the compiler checks, and what it does not: [`writes_status`] is an exhaustive `match` over
-//! [`Phase`], so adding a phase forces a decision about status; `status_order_ok` (a `const fn`
-//! evaluated in a `const` assertion) walks the phase table `PHASES` that the plan's lifetimes are
-//! written in and requires the table to be strictly ordered, `StepBegin` to be first and a writer,
-//! every writer to be at or before `Argmax`, and `Advance` to be after it and no writer. It cannot
-//! see a kernel that is launched but missing from the table: the real order of the launches is the
-//! one `step_ops.rs` lists, and its order test is the gate. This is a documented rule with a table
-//! check, not a proof.
+//! What the compiler examines, and what it does not. [`writes_status`] is an exhaustive `match`
+//! over [`Phase`], so adding a phase forces a decision about status. `status_order_ok` (a
+//! `const fn` evaluated in a `const` assertion) walks the phase table `PHASES` that holds the
+//! plan's lifetimes. It requires a strictly ordered table, with `StepBegin` first and a writer. It
+//! also requires every writer at or before `Argmax`, and `Advance` after it and no writer. It
+//! cannot see a kernel that launches without a table entry. The real order of the launches is the
+//! list in `step_ops.rs`, and its order test is the gate. This is a documented rule with a table
+//! assertion, not a proof.
 //!
-//! The host maps the status before it reads the token: precedence 4 (`step_params`), then 8
-//! (`prefill_chunk`, prefill word only), then 1 (`route_experts`), then 2 (`sample`); the adapter
-//! sets no latch, the session state is poisoned until reset, and a mask 4 report has two sources: a
-//! defect (the host check `ensure_rows` ran first and missed a case), or the embedding gather,
-//! which sets mask 4 for a token id outside the vocabulary. The status word cannot tell the two
-//! causes apart.
+//! The host maps the status before it reads the token. Precedence is 4 (`step_params`), then 8
+//! (`prefill_chunk`, prefill word only), then 1 (`route_experts`), then 2 (`sample`). The adapter
+//! sets no latch, and the session state stays poisoned until reset. A mask 4 report has two
+//! sources. One is a defect where the host guard `ensure_rows` ran first and missed a case. The
+//! other is the embedding gather, which sets mask 4 for a token id outside the vocabulary. The
+//! status word cannot tell the two causes apart.
 //!
 //! The accounting and the plan print are per component.
 
@@ -95,24 +95,24 @@ use crate::{
 const F32: usize = size_of::<f32>();
 const I32: usize = size_of::<i32>();
 
-/// Most rows of one decode step: the merged `matmul_expert` takes `m` in `1..=8`
-/// (`resident/matmul_expert.rs:36`) and the verify window is capped at 8. The split-KV attention
-/// and the fragment-order `xf` buffer would allow 16; a plan for 9 to 16 rows could never run.
+/// Most rows of one decode step. The merged `matmul_expert` takes `m` in `1..=8`
+/// (`resident/matmul_expert.rs:36`), and the verify window caps at 8. The split-KV attention
+/// and the fragment-order `xf` buffer would allow 16. A plan for 9 to 16 rows could never run.
 pub(crate) const MAX_STEP_ROWS: usize = 8;
 
 /// Scratch bytes of the stage 1 kernels for one row count. `attn_part` and `argmax_part` come from
 /// the kernel wrappers (`attn_part_bytes` with `AttnSplit::STAGE1`, `ARGMAX_PART_BYTES`,
-/// `router_logits_bytes`), so each size has one owner; under `Int8G32` the part scratch is the KV8
+/// `router_logits_bytes`), so each size has one owner. Under `Int8G32`, the part scratch is the KV8
 /// kernel's own `attn_q8_part_bytes` with `AttnSplit::Q8`. [`Self::for_dims`] takes every size from
-/// its wrapper; [`Self::new`] takes a router size from the caller and the plan refuses anything
+/// its wrapper. [`Self::new`] takes a router size from the caller, and the plan refuses anything
 /// below `4 * rows * (experts + 1)` (1,028 at one row).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KernelScratch {
     rows: usize,
     router_logits: usize,
     attn_part: usize,
-    /// The split `attn_part` was sized with: STAGE1 under `Fp16`, `Q8` under `Int8G32`. This
-    /// field is what the plan checks against the KV mode.
+    /// The split that sizes `attn_part`: STAGE1 under `Fp16`, `Q8` under `Int8G32`. The plan tests
+    /// this field against the KV mode.
     attn_split: AttnSplit,
     argmax_part: usize,
 }
@@ -211,17 +211,17 @@ pub(crate) enum Slot {
     /// f32 `[rows][attn_proj]`: per query head `[q | gate]`, then k, then v.
     AttnProj,
     AttnQ,
-    /// f32 `[rows][n_kv_head][head_dim]` k rows of the KV handoff: written by the
-    /// rows entry of `attn_prep` at `ATTN_PREP`, consumed by `kv8_append` or
-    /// `kv_f16_append` at `KV8_APPEND`. In single-device plans present only under
-    /// `KvMode::Int8G32` (the fused fp16 path writes the caches directly); in CARD
-    /// plans present under BOTH modes, and sized at the FULL row width — every
-    /// card's buffer receives the whole gathered row, not its own extent.
+    /// f32 `[rows][n_kv_head][head_dim]` k rows of the KV handoff. The rows entry of `attn_prep`
+    /// writes them at `ATTN_PREP`, and `kv8_append` or `kv_f16_append` consumes them at
+    /// `KV8_APPEND`. Single-device plans include this slot only under `KvMode::Int8G32` because the
+    /// fused fp16 path writes the caches directly. CARD plans include it under BOTH modes at the
+    /// FULL row width. Every card's buffer receives the whole gathered row, not its own extent.
     KRows,
     /// The v twin of [`Slot::KRows`]: the unchanged, un-roped v rows of the same handoff.
     VRows,
-    /// Split-KV attention partials; written by the part kernel and read by the combine kernel, both
-    /// in `ATTN_CORE` (under `Int8G32` the KV8 kernel's own partials, same phase).
+    /// Split-KV attention partials. The part kernel writes them and the combine kernel reads
+    /// them, both in `ATTN_CORE`. Under `Int8G32`, this holds the KV8 kernel's own partials in
+    /// the same phase.
     AttnPart,
     AttnCore,
     XfAttnOut,
@@ -234,13 +234,13 @@ pub(crate) enum Slot {
     Q8Moe,
     /// f32 normalized row, the router input.
     NormRow,
-    /// Router logits `[rows][experts + 1]`; the last column is the shared-gate dot.
+    /// Router logits `[rows][experts + 1]`. The last column is the shared-gate dot.
     RouterLogits,
     TopkId,
     TopkWeight,
     SharedGate,
     ExpertGu,
-    /// Pack feeding the expert down projection; one per routed expert when forked.
+    /// Pack feeding the expert down projection, with one per routed expert in forked mode.
     XfDown(usize),
     /// The padded q8_1 rows of the eight expert slots (`k` = inter).
     Q8Down,
@@ -253,11 +253,12 @@ pub(crate) enum Slot {
     XfFinal,
     /// The padded q8_1 row of the output norm (`k` = hidden).
     Q8Final,
-    /// The own f32 scratch row of the NATIVE final norm: the fused producer must write an f32 row
-    /// beside the pack. `NormRow` alone would be SOUND here (its native lifetime MIX_PACK..ARGMAX
-    /// covers FINAL_NORM, and the planner keeps live slots byte-disjoint) - the own slot is
-    /// deliberate isolation instead: the final norm then depends on no other op's slot, and the
-    /// write cannot interfere with the mixer's NormRow bytes whatever a later plan changes.
+    /// The own f32 scratch row of the NATIVE final norm. The fused producer must write an f32
+    /// row beside the pack. `NormRow` alone would be SOUND here because its native lifetime
+    /// MIX_PACK..ARGMAX covers FINAL_NORM and the planner keeps live slots byte-disjoint. The
+    /// own slot is deliberate isolation instead. The final norm then depends on no other op's
+    /// slot. Thus the write cannot interfere with the mixer's NormRow bytes whatever a later
+    /// plan changes.
     FinalNormRow,
     Logits,
     ArgmaxPart,
@@ -278,10 +279,10 @@ pub(super) enum Phase {
     DeltaOut = 7,
     AttnIn = 8,
     AttnPrep = 9,
-    /// The KV8 append of the Int8G32 step: `kv8_append` quantizes the f32 k and v rows of
-    /// `ATTN_PREP` into the code and scale planes, before the decode attention reads them.
-    /// A single-device Fp16 plan never enters this phase (the fused prep writes the caches
-    /// directly); a CARD Fp16 plan runs `kv_f16_append` here over its gathered rows.
+    /// The KV8 append of the Int8G32 step. `kv8_append` quantizes the f32 k and v rows of
+    /// `ATTN_PREP` into the code and scale planes before decode attention reads them. A
+    /// single-device Fp16 plan never enters this phase because the fused prep writes the caches
+    /// directly. A CARD Fp16 plan runs `kv_f16_append` here over its gathered rows.
     Kv8Append = 10,
     AttnCore = 11,
     AttnPack = 12,
@@ -466,12 +467,12 @@ impl StepPlan {
     }
 
     /// The slot list of ONE CARD of the multi-device step (Native weights, one row). Replicated
-    /// and summed rows keep the full shape's width — the residual stream, `MixOut`, the router
-    /// and top-k tensors, the final norm — and the head's logits cover only the card's
-    /// vocabulary shard. Sharded widths shrink to the card's extent: the delta and attention
-    /// projections and their activations over the card's head ranges, the expert gate/up packs
+    /// and summed rows keep the full shape's width: the residual stream, `MixOut`, the router
+    /// and top-k tensors, and the final norm. The head's logits cover only the card's vocabulary
+    /// shard. Sharded widths shrink to the card's extent. That covers delta and attention
+    /// projections and their activations over the card's head ranges, plus expert gate/up packs
     /// over its inter rows. [`Slot::KRows`] and [`Slot::VRows`] exist under BOTH KV modes at the
-    /// FULL row width: every card's buffer receives the whole gathered row, not its own extent.
+    /// FULL row width. Every card's buffer receives the whole gathered row, not its own extent.
     pub(super) fn for_card(
         dims: &StepDims,
         table: &ShardTable,
@@ -528,9 +529,9 @@ impl StepPlan {
         &self.arena
     }
 
-    /// The list to give `CudaContext::arena`: the device arena then places every tensor at the
-    /// offset of this plan (same list, same order, same planner), and `DeviceArena::tensor(index)`
-    /// is the range of [`Self::index`].
+    /// The list to give `CudaContext::arena`. The device arena then places every tensor at this
+    /// plan's offset (same list, same order, same planner). `DeviceArena::tensor(index)` is the
+    /// range of [`Self::index`].
     pub(crate) fn arena_tensors(&self) -> Vec<ArenaTensor> {
         arena_tensors(&self.slots)
     }
@@ -616,11 +617,11 @@ impl SlotList {
     }
 }
 
-/// The typed refusals of the NATIVE plan and of the Int8G32 KV mode, before any slot is sized: the
-/// q8_1 producers take the step's single row, the Native MoE runs ONE merged down launch, so the
-/// forked per-expert packs have no Native form, and the Int8G32 attention ops exist as Native op
-/// lists only (Tiled stays the fp16 control path). Stage-1 unreachable through `StepResources` (one
-/// row, `check_stage1_options`); the plan refuses them on its own so no caller can build a
+/// The typed refusals of the NATIVE plan and of the Int8G32 KV mode, before any slot is sized. The
+/// q8_1 producers take the step's single row. The Native MoE runs ONE merged down launch, so the
+/// forked per-expert packs have no Native form. The Int8G32 attention ops exist as Native op lists
+/// only, and Tiled stays the fp16 control path. Stage-1 is unreachable through `StepResources` (one
+/// row, `check_stage1_options`). The plan refuses them on its own so no caller can build a
 /// half-tiled plan.
 fn check_layout_rows(rows: usize, options: &StepOptions) -> Result<(), EngError> {
     let single_row = options.layout == WeightLayout::Native;
@@ -747,13 +748,13 @@ fn list_mixers(
 
 /// The MoE block: router, routed experts, shared expert.
 ///
-/// The launch order is the MoE block's contract (phase order, one stream): (1) the router; (2) all
-/// expert gate/up matmuls (every slot, gate and up) and the shared gate/up; (3) the shared swiglu;
-/// (4) for each slot s, `swiglu_pack(s)` into the one `XfDown`, then `down(s)`; (5) the shared
-/// down; (6) the combine. So `XfMoe` is last read in `GateUp`; `ExpertGu` is read by every slot's
-/// swiglu inside the `Down` phase and `SharedGu` is kept to `Down` with it; `XfDown` is rewritten
-/// per slot (stream order makes swiglu(s), down(s), swiglu(s + 1) safe) and covers the whole `Down`
-/// phase.
+/// The launch order is the MoE block's contract (phase order, one stream). Step 1 runs the router.
+/// Step 2 runs all expert gate/up matmuls (every slot, gate and up) and the shared gate/up. Step
+/// 3 runs the shared swiglu. Step 4, for each slot s, runs `swiglu_pack(s)` into the one `XfDown`,
+/// then `down(s)`. Step 5 runs the shared down. Step 6 runs the combine. So `XfMoe` is last read in
+/// `GateUp`. Every slot's swiglu reads `ExpertGu` inside the `Down` phase, and `SharedGu` stays
+/// live to `Down` with it. Stream order makes swiglu(s), down(s), swiglu(s + 1) safe, so `XfDown`
+/// is rewritten per slot and covers the whole `Down` phase.
 fn list_moe(
     list: &mut SlotList,
     dims: &StepDims,
@@ -815,9 +816,9 @@ fn list_moe(
     list.add(Slot::SharedOut, list.row(h), DOWN, COMBINE)
 }
 
-/// The card variant of [`list_mixers`] for the Native multi-device step: every width is the
-/// card's own (`MixerGeometry::for_card`) except the residual rows and the gathered K/V rows,
-/// which stay at the full shape's width (`Slot::KRows`'s card contract).
+/// The card variant of [`list_mixers`] for the Native multi-device step. Every width is the card's
+/// own (`MixerGeometry::for_card`), except the residual rows and gathered K/V rows. Those rows stay
+/// at the full shape's width (`Slot::KRows`'s card contract).
 fn list_card_mixers(
     list: &mut SlotList,
     dims: &StepDims,
@@ -862,10 +863,10 @@ fn list_card_mixers(
     list.add(Slot::MixOut, list.row(h), DELTA_OUT, ADD_NORM)
 }
 
-/// The card variant of [`list_moe`] for the Native multi-device step: the router and top-k
-/// tensors stay full (the router runs once, its picks broadcast), the inter-width packs shrink
-/// to the card's expert rows, and the down/shared outputs stay full hidden width (each card's
-/// partial is summed by the ring exchange).
+/// The card variant of [`list_moe`] for the Native multi-device step. The router and top-k tensors
+/// stay full because the router runs once and broadcasts its picks. The inter-width packs shrink to
+/// the card's expert rows. The down/shared outputs stay full hidden width, and the ring exchange
+/// sums each card's partial.
 fn list_card_moe(
     list: &mut SlotList,
     dims: &StepDims,

@@ -1,23 +1,24 @@
 //! Raw FFI to `inference_cuda_gdn_conv_launch` of `native/resident/gdn_conv.cu` (declared in
-//! `native/resident/gdn_conv.h`): the launch shim of the vendored `conv_silu_k`, and the entry of
-//! the prefill variant `conv_silu_rows_k` that runs the same arithmetic over row blocks. Child of
-//! `native::resident`, so it inherits the `allow(unsafe_code)` of `native.rs`.
+//! `native/resident/gdn_conv.h`). It covers the launch shim of the vendored `conv_silu_k`
+//! and the entry of the prefill variant `conv_silu_rows_k`. The prefill variant runs the same
+//! arithmetic over row blocks. Child of `native::resident`, so it inherits the
+//! `allow(unsafe_code)` of `native.rs`.
 //!
-//! `conv_silu_k` is vendored xavier-qwen code; `conv_silu_rows_k` is ours.
+//! `conv_silu_k` is vendored xavier-qwen code. `conv_silu_rows_k` is ours.
 //!
 //! Safety invariants this file relies on:
-//! - The entry is called only through `CudaContext::launch_on`, on the owning thread and under the
-//!   dispatch guard. It only enqueues and returns the launch status.
-//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. Sizes,
-//!   alignment and disjointness (`super::Span`) are proved again here, before the call, on the
-//!   extents the kernel touches; the C entry repeats the checks on the addresses.
+//! - Callers invoke the entry only through `CudaContext::launch_on`, on the owning thread and under
+//!   the dispatch guard. It only enqueues and returns the launch status.
+//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. This file
+//!   proves sizes, alignment and disjointness (`super::Span`) again before the call on the extents
+//!   the kernel touches. The C entry repeats the checks on the addresses.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
-//! - The C argument struct is a live local that the entry reads only during the call (the kernel
-//!   arguments are copied at launch, so nothing keeps the pointer). Its `repr(C)` mirror is private
+//! - The C argument struct is a live local that the entry reads only during the call. The kernel
+//!   arguments are copied at launch, so nothing keeps the pointer. Its `repr(C)` mirror is private
 //!   here and pinned by a `const` assert to the field order of `gdn_conv.h`. No raw pointer and no
 //!   unsafe function leaves this module.
-//! - The conv state is planar `[3][channels]` on the device; ggml keeps `[channel][tap]`. Import
+//! - The conv state is planar `[3][channels]` on the device. ggml keeps `[channel][tap]`. Import
 //!   and export of a state must transpose it.
 
 use std::ffi::{c_int, c_void};
@@ -105,9 +106,9 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// What one conv launch reads and writes: `proj` holds `m` rows of `ld` floats (the first
-/// `channels` of each are read), `w` the `[channels][4]` taps, `state` the planar `[3][channels]`
-/// window (read and written) and `out` receives `m` rows of `channels` values.
+/// What one conv launch reads and writes. `proj` holds `m` rows of `ld` floats, and the kernel
+/// reads the first `channels` of each. `w` holds the `[channels][4]` taps. `state` holds the planar
+/// `[3][channels]` window (read and written). `out` receives `m` rows of `channels` values.
 pub(in crate::kernels::cuda) struct GdnConvRaw<'a> {
     pub(in crate::kernels::cuda) proj: RawRange<'a>,
     pub(in crate::kernels::cuda) w: RawRange<'a>,
@@ -153,8 +154,8 @@ fn call_sizes(call: &GdnConvRaw<'_>) -> Option<Sizes> {
     })
 }
 
-/// `proj` and `w` are read only and may overlap each other; every range the kernel writes
-/// must be apart.
+/// `proj` and `w` are read only and may overlap each other. Every range the kernel writes must
+/// be apart.
 fn check_gdn_conv(call: &GdnConvRaw<'_>) -> Result<(c_int, c_int, c_int), DeviceFailure> {
     let ints = call_ints(call).ok_or_else(invalid_argument)?;
     let need = call_sizes(call).ok_or_else(invalid_argument)?;
@@ -210,8 +211,8 @@ pub(in crate::kernels::cuda) fn gdn_conv_launch(
 /// Rows per thread that `conv_silu_rows_k` is instantiated for (`gdn_conv.h`).
 pub(in crate::kernels::cuda) const GDN_CONV_ROWS_PER_THREAD: [usize; 3] = [16, 32, 64];
 
-/// The same launch on the prefill kernel, `rows_per_thread` rows per thread (one of
-/// [`GDN_CONV_ROWS_PER_THREAD`]; the entry refuses any other value). Same checks, same bytes
+/// The same launch on the prefill kernel, `rows_per_thread` rows per thread. The value must be one
+/// of [`GDN_CONV_ROWS_PER_THREAD`]. The entry refuses any other value. Same checks, same bytes
 /// written as [`gdn_conv_launch`].
 pub(in crate::kernels::cuda) fn gdn_conv_rows_launch(
     stream: &RawStream,
@@ -263,8 +264,9 @@ unsafe extern "C" {
     fn gdn_mutant_select_raw(id: c_int) -> c_int;
 }
 
-/// Makes the kernel mutant `id` (0 is none; 1 to 11, 19 to 21 and 23, `native/resident/gdn_mutants.h`) the one the next
-/// conv prefill and narrow-block scan launches run. Mutation tests only; returns whether the id was accepted.
+/// Selects the kernel mutant `id` for the next conv prefill and narrow-block scan launches. Valid
+/// ids are 0 for none, or 1 to 11, 19 to 21 and 23 (`native/resident/gdn_mutants.h`). Mutation
+/// tests only. Returns whether the id was accepted.
 #[cfg(all(test, feature = "cuda-gdn-mutants"))]
 pub(in crate::kernels::cuda) fn select_gdn_mutant(id: u32) -> bool {
     let Ok(id) = c_int::try_from(id) else {

@@ -1,30 +1,30 @@
-//! Safe launch wrappers of the mHC stream routing kernels of the SenseNova Loop family:
-//! [`CudaContext::mhc_route`], [`CudaContext::mhc_merge`] and [`CudaContext::mhc_average`]
+//! Safe launch wrappers of the mHC stream routing kernels of the SenseNova Loop family.
+//! [`CudaContext::mhc_route`], [`CudaContext::mhc_merge`], and [`CudaContext::mhc_average`]
 //! each queue ONE kernel on a [`DeviceStream`] and return. The calls allocate nothing, copy
-//! nothing and never synchronize; a fault in the queued work surfaces at the next synchronize
+//! nothing, and never synchronize. A fault in the queued work surfaces at the next synchronize
 //! of the stream.
 //!
-//! The math is the CPU reference's (`family/qwen/sensenova/step.rs`), element for element;
-//! the header `native/resident/mhc_route.h` states it in full.
+//! The math matches the CPU reference (`family/qwen/sensenova/step.rs`), element for element. The
+//! header `native/resident/mhc_route.h` states it in full.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, and the local rules
-//! mirror `valid()` of `mhc_route.cu`, so the native entry cannot return `INVALID_ARGUMENT`
-//! (which would latch the backend). In order: the backend is usable; `hidden` is a positive
-//! multiple of 256 at most 2^20 (the grid math); `pre_scale` is finite and `iterations` is at
-//! most 32 (route); `rows` is 1..=4096 and `ld_ab` at least two `hidden`; every range holds
-//! the bytes of all its rows at 4-byte alignment; the written ranges
-//! overlap no other range of the call; in a merge no element of `a`'s rows is an element of
-//! `b`'s rows. A refused call changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call. The local rules mirror
+//! `valid()` of `mhc_route.cu`, so the native entry cannot return `INVALID_ARGUMENT` (which would
+//! latch the backend). The rules run in this order. First, the backend is usable. Second, `hidden`
+//! is a positive multiple of 256 and at most 2^20 (the grid math). Third, `pre_scale` is finite
+//! and `iterations` is at most 32 (route). Fourth, `rows` is 1..=4096 and `ld_ab` is at least two
+//! `hidden`. Fifth, every range holds the bytes of all its rows at 4-byte alignment. Sixth, the
+//! written ranges overlap no other range of the call. Seventh, in a merge, no element of `a`'s rows
+//! is an element of `b`'s rows. A refused call changes nothing.
 //!
-//! The caller of one visit sequences route -> (branch) -> merge -> ... -> average on ONE
-//! stream, so every kernel reads what the previous one wrote. `a` and `b` must hold distinct
-//! elements (merge writes both in place after one read of each, per thread): two ranges for
-//! one row, or the halves of `ld_ab`-wide `[a || b]` rows for a chunk. The wrapper proves that
-//! for every row count, at this boundary and again at the raw one: two allocations are always
-//! apart, and in one allocation the streams are apart when one starts past the other's last
-//! row, or when the gap between their starts leaves at least `hidden` on both sides of the
-//! second half inside each row. The 6-float route cell written by route is the cell merge
-//! reads.
+//! The caller of one visit sequences route -> (branch) -> merge -> ... -> average on ONE stream.
+//! Thus every kernel reads what the previous one wrote. `a` and `b` must hold distinct elements
+//! because merge writes both in place after one read of each per thread. Those distinct elements
+//! are either two ranges for one row or the halves of `ld_ab`-wide `[a || b]` rows for a chunk. The
+//! wrapper proves separation for every row count at this boundary and again at the raw boundary.
+//! Two allocations are always apart. In one allocation, either condition keeps the streams apart.
+//! The first condition is that one stream lies past the other's last row. The second is that the
+//! gap between their base offsets leaves at least `hidden` on both sides of the second half inside
+//! each row. The 6-float route cell written by route is the cell that merge reads.
 //!
 //! One call serves one decode step (`rows: 1`) or one prefill chunk (`rows` rows): every range
 //! then holds its rows back to back.
@@ -44,9 +44,10 @@ const ROUTE_FLOATS: usize = 6;
 /// Rows of one chunk: the mmq chunk cap.
 const MAX_ROWS: usize = 4096;
 
-/// Checks the row count and the stream stride, and returns the bytes one stream half covers:
-/// `rows` rows whose first is a full row and whose rest step `ld_ab`. The stride rule alone
-/// does not keep `a` off `b`: `mhc_merge` proves that from their starts ([`streams_apart`]).
+/// Checks the row count and the stream stride. It returns the bytes that one stream half
+/// covers: `rows` rows whose first row is full and whose remaining rows step `ld_ab`. The
+/// stride rule alone does not keep `a` off `b`. `mhc_merge` proves separation from their base
+/// offsets ([`streams_apart`]).
 fn stream_bytes(rows: usize, ld_ab: usize, hidden: usize) -> Result<usize, EngError> {
     if rows == 0 || rows > MAX_ROWS || ld_ab < 2 * hidden {
         return Err(EngError::BadRequest(format!(
@@ -87,9 +88,9 @@ fn fit(what: &str, range: &DeviceRange<'_>, need: usize) -> Result<(), EngError>
     Ok(())
 }
 
-/// One routing call. `logits` is the router matvec of the unit-RMS'd `[a || b]` row plus its
-/// bias (8 f32); `a`, `b` and `input` are `[hidden]` f32; `route` is 6 f32 (post then mix)
-/// written by the call and read by the matching merge.
+/// One routing call. `logits` is the router matvec of the unit-RMS'd `[a || b]` row plus its bias
+/// (8 f32). `a`, `b`, and `input` are `[hidden]` f32. `route` is 6 f32 (post then mix) written by
+/// the call and read by the matching merge.
 pub(crate) struct MhcRouteCall<'b> {
     pub(crate) hidden: usize,
     /// Rows of the call: 1 for a decode step, a chunk's row count for prefill.
@@ -185,7 +186,7 @@ impl CudaContext {
 
     /// Queues the merge kernel of `call` on `stream`.
     ///
-    /// Returns `BadRequest`, before any native call, when `a` and `b` share an element.
+    /// Returns `BadRequest`, before any native call, for any element shared by `a` and `b`.
     pub(crate) fn mhc_merge(
         &self,
         stream: &DeviceStream,

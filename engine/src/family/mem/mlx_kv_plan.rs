@@ -16,12 +16,12 @@ fn bad(message: &str) -> EngError {
     EngError::BadRequest(format!("q36 kv plan: {message}"))
 }
 
-/// Score-matrix bound of one prefill attention call: a byte budget and, when composite attention
-/// runs queries in blocks, the rows of one block.
+/// Score-matrix bound of one prefill attention call: a byte budget. For composite attention
+/// that runs queries in blocks, it also holds the rows of one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScoreBound {
     pub(crate) budget: u64,
-    /// Query rows of one attention call, or `None` when a call takes the whole chunk.
+    /// Query rows of one attention call, or `None` for a whole-chunk call.
     pub(crate) slice_rows: Option<u32>,
 }
 
@@ -34,8 +34,8 @@ impl From<u64> for ScoreBound {
     }
 }
 
-/// Strictly parses a query-slice row count environment variable: absent, empty, or `"0"` is off;
-/// a positive `u32` is the block row count; anything else returns an error naming `var_name`.
+/// Strictly parses a query-slice row count environment variable. Absent, empty, or `"0"` means off.
+/// A positive `u32` sets the block row count. Anything else returns an error naming `var_name`.
 pub(crate) fn parse_query_slice_var(
     var_name: &str,
     text: Option<&str>,
@@ -49,8 +49,8 @@ pub(crate) fn parse_query_slice_var(
     }
 }
 
-/// Query blocks `(start, stop)` of a chunk of `rows` rows when each attention call takes at most
-/// `slice` rows: one block for the whole chunk when `slice` is `None` or covers it.
+/// Query blocks `(start, stop)` of a chunk of `rows` rows, with at most `slice` rows per attention
+/// call. A `slice` of `None` or one that covers the chunk produces one block for the whole chunk.
 pub(crate) fn query_block_ranges(rows: u32, slice: Option<u32>) -> Vec<(u32, u32)> {
     let step = slice.map_or(rows, |slice| slice.clamp(1, rows.max(1)));
     (0..rows)
@@ -59,8 +59,8 @@ pub(crate) fn query_block_ranges(rows: u32, slice: Option<u32>) -> Vec<(u32, u32
         .collect()
 }
 
-/// Largest power of two at most `requested` whose score matrix (`rep * rows * len * 4` bytes)
-/// stays within `score_bound`, floored at 16 rows unless `requested < 16`.
+/// Largest power of two at most `requested` whose score matrix (`rep * rows * len * 4` bytes) stays
+/// within `score_bound`. The result is floored at 16 rows, except for `requested < 16`.
 pub(crate) fn chunk_rows_for_depth(
     requested: usize,
     len: usize,

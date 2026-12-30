@@ -1,12 +1,14 @@
-//! The per-layer-embedding block of a decode step on the card: the decode of IQ4_NL embedding
-//! rows, the gate of the projected rows against the residual stream, and the causal convolution
-//! with its ring. Any model with a per-layer or n-gram embedding table uses these three launches
-//! around its two projections (`dense_gemv`); the arithmetic is the reference of
-//! `family/flash_next/ple.rs`, which checks each launch in the tests.
+//! The per-layer-embedding block of a decode step on the card. It covers three parts. The first
+//! is the decode of IQ4_NL embedding rows. The second is the gate of the projected rows against
+//! the residual stream. The third is the causal convolution with its ring. Any model with a
+//! per-layer or n-gram embedding table uses these three launches around its two projections
+//! (`dense_gemv`). The arithmetic is the reference of `family/flash_next/ple.rs`, which checks
+//! each launch in the tests.
 //!
-//! Each method queues one kernel on a [DeviceStream] and returns; none allocates, copies or
-//! synchronizes. Argument errors return BadRequest before a native launch: sizes, alignment and
-//! (for ranges a kernel writes) disjointness from every other range of the call.
+//! Each method queues one kernel on a [DeviceStream] and returns. None allocates, copies
+//! or synchronizes. Argument errors return BadRequest before a native launch. Those errors
+//! cover sizes, alignment, and (for ranges a kernel writes) disjointness from every other range
+//! of the call.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -44,7 +46,7 @@ pub(crate) struct PleGateCall<'b> {
     pub(crate) hidden: usize,
 }
 
-/// The convolution of one token over `width` channels; `ring` is read and written in place.
+/// The convolution of one token over `width` channels. The kernel reads and writes `ring` in place.
 pub(crate) struct PleConvCall<'b> {
     pub(crate) gated: DeviceRange<'b>,
     pub(crate) normed: DeviceRange<'b>,

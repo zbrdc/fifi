@@ -61,8 +61,8 @@ pub(super) struct SmokeFailure {
     pub(super) cleanup_status: c_int,
 }
 
-/// A failed `posix_fadvise` call: the adapter status and the error number it
-/// reports, which is 0 when the adapter rejected an argument before the call.
+/// A failed `posix_fadvise` call: the adapter status and the error number it reports. The error
+/// number is 0 for an argument that the adapter rejected before the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PageCacheFailure {
     pub(super) status: c_int,
@@ -74,7 +74,7 @@ pub(super) enum TiledType {
     Q4K,
     Q6K,
     Q80,
-    /// Built on the host by `context::tile_q5_0`; the matmul is the own kernel of
+    /// Built on the host by `context::tile_q5_0`. The matmul is the own kernel of
     /// `native/resident/matmul_q5_0.cu`, not a vendored one.
     Q50,
 }
@@ -143,7 +143,7 @@ pub(super) struct Tiled {
 }
 
 impl Tiled {
-    /// True when the vendored tiles can hold this shape.
+    /// True for a shape that the vendored tiles can hold.
     pub(super) fn fits(&self) -> bool {
         self.n_rows > 0
             && self.n_rows.is_multiple_of(TILE_ROWS)
@@ -175,9 +175,9 @@ impl Tiled {
             .checked_mul(size_of::<TileVec>())
     }
 
-    /// Number of 8-row groups. The tiles are group-major (group outer, 256-wide
-    /// tile inner), so consecutive groups are consecutive rows of the source
-    /// and consecutive tile bytes, which lets a load repack them piecewise.
+    /// Number of 8-row groups. The tiles are group-major (group outer, 256-wide tile inner).
+    /// Thus consecutive groups are consecutive source rows and consecutive tile bytes, which lets a
+    /// load repack them piecewise.
     pub(super) fn groups(&self) -> usize {
         self.n_rows / TILE_ROWS
     }
@@ -215,7 +215,7 @@ impl TileVec {
         }
     }
 
-    /// The bytes as tile vectors, when they sit on a 16-byte boundary and hold whole vectors.
+    /// The bytes as tile vectors for input that sits on a 16-byte boundary and holds whole vectors.
     pub(super) fn from_bytes_mut(bytes: &mut [u8]) -> Option<&mut [Self]> {
         // SAFETY: every byte pattern is a valid `TileVec` (`repr(C)` over `[u8; 16]`), and
         // `align_to_mut` returns the exact aligned middle of the slice.
@@ -251,8 +251,8 @@ impl RawDevice {
         self.bytes
     }
 
-    /// The device address as an opaque integer, for descriptor tables the
-    /// caller uploads; it is never dereferenced on the host.
+    /// The device address as an opaque integer, for descriptor tables that the caller uploads. The
+    /// host never dereferences this address.
     pub(super) fn address(&self) -> u64 {
         self.ptr.as_ptr() as u64
     }
@@ -280,8 +280,8 @@ impl RawDevice {
     }
 }
 
-/// A byte offset into a live device allocation, for a call that reads only
-/// the tail of a buffer, such as one expert of a 3-D stack.
+/// A byte offset into a live device allocation. It serves a call that reads only the tail of a
+/// buffer, such as one expert of a 3-D stack.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DeviceView<'a> {
     device: &'a RawDevice,
@@ -297,7 +297,7 @@ pub(super) struct Activations {
 }
 
 impl Activations {
-    /// True when every region of `self` holds at least the bytes of `need`.
+    /// True for `self` where every region holds at least the bytes of `need`.
     pub(super) fn covers(self, need: Self) -> bool {
         self.x >= need.x && self.xf >= need.xf && self.y >= need.y
     }
@@ -328,9 +328,9 @@ pub(super) struct Work<'a> {
 }
 
 impl Work<'_> {
-    /// True when the regions lie inside the allocation, hold `need`, are aligned
-    /// for the kernels (x and y 4 bytes, xf 16) and do not overlap in the bytes
-    /// the call uses. The adapter repeats these checks on the addresses.
+    /// True for non-overlapping regions inside the allocation that hold `need` and meet kernel
+    /// alignment. Required alignment is 4 bytes for x and y, and 16 for xf. Overlap checks apply to
+    /// the bytes that the call uses. The adapter repeats these checks on the addresses.
     fn fits(&self, need: Activations) -> bool {
         let used = [
             (self.x, need.x, 4),
@@ -366,7 +366,7 @@ struct WorkspaceRaw {
     y_bytes: usize,
 }
 
-/// The C view of `work`, or `None` when its regions cannot hold `need`.
+/// The C view of `work`, or `None` for regions that cannot hold `need`.
 fn workspace_raw(work: &Work<'_>, need: Activations) -> Option<WorkspaceRaw> {
     if !work.fits(need) {
         return None;
@@ -695,12 +695,12 @@ unsafe extern "C" {
     fn sticky_prior_reports_raw() -> std::ffi::c_uint;
 }
 
-/// Plants a pending non-sticky CUDA error — `cudaSetDevice` with an ordinal no
-/// host has answers `cudaErrorInvalidDevice` and writes the per-thread error
-/// slot without touching any context — so device tests can drive the entry
-/// check. The error is non-sticky: consuming it clears the slot, exactly what
-/// a handled-and-forgotten earlier failure leaves behind. The native symbol is
-/// always built and reached only from this cfg(test) wrapper.
+/// Plants a pending non-sticky CUDA error so device tests can drive the entry check. Calling
+/// `cudaSetDevice` with an ordinal no host has answers `cudaErrorInvalidDevice` and writes the
+/// per-thread error slot without touching any context. The error is non-sticky: consuming it clears
+/// the slot. That matches what a handled-and-forgotten earlier failure leaves behind. The native
+/// symbol is always built
+/// and reached only from this cfg(test) wrapper.
 #[cfg(test)]
 pub(super) fn test_plant_sticky() -> c_int {
     // SAFETY: no pointers; the failing call changes no device state.
@@ -743,7 +743,7 @@ fn checked(status: c_int, stage: c_int) -> Result<(), DeviceFailure> {
     }
 }
 
-/// Returns the device count, or the native status when the query fails.
+/// Returns the device count, or the native status for a failed query.
 pub(super) fn device_count() -> Result<c_int, c_int> {
     let mut count: c_int = 0;
     // SAFETY: `count` is a live, writable c_int for the whole call. The adapter
@@ -882,11 +882,10 @@ const FRAGMENT_TOKENS: usize = 16;
 /// `kern::xf_vecs() * sizeof(uint4)`: the fixed size of a fragment-order `xf`.
 const XF_FRAGMENT_BYTES: usize = 65_537 * 16;
 
-/// Bytes of the fp16 input buffer `xf` for `tokens` tokens of `k` values: the
-/// fixed fragment-order buffer up to 16 tokens, else row-major halves. This is
-/// the one owner of the rule on the Rust side; the adapter repeats it in
-/// `linear_needs` (`native/projector.cu`) and a test pins that they agree.
-/// Returns `None` when the byte count overflows.
+/// Bytes of the fp16 input buffer `xf` for `tokens` tokens of `k` values: the fixed fragment-order
+/// buffer up to 16 tokens, else row-major halves. This is the one owner of the rule on the Rust
+/// side. The adapter repeats it in `linear_needs` (`native/projector.cu`), and a test pins
+/// that they agree. Returns `None` on byte-count overflow.
 pub(crate) fn xf_bytes(tokens: usize, k: usize) -> Option<usize> {
     if tokens <= FRAGMENT_TOKENS {
         return Some(XF_FRAGMENT_BYTES);
@@ -901,10 +900,10 @@ pub(super) fn pack_bytes(tokens: usize, k: usize) -> Option<(usize, usize)> {
     Some((x, xf_bytes(tokens, k)?))
 }
 
-/// Values per token row that the activation regions of a call hold. A Q5_0 weight (K = 896 is no
-/// multiple of 256) reads the vendored fragment-order `xf` of a row rounded up to the 256 grid,
-/// whose tail is zero (the kernel contract); every other type uses its own `k`. Pass this
-/// width, not `tiled.k`, to [`activation_bytes`] and to the pack of a Q5_0 call.
+/// Values per token row that the activation regions of a call hold. A Q5_0 weight has K =
+/// 896, which is no multiple of 256. It reads the vendored fragment-order `xf` of a row rounded up
+/// to the 256 grid. Its tail is zero under the kernel contract. Every other type uses its own `k`.
+/// Pass this width, not `tiled.k`, to [`activation_bytes`] and to the pack of a Q5_0 call.
 pub(super) fn activation_k(ty: TiledType, k: usize) -> usize {
     match ty {
         TiledType::Q50 => k.checked_next_multiple_of(TILE_COLS).unwrap_or(k),
@@ -912,9 +911,9 @@ pub(super) fn activation_k(ty: TiledType, k: usize) -> usize {
     }
 }
 
-/// The bytes the x, xf and y regions of a call with `tokens` tokens need.
-/// Host only. The adapter checks the shape and sizes x and y; `xf` comes from
-/// [`xf_bytes`]. Returns the native status for a shape the matmul cannot run.
+/// The bytes that the x, xf, and y regions of a call with `tokens` tokens need. Host only. The
+/// adapter checks the shape and sizes x and y. The `xf` size comes from [`xf_bytes`]. Returns the
+/// native status for a shape the matmul cannot run.
 pub(super) fn activation_bytes(
     n_rows: usize,
     k: usize,
@@ -987,8 +986,8 @@ pub(super) fn upload(host: &[u8]) -> Result<RawDevice, DeviceFailure> {
     })
 }
 
-/// Allocates `bytes` of device memory, filled with 0xFF when the debug poison
-/// switch is armed; uninitialized otherwise.
+/// Allocates `bytes` of device memory. It fills the memory with 0xFF for an armed debug poison
+/// switch, and leaves it uninitialized otherwise.
 ///
 /// The adapter rejects 0 bytes. Fill an uninitialized allocation with [`upload_at`].
 pub(super) fn alloc(bytes: usize) -> Result<RawDevice, DeviceFailure> {
@@ -1010,9 +1009,9 @@ pub(super) fn alloc(bytes: usize) -> Result<RawDevice, DeviceFailure> {
     Ok(raw)
 }
 
-/// Accepts the on-words "1", "true" and "on" (trimmed, case-insensitive); every
-/// other value, including "0", counts as off. A value someone set but that is
-/// not an on-word stays off silently, like the other runtime CUDA switches.
+/// Accepts the on-words "1", "true", and "on" (trimmed, case-insensitive). Every other value,
+/// including "0", counts as off. A set value that is not an on-word stays off silently, like the
+/// other runtime CUDA switches.
 pub(super) fn switch_word_on(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -1022,12 +1021,11 @@ pub(super) fn switch_word_on(value: &str) -> bool {
 
 /// Whether `FIFI_CUDA_POISON_ALLOC` is armed, read once per process.
 ///
-/// Armed, every device allocation handed out by the engine — fresh ones inside
-/// [`alloc`] and reissued ones at the allocation-cache hit — is first filled
-/// with `0xFF`, so a kernel that reads memory it never wrote sees the fill
-/// instead of a previous tenant's bytes (compute-sanitizer's initcheck cannot
-/// catch a recycled block: it counts as written). Any other value, including
-/// empty and non-UTF-8, leaves it off.
+/// While armed, the engine fills every device allocation with `0xFF` before returning it. This
+/// covers fresh allocations inside [`alloc`] and reissued blocks at an allocation-cache hit. Thus a
+/// kernel reading unwritten memory sees the fill instead of a previous tenant's bytes.
+/// Compute-sanitizer's initcheck cannot catch a recycled block because it counts as written. Any
+/// other value, including empty and non-UTF-8, leaves the switch off.
 pub(super) fn poison_alloc_armed() -> bool {
     #[cfg(test)]
     if let Some(forced) = poison_test_hooks::forced() {
@@ -1041,11 +1039,11 @@ pub(super) fn poison_alloc_armed() -> bool {
     })
 }
 
-/// Fills `raw` with `0xFF` when the debug poison is armed; a no-op otherwise.
+/// Fills `raw` with `0xFF` for an armed debug poison switch. Otherwise, this call is a no-op.
 ///
-/// Reuses the host upload path, so it adds no device entry point. The fill runs
-/// in 64 MiB chunks, so the staging cost is bounded regardless of block size; the
-/// switch exists for sanitizer legs and defect hunts, not for production.
+/// Reuses the host upload path, so it adds no device entry point. The fill runs in 64 MiB chunks,
+/// which bounds the staging cost regardless of block size. The switch exists for sanitizer legs
+/// and defect hunts, not for production.
 pub(super) fn poison_fill(raw: &RawDevice) -> Result<(), DeviceFailure> {
     if !poison_alloc_armed() {
         return Ok(());
@@ -1209,8 +1207,8 @@ pub(super) fn free(device: RawDevice) -> Result<(), DeviceFailure> {
 
 /// Repacks the ggml blocks `src` of shape `tiled` into `dst` on the host.
 ///
-/// `src` must hold exactly the blocks of the shape and `dst` exactly its tile
-/// vectors. Returns the native status on failure; no CUDA call is made.
+/// `src` must hold exactly the blocks of the shape, and `dst` must hold exactly its tile vectors.
+/// Returns the native status on failure without a CUDA call.
 pub(super) fn repack(tiled: Tiled, src: &[u8], dst: &mut [TileVec]) -> Result<(), c_int> {
     // The vendored repack has no Q5_0 entry; `context::tile_q5_0` repacks it on the host.
     if tiled.ty == TiledType::Q50 {
@@ -1240,19 +1238,18 @@ pub(super) fn repack(tiled: Tiled, src: &[u8], dst: &mut [TileVec]) -> Result<()
     }
 }
 
-/// Computes `y = x · Wᵀ` for the repacked weight of shape `tiled` that starts
-/// at `weight`, using the device regions of `work` for the fp16 input and the
-/// output before it is copied back. The call allocates nothing.
+/// Computes `y = x · Wᵀ` for the repacked weight of shape `tiled` that starts at `weight`. It uses
+/// the device regions of `work` for the fp16 input and the output before copying the output back.
+/// The call allocates nothing.
 ///
-/// `x` holds `m` rows of `tiled.k` values and `y` must hold `m` rows of
-/// `tiled.n_rows` values, with `m` in `1..=MAX_DIM`. The view's offset must be
-/// a multiple of 16 bytes, because the matmul reads 16-byte vectors, and the
-/// tiles of `tiled` must end inside the allocation. The regions of `work` must
-/// hold the call (see [`Work`]); otherwise the call fails before the adapter.
+/// `x` holds `m` rows of `tiled.k` values and `y` must hold `m` rows of `tiled.n_rows` values, with
+/// `m` in `1..=MAX_DIM`. The view's offset must be a multiple of 16 bytes because the matmul reads
+/// 16-byte vectors. The tiles of `tiled` must end inside the allocation. The regions of `work` must
+/// hold the call (see [`Work`]). Otherwise the call fails before the adapter.
 ///
-/// A Q5_0 weight takes at most `MAX_DENSE_TOKENS` (16) tokens: the adapter refuses more, and a
-/// native refusal latches the backend terminal, so the caller (`context::token_count`) must
-/// have refused it as a `BadRequest` first. Debug builds assert the precondition.
+/// A Q5_0 weight takes at most `MAX_DENSE_TOKENS` (16) tokens. The adapter refuses more, and a
+/// native refusal latches the backend terminal. Thus the caller (`context::token_count`) must
+/// refuse excess tokens as a `BadRequest` first. Debug builds assert the precondition.
 pub(super) fn linear(
     tiled: Tiled,
     weight: DeviceView<'_>,
@@ -1324,11 +1321,10 @@ pub(super) fn f32_projection_bytes([rows, columns]: [usize; 2]) -> Option<(usize
     Some((rows.checked_mul(x)?, Activations { x, xf: 0, y }))
 }
 
-/// Checked byte extents for one NVFP4 matvec. `16` matches
-/// `kernels::nvfp4::GROUP_SIZE`. Returns the exact packed and group-scale
-/// lengths the host reference requires, and the activation regions: one
-/// input row, one output row, and the 4-byte non-finite flag word that the
-/// kernel keeps in the workspace `xf` region.
+/// Checked byte extents for one NVFP4 matvec. `16` matches `kernels::nvfp4::GROUP_SIZE`. Returns
+/// the exact packed and group-scale lengths that the host reference requires. Also returns three
+/// activation regions: one input row, one output row, and the 4-byte non-finite flag word. The
+/// kernel keeps that flag word in the workspace `xf` region.
 pub(super) fn nvfp4_matvec_bytes(
     [rows, columns]: [usize; 2],
 ) -> Option<(usize, usize, Activations)> {
@@ -1350,8 +1346,8 @@ pub(super) fn nvfp4_matvec_bytes(
     ))
 }
 
-/// Synchronously projects one finite host row through a borrowed F32 device weight.
-/// Checks all extents and workspace regions before the native call; allocates nothing.
+/// Synchronously projects one finite host row through a borrowed F32 device weight. Checks all
+/// extents and workspace regions before the native call, and allocates nothing.
 pub(super) fn linear_f32(
     weight: &RawDevice,
     shape: [usize; 2],
@@ -1434,9 +1430,8 @@ pub(super) fn nvfp4_batch_bytes(
     ))
 }
 
-/// Checked byte extents for one BF16 matvec: two code bytes per element, one
-/// input row, one output row, and the 4-byte non-finite flag word in the
-/// workspace `xf` region.
+/// Checked byte extents for one BF16 matvec: two code bytes per element. Includes one input row,
+/// one output row, and the 4-byte non-finite flag word in the workspace `xf` region.
 pub(super) fn bf16_matvec_bytes([rows, columns]: [usize; 2]) -> Option<(usize, Activations)> {
     if rows == 0 || columns == 0 {
         return None;
@@ -1454,9 +1449,8 @@ pub(super) fn bf16_matvec_bytes([rows, columns]: [usize; 2]) -> Option<(usize, A
     ))
 }
 
-/// Checked byte extents for one F8_E4M3 matvec: one code byte per element,
-/// one input row, one output row, and the 4-byte non-finite flag word in the
-/// workspace `xf` region.
+/// Checked byte extents for one F8_E4M3 matvec: one code byte per element. Includes one input row,
+/// one output row, and the 4-byte non-finite flag word in the workspace `xf` region.
 pub(super) fn f8_matvec_bytes([rows, columns]: [usize; 2]) -> Option<(usize, Activations)> {
     if rows == 0 || columns == 0 {
         return None;
@@ -1474,11 +1468,10 @@ pub(super) fn f8_matvec_bytes([rows, columns]: [usize; 2]) -> Option<(usize, Act
     ))
 }
 
-/// Synchronously computes one NVFP4 matvec on the device. The kernel decodes
-/// the packed nibbles and E4M3FN group scales with the arithmetic of
-/// `kernels::nvfp4`, accumulates in F32 in column order, and the host never
-/// expands the matrix. Checks every extent and input the native side relies
-/// on; the workspace `xf` region carries the kernel's non-finite flag.
+/// Synchronously computes one NVFP4 matvec on the device. The kernel decodes the packed nibbles
+/// and E4M3FN group scales with the arithmetic of `kernels::nvfp4`. It accumulates in F32 in column
+/// order, and the host never expands the matrix. Checks every extent and input that the native side
+/// relies on. The workspace `xf` region carries the kernel's non-finite flag.
 pub(super) fn nvfp4_gemv(
     packed: RawRange<'_>,
     scale: RawRange<'_>,
@@ -1529,12 +1522,11 @@ pub(super) fn nvfp4_gemv(
     checked(status, stage)
 }
 
-/// Dispatches one checked NVFP4 descriptor batch. Grouped mode uses FP16
-/// operands and FP32 tensor-core accumulation; it requires the prefill quality
-/// gate, not bitwise equality. The legacy entry is retained for diagnostics.
-/// `packed_ptrs`, `scale_ptrs` and `weight_scales` are device buffers
-/// of exactly n pointers and n multipliers, validated here only for extent;
-/// the caller validated each expert payload host-side before upload.
+/// Dispatches one checked NVFP4 descriptor batch. Grouped mode uses FP16 operands and FP32
+/// tensor-core accumulation. It requires the prefill quality gate, not bitwise equality. The legacy
+/// entry stays for diagnostics. `packed_ptrs`, `scale_ptrs`, and `weight_scales` are device buffers
+/// of exactly n pointers and n multipliers. This function checks them only for extent. The caller
+/// checked each expert payload host-side before upload.
 #[allow(
     clippy::too_many_arguments,
     reason = "one checked NVFP4 descriptor set, workspace and host input/output"
@@ -1599,11 +1591,10 @@ pub(super) fn nvfp4_gemv_batch(
     checked(status, stage)
 }
 
-/// Synchronously computes one BF16 matvec on the device. The kernel widens
-/// the stored 16-bit codes exactly as the host loader does and accumulates in
-/// F32 in column order, and the host never expands the matrix. Checks every
-/// extent and input the native side relies on; the workspace `xf` region
-/// carries the kernel's non-finite flag.
+/// Synchronously computes one BF16 matvec on the device. The kernel widens the stored 16-bit codes
+/// just as the host loader does. It accumulates in F32 in column order, and the host never expands
+/// the matrix. Checks every extent and input that the native side relies on. The workspace `xf`
+/// region carries the kernel's non-finite flag.
 pub(super) fn bf16_gemv(
     codes: &RawDevice,
     shape: [usize; 2],
@@ -1656,7 +1647,7 @@ fn launch_workspace_x(
     Ok((workspace.x.cast::<f32>(), workspace))
 }
 
-/// Launches one F32 projection from `workspace.x` into `workspace.y` on `stream`.
+/// Runs one F32 projection from `workspace.x` into `workspace.y` on `stream`.
 pub(super) fn linear_f32_launch(
     weight: &RawDevice,
     shape: [usize; 2],
@@ -1694,7 +1685,7 @@ pub(super) fn linear_f32_launch(
     checked(status, stage)
 }
 
-/// Validates extents, alignment, overflow, and pairwise disjointness for range-based GEMV launch.
+/// Checks extents, alignment, overflow, and pairwise disjointness for a range-based GEMV call.
 pub(super) fn validate_range_gemv_workspace(
     codes: RawRange<'_>,
     codes_bytes: usize,
@@ -1755,7 +1746,7 @@ fn range_gemv_workspace(
     Ok((x.address().cast::<f32>(), workspace))
 }
 
-/// Launches one BF16 matvec from caller-owned `x` into `y` (flag in `flag`) on `stream`.
+/// Runs one BF16 matvec from caller-owned `x` into `y` (flag in `flag`) on `stream`.
 pub(super) fn bf16_gemv_launch_ranges(
     codes: RawRange<'_>,
     shape: [usize; 2],
@@ -1786,7 +1777,7 @@ pub(super) fn bf16_gemv_launch_ranges(
     checked(status, stage)
 }
 
-/// Launches one F8_E4M3 matvec from caller-owned `x` into `y` (flag in `flag`) on `stream`.
+/// Runs one F8_E4M3 matvec from caller-owned `x` into `y` (flag in `flag`) on `stream`.
 pub(super) fn f8_gemv_launch_ranges(
     codes: RawRange<'_>,
     weight_scale: f32,
@@ -1821,7 +1812,7 @@ pub(super) fn f8_gemv_launch_ranges(
     checked(status, stage)
 }
 
-/// Launches one BF16 matvec from `workspace.x` into `workspace.y` (flag in `workspace.xf`).
+/// Runs one BF16 matvec from `workspace.x` into `workspace.y` (flag in `workspace.xf`).
 pub(super) fn bf16_gemv_launch(
     codes: &RawDevice,
     shape: [usize; 2],
@@ -1851,7 +1842,7 @@ pub(super) fn bf16_gemv_launch(
     checked(status, stage)
 }
 
-/// Launches one F8_E4M3 matvec from `workspace.x` into `workspace.y` (flag in `workspace.xf`).
+/// Runs one F8_E4M3 matvec from `workspace.x` into `workspace.y` (flag in `workspace.xf`).
 pub(super) fn f8_gemv_launch(
     codes: &RawDevice,
     weight_scale: f32,
@@ -1883,11 +1874,10 @@ pub(super) fn f8_gemv_launch(
     checked(status, stage)
 }
 
-/// Synchronously computes one F8_E4M3 matvec on the device. The kernel
-/// decodes the stored codes with the arithmetic of `kernels::f8`, one rounded
-/// multiply by the per-tensor scale, then accumulates in F32 in column order,
-/// and the host never expands the matrix. Checks every extent and input the
-/// native side relies on; the workspace `xf` region carries the kernel's
+/// Synchronously computes one F8_E4M3 matvec on the device. The kernel decodes the stored codes
+/// with the arithmetic of `kernels::f8` and one rounded multiply by the per-tensor scale. It then
+/// accumulates in F32 in column order, and the host never expands the matrix. Checks every extent
+/// and input that the native side relies on. The workspace `xf` region carries the kernel's
 /// non-finite flag.
 pub(super) fn f8_gemv(
     codes: &RawDevice,
@@ -2080,8 +2070,7 @@ pub(super) fn fault_illegal_address() -> Result<(), DeviceFailure> {
     checked(status, stage)
 }
 
-/// Launches the vendored kernels after a sticky fault, reaching their
-/// patched error returns.
+/// Runs the vendored kernels after a sticky fault to reach their patched error returns.
 #[cfg(all(test, feature = "cuda-fault-qualification"))]
 pub(super) fn fault_vendor_launch() -> Result<(), DeviceFailure> {
     let mut stage = STAGE_NONE;

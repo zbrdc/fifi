@@ -1,17 +1,18 @@
-//! The routed experts of a Flash-Next GGUF that do not all fit the card: a cache of the experts
-//! each layer picks most, in the file's own quantization, per stack.
+//! The routed experts of a Flash-Next GGUF that do not all fit the card. This module keeps a cache
+//! of the experts each layer picks most, in the file's own quantization, per stack.
 //!
-//! Every layer holds `slots` experts of its three stacks (gate, up, down) in device buffers that
-//! are native weights of `slots` experts each. The shared per-layer least-recently-used policy
-//! (`expert_bank::policy::LayerLru`) decides which expert holds which slot: a pick that holds a
-//! slot is a hit, a miss takes the least recent slot no pick of the token protects. The records
-//! of the missed experts are copied from pinned host memory, or read from the model file in place
-//! for the layers the host budget did not take, into their slots. The block then runs on the
-//! slot stacks with the router's expert ids replaced by slot ids.
+//! Every layer holds `slots` experts of its three stacks (gate, up, down) in device buffers. Those
+//! buffers are native weights of `slots` experts each. The shared per-layer least-recently-used
+//! policy (`expert_bank::policy::LayerLru`) decides which expert holds which slot. A pick
+//! that holds a slot is a hit. A miss takes the least recent slot that no pick of the token
+//! protects. For layers inside the host budget, the cache copies the missed experts' records from
+//! pinned host memory into their slots. Otherwise it reads those records from the model file in
+//! place into their slots. The block then runs on the slot stacks with the router's expert ids
+//! replaced by slot ids.
 //!
-//! Counters: hits and misses per pick, the bytes the misses moved, and the bytes of every picked
-//! expert (what the launches read), so a receipt shows how much of a token's expert bytes the
-//! card already held.
+//! Counters track hits and misses per pick and the bytes that misses moved. They also track the
+//! bytes of every picked expert (what the launches read). Thus a receipt shows how much of a
+//! token's expert bytes the card already held.
 
 use std::{fs::File, rc::Rc, sync::Arc, time::Instant};
 
@@ -99,9 +100,10 @@ fn should_pin_layer(home: Home, mailbox_active: bool) -> bool {
 }
 
 impl ExpertCache {
-    /// The cache of `plan.slots` experts per layer. When `FIFI_MOE_EVICT_MAILBOX=1` opens the
-    /// shared read-only shard-mapped [`MailboxDecode`] server first, `Home::Pinned` layers skip
-    /// redundant host pinning and startup reads (keeping `Source::File` handles for fallback).
+    /// The cache of `plan.slots` experts per layer. With `FIFI_MOE_EVICT_MAILBOX=1` opening
+    /// the shared read-only shard-mapped [`MailboxDecode`] server first, `Home::Pinned` layers
+    /// skip redundant host pinning and startup reads. Those layers keep `Source::File` handles
+    /// for fallback.
     pub(in crate::family::qwen::flash_next) fn new(
         model: &GgufModel,
         stacks: &[LayerStacks],
@@ -251,8 +253,9 @@ impl ExpertCache {
             .ok_or_else(|| refuse(format!("layer {layer} does not exist")))
     }
 
-    /// Starts asynchronous router-pick D2H on `self.copy` ordered after `compute`'s router launch,
-    /// allowing `compute` to execute independent shared-expert work while picks arrive on the host.
+    /// Queues asynchronous router-pick D2H on `self.copy` ordered after `compute`'s router
+    /// launch. This allows `compute` to execute independent shared-expert work while picks arrive
+    /// on the host.
     pub(in crate::family::qwen::flash_next) fn begin_picks(
         &mut self,
         compute: &DeviceStream,

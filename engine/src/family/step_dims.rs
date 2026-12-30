@@ -1,8 +1,8 @@
 //! The checked dimensions of one resident step and the options fixed for a session.
 //!
-//! Pure host arithmetic. Geometry comes from the layout record ([`HostShape`]);
-//! the widths of the fused projection outputs come from the output rows of the tensor roles in the
-//! inventory, checked against the geometry. No model number is written here.
+//! Pure host arithmetic. Geometry comes from the layout record ([`HostShape`]). The widths of the
+//! fused projection outputs come from the output rows of the tensor roles in the inventory, checked
+//! against the geometry. No model number is written here.
 
 use crate::family::{host_shape::HostShape, slot_request::SlotRequest};
 use crate::{
@@ -21,9 +21,9 @@ pub(crate) enum KvMode {
 }
 
 impl KvMode {
-    /// The name the activation execution fingerprint embeds. Stated explicitly so the
-    /// fingerprint no longer rides the `Debug` derive; the two strings are pinned
-    /// byte-identical to the previous `Debug` text by the kv-bytes golden's dtype arm.
+    /// The name the activation execution fingerprint embeds. Stated explicitly so the fingerprint
+    /// no longer rides the `Debug` derive. The kv-bytes golden's dtype arm pins the two strings
+    /// byte-identical to the previous `Debug` text.
     #[cfg_attr(not(test), expect(dead_code, reason = "reached by tests only"))]
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -74,7 +74,7 @@ impl KvMode {
     }
 }
 
-/// What the server asks for; `Auto` is resolved once, at session admission.
+/// What the server asks for. Session admission resolves `Auto` once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), expect(dead_code, reason = "reached by tests only"))]
 pub(crate) enum KvRequest {
@@ -103,10 +103,10 @@ impl KvRequest {
         }
     }
 
-    /// `budget` is the frozen headroom of the host, passed by the admission caller; there is no
-    /// default number here, and `Auto` without a frozen budget is an error, not a guess.
-    /// Delegates to the shared [`crate::family::kv_format::KvPrecisionPolicy`] resolver so
-    /// admission uses one authoritative precision policy contract.
+    /// `budget` is the frozen headroom of the host, passed by the admission caller. There is no
+    /// default number here, and `Auto` without a frozen budget is an error, not a guess. Delegates
+    /// to the shared [`crate::family::kv_format::KvPrecisionPolicy`] resolver so admission uses one
+    /// authoritative precision policy contract.
     pub(crate) fn resolve(
         self,
         fp16_bytes: usize,
@@ -164,21 +164,22 @@ impl KvRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StepOptions {
     pub(crate) kv_mode: KvMode,
-    /// Positions the KV cache holds; allocated once, never grown.
+    /// Positions the KV cache holds. Allocated once and never grown.
     pub(crate) context_tokens: usize,
-    /// DeltaNet state slots; slot 0 is the committed state (stage 1 uses one). A verify window of M
-    /// rows may need one more slot per row for rollback; the per-row snapshot design sets that
-    /// count, and every slot costs one `DeltaPool` slot (62.8125 MiB on the 35B-A3B model).
+    /// DeltaNet state slots. Slot 0 is the committed state (stage 1 uses one). A
+    /// speculative-decoding window of M rows may need one more slot per row for rollback. The
+    /// per-row snapshot design sets that count. Every slot costs one `DeltaPool` slot (62.8125 MiB
+    /// on the 35B-A3B model).
     pub(crate) delta_slots: usize,
     /// Stage 1b: one `xf` buffer per routed expert, so the experts can run on branch streams.
     pub(crate) forked_experts: bool,
     /// The device layout the step runs: the q8_1 producers and MMVQ matvecs of `Native`, or today's
     /// fp16 packs and tiled matmuls of `Tiled`. DERIVED from `CudaWeights::layout()` of the loaded
-    /// model by every production caller (the gate); the step refuses a mismatch of the two, and the
+    /// model by every production caller (the gate). The step refuses a mismatch of the two, and the
     /// default keeps every caller on the tiled path.
     pub(crate) layout: WeightLayout,
-    /// The tiered expert mode: `None` is the plain native step. Set only by an explicit config key;
-    /// the step then runs eager with a host decision in every layer.
+    /// The tiered expert mode: `None` is the plain native step. Set only by an explicit config key.
+    /// The step then runs eager with a host decision in every layer.
     pub(crate) tiered: Option<TieredPlan>,
 }
 
@@ -209,8 +210,9 @@ impl TieredPlan {
     /// The default stall window of the host pool ([`crate::family::tier_budget::TIERED_STALL_WINDOW_MS`]).
     pub(crate) const DEFAULT_TIMEOUT_MS: u32 = crate::family::tier_budget::TIERED_STALL_WINDOW_MS;
 
-    /// The defaults of the measurements: the caller chooses the slots and the thread count (6 in
-    /// the measurements); stall window 60 s, 0.25 swaps per token, decay 0.999, banks filled before the first token.
+    /// The defaults of the measurements. The caller chooses the slots and the thread count (6 in
+    /// the measurements). Stall window is 60 s, 0.25 swaps per token, decay 0.999, and banks are
+    /// filled before the first token.
     pub(crate) fn new(slots_per_layer: usize, threads: usize) -> Self {
         Self::from_slots(SlotRequest::Exactly(slots_per_layer), threads)
     }

@@ -1,26 +1,25 @@
-//! The sparse attention of Qwen3.8 Flash-Next QSA on the device. The formula and layouts are in
-//! `native/resident/qsa_attn.h`; they follow the host `attend_selected` of
-//! `family::qwen::flash_next::qsa`.
+//! The sparse attention of Qwen3.8 Flash-Next QSA on the device. The formula
+//! and layouts are in `native/resident/qsa_attn.h`. They follow the host
+//! `attend_selected` of `family::qwen::flash_next::qsa`.
 //!
-//! [`CudaContext::qsa_attn`] queues, for each of `m` consecutive tokens (one in decode, a chunk in
-//! prefill), the gated attention of every query head over the positions its selection names: the
+//! [`CudaContext::qsa_attn`] queues gated attention for each of `m` consecutive tokens (one in
+//! decode, a chunk in prefill). Each query head attends over the positions its selection names: the
 //! `ratio` positions of each chosen block (`qsa_select`'s output) and the open tail. q comes from
-//! `attn_prep` (normed, rotated, not scaled), the keys and values from its fp16 cache, the gates
-//! from the projection row. The attended positions are split over `max_splits` blocks per kv
-//! head; `part` is their scratch.
+//! `attn_prep` (normed, rotated, not scaled), keys and values from its fp16 cache, and gates from
+//! the projection row. The call splits the attended positions over `max_splits` blocks per kv head.
+//! `part` is their scratch.
 //!
-//! The call allocates nothing, copies nothing and never synchronizes; a fault in the queued work
-//! surfaces at the next synchronize of the stream. The output is valid only to work queued later
-//! on the same stream, or after it is synchronized.
+//! The call allocates nothing, copies nothing, and never synchronizes. A fault in the queued work
+//! surfaces at the next synchronize of the stream. The output is valid only to work queued later on
+//! the same stream, or after the stream synchronizes.
 //!
-//! The position (of the first token) follows [`QsaPosition`]: a host value is checked here
-//! (`position + m <= rows`), a device word is checked on the device. A word outside the cache
-//! makes every output NaN, a chosen block that is not a completed block makes its token's output
-//! NaN, and either raises status bits 4; no cache row past a token's position is read for it.
+//! The position (of the first token) follows [`QsaPosition`]. This wrapper checks a host value
+//! (`position + m <= rows`). The device checks a device word. A word outside the cache makes every
+//! output NaN. A chosen block that is not a completed block makes its token's output NaN. Either
+//! case raises status bits 4. For any token, the kernel reads no cache row past its position.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from the
-//! native layer other than an allocation failure latches the backend terminal. A refused call
-//! changes nothing.
+//! Every refusal returns `BadRequest` before any native call. The reason is that any native status
+//! other than an allocation failure latches the backend terminal. A refused call changes nothing.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "staged for the Flash-Next CUDA step")
@@ -43,10 +42,10 @@ use crate::kernels::cuda::resident::qsa_index::{
 };
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
-/// The geometry of one layer's call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads
-/// of 256 values, a cache of `rows` positions, blocks of `ratio` positions, at most
-/// `budget_blocks` chosen blocks per token, and `max_splits` splits of each token's attended
-/// positions per kv head.
+/// The geometry of one layer's call. It covers `m` tokens and `n_head` query heads over `n_kv_head`
+/// kv heads of 256 values. It also sets a cache of `rows` positions, blocks of `ratio` positions,
+/// and at most `budget_blocks` chosen blocks per token. `max_splits` sets the splits of each
+/// token's attended positions per kv head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QsaAttnShape {
     pub(crate) m: usize,
@@ -77,10 +76,10 @@ impl QsaAttnShape {
     }
 }
 
-/// One call: `q` f32 `[m][n_head][256]`, `proj` the f32 projection rows `[m][ld]` (head `h`'s
-/// gate at column `h * 512 + 256`), the caches `[rows][n_kv_head][256]` (fp16 for `qsa_attn`, f32
-/// for `qsa_attn_exact`), `chosen` i32
-/// `[m][budget_blocks]`; `part` is scratch and `out` f32 `[m][n_head][256]` is written.
+/// One call uses these buffers. `q` is f32 `[m][n_head][256]`, and `proj` holds the f32 projection
+/// rows `[m][ld]` (head `h`'s gate at column `h * 512 + 256`). The caches are
+/// `[rows][n_kv_head][256]` (fp16 for `qsa_attn`, f32 for `qsa_attn_exact`). `chosen` is i32
+/// `[m][budget_blocks]`. `part` is scratch, and the kernel writes `out` f32 `[m][n_head][256]`.
 pub(crate) struct QsaAttnCall<'b> {
     pub(crate) shape: QsaAttnShape,
     pub(crate) ld: usize,
@@ -113,8 +112,8 @@ fn check_shape(shape: QsaAttnShape, cache_element: usize) -> Result<QsaAttnBytes
     })
 }
 
-/// The host value of the position (refused unless every token's position is a cached row) and
-/// the launch value.
+/// The host value of the position and the launch value. A host value needs every token's position
+/// to be a cached row, or the call refuses it.
 fn admit(shape: QsaAttnShape, position: &QsaPosition<'_>) -> Result<c_int, EngError> {
     let (value, pos0) = match position {
         QsaPosition::Host(value) => (*value, *value),
@@ -137,10 +136,11 @@ fn admit(shape: QsaAttnShape, position: &QsaPosition<'_>) -> Result<c_int, EngEr
 impl CudaContext {
     /// Queues the QSA attention of `call.shape.m` tokens on `stream`.
     ///
-    /// Returns `BadRequest` for a stream or buffer of another adapter, a geometry or token count
-    /// outside the limits, an `ld` below `n_head * 512` or past i32, a non-finite `scale`, a
-    /// position whose tokens do not fit the cache, a short or misaligned range (16 bytes for q
-    /// and the caches, 4 for the rest), and a written range that overlaps another range.
+    /// Returns `BadRequest` for a stream or buffer of another adapter, or a geometry or token count
+    /// outside the limits. It also refuses an `ld` below `n_head * 512` or past i32, or a
+    /// non-finite `scale`. It refuses a position whose tokens do not fit the cache. It refuses a
+    /// short or misaligned range (16 bytes for q and the caches, 4 for the rest). It also refuses
+    /// a written range that overlaps another range.
     pub(crate) fn qsa_attn(
         &self,
         stream: &DeviceStream,

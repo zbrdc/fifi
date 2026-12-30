@@ -1,11 +1,11 @@
 //! The cache cells every session of one executor shares.
 //!
 //! An executor that allocates a cache per session used to cut the card into equal sessions at
-//! start: a prompt above one session's cells was refused while the rest of the card sat idle. A
-//! pool holds the cells the card carries once. Each session leases the cells its request needs,
-//! up to a per-session ceiling; a request the pool cannot fund yet queues until a session lets
-//! go. Pure arithmetic: the executor owns the device planes and asks the pool only how many
-//! cells it may allocate.
+//! start. That design refused a prompt above one session's cells while the rest of the card sat
+//! idle. A pool holds the cells the card carries once. Each session leases the cells its request
+//! needs, up to a per-session ceiling. A request the pool cannot fund yet queues until a session
+//! releases cells. This module is pure arithmetic: the executor owns the device planes and asks the
+//! pool only how many cells it may allocate.
 
 #![cfg_attr(
     not(feature = "native-cuda"),
@@ -24,17 +24,18 @@ pub(crate) const OPEN_COMPLETION_CELLS: usize = 4096;
 /// The cells a session holds before a request sizes it.
 pub(crate) const INITIAL_CELLS: usize = CELL_GRANULE;
 
-/// The room a request gets beyond its prompt when it is admitted, whatever generation limit it
-/// names: a session holds the cells of the tokens it has and grows as it decodes, so a request
-/// that may generate 32K tokens does not reserve them up front.
+/// The room a request gets beyond its prompt at admission, for any generation limit it names. A
+/// session holds the cells of its current tokens and grows as it decodes. Thus a request that may
+/// generate 32K tokens does not reserve them up front.
 pub(crate) fn admission_room(completion_limit: Option<u32>) -> u32 {
     let room = INITIAL_CELLS as u32;
     completion_limit.map_or(room, |limit| limit.min(room))
 }
 
-/// The cells a session that holds `current` grows to when it needs room for `needed` positions:
-/// half again what it holds, so a long decode grows a few times and not at every
-/// token, rounded to whole granules, never more than `ceiling` and never fewer than it needs.
+/// The new cell count for a session holding `current` cells that needs room for `needed` positions.
+/// The target is half again what the session holds, so a long decode grows a few times and not at
+/// every token. It is rounded to whole granules, never more than `ceiling` and never fewer than the
+/// session needs.
 pub(crate) fn grow_target(current: usize, needed: usize, ceiling: usize) -> usize {
     let wanted = needed.max(current.saturating_add(current / 2));
     wanted
@@ -44,12 +45,13 @@ pub(crate) fn grow_target(current: usize, needed: usize, ceiling: usize) -> usiz
         .max(needed.min(ceiling))
 }
 
-/// Funds the growth of session `who`, which holds `held` cells, to room for `positions`: leases
-/// the cells of [`grow_target`] from the pool, or, when the pool cannot fund that much, only what
-/// the positions need. Returns the cells the lease now holds. A pool that cannot fund even that
-/// refuses with a memory-plan error naming the session and the shortfall and the lease is as it
-/// was; so is a request for more than one session can hold. The one rule of every family that
-/// grows its sessions on the pool.
+/// Funds the growth of session `who`, which holds `held` cells, to room for `positions`. The
+/// function leases the cells of [`grow_target`] from the pool. Without enough free cells for
+/// that target, it leases only what the positions need. It returns the cells the lease now holds. A
+/// pool that cannot fund even that refuses with a memory-plan error naming the session and the
+/// shortfall. In that case, the lease stays as it was. A request for more than one session can hold
+/// is refused with a context-limit error and leaves the lease as it was. This is the one rule of
+/// every family that grows its sessions on the pool.
 pub(crate) fn fund_growth(
     lease: &mut CellLease,
     who: impl std::fmt::Display,
@@ -79,12 +81,12 @@ pub(crate) fn fund_growth(
     Ok(least)
 }
 
-/// Checks the card before session `who` re-lays its planes: the old planes stay until the copy
-/// ends, so the new ones (`bytes_of(cells)`) must fit in the free bytes beside them. When they do
-/// not, the session retries once at exactly the cells its positions need; when that does not fit
-/// either it is refused, naming the bytes it needs and the card has, and its lease goes back to
-/// `held`. `free` is `None` when the card cannot be read: the allocation decides then. Returns
-/// the cells the lease now holds.
+/// Checks the card before session `who` re-lays its planes. The old planes stay until the copy
+/// ends, so the new ones (`bytes_of(cells)`) must fit in the free bytes beside them. Without enough
+/// space for those planes, the session retries once at exactly the cells its positions need. A
+/// second shortfall refuses the session, names the bytes it needs and the card has, and returns its
+/// lease to `held`. An unreadable card reports `free` as `None`, and the allocation decides then.
+/// Returns the cells the lease now holds.
 pub(crate) fn fit_planes(
     lease: &mut CellLease,
     who: impl std::fmt::Display,
@@ -190,8 +192,8 @@ impl CellPool {
         taken
     }
 
-    /// A lease of `cells` for a session of at most `ceiling`: a memory-plan error when the pool
-    /// holds fewer free, so the request queues.
+    /// A lease of `cells` for a session of at most `ceiling`. A pool with fewer free cells returns
+    /// a memory-plan error, so the request queues.
     pub(crate) fn lease_for(
         self: &Arc<Self>,
         cells: usize,
@@ -206,7 +208,7 @@ impl CellPool {
         })
     }
 
-    /// Takes `cells` for a new session, or `None` when the pool holds fewer free.
+    /// Takes `cells` for a new session, or `None` for a pool with fewer free cells.
     pub(crate) fn lease(self: &Arc<Self>, cells: usize) -> Option<CellLease> {
         let mut s = self.lock();
         let next = s.used.checked_add(cells).filter(|&next| next <= s.total)?;
@@ -218,7 +220,7 @@ impl CellPool {
     }
 }
 
-/// One session's cells; they return to the pool when the lease drops.
+/// One session's cells. Dropping the lease returns the cells to the pool.
 pub(crate) struct CellLease {
     pool: Arc<CellPool>,
     cells: usize,
@@ -234,8 +236,8 @@ impl CellLease {
         self.cells + self.pool.free()
     }
 
-    /// [`CellLease::resize`] for a session of at most `ceiling`: a memory-plan error and no change
-    /// when the pool cannot fund the growth.
+    /// [`CellLease::resize`] for a session of at most `ceiling`. A pool that cannot fund the growth
+    /// returns a memory-plan error and makes no change.
     pub(crate) fn resize_for(&mut self, cells: usize, ceiling: usize) -> Result<(), EngError> {
         check_cells(cells, ceiling)?;
         let more = cells.saturating_sub(self.cells);
@@ -248,7 +250,8 @@ impl CellLease {
         )))
     }
 
-    /// Changes the lease to `cells`; `false` and no change when the pool cannot fund the growth.
+    /// Changes the lease to `cells`. A pool that cannot fund the growth returns `false` and makes
+    /// no change.
     pub(crate) fn resize(&mut self, cells: usize) -> bool {
         let mut s = self.pool.lock();
         if cells <= self.cells {
@@ -277,7 +280,7 @@ impl Drop for CellLease {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CellRequest {
     pub(crate) prompt: usize,
-    /// The generation limit; `None` when the request names none.
+    /// The generation limit, or `None` for a request that names none.
     pub(crate) completion: Option<u32>,
 }
 
@@ -297,13 +300,13 @@ fn round_up(cells: usize) -> usize {
     cells.div_ceil(CELL_GRANULE).saturating_mul(CELL_GRANULE)
 }
 
-/// The cells one request's session holds, or `None` when the pool cannot fund the prompt and a
-/// minimal generation yet, so the request queues.
+/// The cells one request's session holds. Returns `None` for a pool that cannot fund the prompt
+/// and a minimal generation yet, so the request queues.
 ///
-/// A request that names its generation limit takes the prompt and that limit; one that names
-/// none takes the even share, or the prompt and [`OPEN_COMPLETION_CELLS`] when that is more, so
-/// a prompt above an even share is never refused while the pool can hold it. The count is
-/// rounded up to [`CELL_GRANULE`], capped by the ceiling, and cut to what the pool can reach.
+/// A request that names its generation limit takes the prompt and that limit. A request without a
+/// limit takes the larger of the even share or the prompt plus [`OPEN_COMPLETION_CELLS`]. Thus a
+/// prompt above an even share is never refused while the pool can hold it. The count is rounded up
+/// to [`CELL_GRANULE`], capped by the ceiling, and cut to what the pool can reach.
 pub(crate) fn session_cells(request: CellRequest, room: CellRoom) -> Option<usize> {
     let completion = request.completion.map(|limit| limit as usize);
     let wanted = match completion {
@@ -330,8 +333,8 @@ pub(crate) fn session_cells(request: CellRequest, room: CellRoom) -> Option<usiz
     Some(wanted.min(room.reachable).max(least))
 }
 
-/// Minimum cells a session must obtain before a request of `prompt` tokens and optional
-/// `completion` limit can start at all, or `None` when `prompt >= ceiling`.
+/// Minimum cells a session must lease before a request of `prompt` tokens and optional `completion`
+/// limit can start at all. Returns `None` for `prompt >= ceiling`.
 pub(crate) fn min_session_cells(
     prompt: usize,
     completion: Option<u32>,
@@ -371,7 +374,8 @@ pub(crate) fn target_session_cells(
     .unwrap_or(ceiling)
 }
 
-/// [`session_cells`] as a refusal: a memory-plan error when the pool cannot fund the request yet.
+/// [`session_cells`] as a refusal: returns a memory-plan error for a pool that cannot fund the
+/// request yet.
 pub(crate) fn session_cells_or_queue(
     request: CellRequest,
     room: CellRoom,

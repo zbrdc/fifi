@@ -1,6 +1,6 @@
-//! CPU-only unit tests of the pure MoE planning: the documented op order, the slot lifetimes of
-//! the real step plan, aliasing over the launch positions, and the pure refusals of
-//! `check_block`. No device, no kernel.
+//! CPU-only unit tests of the pure MoE planning. They cover the documented op order and the slot
+//! lifetimes of the real step plan. They also cover aliasing over the launch positions and the pure
+//! refusals of `check_block`. No device, no kernel.
 
 use super::super::dims::{KvMode, StepDims, StepOptions};
 use super::super::step_plan::{KernelScratch, Slot, StepPlan};
@@ -196,7 +196,7 @@ pub(super) fn assert_bad_request(result: Result<(), EngError>, case: &str, needl
     );
 }
 
-/// T1: the literal documented order; the length is pinned.
+/// T1: the literal documented order. The length is pinned.
 #[test]
 fn sequence_has_the_documented_order() {
     let want: Vec<MoeOp> = vec![
@@ -272,9 +272,9 @@ fn ops_stay_inside_their_slot_lifetimes() {
     }
 }
 
-/// Slots whose planned byte ranges share bytes are never live at the same launch position. The
-/// span of a slot runs from its first touch to its last; two spans that intersect while the
-/// byte ranges overlap is the write-then-still-needed hazard.
+/// Slots whose planned byte ranges share bytes are never live at the same launch position. The span
+/// of a slot runs from its first touch to its last. Two spans that intersect while the byte ranges
+/// overlap form the write-then-still-needed hazard.
 #[test]
 fn aliased_slots_are_never_live_together() {
     let plan = plan(1);
@@ -304,7 +304,7 @@ fn aliased_slots_are_never_live_together() {
     }
 }
 
-/// T4: the block is one row; anything else is refused before the first launch.
+/// T4: the block is one row. Anything else is refused before the first launch.
 #[test]
 fn block_refuses_rows_other_than_one() {
     for rows in [2, 0] {
@@ -387,7 +387,7 @@ fn block_refuses_shape_mismatches_before_launch() {
     }
 }
 
-/// A router matrix with padded rows passes `check_weights` (it refuses only a short one); the
+/// A router matrix with padded rows passes `check_weights`, which refuses only a short matrix. The
 /// router op scores the dims' expert count, so the padded rows are never picked.
 #[test]
 fn a_router_with_padded_rows_scores_the_dims_experts() {
@@ -452,8 +452,8 @@ fn a_bank_of_slots_passes_the_staged_entry_alone() {
     );
 }
 
-/// The NATIVE sequence as a literal: the router first and the combine last (their places and
-/// bytes are the tiered hook's), the per-slot triples collapsed to one merged launch each.
+/// The NATIVE sequence as a literal has the router first and the combine last. Their places
+/// and bytes are the tiered hook's. The per-slot triples collapse to one merged launch each.
 #[test]
 fn the_native_moe_sequence_is_the_ten_merged_ops() {
     let want: Vec<MoeOp> = vec![
@@ -522,11 +522,10 @@ fn the_fused_glu_native_moe_sequence_is_the_nine_ops() {
     assert_eq!(got.len(), 9, "{NAME}: nine ops, not ten");
 }
 
-/// The card sequence keeps the Native order and inserts the two ring markers where the
-/// token plan of `multi.rs` places them: the picks broadcast right after the router on
-/// card 0 (and at the same place as a receive on every other card), the partial sum
-/// directly before the combine. Both cards run the SAME marker sequence, and the local
-/// ops between the markers are identical.
+/// The card sequence keeps the Native order and inserts the two ring markers where the token plan
+/// of `multi.rs` places them. The picks broadcast sits right after the router on card 0. On every
+/// other card, a receive sits at the same place. The partial sum sits directly before the combine.
+/// Both cards run the SAME marker sequence, and the local ops between the markers are identical.
 #[test]
 fn the_card_moe_sequence_aligns_its_markers_on_every_card() {
     let card0 = moe_sequence_card(true);
@@ -575,9 +574,9 @@ fn the_card_moe_sequence_aligns_its_markers_on_every_card() {
     );
 }
 
-/// On the native list: every slot an op touches is live in its phase in the NATIVE plan, and
-/// two slots that share bytes are never live at the same launch position (the aliasing rule,
-/// spelled over the merged ops).
+/// On the native list, every slot an op touches is live in its phase in the NATIVE plan. Also, two
+/// slots that share bytes are never live at the same launch position. That is the aliasing rule,
+/// spelled over the merged ops.
 #[test]
 fn native_moe_ops_stay_inside_their_slot_lifetimes() {
     let plan = plan_of(WeightLayout::Native);
@@ -618,8 +617,8 @@ fn native_moe_ops_stay_inside_their_slot_lifetimes() {
     }
 }
 
-/// The q8_1 pack sizes of the native block: a Q8 buffer_facts set passes check_block, a wrong
-/// moe pack size is refused, and the Tiled fact set (fp16 sizes) is refused against the Q8 kind.
+/// Tests the q8_1 pack sizes of the native block. A Q8 buffer_facts set passes check_block. A wrong
+/// moe pack size is refused. The Tiled fact set (fp16 sizes) is refused against the Q8 kind.
 #[test]
 fn the_native_block_needs_the_q8_1_pack_sizes() {
     let dims = moe_dims(1);

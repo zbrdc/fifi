@@ -1,8 +1,7 @@
-//! The dense prompt-chunk GEMM of a family whose weights rest as the file's native blocks: the
-//! packed Q8_1 input buffer and the stream-k fixup range the shared `gemm_q` kernel needs, and
-//! the two calls that use them. A family keeps one of these beside its weights and runs a chunk's
-//! projections through [`Self::input`] (once per activation) and [`Self::project`] (once per
-//! weight).
+//! The dense prompt-chunk GEMM of a family whose weights rest as the file's native blocks. It holds
+//! the packed Q8_1 input buffer, the stream-k fixup range for the shared `gemm_q` kernel, and the
+//! two calls that use them. A family keeps one beside its weights and runs a chunk's projections
+//! through [`Self::input`] (once per activation) and [`Self::project`] (once per weight).
 
 use crate::EngError;
 use crate::kernels::cuda::context::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
@@ -96,11 +95,11 @@ impl DenseChunkGemm {
     }
 }
 
-/// The prompt-chunk GEMM of a family whose chunk rows pack several activation planes and whose
-/// weights rest as native blocks in its own buffers: one reusable universal Q8_1 scratch buffer
-/// (shared sequentially across planes on the same stream to bound VRAM) and the stream-k fixup
-/// range on Ampere+ for `gemm_q`-supported types, falling back to `gemm_dq` for other quant
-/// types, off-grid shapes, and pre-Ampere devices.
+/// The prompt-chunk GEMM of a family whose chunk rows pack several activation planes
+/// and whose weights rest as native blocks in its own buffers. It owns one reusable universal Q8_1
+/// scratch buffer, shared sequentially across planes on the same stream to bound VRAM. It also owns
+/// the stream-k fixup range on Ampere+ for `gemm_q`-supported types. Other quant types, off-grid
+/// shapes, and pre-Ampere devices fall back to `gemm_dq`.
 #[derive(Default)]
 pub(crate) struct PlaneGemm {
     fixup: Option<DeviceBuffer>,
@@ -191,9 +190,9 @@ fn launch_dq(
 }
 
 impl PlaneGemm {
-    /// The weight of `rows` rows of `cols` values of `ty` at the start of `codes`, when either
-    /// `gemm_q` or `gemm_dq` has a case for its type and shape over `m` rows and the rows at `x`
-    /// are whole 16-byte copies.
+    /// The weight of `rows` rows of `cols` values of `ty` at the start of `codes`. Returned for a
+    /// `gemm_q` or `gemm_dq` case covering its type and shape over `m` rows, with whole 16-byte row
+    /// copies at `x`.
     pub(crate) fn weight<'a>(
         codes: DeviceRange<'a>,
         ty: GgufType,
@@ -218,10 +217,10 @@ impl PlaneGemm {
         BorrowedNativeWeight::new(codes, quant, cols, rows).ok()
     }
 
-    /// Queues `calls` over `m` rows on `stream`: on Ampere+, `gemm_q`-eligible projections are
-    /// grouped by activation plane so each plane is quantized once into the single reusable
-    /// universal Q8_1 buffer, while other quant types and off-grid shapes run directly through
-    /// `gemm_dq`; on pre-Ampere GPUs, every projection runs directly through `gemm_dq`.
+    /// Queues `calls` over `m` rows on `stream`. On Ampere+, this groups `gemm_q`-eligible
+    /// projections by activation plane and quantizes each plane once into the single reusable
+    /// universal Q8_1 buffer. Other quant types and off-grid shapes run directly through `gemm_dq`.
+    /// On pre-Ampere GPUs, every projection runs directly through `gemm_dq`.
     pub(crate) fn project(
         &mut self,
         ctx: &CudaContext,
@@ -315,9 +314,8 @@ pub(crate) enum PromptExact<'s> {
     Output,
 }
 
-/// Queues multirow prompt projections, grouping calls that read the same input plane into shared
-/// [`PlaneGemm`] launches when `policy.tensor_core` is set and routing remaining calls through
-/// `exact`.
+/// Queues multirow prompt projections. With `policy.tensor_core` set, this groups calls that read
+/// the same input plane into shared [`PlaneGemm`] runs. Remaining calls go through `exact`.
 pub(crate) fn project_prompt(
     context: &CudaContext,
     stream: &DeviceStream,

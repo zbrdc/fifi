@@ -2,15 +2,15 @@
 //! entries against the kernels. Every output is an integer word, so the check is word equality
 //! against a host model (class E1x, bit exact). The tests run with `--test-threads=1`.
 //!
-//! The host models are written here from the contract rules, not from the kernel: `cpu_argmax`
-//! is a literal copy of `family/sampler.rs::argmax` (`kernels::cuda` must not depend on
-//! `family`), `cpu_rejects` is the predicate of its `check_logits`, `ref_row` is the device rule
-//! for a row `check_logits` rejects, and `sim_advance` and `sim_begin` are the step words.
-//! Argued, not tested: (1) T9's freed-buffer row: a `DeviceRange` borrows its buffer, so the
-//! compiler forbids freeing the buffer early. (2) T13, the latched context: every resident
-//! wrapper enters through `launch_on`, whose `ensure_usable` refusal after a latch is covered by
-//! the fault child of `fault.rs` (feature `cuda-fault-qualification`); that child does not yet
-//! call a resident wrapper.
+//! The contract rules, not the kernel, define the host models here. `cpu_argmax` is a literal copy
+//! of `family/sampler.rs::argmax` because `kernels::cuda` must not depend on `family`.
+//! `cpu_rejects` is the predicate of its `check_logits`. `ref_row` is the device rule for a row
+//! that `check_logits` rejects. `sim_advance` and `sim_begin` are the step words. Argued, not
+//! tested: (1) T9's freed-buffer row. A `DeviceRange` borrows its buffer, so the compiler forbids
+//! freeing the buffer early. (2) T13, the latched context. Every resident wrapper enters through
+//! `launch_on`. The fault child of `fault.rs` (feature `cuda-fault-qualification`) covers
+//! launch_on's `ensure_usable` refusal after a latch. That child does not yet call
+//! a resident wrapper.
 
 use std::mem::{offset_of, size_of};
 
@@ -64,10 +64,9 @@ fn cpu_rejects(logits: &[f32]) -> bool {
     logits.is_empty() || logits.iter().any(|logit| !logit.is_finite())
 }
 
-/// The device rule: a NaN never wins, the largest value wins, the lowest index on a tie, and a
-/// row with no comparable value gives -1.
-/// The device rule for the winning value: -INFINITY when no comparable value exists (matches
-/// `argmax_final_k`'s `pad[0]` write).
+/// The device rule is that a NaN never wins and the largest value wins. A tie goes to the lowest
+/// index. A row with no comparable value gives -1. For a row without a comparable value, the device
+/// rule for the winning value gives -INFINITY (matches `argmax_final_k`'s `pad[0]` write).
 fn ref_row_best(logits: &[f32]) -> (i32, f32) {
     let mut best: Option<(f32, usize)> = None;
     for (index, &value) in logits.iter().enumerate() {
@@ -125,7 +124,7 @@ fn bits(p: &StepParams) -> [u8; STEP_PARAMS_BYTES] {
     p.to_bytes()
 }
 
-/// `None` when the result is a `BadRequest` whose message contains `needle`.
+/// Returns `None` for a `BadRequest` result whose message contains `needle`.
 fn bad_request_problem(result: Result<(), EngError>, case: &str, needle: &str) -> Option<String> {
     match result {
         Err(EngError::BadRequest(message)) if message.contains(needle) => None,
@@ -221,9 +220,9 @@ impl Fx {
         (self.read_params(&params), pair)
     }
 
-    /// Argmax over `row` with the model checks of T1 to T5: token, both directions of the
-    /// `check_logits` predicate, status OR, the chained `token_id`, no other word written, and
-    /// the pair equal to the block.
+    /// Runs argmax over `row` with the model checks of T1 to T5. Those checks cover the token, both
+    /// directions of the `check_logits` predicate, and status OR. They also cover the chained
+    /// `token_id`, no other word written, and the pair equal to the block.
     fn check_row(&self, case: &str, row: &[f32], preset: i32) -> ResultPair {
         let start = block(SENTINEL, 11, preset);
         let (after, pair) = self.argmax(row, start, 0xFF);
@@ -284,8 +283,8 @@ fn argmax_matches_the_sampler_rule_on_finite_rows() {
     one_long_row(&fx);
 }
 
-/// `-0.0` and `+0.0` are equal, so the lower index wins whichever sign it has; denormals are
-/// not flushed; `FLT_MAX` is finite.
+/// `-0.0` and `+0.0` are equal, so the lower index wins for either sign. Denormals are not flushed.
+/// `FLT_MAX` is finite.
 fn signed_zeros_and_extremes(fx: &Fx) {
     for (n, lo, hi) in [(1000, 3, 5), (6000, 100, 5000), (248_320, 100_000, 200_000)] {
         for (low_zero, high_zero) in [(-0.0_f32, 0.0_f32), (0.0, -0.0)] {
@@ -1243,8 +1242,8 @@ impl Chain {
             .expect("reset the step block");
     }
 
-    /// The whole chain: begin, embed (reading the token word), pack, matmul, argmax (writing the
-    /// token word), advance.
+    /// The whole chain: step_begin, embed (reading the token word), pack, matmul, argmax (writing
+    /// the token word), advance.
     fn step(
         &self,
         ctx: &CudaContext,
@@ -1300,11 +1299,11 @@ impl Chain {
     }
 }
 
-/// T10: the step chain `step_begin`, embed, pack, matmul, argmax, `step_advance` captured once
-/// and replayed eight times with NO host write between replays (each replay's argmax token feeds
-/// the next replay's embed through the token word, the positions advance through
-/// `step_advance`) equals the eager chain byte for byte: the step block (32 bytes) and the
-/// result pair after every step.
+/// T10 captures the step chain (`step_begin`, embed, pack, matmul, argmax, `step_advance`) once.
+/// The test replays that chain eight times with NO host write between replays. Each replay's argmax
+/// token feeds the next replay's embed through the token word. The positions advance through
+/// `step_advance`. The replayed chain equals the eager chain byte for byte in the step block (32
+/// bytes) and the result pair after every step.
 #[test]
 fn step_chain_inside_a_capture_equals_eager() {
     if !testkit::device_present("step_chain_inside_a_capture_equals_eager") {

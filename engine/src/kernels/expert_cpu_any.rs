@@ -1,11 +1,11 @@
-//! One routed expert on the CPU for any GGUF type with a decoder: the kernel of the tier when a
-//! file stores an expert stack in a type the Q4_K kernels do not read.
+//! One routed expert on the CPU for any GGUF type with a decoder. This is the tier kernel for a
+//! file storing an expert stack in a type unread by Q4_K kernels.
 //!
-//! The three projections are decoded a row at a time to f32 (`weights::dequantize_into`, the
-//! oracle every device kernel is checked against) and dotted with the f32 activation, so the
-//! result is the expert evaluated in f32 over the decoded weights. The dot accumulates into eight
-//! lanes in index order and reduces in a fixed order, so it does not depend on how the compiler
-//! vectorizes it.
+//! The three projections are decoded a row at a time to f32 (`weights::dequantize_into`, the oracle
+//! every device kernel is checked against). Each decoded row is dotted with the f32 activation.
+//! Thus the result is the expert evaluated in f32 over the decoded weights. The dot accumulates
+//! into eight lanes in index order and reduces in a fixed order. Thus it does not depend on how the
+//! compiler vectorizes it.
 
 use super::expert_cpu::{ExpertCpuError, ExpertShape};
 use crate::weights::{GgufType, dequantize_into};
@@ -37,8 +37,8 @@ impl ExpertScratchAny {
     }
 }
 
-/// Bytes of `rows` rows of `k` values in `ty` blocks, `None` when `k` is off the block grid or the
-/// size overflows.
+/// Bytes of `rows` rows of `k` values in `ty` blocks, or `None` for `k` off the block grid
+/// or size overflow.
 pub fn slice_bytes(ty: GgufType, rows: usize, k: usize) -> Option<usize> {
     let (elems, bytes) = (
         usize::try_from(ty.block_elems()).ok()?,
@@ -50,8 +50,8 @@ pub fn slice_bytes(ty: GgufType, rows: usize, k: usize) -> Option<usize> {
     rows.checked_mul(k / elems)?.checked_mul(bytes)
 }
 
-/// Bytes of the gate, up and down slices of one expert of `shape` in `quant`, `None` when a row
-/// length is off its type's block grid.
+/// Bytes of the gate, up and down slices of one expert of `shape` in `quant`. Returns `None` for a
+/// row length off its type's block grid.
 pub fn expert_slice_bytes(shape: ExpertShape, quant: [GgufType; 3]) -> Option<[usize; 3]> {
     Some([
         slice_bytes(quant[0], shape.inter, shape.hidden)?,

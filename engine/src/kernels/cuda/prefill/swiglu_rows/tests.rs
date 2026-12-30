@@ -1,28 +1,28 @@
-//! Tests of the swiglu_rows wrapper: (1) the f64 reference under SW0, with the finiteness clause to
-//! |g| = 88 and the flush-to-zero cases reported; (2) the layout rows with canaries in the gaps;
-//! (3) shapes of 1, 7 and 32,768 rows; (4) bit equality of two runs; (5) canaries around `act`
-//! (every value test checks every byte of the act buffer); (6) the refusal tables, each guard
-//! reached and asserted by its own text; plus the numerics row against the decode path's
-//! `swiglu_q8` and the NaN/inf pass-through row.
+//! Tests of the swiglu_rows wrapper: (1) The f64 reference under SW0, with the finiteness clause to
+//! |g| = 88 and the flush-to-zero cases reported. (2) The layout rows with canaries in the gaps.
+//! (3) Shapes of 1, 7 and 32,768 rows. (4) Bit equality of two runs. (5) Canaries around `act`
+//! (every value test checks every byte of the act buffer). (6) The refusal tables, each guard
+//! reached and asserted by its own text. Also included are the numerics row against the decode
+//! path's `swiglu_q8` and the NaN/inf pass-through row.
 //!
 //! SW0 (PROVISIONAL until a measured maximum freezes it): relative error at most 2^-18 against the
-//! f64 `silu(g) * u` of the f32 inputs for |g| <= 12, normal inputs and a normal exact value; a
-//! finite output for |g| <= 88. A case where flush-to-zero fires is reported with its absolute
-//! error and not graded. The bound is not set here; the tests print the measured maximum on lines
-//! that start with SWIGLU-REPORT.
+//! f64 `silu(g) * u` of the f32 inputs. That applies for |g| <= 12, normal inputs and a normal
+//! exact value. Output is finite for |g| <= 88. A case where flush-to-zero fires is reported with
+//! its absolute error and not graded. The bound is not set here. The tests print the measured
+//! maximum on lines that open with SWIGLU-REPORT.
 //!
 //! Device-test structure: every device phase is `Result`-only (only `?` while a device owner
-//! lives), every owner is dropped, then the asserts run on host `Vec`s. The tests run with
-//! `--test-threads=1`. The finiteness gate: after the device phase and before any bound check,
-//! every output value is asserted finite ([`assert_finite`]; the NaN/inf row asserts its exact
-//! non-finite bits instead). `act` is prefilled with a NaN pattern, so an output the kernel never
-//! wrote fails that gate, which a max-of-deltas judge (`f64::max` drops NaN) could not see.
+//! lives). Every owner drops first, then the asserts run on host `Vec`s. The tests run with
+//! `--test-threads=1`. The finiteness gate runs after the device phase and before any bound check.
+//! Every output value is asserted finite ([`assert_finite`]). The NaN/inf row asserts its exact
+//! non-finite bits instead. `act` is prefilled with a NaN pattern, so an output the kernel never
+//! wrote fails that gate. A max-of-deltas judge (`f64::max` drops NaN) could not see that failure.
 //!
-//! Argued, not tested: the `rows` and `n_ff` i32 refusals of `check_shape` (their range rules come
-//! first and lie far below i32::MAX); the wrapper's `size` refusal (after `check_shape` every factor
-//! is below 2^31, so the extents cannot overflow a 64-bit usize; the pure test pins the overflow
-//! answers of `swiglu_rows_needs`); the NULL guards of the C entry (a `RawRange` always addresses
-//! a live allocation).
+//! Argued, not tested: the `rows` and `n_ff` i32 refusals of `check_shape`, since their range rules
+//! come first and lie far below i32::MAX. Also argued is the wrapper's `size` refusal.
+//! After `check_shape` every factor is below 2^31, so the extents cannot overflow a 64-bit usize.
+//! The pure test pins the overflow answers of `swiglu_rows_needs`. Finally, the NULL guards of the
+//! C entry are argued, because a `RawRange` always addresses a live allocation.
 
 use super::{
     MAX_FF, MAX_ROWS, SwigluRowsCall, SwigluRowsNeeds, SwigluRowsShape, check_shape,
@@ -40,10 +40,10 @@ const SW0: f64 = 1.0 / 262_144.0;
 const SW0_GATE: f64 = 12.0;
 /// The gate domain of SW0's finiteness clause.
 const FINITE_GATE: f64 = 88.0;
-/// The byte that fills `act` before a launch: f32 0xffffffff is a NaN, and not the device's
-/// canonical NaN 0x7fffffff, so an output the kernel did not write fails the finiteness gate.
+/// The byte that fills `act` before a launch: f32 0xffffffff is a NaN, not the device's canonical
+/// NaN 0x7fffffff. Thus an output the kernel did not write fails the finiteness gate.
 const ACT_FILL: u8 = 0xff;
-/// Fill bytes before each range and after it: a stray write stays visible, and a shifted, short
+/// Fill bytes before each range and after it. A stray write stays visible. A shifted, short
 /// or moved range still lies inside its buffer, so a refusal row reaches its own guard.
 const PAD: usize = 256;
 const SLACK: usize = 4_096;
@@ -60,8 +60,8 @@ fn shape(rows: usize, n_ff: usize, up_off: usize, ld_in: usize, ld_out: usize) -
     }
 }
 
-/// The Qwen3.6 MoE shape at `rows` rows: n_ff 512, gate and up back to back in a row of 1,024
-/// (the gate/up GEMM output), act rows of 512.
+/// The Qwen3.6 MoE shape at `rows` rows: n_ff 512 and act rows of 512. Gate and up sit back to back
+/// in a row of 1,024 (the gate/up GEMM output).
 fn qwen(rows: usize) -> SwigluRowsShape {
     shape(rows, 512, 512, 1_024, 512)
 }
@@ -87,8 +87,8 @@ fn up(rng: &mut Rng) -> f32 {
     }) as f32
 }
 
-/// The gu floats of `shape`, `rows * ld_in` values: the gate at columns `0..n_ff`, the up value at
-/// `up_off..up_off + n_ff`, NaN in every other column, so a read of a gap shows as NaN.
+/// The gu floats of `shape`, `rows * ld_in` values: the gate sits at columns `0..n_ff` and the up
+/// value at `up_off..up_off + n_ff`. Every other column holds NaN, so a read of a gap shows as NaN.
 fn gu_values(
     shape: &SwigluRowsShape,
     rng: &mut Rng,
@@ -137,7 +137,7 @@ struct Rig {
 }
 
 impl Rig {
-    /// The gu buffer of [`gu_bytes`] and an act buffer of PAD + extent + SLACK fill bytes; both
+    /// The gu buffer of [`gu_bytes`] and an act buffer of PAD + extent + SLACK fill bytes. Both
     /// slots are the extents at offset PAD.
     fn new(shape: SwigluRowsShape, values: &[f32]) -> Result<Self, EngError> {
         let need = needs(&shape)?;
@@ -191,7 +191,7 @@ impl Rig {
     }
 }
 
-/// One good launch of `shape` on `values`; returns the whole act buffer and the whole gu buffer.
+/// One good launch of `shape` on `values`. Returns the whole act buffer and the whole gu buffer.
 fn launch(shape: SwigluRowsShape, values: &[f32]) -> Result<(Vec<u8>, Vec<u8>), EngError> {
     let rig = Rig::new(shape, values)?;
     rig.run()?;
@@ -210,9 +210,9 @@ struct Worst {
     graded: usize,
 }
 
-/// The finiteness gate, run after the device phase and before any bound check: EVERY output value
-/// (row r < rows, column c < n_ff of an act range that starts at PAD) is finite. An output the
-/// kernel never wrote keeps the NaN fill and fails here, so no max-of-deltas judge can drop it.
+/// The finiteness gate runs after the device phase and before any bound check. EVERY output value
+/// (row r < rows, column c < n_ff of an act range that lies at PAD) is finite. An output the kernel
+/// never wrote keeps the NaN fill and fails here, so no max-of-deltas judge can drop it.
 fn assert_finite(shape: &SwigluRowsShape, act: &[u8], what: &str) {
     let floats = testkit::floats(&act[PAD..]);
     for r in 0..shape.rows {
@@ -227,9 +227,9 @@ fn assert_finite(shape: &SwigluRowsShape, act: &[u8], what: &str) {
     }
 }
 
-/// Asserts the act buffer of one run of `shape` on `values`: first [`assert_finite`]; then every
-/// byte of the buffer outside the outputs (before, between and after the rows) keeps the fill;
-/// then an exact zero gives zero, and with |g| <= 12 and a normal exact value the output is
+/// Asserts the act buffer of one run of `shape` on `values`. First it runs [`assert_finite`]. Next
+/// every byte of the buffer outside the outputs (before, between and after the rows) keeps the
+/// fill. Then an exact zero gives zero. With |g| <= 12 and a normal exact value, the output is
 /// inside SW0 of the f64 reference. Returns the worst graded ratio.
 fn assert_act(shape: &SwigluRowsShape, values: &[f32], act: &[u8], what: &str) -> Worst {
     assert_finite(shape, act, what);
@@ -294,8 +294,9 @@ fn report(what: &str, worst: &Worst) {
     );
 }
 
-/// Test (1) and the 32,768-row shape of (3): the Qwen MoE shape at the 8M = 32,768-row cap, gates
-/// uniform over SW0's whole domain [-12, 12), up values +-2^[-4, 4). Every value is graded.
+/// Test (1) and the 32,768-row shape of (3): the Qwen MoE shape at the 8M = 32,768-row cap.
+/// Gates are uniform over SW0's whole domain [-12, 12), and up values are +-2^[-4, 4). Every
+/// value is graded.
 #[test]
 fn swiglu_rows_matches_the_f64_reference_within_sw0() {
     if !testkit::device_present("swiglu_rows_matches_the_f64_reference_within_sw0") {
@@ -318,9 +319,10 @@ fn swiglu_rows_matches_the_f64_reference_within_sw0() {
     report("test 1, qwen 32,768 rows, |g| < 12", &worst);
 }
 
-/// Normal inputs where flush-to-zero or the approximate division's large-denominator rule can
-/// fire: a subnormal gate, a subnormal up value, normal inputs with a subnormal exact value, gates
-/// near -88 whose `1 + exp(-g)` lies above 2^126, and a gate of 88 whose `exp(-g)` is subnormal.
+/// Normal inputs where flush-to-zero or the approximate division's large-denominator rule can fire.
+/// These include a subnormal gate, a subnormal up value, and normal inputs with a subnormal exact
+/// value. They also include gates near -88 whose `1 + exp(-g)` lies above 2^126, and a gate of
+/// 88 whose `exp(-g)` is subnormal.
 const FTZ_CASES: [(f32, f32); 8] = [
     (1.0e-40, 1.5),
     (-1.0e-40, 2.0),
@@ -332,9 +334,9 @@ const FTZ_CASES: [(f32, f32); 8] = [
     (88.0, 1.0),
 ];
 
-/// The finiteness clause of SW0 and the FTZ report: gates uniform in [-88, 88), with
-/// [`FTZ_CASES`] in the first columns of row 0. Every output is finite; the |g| <= 12 normal
-/// values are graded; the rest is reported.
+/// The finiteness clause of SW0 and the FTZ report: gates uniform in [-88, 88), with [`FTZ_CASES`]
+/// in the first columns of row 0. Every output is finite. The |g| <= 12 normal values are graded.
+/// The rest is reported.
 #[test]
 fn swiglu_rows_is_finite_to_88_and_reports_the_ftz_cases() {
     if !testkit::device_present("swiglu_rows_is_finite_to_88_and_reports_the_ftz_cases") {
@@ -378,10 +380,10 @@ fn swiglu_rows_is_finite_to_88_and_reports_the_ftz_cases() {
     }
 }
 
-/// Test (2) with the 7-row shape of (3): a gap of 8 floats between the gate and the up half, a
-/// gap of 8 after the up half (ld_in 88 > up_off + n_ff = 80), act rows of 40 for 36 outputs, NaN
-/// in every gu gap, and gate and up drawn from different ranges so that swapped halves differ.
-/// The gaps of act and the bytes around it keep the fill; gu is unchanged.
+/// Test (2) with the 7-row shape of (3): a gap of 8 floats between the gate and the up half.
+/// Another gap of 8 sits after the up half (ld_in 88 > up_off + n_ff = 80), with act rows of 40 for
+/// 36 outputs. Every gu gap holds NaN. Gate and up are drawn from different ranges so that swapped
+/// halves differ. The gaps of act and the bytes around it keep the fill. gu is unchanged.
 #[test]
 fn swiglu_rows_reads_its_layout_and_writes_only_act() {
     if !testkit::device_present("swiglu_rows_reads_its_layout_and_writes_only_act") {
@@ -400,8 +402,8 @@ fn swiglu_rows_reads_its_layout_and_writes_only_act() {
     assert_eq!(gu, gu_bytes(&values, &need), "gu changed");
 }
 
-/// Test (3): one row at the narrowest and the widest n_ff, and seven rows at the widest n_ff with
-/// gaps after both halves and after the outputs.
+/// Test (3): one row at the narrowest and the widest n_ff. It also tests seven rows at the widest
+/// n_ff with gaps after both halves and after the outputs.
 #[test]
 fn swiglu_rows_takes_one_row_and_the_extreme_widths() {
     if !testkit::device_present("swiglu_rows_takes_one_row_and_the_extreme_widths") {
@@ -438,9 +440,9 @@ fn swiglu_rows_takes_one_row_and_the_extreme_widths() {
     }
 }
 
-/// Every row of a wide launch is bit-identical to a one-row launch on that row, across
-/// nine through sixteen rows: `swiglu_rows` keeps the same per-row arithmetic when its row
-/// count crosses the shared exact window.
+/// Every row of a wide launch is bit-identical to a one-row launch on that row, across nine through
+/// sixteen rows. `swiglu_rows` keeps the same per-row arithmetic past the shared exact window of
+/// row counts.
 #[test]
 fn swiglu_rows_rows_match_single_row_launches_past_eight() {
     if !testkit::device_present("swiglu_rows_rows_match_single_row_launches_past_eight") {
@@ -518,8 +520,8 @@ fn case(label: &str, text: &str, edit: impl Fn(&mut Rig) + 'static) -> Case {
 
 type Outcomes = Vec<Result<(), EngError>>;
 
-/// Hashes of both buffers after the first good call, after the refusals and after a last good
-/// call, the outcome of every case, and the act buffer of the last good call.
+/// Hashes of both buffers after the first good call, after the refusals, and after a last good
+/// call. Also holds the outcome of every case and the act buffer of the last good call.
 type Refusals = ([u64; 2], [u64; 2], [u64; 2], Outcomes, Vec<u8>);
 
 /// The device phase of a refusal table: a good call, every case on the base call, then a good
@@ -552,8 +554,8 @@ fn refusal_phase(cases: &[Case]) -> Result<Refusals, EngError> {
     Ok((first, after, last, outcomes, act))
 }
 
-/// Runs a table and asserts it: each case refused with its own text, no buffer byte changed by
-/// the refusals, and the good call afterwards still accepted and equal.
+/// Runs a table and asserts each case is refused with its own text. The refusals change no buffer
+/// byte. The good call afterwards is still accepted and equal.
 fn assert_refusals(cases: Vec<Case>) {
     let (first, after, last, outcomes, act) = refusal_phase(&cases).expect("the device phase");
     assert_finite(&refusal_shape(), &act, "the good call after the refusals");
@@ -788,8 +790,9 @@ fn half_of(v: f64) -> f64 {
     f64::from(testkit::f16_to_f32(testkit::f64_to_f16_bits(v)))
 }
 
-/// Asserts one stored swiglu_q8 block against the window around swiglu_rows' values `x` (the
-/// derivation is in the doc of the test below) and counts how it differs from `q8_ref::block(x)`.
+/// Asserts one stored swiglu_q8 block against the window around swiglu_rows' values `x`
+/// (the derivation is in the doc of the test below). It also counts how the block differs
+/// from `q8_ref::block(x)`.
 fn assert_block_in_window(x: &[f32; 32], stored: &[u8], block: usize, tally: &mut Tally) {
     let host = q8_ref::block(x);
     tally.blocks += 1;
@@ -836,29 +839,29 @@ fn assert_block_in_window(x: &[f32; 32], stored: &[u8], block: usize, tally: &mu
     tally.s += usize::from(stored[2..4] != host[2..4]);
 }
 
-/// The numerics row against the decode path's SwiGLU, `swiglu_q8` (`x / (1 + __expf(-x))`
-/// with IEEE division, no flush to zero, then the q8_1 block rule in IEEE arithmetic).
-/// swiglu_q8 stores only q8_1 blocks, never its f32 value, so the f32 outputs cannot
-/// be compared directly. The design: both kernels run on the SAME device gu bytes (the Qwen
-/// layout, 2,048 rows; swiglu_q8 in launches of 8 slots), and the host passes swiglu_rows' f32
-/// outputs x through `q8_ref::block`, the byte-exact host form of swiglu_q8's block rule. Where
-/// both kernels compute the same f32 values, the blocks are byte-equal. Where they differ, the
-/// difference is bounded: swiglu_rows is inside SW0 (asserted here as well), and swiglu_q8's
-/// value is inside the same 2^-18 for |g| <= 12 (`__expf`'s 2 + floor(1.173 * 12) = 16 ulp, plus
-/// 0.5 for the add, 0.5 for the IEEE division and 0.5 for the product: 17.5 ulp = 2^-18.87). So
-/// each of its values lies within ETA = 2 * 2^-18 / (1 - 2^-18) of x, relative. With one f32
-/// rounding ROUND = 2^-24 per operation, every stored field must lie in a window around x:
-/// - d = fp16(f32(amax / 127)): between fp16(amax / 127 * (1 - ETA)(1 - ROUND)) and
-///   fp16(amax / 127 * (1 + ETA)(1 + ROUND));
-/// - each code q = roundf(f32(x8 / d8)): between the roundings of r * (1 - ETA)(1 - ROUND) /
-///   ((1 + ETA)(1 + ROUND)) and r * (1 + ETA)(1 + ROUND) / ((1 - ETA)(1 - ROUND)), r =
-///   127 * x / amax;
+/// The numerics row against the decode path's SwiGLU, `swiglu_q8` (`x / (1 + __expf(-x))` with IEEE
+/// division, no flush to zero, then the q8_1 block rule in IEEE arithmetic). swiglu_q8 stores only
+/// q8_1 blocks, never its f32 value, so the f32 outputs cannot be compared directly. Both kernels
+/// run on the SAME device gu bytes (the Qwen layout, 2,048 rows, with swiglu_q8 in launches of 8
+/// slots). The host passes swiglu_rows' f32 outputs x through `q8_ref::block`, the byte-exact host
+/// form of swiglu_q8's block rule. Where both kernels compute the same f32 values, the blocks are
+/// byte-equal. Where they differ, the difference is bounded. swiglu_rows is inside SW0 (asserted
+/// here as well). swiglu_q8's value is inside the same 2^-18 for |g| <= 12. `__expf` gives
+/// 2 + floor(1.173 * 12) = 16 ulp. Add 0.5 for the add, 0.5 for the IEEE division, and 0.5 for
+/// the product. The sum is 17.5 ulp = 2^-18.87. Thus each value of swiglu_q8 lies within
+/// ETA = 2 * 2^-18 / (1 - 2^-18) of x, relative. With one f32 rounding ROUND = 2^-24 per
+/// operation, every stored field must lie in a window around x:
+/// - d = fp16(f32(amax / 127)): from fp16(amax / 127 * (1 - ETA)(1 - ROUND)) to
+///   fp16(amax / 127 * (1 + ETA)(1 + ROUND)).
+/// - each code q = roundf(f32(x8 / d8)), with r = 127 * x / amax. Its lower bound is the rounding
+///   of r * (1 - ETA)(1 - ROUND) / ((1 + ETA)(1 + ROUND)). Its upper bound is the rounding of r *
+///   (1 + ETA)(1 + ROUND) / ((1 - ETA)(1 - ROUND)).
 /// - ds.y = +0.0h (no reader consumes ds.y).
 ///
 /// A swapped half, a sigmoid, a dropped column or any error well above 2^-18 moves codes outside
-/// their windows; an error inside SW0 can only flip a code whose r sits within about
-/// 127 * 2 * ETA = 0.002 of a rounding boundary. The test reports how many blocks were
-/// byte-equal and how many fields differed.
+/// their windows. An error inside SW0 can only flip a code whose r sits within about 127 * 2 * ETA
+/// = 0.002 of a rounding boundary. The test reports how many blocks were byte-equal and how many
+/// fields differed.
 #[test]
 fn swiglu_rows_reproduces_swiglu_q8_through_its_block_rule() {
     if !testkit::device_present("swiglu_rows_reproduces_swiglu_q8_through_its_block_rule") {
@@ -954,10 +957,10 @@ const SPECIALS: [(f32, f32); 18] = [
 /// arithmetic, whatever the payload of the input NaN.
 const DEVICE_NAN: u32 = 0x7fff_ffff;
 
-/// The pass-through row: NaN and infinities in g or u come out as IEEE evaluates the
-/// expression `g / (1 + exp(-g)) * u` in f32 (exp(+inf) = inf, -inf / inf = NaN, 0 * inf = NaN,
-/// inf * u = +-inf), asserted bit for bit: an infinity with its sign, a NaN as the device's
-/// canonical NaN.
+/// The pass-through row: NaN and infinities in g or u come out as IEEE evaluates
+/// `g / (1 + exp(-g)) * u` in f32. Examples: exp(+inf) = inf, -inf / inf = NaN, 0 * inf = NaN,
+/// inf * u = +-inf. Results are asserted bit for bit: an infinity with its sign, a NaN as the
+/// device's canonical NaN.
 #[test]
 fn swiglu_rows_passes_nan_and_inf_through() {
     if !testkit::device_present("swiglu_rows_passes_nan_and_inf_through") {

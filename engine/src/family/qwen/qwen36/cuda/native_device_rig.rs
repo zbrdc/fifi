@@ -1,16 +1,16 @@
-//! The shared rig of the NATIVE device tests: the device gate, the deterministic generator, the
-//! Q4_K source builder and host reference, the correct IEEE-half decoder, and the derived
-//! activation-quantization bound (its statement lives with it). Pure host code beside
-//! `device_present`; CPU-tested here, device-used by the block tests.
+//! The shared rig of the NATIVE device tests. It holds the device gate, the deterministic
+//! generator, the Q4_K source builder and host reference, and the correct IEEE-half decoder. It
+//! also holds the derived activation-quantization bound (its statement lives with it). This is pure
+//! host code beside `device_present`. It is CPU-tested here and device-used by the block tests.
 //!
 //! # Isolation
 //!
-//! `kernels/cuda/guard.rs` sets the backend TERMINAL when a device owner drops while
-//! `thread::panicking()`. Every assert or expect that unwinds with a live owner therefore
-//! latches the whole process. The rigs follow the required split: the DEVICE phase is a plain
-//! function that returns `Result` (only `?` inside; no assert, expect or unwrap) and hands
-//! back host `Vec`s; the caller drops every device owner simply by receiving them, and only
-//! THEN asserts. A failing rig assertion can no longer latch the backend for later tests.
+//! `kernels/cuda/guard.rs` sets the backend TERMINAL on any device owner drop during
+//! `thread::panicking()`. Every assert or expect that unwinds with a live owner therefore latches
+//! the whole process. The rigs follow the required split. The DEVICE phase is a plain function
+//! that returns `Result` and hands back host `Vec`s. It uses only `?` inside, with no assert,
+//! expect or unwrap. The caller drops every device owner simply by receiving them, and only THEN
+//! asserts. A failing rig assertion can no longer latch the backend for later tests.
 use super::mixer_weights::DenseWeight;
 use super::moe::{MoeLayerWeights, StackWeights};
 use crate::EngError;
@@ -48,10 +48,10 @@ impl Rng {
     }
 }
 
-/// The block scales the rig writes: fp16 bits of ~2^-14 and ~1.5*2^-14, exact powers of two
-/// halves. The 4050 evidence (memcheck/initcheck clean, all-NaN rows) was the ARITHMETIC of
-/// big weights: with d around 2^-2 a dequantized value reaches ~200 and gdn_delta's
-/// exp(softplus(alpha) * a) overflows. Real models sit at |w| ~ 0.02; the rig's d lands there.
+/// The block scales the rig writes: fp16 bits of ~2^-14 and ~1.5*2^-14, exact powers of two halves.
+/// The 4050 evidence (memcheck/initcheck clean, all-NaN rows) was the ARITHMETIC of big weights.
+/// With d around 2^-2, a dequantized value reaches ~200 and gdn_delta's exp(softplus(alpha) * a)
+/// overflows. Real models sit at |w| ~ 0.02. The rig's d lands there.
 const D_SCALES: [u16; 2] = [0x0400, 0x0600];
 const DMIN_SCALES: [u16; 2] = [0x0200, 0x0300];
 
@@ -69,8 +69,8 @@ pub(super) fn f16(bits: u16) -> f32 {
     if sign == 1 { -value } else { value }
 }
 
-/// Panics naming the first non-finite value: every rig input is asserted finite before any
-/// upload, so a poisoned generator fails loudly on the host instead of as device NaN.
+/// Panics naming the first non-finite value. Every rig input is asserted finite before any upload.
+/// Thus a poisoned generator fails loudly on the host instead of as device NaN.
 pub(super) fn assert_finite(name: &str, values: &[f32]) {
     if let Some(at) = values.iter().position(|v| !v.is_finite()) {
         panic!("{name} holds a non-finite value at {at}: {}", values[at]);
@@ -125,20 +125,19 @@ pub(super) fn row_l1(source: &[u8], row: usize, k: usize) -> f64 {
     l1
 }
 
-/// The single-hop bound of one projection row against its own input row: every q8_1 block
-/// scale is `d = amax/127 <= A/127` with `A = max|x|` of THAT HOP'S input, and the per-element
-/// activation error is `|x - q*fp16(d)| <= d*(1/2 + 127*2^-11)` (rounding plus the
-/// half-stored-scale term), so
-/// `|native_i - tiled_i| <= A * L1_i * ((1/2 + 127*2^-11)/127 + 2^-10 + 2^-18)` (the q8_1
-/// term, the Tiled fp16 pack/dequant terms 2^-11 each, the two matvecs' f32 accumulation
-/// slack 64*2^-24 each). No tuned constant; the caller passes each hop's own A.
+/// The single-hop bound of one projection row against its own input row. Every q8_1 block scale is
+/// `d = amax/127 <= A/127` with `A = max|x|` of THAT HOP'S input. The per-element activation error
+/// is `|x - q*fp16(d)| <= d*(1/2 + 127*2^-11)` (rounding plus the half-stored-scale term).
+/// So `|native_i - tiled_i| <= A * L1_i * ((1/2 + 127*2^-11)/127 + 2^-10 + 2^-18)`. This sums the
+/// q8_1 term, the Tiled fp16 pack/dequant terms (2^-11 each), and the two matvecs' f32 accumulation
+/// slack (64*2^-24 each). No tuned constant. The caller passes each hop's own A.
 pub(super) fn hop_bound(l1: f64, a: f64) -> f64 {
     a * l1 * ((0.5 + 127.0 / 2048.0) / 127.0 + 1.0 / 1024.0 + 1.0 / 262_144.0)
 }
 
-/// The synthetic layer: 16 experts over hidden 256, inter 256, top_k 8 - MORE experts than
-/// picks, so the router's choice is a real subset and its order/weights are checkable against
-/// a host reference; shared inter 256.
+/// The synthetic layer has 16 experts over hidden 256, inter 256, top_k 8,
+/// and shared inter 256. There are MORE experts than picks, so the router's choice is a real
+/// subset. Its order/weights are checkable against a host reference.
 pub(super) const DIMS: MoeDims = MoeDims {
     rows: 1,
     hidden: 256,
@@ -231,10 +230,10 @@ pub(super) fn tiled(
     ctx.upload_tiled(q4k_tensor(source, rows, k), 1 << 16, &mut reader)
 }
 
-/// One Q4_K upload as the file's own blocks, with the stack depth recorded EXACTLY as
-/// production records it (`CudaProjector::upload_quant`: `.with_experts(stack_depth(..))`,
-/// family/project/cuda.rs ~523-566) - a NativeWeight carries no depth of its own and the
-/// block's facts read depth 0 without it.
+/// One Q4_K upload as the file's own blocks, with the stack depth recorded EXACTLY as production
+/// records it. Production records it via `CudaProjector::upload_quant`:
+/// `.with_experts(stack_depth(..))`, family/project/cuda.rs ~523-566. A NativeWeight carries no
+/// depth of its own, and the block's facts read depth 0 without it.
 pub(super) fn native_stack(
     ctx: &CudaContext,
     source: &[u8],
@@ -290,8 +289,8 @@ impl RigWeights {
     }
 }
 
-/// Uploads every tensor of the layer in BOTH layouts (the rig compares them side by side; all
-/// owners live in one returned struct, dropped by value at the end of the device phase).
+/// Uploads every tensor of the layer in BOTH layouts so the rig compares them side by side. All
+/// owners live in one returned struct and drop by value at the end of the device phase.
 pub(super) fn rig_weights(ctx: &CudaContext, s: &Sources) -> Result<RigWeights, EngError> {
     let mut stacks = Vec::new();
     let mut denses = Vec::new();
@@ -343,8 +342,8 @@ pub(super) fn host_router(s: &Sources) -> (Vec<usize>, Vec<f64>) {
     )
 }
 
-/// HOST validation before any device work (the isolation rule): the rig's weights must already
-/// satisfy the block's pure facts, so a rig defect fails HERE on the host.
+/// HOST validation before any device work (the isolation rule). The rig's weights must already
+/// satisfy the block's pure facts. Thus a rig defect fails HERE on the host.
 pub(super) fn rig_weights_agree(
     weights: &MoeLayerWeights<'_>,
     dims: &MoeDims,
@@ -365,9 +364,8 @@ pub(super) fn rig_weights_agree(
     Ok(())
 }
 
-/// The pure pieces: the f16 decoder pinned against IEEE literals, the Q4_K
-/// reference decoding its own builder's blocks, the bound finite and positive, the router
-/// reference well-formed.
+/// The pure pieces: the f16 decoder is pinned against IEEE literals. The Q4_K reference decodes its
+/// own builder's blocks. The bound is finite and positive. The router reference is well-formed.
 #[test]
 fn the_rig_reference_pieces_are_pure() {
     // f16: exact normals, subnormal, signed zeros/negatives, inf and NaN.

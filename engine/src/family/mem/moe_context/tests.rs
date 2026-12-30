@@ -1,7 +1,7 @@
-//! The tier plan at the sizes of the 3.05 bpw pack on a 24 GiB card, against the cost model's
-//! slot counts (the residency cost model: 143 slots at 262,144 tokens, 178 to 184
-//! at 131,072, 206 to 212 at 32,768, about 174 with int8 K/V at 262,144), and the hot set against
-//! the classifier oracle at ten picks.
+//! Compares the tier plan at the sizes of the 3.05 bpw pack on a 24 GiB card against the cost
+//! model's slot counts. The residency cost model gives 143 slots at 262,144 tokens, 178 to 184 at
+//! 131,072, and 206 to 212 at 32,768. With int8 K/V at 262,144 tokens, it gives about 174 slots.
+//! Also compares the hot set against the classifier oracle at ten picks.
 
 use super::*;
 
@@ -191,8 +191,9 @@ fn cold_experts_that_exceed_the_pinned_host_budget_are_refused() {
     assert!(TierPlan::new(&wide).is_err());
 }
 
-/// Counts that favour experts by a fixed rule so the hot set is known: expert `e` of layer `l` scores
-/// `(e * 7 + l * 13) % 512`, a permutation of 0..512 in every layer, so every score is distinct.
+/// Counts that favour experts by a fixed rule so the hot set is known. Expert `e` of layer `l`
+/// scores `(e * 7 + l * 13) % 512`, a permutation of 0..512 in every layer. Thus every score
+/// is distinct.
 fn counts() -> Vec<Vec<u64>> {
     (0..48)
         .map(|layer| {
@@ -367,10 +368,9 @@ fn a_plan_from_the_machine_charges_the_admission_ledger_and_follows_the_free_mem
     assert_eq!(measured(free, 62 * GIB).host.memory.os_floor(), 8 * GIB);
 }
 
-/// c0 goldens (P4): `TierInputs::measured` as a literal struct. The part
-/// charge comes from the family admission home and the four borrowed policy
-/// constants from the family that measured them; P4 moving them must not
-/// change a byte of this table.
+/// c0 goldens (P4): `TierInputs::measured` as a literal struct. The part charge comes from the
+/// family admission home. The four borrowed policy constants come from the family that measured
+/// them. P4 moving them must not change a byte of this table.
 #[test]
 fn tier_inputs_measured_golden_struct() {
     let kv = KvPlan {

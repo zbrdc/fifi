@@ -50,8 +50,8 @@ impl QwenRules {
     }
 }
 
-/// The head tensor is padded to `head_rows` rows while the sampler draws from `sampler_vocab`
-/// ids; the rows above it are padding.
+/// The head tensor is padded to `head_rows` rows. The sampler draws from `sampler_vocab` ids,
+/// and the rows above that count are padding.
 pub(super) fn check_vocab(head_rows: usize, sampler_vocab: usize) -> Result<(), EngError> {
     if head_rows < sampler_vocab {
         return Err(EngError::Checkpoint(format!(
@@ -61,31 +61,32 @@ pub(super) fn check_vocab(head_rows: usize, sampler_vocab: usize) -> Result<(), 
     Ok(())
 }
 
-/// The width every sampler-facing call of a step takes: `sampler_vocab`, never the padded
-/// `head_rows` of the model head. A padding id (`sampler_vocab..head_rows`) must never be
-/// decided or sampled, so the device argmax runs over the first `sampler_vocab` values of the
-/// logits row and the result pair is judged against the same width. [`check_vocab`] (run by
-/// [`validate_step_inputs`] before anything is allocated) guarantees that `head_rows` is at
-/// least `sampler_vocab`, so the padding range above is never empty or wrapped; the head
-/// argument is kept because both call sites name the head width they were checked against.
+/// Every sampler-facing call of a step takes `sampler_vocab`, never the padded `head_rows` of the
+/// model head. A padding id (`sampler_vocab..head_rows`) must never be decided or sampled. Thus the
+/// device argmax runs over the first `sampler_vocab` values of the logits row. The step also judges
+/// the result pair against the same width. [`validate_step_inputs`] runs [`check_vocab`] before any
+/// allocation. That check guarantees that `head_rows` is at least `sampler_vocab`, so the padding
+/// range above is never empty or wrapped. The signature keeps the head argument because both call
+/// sites name the head width that check_vocab checked them against.
 pub(super) fn sampler_width(_head_rows: usize, sampler_vocab: usize) -> usize {
     sampler_vocab
 }
 
-/// The two sampler widths the step wires in, named per call site: the `n` of the device argmax
-/// ([`StepWidths::argmax_n`]) and the width the result pair is judged against
-/// ([`StepWidths::verdict`]). Both are the sampler vocabulary; they are two fields so the two
-/// sites stay separately named and a mutant of one does not hide behind the other.
+/// This struct holds the two sampler widths that the step wires in, named per call site. One field
+/// is the `n` of the device argmax ([`StepWidths::argmax_n`]). The other field is the width
+/// that the step judges the result pair against ([`StepWidths::verdict`]). Both fields equal the
+/// sampler vocabulary. Two fields keep the two sites separately named, so a mutant of one does not
+/// hide behind the other.
 #[derive(Debug)]
 pub(super) struct StepWidths {
     pub(super) argmax_n: usize,
     pub(super) verdict: usize,
 }
 
-/// Refuses a token id outside the sampler vocabulary before any device write. The embedding
-/// table is padded to `head_rows` rows and its own guard refuses only ids at or above the table,
-/// so an id in `sampler_vocab..head_rows` (a padding row inside the table) would embed and run;
-/// the argmax can never choose such an id, so the host input is refused here instead.
+/// Refuses a token id outside the sampler vocabulary before any device write. The embedding table
+/// is padded to `head_rows` rows, and its own guard refuses only ids at or above the table.
+/// Thus an id in `sampler_vocab..head_rows` (a padding row inside the table) would embed and run.
+/// The argmax can never choose such an id, so this function refuses the host input here instead.
 /// `sampler_width` is the width the step wires in (`StepWidths`), never the padded head width.
 pub(super) fn check_token_id(token: u32, sampler_width: usize) -> Result<(), EngError> {
     if usize::try_from(token).is_ok_and(|token| token >= sampler_width) {
@@ -96,10 +97,10 @@ pub(super) fn check_token_id(token: u32, sampler_width: usize) -> Result<(), Eng
     Ok(())
 }
 
-/// Every refusal `QwenResidentStep::new` makes before it touches the context, in one pure seam:
-/// the session options ([`check_stage1_options`]), then the head width ([`check_vocab`]), then
-/// the widths the step wires in. The step itself needs a `CudaContext` and cannot run on the
-/// CPU, so these refusals are tested here instead.
+/// Collects every refusal `QwenResidentStep::new` makes before it touches the context, in one pure
+/// seam. It checks the session options ([`check_stage1_options`]) and the head width
+/// ([`check_vocab`]), and then returns the widths the step wires in. The step itself needs a
+/// `CudaContext` and cannot run on the CPU, so tests check these refusals here instead.
 pub(super) fn validate_step_inputs(
     options: &StepOptions,
     head_rows: usize,

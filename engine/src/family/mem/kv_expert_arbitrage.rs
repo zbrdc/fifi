@@ -35,9 +35,9 @@ pub(crate) const DEFAULT_PEER_LINK_BYTES_PER_SEC: f64 =
 
 /// Compact 16-byte expert routing bitmask attached directly to cached/parked KV block metadata.
 ///
-/// Tracks up to 128 routed experts per block (folding larger expert spaces modulo 128) so
-/// routing footprints survive prefix-cache hits, copy-on-write conversation forks, and host/disk
-/// KV parking without per-token training-log overhead.
+/// Tracks up to 128 routed experts per block (folding larger expert spaces modulo 128). Routing
+/// footprints thus survive prefix-cache hits, copy-on-write conversation forks, and host/disk KV
+/// parking without per-token training-log overhead.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct BlockExpertMask(u128);
@@ -126,9 +126,9 @@ struct AmortizedHeatEntry {
 /// Expert routing heat accumulator that separates decode miss criticality from grouped-prefill
 /// amortized traffic before building an [`ExpertHeatProfile`] for [`ElasticArena`].
 ///
-/// Single-token decode selections receive `1.0x` weight per miss stall, whereas grouped-prefill
-/// selections receive `weight / max(1, group_tokens)` because grouped MoE GEMM amortizes one
-/// expert weight load across all `group_tokens` tokens in the group.
+/// Single-token decode selections receive `1.0x` weight per miss stall. Grouped-prefill selections
+/// receive `weight / max(1, group_tokens)` because grouped MoE GEMM amortizes one expert weight
+/// load across all `group_tokens` tokens in the group.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AmortizedExpertHeat {
     entries: BTreeMap<ExpertId, AmortizedHeatEntry>,
@@ -227,7 +227,7 @@ pub(crate) struct EnergyModel {
     pub(crate) dma_joules_per_byte: f64,
     /// Dormant memory-peer power draw while serving static read-only warm experts and KV (W).
     pub(crate) peer_dormant_watts: f64,
-    /// Active lockstep secondary card power floor when dispatching layers across both cards (W).
+    /// Active lockstep secondary card power floor for dispatching layers across both cards (W).
     pub(crate) peer_active_lockstep_watts: f64,
 }
 
@@ -259,9 +259,9 @@ impl EnergyModel {
         self.active_compute_watts * replay_s.max(0.0)
     }
 
-    /// Energy break-even gate for overlapped background prefetch: suppresses speculative prefetch
-    /// when expected wasted DMA energy exceeds expected avoided GPU stall energy, or when
-    /// empirical residency confidence falls below `min_confidence`.
+    /// Energy break-even gate for overlapped background prefetch. Suppresses speculative prefetch
+    /// for expected wasted DMA energy above expected avoided GPU stall energy, or for empirical
+    /// residency confidence below `min_confidence`.
     pub(crate) fn should_allow_prefetch(
         self,
         p_use: f64,
@@ -307,7 +307,7 @@ pub(crate) struct KvArbitrationCandidate {
 pub(crate) enum ArbitrationAction {
     /// Lend cold tail experts from [`ElasticArena`] to expose KV pages.
     EvictExpert { slots_to_lend: usize },
-    /// Park a KV block (immediately at 0 s when `IdlePaused`).
+    /// Park a KV block (immediately at 0 s for `IdlePaused`).
     ParkKvBlock {
         block_id: u64,
         class: KvBlockClass,
@@ -349,8 +349,8 @@ pub(crate) struct ArbitratorConfig {
 }
 
 impl ArbitratorConfig {
-    /// Applies a [`crate::capability::probe::MeasuredTransportDesc`] when empirically measured;
-    /// leaves legacy conservative defaults untouched for `ConservativeDefault`.
+    /// Applies an empirically measured [`crate::capability::probe::MeasuredTransportDesc`]. Leaves
+    /// legacy conservative defaults untouched for `ConservativeDefault`.
     pub(crate) fn with_transport_desc(
         mut self,
         desc: crate::capability::probe::MeasuredTransportDesc,
@@ -408,8 +408,8 @@ impl VramBoundaryArbitrator {
         self.config
     }
 
-    /// Marginal miss-stall rate (`ms/s per byte`) of lending `lend_bytes` of cold resident experts,
-    /// including amortized CUDA-graph recapture cost when `GraphCacheKey::lent_generation` bumps.
+    /// Marginal miss-stall rate (`ms/s per byte`) of lending `lend_bytes` of cold resident experts.
+    /// Includes amortized CUDA-graph recapture cost on a `GraphCacheKey::lent_generation` bump.
     pub(crate) fn marginal_expert_cost_ms_per_s_per_byte(
         &self,
         candidate_miss_rate_hz: f64,
@@ -456,9 +456,9 @@ impl VramBoundaryArbitrator {
         rate_ms_per_s / kv_bytes as f64
     }
 
-    /// Returns the idle park delay in seconds: `0 s` (immediate park) for `IdlePaused` blocks
-    /// when VRAM pressure requires pages (`deficit_pages > 0`), versus `idle_park_secs` (`120 s`
-    /// default) when no immediate deficit exists.
+    /// Returns the idle park delay in seconds. For `IdlePaused` blocks under VRAM pressure
+    /// requiring pages (`deficit_pages > 0`), returns `0 s` (immediate park). With no immediate
+    /// deficit, returns `idle_park_secs` (`120 s` default).
     pub(crate) const fn idle_park_delay_secs(
         &self,
         arena: &ElasticArena,
@@ -471,10 +471,11 @@ impl VramBoundaryArbitrator {
         }
     }
 
-    /// Evaluates the third scheduler action (`BoundedCoBatchDelay`): when two requests share a
-    /// high fraction of MoE experts (`BlockExpertMask::overlap_ratio >= min_cobatch_overlap`) and
-    /// waiting up to one decode step (`step_delay_ms`) stays within `slo_budget_ms`, returns a
-    /// [`ArbitrationAction::BoundedCoBatchDelay`] action with avoided swap energy.
+    /// Evaluates the third scheduler action (`BoundedCoBatchDelay`). Returns an
+    /// [`ArbitrationAction::BoundedCoBatchDelay`] action with avoided swap energy for two requests
+    /// meeting both bounds. Those bounds are high MoE expert overlap
+    /// (`BlockExpertMask::overlap_ratio >= min_cobatch_overlap`) and a wait up to one decode step
+    /// (`step_delay_ms`) within `slo_budget_ms`.
     pub(crate) fn consider_cobatch_delay(
         &self,
         proposal: CoBatchProposal,
@@ -682,8 +683,9 @@ pub(crate) struct PeerGpuCoPlacementPlan {
 }
 
 impl PeerGpuCoPlacementPlan {
-    /// Optimizes the Peer GPU partition between the static warm-tail expert ring (shared across all
-    /// sessions, zero write-back) and the dynamic peer KV pool (mutable session blocks).
+    /// Optimizes the Peer GPU partition between the static warm-tail expert ring and the dynamic
+    /// peer KV pool. The expert ring is shared across all sessions with zero write-back. The peer
+    /// KV pool holds mutable session blocks.
     pub(crate) fn optimize(
         cfg: PeerCoPlacementConfig,
         sorted_expert_rates_hz: &[f64],

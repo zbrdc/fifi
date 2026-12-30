@@ -3,12 +3,13 @@
 //! the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this module relies on:
-//! - A device range is proved in bounds by `RawRange::new` before it gets here. This module
-//!   proves, again and on the sizes of the call, that `x` holds `ncols * k` floats and `y` holds
-//!   `q8_1_bytes(k, ncols)` bytes, that both are 4-byte aligned, and that `y`, which the kernel
-//!   writes, shares no byte with `x`. The C entry repeats these checks on the addresses.
-//! - The launch entry only queues work on the stream it is given and returns the launch status;
-//!   a fault in the kernel surfaces at the next synchronize.
+//! - A device range is proved in bounds by `RawRange::new` before it gets here. On the call sizes,
+//!   this module proves again that `x` holds `ncols * k` floats and `y` holds
+//!   `q8_1_bytes(k, ncols)` bytes. It also proves that both ranges are 4-byte aligned,
+//!   and that `y`, which the kernel writes, shares no byte with `x`. The C entry repeats these
+//!   checks on the addresses.
+//! - The launch entry only queues work on the given stream and returns the launch status. A fault
+//!   in the kernel surfaces at the next synchronize.
 //! - The allocations stay valid until the queued launch finishes because `inference_cuda_free`
 //!   synchronizes the whole device before `cudaFree`.
 //! - Every call runs under the process dispatch guard and on the thread that owns the context.
@@ -60,8 +61,8 @@ pub(in crate::kernels::cuda) struct QuantizeRaw<'a> {
 }
 
 /// Bytes of the `block_q8_1` output of `ncols` rows of `k` values: rows padded to
-/// `MATRIX_ROW_PADDING` (512), 32 values and 36 bytes per block. The safe wrapper's
-/// `q8_1_bytes` is the same rule; this copy keeps the native child free of safe-tree imports.
+/// `MATRIX_ROW_PADDING` (512), 32 values and 36 bytes per block. The safe wrapper's `q8_1_bytes` is
+/// the same rule. This copy keeps the native child free of safe-tree imports.
 fn q8_1_bytes_native(k: usize, ncols: usize) -> Option<usize> {
     let padded = k.checked_add(511)? & !511;
     let blocks = padded.checked_div(32)?;

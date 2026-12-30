@@ -16,9 +16,9 @@ mod precision;
 
 /// Executes the quantized projections of one forward step.
 ///
-/// All matrices use the checkpoint layout `[out, in]`, and every result is
-/// `y = x · Wᵀ`. An adapter returns `BadRequest` when `x` does not match the
-/// weight's input width, or when an expert or row index is out of range.
+/// All matrices use the checkpoint layout `[out, in]`, and every result is `y = x · Wᵀ`. An adapter
+/// returns `BadRequest` for an `x` that does not match the weight's input width. It also returns
+/// that error for an out-of-range expert or row index.
 pub(crate) trait Projector {
     /// Projects one packed NVFP4 matrix against one activation row.
     ///
@@ -41,10 +41,10 @@ pub(crate) trait Projector {
     /// Projects one packed NVFP4 matrix, keyed by a caller-assigned stable
     /// identity for the underlying checkpoint bytes.
     ///
-    /// The default ignores the key and forwards to [`Projector::nvfp4_matvec`];
-    /// a device-resident backend overrides this to reuse an admitted copy when
-    /// the same key recurs. Keys must be stable for the whole run and derived
-    /// only from immutable checkpoint coordinates (layer, expert, projection).
+    /// The default ignores the key and forwards to [`Projector::nvfp4_matvec`]. A device-resident
+    /// backend overrides this method to reuse an admitted copy on a repeated key. Keys must stay
+    /// stable for the whole run. Derive each key only from immutable checkpoint coordinates (layer,
+    /// expert, projection).
     fn nvfp4_matvec_keyed(
         &mut self,
         key: u64,
@@ -58,9 +58,8 @@ pub(crate) trait Projector {
         self.nvfp4_matvec(packed, scale, weight_scale_2, shape, input)
     }
 
-    /// Projects one stored BF16 matrix against one activation row, widening
-    /// the 16-bit codes on the device so no F32 copy of the weight exists on
-    /// the host or the device.
+    /// Projects one stored BF16 matrix against one activation row. This method widens the 16-bit
+    /// codes on the device, so no F32 copy of the weight exists on the host or the device.
     ///
     /// The default refuses: only a backend with a BF16-input kernel answers.
     fn bf16_matvec(
@@ -75,9 +74,9 @@ pub(crate) trait Projector {
         ))
     }
 
-    /// Projects one stored F8_E4M3 matrix with its per-tensor scale against
-    /// one activation row, decoding on the device so no F32 copy of the
-    /// weight exists on the host or the device.
+    /// Projects one stored F8_E4M3 matrix with its per-tensor scale against one activation row.
+    /// This method decodes on the device, so no F32 copy of the weight exists on the host
+    /// or the device.
     ///
     /// The default refuses: only a backend with an F8-input kernel answers.
     fn f8_matvec(
@@ -114,11 +113,10 @@ pub(crate) trait Projector {
         xs.iter().map(|x| self.linear(weight, x)).collect()
     }
 
-    /// Name-based compute on a device-resident weight (the handle path
-    /// of the qwen36 CudaWeights pattern). The default refuses: only a
-    /// backend that keeps the weight on its device under the given name
-    /// answers this. Returns `None` when the name is not resident; the
-    /// caller falls back to `linear(&Self::Weight, ..)`.
+    /// Name-based compute on a device-resident weight (the handle path of the qwen36 CudaWeights
+    /// pattern). The default refuses: only a backend that keeps the weight on its device under the
+    /// given name answers this. Returns `None` for a non-resident name. The caller then falls back
+    /// to `linear(&Self::Weight, ..)`.
     fn linear_by_name(&mut self, _name: &str, _x: &[f32]) -> Option<Result<Vec<f32>, EngError>> {
         None
     }

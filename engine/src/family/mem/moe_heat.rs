@@ -2,12 +2,14 @@
 //! demand-reloading shadow cache.
 //!
 //! Opt-in via `FIFI_MOE_HEAT_TELEMETRY` (default off):
-//! - `1` / `exact`: exact per-step shadow simulator (diagnostic mode; disables decode CUDA Graphs).
+//! - `1` / `exact`: exact per-step shadow simulator. This diagnostic mode disables decode
+//!   CUDA Graphs.
 //! - `gpu` / `epoch`: low-overhead GPU-resident monotonic-`u32` counters with stream-ordered
-//!   double-buffered async epoch handoff (keeps decode CUDA Graphs active; zero per-layer syncs).
+//!   double-buffered async epoch handoff. This mode keeps decode CUDA Graphs active with zero
+//!   per-layer syncs.
 //! - `compare` / `dual`: runs the exact per-step shadow simulator side-by-side with the epoch
-//!   controller at the same epoch cadence to measure cold-set overlap, false-cold rate, and extra
-//!   PCIe traffic caused by epoch-level disagreements.
+//!   controller at the same epoch cadence. It measures cold-set overlap, false-cold rate,
+//!   and extra PCIe traffic from epoch-level disagreements.
 
 use crate::EngError;
 use crate::family::cell_pool::CELL_GRANULE;
@@ -112,8 +114,8 @@ impl Default for MoeHeatConfig {
 }
 
 impl MoeHeatConfig {
-    /// Reads opt-in telemetry settings from process environment variables.
-    /// Returns `Ok(None)` when `FIFI_MOE_HEAT_TELEMETRY` is unset or off.
+    /// Reads opt-in telemetry settings from process environment variables. Returns `Ok(None)` for
+    /// an unset or off `FIFI_MOE_HEAT_TELEMETRY`.
     pub(crate) fn from_env() -> Result<Option<Self>, EngError> {
         let Some(mode) = parse_mode_env("FIFI_MOE_HEAT_TELEMETRY")? else {
             return Ok(None);
@@ -195,9 +197,9 @@ impl MoeHeatConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MoeHeatGeometry {
     pub(crate) layers: usize,
-    /// Number of routed visits per token across `layers` physical layers (equals `layers` for
-    /// standard architectures, and exceeds `layers` for looped architectures like Inkling2 where
-    /// core layers are visited multiple times per token).
+    /// Number of routed visits per token across `layers` physical layers. This equals `layers` for
+    /// standard architectures. It exceeds `layers` for looped architectures like Inkling2,
+    /// which visit core layers multiple times per token.
     pub(crate) routed_visits_per_token: usize,
     pub(crate) experts_per_layer: usize,
     pub(crate) top_k: usize,
@@ -395,12 +397,12 @@ pub(crate) struct MoeHeatReport {
     pub(crate) unique_prefill_experts_bps: u64,
     /// Percentage of total experts touched across decode or prefill, in basis points.
     pub(crate) unique_total_experts_bps: u64,
-    /// True when exact per-step shadow miss metrics were simulated (`exact` or `compare` mode).
+    /// True after simulation of exact per-step shadow miss metrics (`exact` or `compare` mode).
     pub(crate) has_shadow: bool,
     pub(crate) fractions: [MoeShadowFractionReport; 4],
-    /// Populated when running the GPU-resident counter observer (`gpu` mode).
+    /// Populated while running the GPU-resident counter observer (`gpu` mode).
     pub(crate) gpu_stats: Option<MoeHeatGpuStats>,
-    /// Populated when running decision-level parity comparison (`compare` mode).
+    /// Populated while running decision-level parity comparison (`compare` mode).
     pub(crate) epoch_comparison: Option<[MoeEpochComparisonTier; 4]>,
 }
 
@@ -474,9 +476,9 @@ fn compute_unique_bps(
 /// Pure-host wrapping `u32` monotonic snapshot differ.
 ///
 /// Enforces strict monotonic diffing (`cur.wrapping_sub(prev)`) across double-buffered async
-/// snapshots harvested in FIFO submission order so counters never need device-side zeroing and
-/// CUDA Graphs keep fixed counter addresses permanently. Wrapping subtraction is exact provided no
-/// individual counter increments by `2^32` or more between successfully harvested snapshots.
+/// snapshots harvested in FIFO submission order. Thus counters never need device-side zeroing,
+/// and CUDA Graphs keep fixed counter addresses permanently. Wrapping subtraction is exact provided
+/// no individual counter increments by `2^32` or more between successfully harvested snapshots.
 #[derive(Clone, Debug)]
 pub(crate) struct MonotonicCounterDiffer {
     prev_decode: Vec<u32>,
@@ -529,8 +531,8 @@ impl MonotonicCounterDiffer {
 /// Epoch-aggregated routed-MoE heat tracker fed by unordered monotonic counter deltas (either from
 /// the GPU-resident counter buffer in `gpu` mode or from per-epoch host tallies in `compare` mode).
 ///
-/// Maintains separate decode and prefill recency EMAs, decaying a phase only on epochs with
-/// nonzero activity in that phase so long prefills never erase active decode recency.
+/// Maintains separate decode and prefill recency EMAs. It decays a phase only on epochs with
+/// nonzero activity in that phase, so long prefills never erase active decode recency.
 #[derive(Clone, Debug)]
 pub(crate) struct MoeHeatEpochTracker {
     cfg: MoeHeatConfig,
@@ -539,13 +541,15 @@ pub(crate) struct MoeHeatEpochTracker {
     prefill_counts: Vec<u64>,
     decode_ema: Vec<f32>,
     prefill_ema: Vec<f32>,
-    /// Binary per-prefill-epoch presence EMA (`1.0` if expert was hit at least once in that
-    /// prefill epoch, decayed by `epoch_ema_decay` only on active prefill epochs). Captures
-    /// correlated empirical chunk-hit probability rather than only independent-token estimates.
+    /// Binary per-prefill-epoch presence EMA (`1.0` for an expert hit at least once in that prefill
+    /// epoch). Only active prefill epochs decay this EMA by `epoch_ema_decay`. Captures correlated
+    /// empirical chunk-hit probability rather than only independent-token estimates.
     prefill_chunk_ema: Vec<f32>,
-    /// 1-based `epochs_ingested` index when each expert was last selected in decode (`0` = never).
+    /// 1-based `epochs_ingested` index of the last decode epoch that selected each expert
+    /// (`0` = never).
     decode_last_epoch: Vec<u64>,
-    /// 1-based `epochs_ingested` index when each expert was last selected in prefill (`0` = never).
+    /// 1-based `epochs_ingested` index of the last prefill epoch that selected each expert
+    /// (`0` = never).
     prefill_last_epoch: Vec<u64>,
     layer_decode_tokens: Vec<u64>,
     layer_prefill_tokens: Vec<u64>,
@@ -634,8 +638,8 @@ impl MoeHeatEpochTracker {
         &self.prefill_last_epoch
     }
 
-    /// Most recent epoch (`1..=epochs_ingested`, or `0` if never hit) in which expert `flat`
-    /// was selected in either decode or prefill.
+    /// Most recent epoch (`1..=epochs_ingested`, or `0` with no hits) in which decode or prefill
+    /// selected expert `flat`.
     pub(crate) fn last_seen_epoch(&self, flat: usize) -> u64 {
         self.decode_last_epoch[flat].max(self.prefill_last_epoch[flat])
     }
@@ -809,7 +813,7 @@ impl MoeHeatEpochTracker {
 struct ShadowTierState {
     evict_pct: u8,
     evicted_per_layer: usize,
-    /// Flattened `[layer * experts_per_layer + expert]`: true when shadow-evicted to host.
+    /// Flattened `[layer * experts_per_layer + expert]`: true for experts shadow-evicted to host.
     cold: Vec<bool>,
     /// Batch-deduplicated demand-reload misses (PCIe transfers).
     decode_misses: u64,

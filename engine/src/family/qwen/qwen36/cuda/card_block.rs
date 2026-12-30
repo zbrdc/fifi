@@ -1,32 +1,26 @@
 //! The card block driver: one mixer block of one layer across every card.
 //!
-//! This is the first executing piece of the distributed step. It walks ONE
-//! card op list ([`block_ops_card`]; every card holds the identical
-//! marker sequence) and routes each op:
+//! This is the first executing piece of the distributed step. It walks ONE card op list
+//! ([`block_ops_card`]). Every card holds the identical marker sequence. It routes each op:
 //!
-//! * [`CardOp::Local`] queues on the card's own ONE stream through the
-//!   production `Mixers::run_local_op` - the same launches the
-//!   single-device step uses, over the card's geometry, weight table and
-//!   arena views;
-//! * [`CardOp::GatherK`] / [`CardOp::GatherV`] run [`CardStack::
-//!   all_gather_row`]: each card publishes the slice of the row its
-//!   `kv_run` names, and every card's `KRows`/`VRows` slot ends with the
-//!   full gathered row;
-//! * [`CardOp::MixerSum`] runs [`CardStack::exchange_sum`] over the
-//!   full-width `MixOut` partials in place - each card's out projection
-//!   wrote its q-heads' contribution, and the summed row is the epilogue's
-//!   mixer output.
+//! * [`CardOp::Local`] queues on the card's own ONE stream through the production
+//!   `Mixers::run_local_op`. It uses the same launches as the single-device step, over the card's
+//!   geometry, weight table and arena views.
+//! * [`CardOp::GatherK`] / [`CardOp::GatherV`] run [`CardStack::all_gather_row`]. Each card
+//!   publishes the slice of the row its `kv_run` names. Every card's `KRows`/`VRows` slot ends with
+//!   the full gathered row.
+//! * [`CardOp::MixerSum`] runs [`CardStack::exchange_sum`] over the full-width `MixOut` partials in
+//!   place. Each card's out projection wrote its q-heads' contribution. The summed row is the
+//!   epilogue's mixer output.
 //!
-//! The v1 failure model of `multi.rs` is enforced here: after the gather
-//! pair, the driver gates on both cards' ring status words BEFORE the
-//! append queues (a dead gather must not corrupt the replicated cache);
-//! every other exchange's status folds at the token's end.
+//! The v1 failure model of `multi.rs` is enforced here. After the gather pair, the driver gates on
+//! both cards' ring status words BEFORE the append queues. A dead gather must not corrupt the
+//! replicated cache. Every other exchange's status folds at the token's end.
 //!
-//! The ops run in list order, every card's work on its own stream, so the
-//! one-stream-per-card invariant supplies the execution dependencies: a
-//! card's publish sits after its producers in its stream, and a wait
-//! cannot sum a slot before the peer's publish lands (the mailbox
-//! sequence handshake).
+//! The ops run in list order, with every card's work on its own stream. So the
+//! one-stream-per-card invariant supplies the execution dependencies. A card's publish sits
+//! after its producers in its stream. A wait cannot sum a slot before the peer's publish lands
+//! (the mailbox sequence handshake).
 
 use super::super::cuda::card_router_trace::RouterTrace;
 use super::super::cuda::card_step::CardStack;
@@ -43,10 +37,9 @@ use crate::kernels::cuda::peer_ring::RingMode;
 
 const F32: usize = size_of::<f32>();
 
-/// The marker of a card op: the ring markers by kind, every `Local` op as
-/// `Local`. The per-card op lists must share one marker sequence - the
-/// coordinator interleaves by position - while their `Local` payloads stay
-/// per-card (the prep's absolute K/V row range above all).
+/// The marker of a card op: the ring markers by kind, every `Local` op as `Local`. The per-card op
+/// lists must share one marker sequence, because the coordinator interleaves by position. Their
+/// `Local` payloads stay per-card (the prep's absolute K/V row range above all).
 fn marker(op: &CardOp) -> &'static str {
     match op {
         CardOp::Local(_) => "Local",
@@ -56,15 +49,13 @@ fn marker(op: &CardOp) -> &'static str {
     }
 }
 
-/// Runs the block of `layer` on every card of `stack`. `ops[card]` is that
-/// card's own op list (`CardKindOps`), one per card and all sharing the
-/// same marker sequence; `mixers[card]` holds that card's parts, `ordinal`
-/// the layer's state ordinal (the layer table's; the full-size per-card
-/// states address their KV and delta rows at the single-device offsets),
-/// `resid[card]` the view of the card's residual row (the op lists never
-/// name the resid slots: the residual enters through `BlockIo`),
-/// `admit_pos` the token position, and `kv_runs[card]` the card's absolute
-/// K/V row range within the full row.
+/// Runs the block of `layer` on every card of `stack`. `ops[card]` is that card's own op list
+/// (`CardKindOps`), one per card, all sharing the same marker sequence. `mixers[card]` holds
+/// that card's parts. `ordinal` is the layer's state ordinal from the layer table. The full-size
+/// per-card states address their KV and delta rows at the single-device offsets. `resid[card]` is
+/// the view of the card's residual row. The op lists never name the resid slots, because the
+/// residual enters through `BlockIo`. `admit_pos` is the token position. `kv_runs[card]` is the
+/// card's absolute K/V row range within the full row.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_card_block(
     stack: &CardStack,
@@ -175,23 +166,19 @@ pub(crate) fn run_card_block(
     Ok(())
 }
 
-/// Runs the MoE block on every card of `stack`. `ops[card]` is that card's
-/// [`CardMoeOp`] list; the lists share one marker sequence - `RouteBroadcast`,
-/// `MoeSum` - while their `Local` payloads may differ (card 0 alone runs the
-/// router). The driver walks each card with its own cursor: it queues every
-/// `Local` op the cursor reaches before a marker on that card's stream
-/// (the production `launch_op` over the card's own weights and buffers), and
-/// when every cursor sits at the same ring marker it executes the exchange,
-/// so a card's local launches always queue between the exchanges that fence
-/// them on the one stream it owns.
+/// Runs the MoE block on every card of `stack`. `ops[card]` is that card's [`CardMoeOp`] list. The
+/// lists share one marker sequence (`RouteBroadcast`, `MoeSum`), while their `Local` payloads may
+/// differ (card 0 alone runs the router). The driver walks each card with its own cursor. It queues
+/// every `Local` op the cursor reaches before a marker on that card's stream (the production
+/// `launch_op` over the card's own weights and buffers). With every cursor at the same ring marker,
+/// the driver executes the exchange. Thus a card's local launches always queue between the
+/// exchanges that fence them on the one stream it owns.
 ///
-/// * `RouteBroadcast`: ids, pick weights and the shared gate - the router's
-///   whole output - ride three word broadcasts from card 0, so every card
-///   then computes the same experts;
-/// * `MoeSum`: the whole `expert_down` pick block and the `shared_out` row
-///   are full-width partials (the card's down projection covers its
-///   intermediate slice), summed in place - the picks ride one exchange
-///   sized `top_k` hidden rows, the shared row another.
+/// * `RouteBroadcast`: ids, pick weights and the shared gate (the router's whole output) ride three
+///   word broadcasts from card 0. Every card then computes the same experts.
+/// * `MoeSum`: the whole `expert_down` pick block and the `shared_out` row are full-width partials
+///   (the card's down projection covers its intermediate slice), summed in place. The picks ride
+///   one exchange sized `top_k` hidden rows. The shared row rides another.
 pub(super) fn run_card_moe_block(
     stack: &CardStack,
     weights: &[MoeLayerWeights<'_>],
@@ -315,10 +302,9 @@ pub(super) fn run_card_moe_block(
     }
 }
 
-/// Reads every card's ring status word and refuses - session-fatal, the
-/// rig's rule - when any gather timed out or overflowed. The refusal
-/// happens BEFORE the append queues, so a dead gather cannot write a
-/// stale row into the replicated cache.
+/// Reads every card's ring status word and refuses (session-fatal, the rig's rule) for any gather
+/// timeout or overflow. The refusal happens BEFORE the append queues, so a dead gather cannot write
+/// a stale row into the replicated cache.
 fn gate_the_gathers(stack: &CardStack) -> Result<(), EngError> {
     let mut words = Vec::with_capacity(stack.shards().len());
     for (card, shard) in stack.shards().iter().enumerate() {

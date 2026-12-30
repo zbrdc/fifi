@@ -1,4 +1,4 @@
-//! Per-lease exact-size backing reuse; idle entries never own their cache.
+//! Per-lease exact-size backing reuse. Idle entries never own their cache.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -9,9 +9,9 @@ use super::{allocation_refused, device_error, graph, native};
 
 /// Exact-size reuse is eligible at <=1 MiB, covering measured Flint decode transients.
 pub(super) const MAX_BLOCK_BYTES: usize = 1_048_576;
-/// Retain <=16 MiB requested bytes; CUDA padding is measured separately against headroom.
+/// Retain <=16 MiB requested bytes. CUDA padding is measured separately against headroom.
 pub(super) const MAX_IDLE_BYTES: usize = 16 * 1_048_576;
-/// Bound metadata and tiny allocations even when the requested-byte cap is not reached.
+/// Bound metadata and tiny allocations even below the requested-byte cap.
 const MAX_IDLE_SLOTS: usize = 256;
 
 #[cfg(all(test, feature = "cuda-fault-qualification"))]
@@ -33,12 +33,12 @@ pub(super) struct TestNativeCalls {
     free_status: Option<std::ffi::c_int>,
 }
 
-/// When a returned block must wait for the device before it goes idle.
+/// Whether a returned block must wait for the device before it goes idle.
 ///
 /// The default is a device-wide synchronize on every return. The lazy mode skips it while the
-/// adapter owns a single stream: the next user of the block is ordered behind the old one by that
-/// stream. The two things the stream does not order are host-synchronous writes into a cached
-/// block and a second stream, so those settle first (see [`AllocCache::settle`]).
+/// adapter owns a single stream. That stream orders the next user of the block behind the old user.
+/// The two things the stream does not order are host-synchronous writes into a cached block and a
+/// second stream. Thus those two settle first (see [`AllocCache::settle`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ReturnPolicy {
     lazy: bool,
@@ -203,8 +203,8 @@ impl AllocCache {
         dispatch
     }
 
-    /// The reissued-block fill, with its ordering rule: only an armed switch
-    /// pays for the settle and the host write; a served cache hit stays sync-free.
+    /// The reissued-block fill, with its ordering rule: only an armed switch pays for the settle
+    /// and the host write. A served cache hit stays sync-free.
     fn reissue_fill(&self, raw: &RawDevice) -> Result<(), EngError> {
         if !native::poison_alloc_armed() {
             return Ok(());
@@ -284,8 +284,8 @@ impl AllocCache {
         self.policy.set(self.policy.get().with_lazy(lazy));
     }
 
-    /// Synchronizes the device when blocks went idle unsynchronized, before work that the
-    /// stream does not order (a host-synchronous write, another stream) can touch them.
+    /// Synchronizes the device for blocks that went idle unsynchronized. This runs before work
+    /// that the stream does not order (a host-synchronous write, another stream) can touch them.
     pub(super) fn settle(&self) -> Result<(), EngError> {
         if self.policy.get().needs_settle() {
             self.synchronize()?;
@@ -355,7 +355,7 @@ impl AllocCache {
         })
     }
 
-    /// Sets the limits; blocks already idle stay until reused or drained.
+    /// Sets the limits. Blocks already idle stay until reused or drained.
     pub(super) fn set_limits(&self, limits: CacheLimits) {
         self.limits.set(limits);
     }

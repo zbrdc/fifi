@@ -1,14 +1,14 @@
-//! Tests of the tiered wait-add wrapper (TCAP C3). The host-only tests pin the shape limits and the
-//! source of the kernel; the device tests run the real kernel with a `MailboxPort` on a server
-//! thread that plays the CPU server (C5 will replace it): the control block is set by upload, not by
-//! classify, and every round gets the sequence it expects. Inputs are deterministic patterns derived
-//! from the sequence; no oracle data, no environment variable, no `#[ignore]`. Run with
-//! `--test-threads=1`.
+//! Tests of the tiered wait-add wrapper (TCAP C3). The host-only tests pin the shape limits
+//! and the source of the kernel. The device tests run the real kernel with a `MailboxPort` on a
+//! server thread that plays the CPU server (C5 will replace it). Upload, not classify, sets the
+//! control block. Every round gets the sequence it expects. Inputs are deterministic patterns
+//! derived from the sequence. There is no oracle data, no environment variable, and no
+//! `#[ignore]`. Run with `--test-threads=1`.
 //!
-//! Every device phase is a function that creates its own context, stream, buffers and mailbox, has
-//! only `?` inside, drops every owner when it returns and hands back plain host records; the tests
-//! assert on those records afterwards (an assertion that panics while a context is alive would
-//! latch the backend for the rest of a one-process run).
+//! Every device phase is a function that creates its own context, stream, buffers, and mailbox. It
+//! has only `?` inside, drops every owner on return, and hands back plain host records. The tests
+//! assert on those records afterward. An assertion that panics while a context is alive would latch
+//! the backend for the rest of a one-process run.
 
 use super::{CTRL_BYTES, MAX_TIMEOUT_NS, WaitAddCall, WaitAddShape, check_shape};
 use crate::EngError;
@@ -44,9 +44,9 @@ fn read(ctx: &CudaContext, buffer: &DeviceBuffer, len: usize) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-/// Element `j` of a row (`kind` 0) or a partial (`kind` 1) of sequence `k`: a finite float in
-/// [1, 2) derived from a hash of `(k, j)`, so a wrong or torn partial equals the expected one only
-/// by a 2^-23 collision per element.
+/// Element `j` of a row (`kind` 0) or a partial (`kind` 1) of sequence `k`: a finite float in [1,
+/// 2) derived from a hash of `(k, j)`. Thus a wrong or torn partial equals the expected one only by
+/// a 2^-23 collision per element.
 fn pattern(kind: u64, k: u64, j: usize) -> f32 {
     let mut x = (k << 24) ^ ((j as u64) << 1) ^ kind;
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -70,9 +70,10 @@ fn summed(row: &[f32], partial: &[f32]) -> Vec<u32> {
         .collect()
 }
 
-/// Equal bit for bit, except that any NaN equals any NaN: the payload of a NaN a sum produces is the hardware's
-/// choice (the device's add gives the canonical 0x7FFFFFFF where an x86 host gives 0xFFC00000 for an invalid operation and propagates the payload of a NaN operand), and only its being a
-/// NaN is the contract.
+/// Equal bit for bit, except that any NaN equals any NaN. The payload of a NaN that a sum produces
+/// is the hardware's choice. The device's add gives the canonical 0x7FFFFFFF. An x86 host gives
+/// 0xFFC00000 for an invalid operation and propagates the payload of a NaN operand. Only its being
+/// a NaN is the contract.
 fn same_modulo_nan(a: &[u32], b: &[u32]) -> bool {
     a.len() == b.len()
         && a.iter()
@@ -80,8 +81,9 @@ fn same_modulo_nan(a: &[u32], b: &[u32]) -> bool {
             .all(|(&x, &y)| x == y || (f32::from_bits(x).is_nan() && f32::from_bits(y).is_nan()))
 }
 
-/// The control block, the word and the residual row of one wait-add rig; the mailbox is not here
-/// because a phase owns it next to the rig and the server thread holds its port.
+/// The control block, the word, and the residual row of one wait-add rig. The mailbox is not here.
+/// The reason is that a phase owns the mailbox next to the rig,
+/// and the server thread holds its port.
 struct Rig {
     ctrl: DeviceBuffer,
     word: DeviceBuffer,
@@ -156,9 +158,10 @@ fn launch(
     ctx.tiered_wait_add(stream, call)
 }
 
-/// The interesting pairs (residual element, partial element): the signs of zero, subnormals, large
-/// magnitudes, both infinities (`Inf + -Inf` included: its NaN payload is the hardware's, so the host sum is compared modulo
-/// the payload) and the quiet NaN; with the weight 1.0 the kernel's sum is exactly `r + p`.
+/// The interesting pairs (residual element, partial element) cover five cases. They include the
+/// signs of zero, subnormals, large magnitudes, both infinities, and the quiet NaN. For
+/// `Inf + -Inf`, the NaN payload is the hardware's choice, so the test compares the host sum modulo
+/// the payload. With the weight 1.0, the kernel's sum is exactly `r + p`.
 fn special_pairs() -> Vec<(f32, f32)> {
     let sub = f32::from_bits(1);
     vec![
@@ -353,8 +356,8 @@ fn timeout_phase(hidden: usize, start_word: i32) -> Result<(i32, Vec<u32>, Durat
     Ok((rig.word(&ctx)?, rig.row_bits(&ctx, hidden)?, elapsed))
 }
 
-/// A wait nobody answers times out after its budget: bit 2 lands in the word (OR, not store: a
-/// word that already holds 4 becomes 6), every element of the row is the quiet NaN, and the call
+/// A wait that nobody answers times out after its budget. Bit 2 lands in the word via OR, not store
+/// (a word that already holds 4 becomes 6). Every element of the row is the quiet NaN. The call
 /// returns after at least the budget and well before two seconds.
 #[test]
 fn tiered_wait_add_times_out_with_its_bit_and_a_nan_row() {
@@ -431,8 +434,9 @@ fn tiered_wait_add_reports_a_server_error() {
     );
 }
 
-/// An answer that arrives 30 ms into a 2-second wait is accepted: the row is the sum and the word
-/// is untouched (a hoisted weak load of `done` never sees the answer and times out instead).
+/// The kernel accepts an answer that arrives 30 ms into a 2-second wait. The row holds the sum,
+/// and the word remains untouched. A hoisted weak load of `done` never sees the answer and times
+/// out instead.
 #[test]
 fn tiered_wait_add_accepts_an_answer_that_arrives_late() {
     if !testkit::device_present("tiered_wait_add_accepts_an_answer_that_arrives_late") {
@@ -530,8 +534,9 @@ fn ahead_phase(hidden: usize) -> Result<(i32, Vec<u32>, Duration), EngError> {
     Ok((rig.word(&ctx)?, rig.row_bits(&ctx, hidden)?, elapsed))
 }
 
-/// An answer AHEAD of the expected sequence (the control block was re-zeroed under an old mailbox) is a protocol fault: bit 1
-/// of the word, the NaN row, and no wait for the deadline.
+/// An answer AHEAD of the expected sequence (the control block was re-zeroed under an old
+/// mailbox) is a protocol fault. It sets bit 1 of the word, writes the NaN row, and does not wait
+/// for the deadline.
 #[test]
 fn tiered_wait_add_faults_on_an_answer_that_is_ahead() {
     if !testkit::device_present("tiered_wait_add_faults_on_an_answer_that_is_ahead") {
@@ -556,9 +561,9 @@ struct Rounds {
     first_note: Option<String>,
 }
 
-/// 2,000 launches on one mailbox, each with a fresh residual, control block (sequence k) and
-/// partial; one server thread answers in order, told each sequence by the host only after the
-/// launch is queued, and every result is checked bitwise against the host sum.
+/// 2,000 launches on one mailbox, each with a fresh residual, control block (sequence k),
+/// and partial. One server thread answers in order. The host tells that thread each sequence only
+/// after queuing the launch. The test checks every result bitwise against the host sum.
 fn rounds_phase(hidden: usize, rounds: u64) -> Result<Rounds, EngError> {
     let ctx = CudaContext::new()?;
     let stream = ctx.stream()?;
@@ -722,9 +727,9 @@ fn refusal_cases() -> Vec<(&'static str, Vec<Edit>, Option<&'static str>)> {
     ]
 }
 
-/// The device phase of the refusal test: each case is one call; the result is the error text, or
-/// `None` when the call went through. Then the three extra cases: a written range over another
-/// range, and a hidden that differs from the mailbox's.
+/// The device phase of the refusal test. Each case is one call. The result is the error text,
+/// or `None` for a call that went through. Then follow three extra cases: a written range over
+/// another range, and a hidden that differs from the mailbox's.
 fn refusal_phase(hidden: usize) -> Result<Vec<Option<String>>, EngError> {
     let ctx = CudaContext::new()?;
     let stream = ctx.stream()?;
@@ -757,9 +762,9 @@ fn refusal_phase(hidden: usize) -> Result<Vec<Option<String>>, EngError> {
     Ok(out)
 }
 
-/// The wrapper refuses a short range, a misaligned range, a written range over another range and a
-/// hidden that differs from the mailbox's, each with its own text before any launch, and accepts
-/// the exact call.
+/// The wrapper refuses four bad inputs, each with its own text before any launch. Those inputs are
+/// a short range, a misaligned range, a written range over another range, and a hidden that differs
+/// from the mailbox's. It accepts the exact call.
 #[test]
 fn the_wrapper_refuses_bad_ranges_with_their_own_text() {
     if !testkit::device_present("the_wrapper_refuses_bad_ranges_with_their_own_text") {
@@ -903,10 +908,11 @@ fn the_wait_add_source_keeps_its_acquire_relaxed_and_nan_semantics() {
     );
 }
 
-/// The compiled kernel: the PTX of `tiered_wait_add_k` polls `done` with an acquire at system scope and never with a relaxed
-/// or volatile load, sleeps between polls, and reads the partial with exactly as many relaxed system loads as it reads
-/// residual elements with plain ones (one each per element): a hoisted acquire, a relaxed poll or a plain partial load
-/// changes these counts. Skipped when there is no nvcc, unless `INFERENCE_CUDA_REQUIRE_DEVICE` is set.
+/// For the compiled kernel, the PTX of `tiered_wait_add_k` polls `done` with an acquire at system
+/// scope, never with a relaxed or volatile load. It sleeps between polls. It reads the partial with
+/// exactly as many relaxed system loads as it reads residual elements with plain loads (one each
+/// per element). A hoisted acquire, a relaxed poll, or a plain partial load changes these counts.
+/// Without nvcc and without `INFERENCE_CUDA_REQUIRE_DEVICE` set, the test skips.
 #[test]
 fn the_compiled_wait_add_polls_with_an_acquire_and_reads_the_partial_relaxed() {
     let files = [

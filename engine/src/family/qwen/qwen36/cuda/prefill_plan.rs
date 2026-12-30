@@ -1,18 +1,18 @@
 //! The pure plan of chunked prefill: the two-term chunk policy and the chunk list, the admission
 //! rule, and the arena tensor list of one chunk.
 //!
-//! Host arithmetic only: no CUDA call. It sits in `family::qwen::qwen36::cuda`, so it compiles with
-//! that module (`native-cuda` on Linux) and not in the default feature set; it calls the
-//! `kernels::cuda` sizing functions, and `kernels::cuda` never calls back. Every tensor size is
-//! the output of the function that owns the formula (the sister wrappers, `gemm_q`, the
-//! router and norm wrappers, `mixer_geometry`); the offsets come from `plan_arena`. Lifetimes
-//! are phases of one layer, as in `step_plan`: a layer runs the DeltaNet block (`D*`) or the
-//! attention block (`A*`), so their tensors may alias.
+//! Host arithmetic only, with no CUDA call. This module sits in `family::qwen::qwen36::cuda`.
+//! Thus it compiles with `native-cuda` on Linux and not in the default feature set. It calls the
+//! `kernels::cuda` sizing functions, and `kernels::cuda` never calls back. Every tensor size comes
+//! from the function that owns the formula: the sister wrappers, `gemm_q`, the router and norm
+//! wrappers, or `mixer_geometry`. The offsets come from `plan_arena`. Lifetimes are phases of one
+//! layer, as in `step_plan`. A layer runs the DeltaNet block (`D*`) or the attention block (`A*`),
+//! so their tensors may alias.
 //!
-//! Admission charges the computed `plan_arena` total plus a flat `part` (the design's rows are
-//! inputs of the reproduction tests only). The attention `part` buffer is its own allocation
-//! outside the arena; its real size is reported in [`ChunkCost`] beside the flat 64 MiB charge,
-//! which this plan keeps until a decision on the difference.
+//! Admission charges the computed `plan_arena` total plus a flat `part`. The design's rows are
+//! inputs of the reproduction tests only. The attention `part` buffer is its own allocation outside
+//! the arena. [`ChunkCost`] reports its real size beside the flat 64 MiB charge. This plan keeps
+//! that flat charge until a decision on the difference.
 
 use super::dims::{KvMode, StepDims, StepOptions};
 use super::prefill::{COLD_CHANNELS_MAX, tiered_bounds_ints};
@@ -43,15 +43,15 @@ use crate::{
 /// The chunk sizes a session arena may be built for, largest first. The largest is also the default
 /// of the `qwen36.prefill_chunk` cap: absent means no cap.
 pub(crate) const M_LADDER: [usize; 5] = [2048, 1024, 512, 256, 128];
-/// Only offered by the default-off tiered experiment; the normal ladder stays unchanged.
+/// Offered only by the default-off tiered experiment. The normal ladder stays unchanged.
 pub(super) const LARGE_M_LADDER: [usize; 6] = [4096, 2048, 1024, 512, 256, 128];
-/// A chunk size is admitted only if at least this many device bytes stay spare.
-/// Canonical value in the shared `admission_sketch`, shared with the preflight estimate.
+/// Admits a chunk size only with at least this many spare device bytes. The canonical value lives
+/// in the shared `admission_sketch`, which the preflight estimate also uses.
 pub(crate) const SPARE_MIN: usize = crate::family::admission_sketch::PREFILL_SPARE_MIN_BYTES;
 /// The flat device charge for the attention `part` buffer in every admission row.
 pub(crate) const PART_CHARGE: usize = CPF_ATTN_PART_CAP;
-/// The sketch copy of the part charge must equal the kernel cap it mirrors;
-/// a retuned `CPF_ATTN_PART_CAP` that leaves the sketch behind fails the build.
+/// The sketch copy of the part charge must equal the kernel cap it mirrors. A retuned
+/// `CPF_ATTN_PART_CAP` that leaves the sketch behind fails the build.
 const _: () = assert!(PART_CHARGE == crate::family::admission_sketch::PREFILL_PART_CHARGE_BYTES);
 
 fn overflow() -> EngError {
@@ -79,31 +79,30 @@ fn word_bytes(parts: &[usize]) -> Result<usize, EngError> {
 pub(crate) use crate::family::prefill::admission::{Admission, ChunkCost, Extra};
 
 impl Admission {
-    /// The Qwen3.6 rule: the ladder, the flat part charge and the spare minimum bind here, so
-    /// every Qwen3.6 call site (and the plan tests' literals) stays a one-argument
-    /// constructor.
+    /// The Qwen3.6 rule binds the ladder, the flat part charge, and the spare minimum here.
+    /// Thus every Qwen3.6 call site and plan-test literal stays a one-argument constructor.
     pub(crate) fn qwen36(device_budget: usize) -> Self {
         Self::new(device_budget, PART_CHARGE, SPARE_MIN, &M_LADDER)
     }
 }
 
-/// KV bytes of a session of `window` positions: the pool's exact bytes per position, without
-/// `KvPool`'s per-plane `STATE_ALIGN` rounding (at most 255 B a plane, 40 planes at `Int8G32` —
-/// about 10 KiB; zero at `Fp16` on this model, whose planes are whole multiples of the alignment).
-/// The admission state term is the whole layout ([`state_bytes`]); this exact figure is the input
-/// of the design-reproduction tests.
+/// KV bytes of a session of `window` positions. This is the pool's exact bytes per position,
+/// without `KvPool`'s per-plane `STATE_ALIGN` rounding. The rounding adds at most 255 B a plane,
+/// or about 10 KiB across 40 planes at `Int8G32`. It is zero at `Fp16` on this model, whose planes
+/// are whole multiples of the alignment. The admission state term is the whole layout
+/// ([`state_bytes`]). This exact figure is the input of the design-reproduction tests.
 pub(crate) fn kv_bytes(dims: &StepDims, mode: KvMode, window: usize) -> Result<usize, EngError> {
     KvPool::bytes_per_token(dims, mode)?
         .checked_mul(window)
         .ok_or_else(overflow)
 }
 
-/// The state term of the admission sum: [`StateLayout::bytes`] of a session of `window` positions
-/// and `delta_slots` DeltaNet slots — the pool, the KV and the persistent words — because
-/// `ResidentState::allocate` allocates all three together after the budget snapshot. The KV mode
-/// flows through the layout, so `Fp16` and `Int8G32` keep their own figures; the decode arena, the
-/// workspace and a prefill arena are separate terms (the [`StateLayout::bytes`] doc). The options
-/// fields no pool reads (`forked_experts`, `tiered`, `layout`) sit at the stage-1 defaults.
+/// The state term of the admission sum is [`StateLayout::bytes`] for `window` positions
+/// and `delta_slots` DeltaNet slots. This includes the pool, the KV, and the persistent words,
+/// because `ResidentState::allocate` allocates all three together after the budget snapshot. The KV
+/// mode flows through the layout, so `Fp16` and `Int8G32` keep their own figures. The decode arena,
+/// the workspace, and a prefill arena are separate terms (see the [`StateLayout::bytes`] doc). The
+/// options fields no pool reads (`forked_experts`, `tiered`, `layout`) sit at the stage-1 defaults.
 pub(crate) fn state_bytes(
     dims: &StepDims,
     mode: KvMode,
@@ -153,11 +152,10 @@ pub(crate) enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChunkSlot {
     Hidden,
-    /// The card plans' permanent zero row (`m * hidden` f32): the arena is
-    /// zero-filled at build and nothing ever writes this slot, so card 1's
-    /// MoE combine reads it as the residual of its `CombineOut::To`
-    /// partial - the exchange then sums card 0's residual-included output
-    /// with card 1's partial alone.
+    /// The card plans' permanent zero row (`m * hidden` f32). The arena is zero-filled at build
+    /// and nothing ever writes this slot. Thus card 1's MoE combine reads it as the residual of its
+    /// `CombineOut::To` partial. The exchange then sums card 0's residual-included output with card
+    /// 1's partial alone.
     Zero,
     IdsTok,
     X,
@@ -197,8 +195,9 @@ pub(crate) enum ChunkSlot {
 
 type Row = (ChunkSlot, usize, Phase, Phase);
 
-/// The tensors that live across blocks: the residual stream, the norm rows and their `xf`
-/// sinks (written, never read in prefill), the first quantize and the stream-k fixup range.
+/// The tensors that live across blocks: the residual stream, the norm rows, and their `xf` sinks.
+/// Prefill writes the sinks and never reads them. This group also holds the first quantize and the
+/// stream-k fixup range.
 fn common_rows(g: &MixerGeometry, m: usize, nsm: usize, card: bool) -> Result<Vec<Row>, EngError> {
     use {ChunkSlot as S, Phase::*};
     let hidden = row_bytes(m, g.hidden).ok_or_else(overflow)?;
@@ -333,11 +332,11 @@ fn moe_rows_with(
     ])
 }
 
-/// The tensors of a chunk of `m` rows, in the order of the plan table, for a device with `nsm`
-/// SMs (the runtime device fact that sizes the fixup range; never a literal here). `m` is in
-/// `1..=4096` (the chunk cap of `gemm_q`). Smaller chunks of a session use prefixes of the
-/// tensors planned for its `M_sess`: every slot grows with `m` except the `xf` sinks, whose
-/// planned size carries the 1-row fragment floor because `xf_bytes` is not monotone in `m`.
+/// The tensors of a chunk of `m` rows, in plan-table order, for a device with `nsm` SMs. The SM
+/// count is the runtime device fact that sizes the fixup range, never a literal here. `m` is in
+/// `1..=4096`, the chunk cap of `gemm_q`. Smaller chunks of a session use prefixes of the tensors
+/// planned for its `M_sess`. Every slot grows with `m` except the `xf` sinks. Their planned size
+/// carries the 1-row fragment floor because `xf_bytes` is not monotone in `m`.
 pub(crate) fn chunk_tensors(
     dims: &StepDims,
     m: usize,
@@ -353,10 +352,9 @@ pub(crate) fn chunk_tensors(
     )
 }
 
-/// The card twin: the same slot plan over the CARD's geometry and the
-/// card's inter-dimensional MoE facts (its slices of the projections and
-/// expert stacks), so each card's arena carries exactly its narrower
-/// buffers.
+/// The card twin uses the same slot plan over the card's geometry and inter-dimensional MoE facts.
+/// Those facts are its slices of the projections and expert stacks. Thus each card's arena carries
+/// exactly its narrower buffers.
 pub(crate) fn chunk_tensors_for(
     dims: &StepDims,
     g: &MixerGeometry,
@@ -409,8 +407,8 @@ fn chunk_tensors_inner(
         .collect())
 }
 
-/// The cost of one chunk size: the `plan_arena` total of [`chunk_tensors`] and the real bytes of
-/// the attention `part` buffer, whose split plan depends on `nsm` and not on the key count.
+/// The cost of one chunk size is the `plan_arena` total of [`chunk_tensors`] plus the attention
+/// `part` buffer's real bytes. That buffer's split plan depends on `nsm` and not on the key count.
 pub(crate) fn chunk_cost(dims: &StepDims, m: usize, nsm: usize) -> Result<ChunkCost, EngError> {
     let tensors: Vec<ArenaTensor> = chunk_tensors(dims, m, nsm)?
         .into_iter()
@@ -430,11 +428,11 @@ pub(crate) fn chunk_costs(dims: &StepDims, nsm: usize) -> Result<Vec<ChunkCost>,
     M_LADDER.iter().map(|&m| chunk_cost(dims, m, nsm)).collect()
 }
 
-/// Whether the prefill admission keeps a chunk arena at all for a start whose resident state is
-/// `state` bytes: the smallest rung of the ladder passes the admission's own rule with `budget`
-/// device bytes (free after the weight load, less the headroom), the decode arena, and the
-/// device prefix tip. The card choice asks this before it sizes the context, so it cannot pick a
-/// context whose state leaves the prefill one token per step.
+/// Whether the prefill admission keeps a chunk arena for a startup whose resident state is `state`
+/// bytes. This holds where the smallest ladder rung passes the admission's own rule using `budget`
+/// device bytes, the decode arena, and the device prefix tip. That budget is the free device memory
+/// after the weight load, less the headroom. The card choice asks this before it sizes the context.
+/// Thus it cannot pick a context whose state leaves the prefill one token per step.
 pub(crate) fn smallest_chunk_passes(
     dims: &StepDims,
     nsm: usize,

@@ -1,20 +1,18 @@
 //! The neutral half of the fixed CUDA admission ledger.
 //!
-//! Pure arithmetic and kernel-owned constants every estimate and every
-//! family's admission share: the context-search step and its wrapper over
-//! the device-budget search, the KV8 staging arithmetic (a checked mirror
-//! of the kernel wrapper's), the sketch type that sums a demand, and the
-//! chunked-attention part charge, which equals the kernel cap. The family
-//! The fixed-CUDA admission policy constants shared by the families (margin,
-//! spare minimum, uncertainty band) live here beside the kernel-tied part
-//! charge; measured floors stay with the families that measured them.
+//! Pure arithmetic and kernel-owned constants shared by every estimate and every family's
+//! admission. These include the context-search step and its wrapper over the device-budget search,
+//! and the KV8 staging arithmetic (a checked mirror of the kernel wrapper's). They also include the
+//! sketch type that sums a demand, and the chunked-attention part charge, which equals the kernel
+//! cap. The fixed-CUDA admission policy constants shared by the families (margin, spare minimum,
+//! uncertainty band) live here beside the kernel-tied part charge. Measured floors stay with the
+//! families that measured them.
 
 use crate::EngError;
 
-/// The flat per-part charge of chunked attention, equal to the kernel cap
-/// `CPF_ATTN_PART_CAP` (64 MiB). A kernel-side plan defines its part charge
-/// from the kernel constant and const-asserts the two agree, so a retuned
-/// kernel cap cannot leave this copy behind.
+/// The flat per-part charge of chunked attention, equal to the kernel cap `CPF_ATTN_PART_CAP` (64
+/// MiB). A kernel-side plan defines its part charge from the kernel constant and const-asserts the
+/// two agree. Thus a retuned kernel cap cannot leave this copy behind.
 pub(crate) const PREFILL_PART_CHARGE_BYTES: usize = crate::family::mem::DEVICE.part_charge as usize;
 
 /// The headroom the fixed CUDA admission keeps below measured free VRAM
@@ -27,30 +25,29 @@ pub(crate) const FIXED_ADMISSION_MARGIN_BYTES: usize =
 /// (`SPARE_MIN` in `cuda::prefill_plan`). Canonical value.
 pub(crate) const PREFILL_SPARE_MIN_BYTES: usize = crate::family::mem::DEVICE.spare_min as usize;
 
-/// The measurement gap an estimate cannot close: probe free VRAM versus the
-/// serving process's own post-load reading varies by a few hundred MiB with
-/// driver state and baseline residency. Slack within this band of the budget
-/// boundary is reported as borderline; load-time admission decides.
+/// The measurement gap an estimate cannot close. Probe free VRAM versus the serving process's own
+/// post-load reading varies by a few hundred MiB with driver state and baseline residency. The
+/// estimate reports slack within this band of the budget boundary as borderline. Load-time
+/// admission decides.
 pub(crate) const ADMISSION_UNCERTAINTY_BAND_BYTES: u64 =
     crate::family::mem::DEVICE.uncertainty_band;
 
 /// The step of the context search, and the least context it tries.
 pub(crate) const CONTEXT_SEARCH_STEP: u32 = 1024;
 
-/// The largest context, a multiple of [`CONTEXT_SEARCH_STEP`] and below `requested`, for which
-/// `fits` holds; `None` when not even one step fits (or `requested` is at most one step). `fits`
-/// must be monotone (a longer context never fits where a shorter one does not) and `requested` is
-/// assumed not to fit: it is never asked. Shared by the `fifisrv check` proposal and the
+/// The largest context, a multiple of [`CONTEXT_SEARCH_STEP`] and below `requested`, for
+/// which `fits` holds. Returns `None` for no fitting step or for `requested` at most one step.
+/// `fits` must be monotone: a longer context never fits where a shorter one does not. `requested`
+/// is assumed not to fit and is never asked. Shared by the `fifisrv check` proposal and the
 /// expert-budget search, so both bisect the same way.
 pub(crate) fn largest_fitting_context(requested: u32, fits: &dyn Fn(u32) -> bool) -> Option<u32> {
     crate::family::device_budget::largest_fitting(requested, CONTEXT_SEARCH_STEP, fits)
 }
 
-/// A demand's verdict against a measured budget, with the band around the
-/// boundary as its own case. Capability's report layer maps this onto its
-/// serialized `ResourceFit` (`Borderline` becomes `Unknown` plus the
-/// borderline flag); the families' entries and the estimate arms share this
-/// one rule so the two never drift apart.
+/// A demand's verdict against a measured budget, with the band around the boundary as its own case.
+/// Capability's report layer maps this onto its serialized `ResourceFit` (`Borderline` becomes
+/// `Unknown` plus the borderline flag). The families' entries and the estimate arms share this one
+/// rule so the two never drift apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BandVerdict {
     Fits,
@@ -58,9 +55,8 @@ pub(crate) enum BandVerdict {
     DoesNotFit,
 }
 
-/// Slack at or above the band fits; inside the band (either side) the
-/// verdict is borderline - the caller's authority decides; below the
-/// negative band the demand does not fit.
+/// Slack at or above the band fits. Inside the band on either side, the verdict is borderline
+/// and the caller's authority decides. Below the negative band, the demand does not fit.
 pub(crate) fn band_verdict(slack: i128, band: i128) -> BandVerdict {
     if slack >= band {
         BandVerdict::Fits
@@ -71,17 +67,16 @@ pub(crate) fn band_verdict(slack: i128, band: i128) -> BandVerdict {
     }
 }
 
-/// Whether a proposal (a largest fitting context) is worth searching for:
-/// only when the per-position charge exists and the configured context is
-/// not a confident fit. Both the capability estimate and the family's
-/// preflight rows call this; the gate exists once.
+/// Whether a proposal (a largest fitting context) is worth searching for. That holds only with a
+/// per-position charge and a configured context that is not a confident fit. Both the capability
+/// estimate and the family's preflight rows call this. The gate exists once.
 pub(crate) fn proposal_needed(per_position: u64, verdict: BandVerdict) -> bool {
     per_position > 0 && verdict != BandVerdict::Fits
 }
 
-/// The bytes of the time-major FP16 staging cache for `capacity` rows. Same
-/// checked arithmetic the kernel wrapper runs; canonical here so an estimate
-/// and an admission compute the same number.
+/// The bytes of the time-major FP16 staging cache for `capacity` rows. Uses the same checked
+/// arithmetic the kernel wrapper runs. It is canonical here so an estimate and an admission compute
+/// the same number.
 pub(crate) fn kv8_staging_bytes(
     capacity: usize,
     n_kv_head: usize,
@@ -95,11 +90,10 @@ pub(crate) fn kv8_staging_bytes(
         .ok_or_else(|| EngError::BadRequest("kv8 staging size is zero or overflows".into()))
 }
 
-/// The fixed-admission demand an estimate charges against free VRAM after the
-/// weights: cache plus fixed state plus the prefix device tip (exact), the
-/// staged KV8 rows (exact), the part charge (kernel-owned), and the family
-/// policy terms - spare minimum, admission margin, runtime overhead floor -
-/// filled by the composer.
+/// The fixed-admission demand an estimate charges against free VRAM after the weights. It covers
+/// the cache, fixed state, prefix device tip (exact), staged KV8 rows (exact), and part charge
+/// (kernel-owned). It also covers the family policy terms filled by the composer: spare minimum,
+/// admission margin, and runtime overhead floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdmissionSketch {
     pub state_bytes: u64,
@@ -111,8 +105,8 @@ pub(crate) struct AdmissionSketch {
 }
 
 impl AdmissionSketch {
-    /// The total charged after the weights are resident; checked because the
-    /// caller composes untrusted directory sizes into `state_bytes`.
+    /// The total charged after the weights are resident. It is checked because the caller composes
+    /// untrusted directory sizes into `state_bytes`.
     pub(crate) fn total_after_weights(&self) -> Result<u64, EngError> {
         let mut sum = self.state_bytes;
         for term in [
@@ -170,9 +164,9 @@ pub(crate) fn admission_demand(
     }
 }
 
-/// Builds a paper CUDA admission demand closure over `spec` given `per_position` KV bytes,
-/// `fixed_state_bytes` (counted both for live state and the device-tip prefix copy), and whether
-/// staged KV8 rows apply (`staged_kv8`).
+/// Builds a paper CUDA admission demand closure over `spec`. It takes `per_position` KV bytes,
+/// `fixed_state_bytes` (counted for both live state and the device-tip prefix copy),
+/// and `staged_kv8` (whether staged KV8 rows apply).
 #[allow(
     clippy::type_complexity,
     reason = "returns (per_position, state_bytes, demand_closure) together"
@@ -244,7 +238,8 @@ pub(crate) fn largest_fitting_cuda(
     largest_fitting_context(requested, &fits)
 }
 
-/// Configured context's [`BandVerdict`] and largest fitting proposal when worth searching.
+/// Configured context's [`BandVerdict`], plus the largest fitting proposal where searching
+/// is worthwhile.
 pub(crate) fn cuda_verdict_and_proposal(
     free: u64,
     weights: u64,

@@ -1,8 +1,9 @@
-//! The pinned model's host-side facts shared by the stage 1 gate and the serve start: the rotary
-//! dimension, the free-after-load floor of the memory admission, and the head width of the pinned
-//! model. The gate's qualified loop and the server's CUDA start read the SAME constants, so a
-//! divergence between the two admission checks is impossible. Pure host arithmetic: no context, no
-//! device, so a missing file or a bad rule fails in seconds, not after a 20 GB upload.
+//! The pinned model's host-side facts shared by the stage 1 gate and the serve start. These are the
+//! rotary dimension, the free-after-load floor of the memory admission, and the head width of the
+//! pinned model. The gate's qualified loop and the server's CUDA start read the SAME constants,
+//! so a divergence between the two admission checks is impossible. This is pure host arithmetic
+//! with no context and no device. Thus a missing file or a bad rule fails in seconds, not after a
+//! 20 GB upload.
 
 use super::super::host::HostShape;
 use super::dims::StepDims;
@@ -11,12 +12,12 @@ use crate::{
     family::{QWEN3_6_35B_A3B, gguf_model::Inventory},
 };
 
-/// Rotary dimension of the pinned model (head_dim 256 times the partial-rotary factor 0.25);
-/// the GGUF carries no config.json, and the resident-step test fixtures name the same 64.
-/// Aliases the ungated single pinned fact in `settings.rs`.
+/// Rotary dimension of the pinned model (head_dim 256 times the partial-rotary factor 0.25). The
+/// GGUF carries no config.json, and the resident-step test fixtures name the same 64. Aliases the
+/// ungated single pinned fact in `settings.rs`.
 pub(super) const ROTARY_DIM: u32 = super::super::settings::ROTARY_DIM;
-/// Less than this many bytes free after the load is a typed refusal, not an error.
-/// The default floor; `min_free_after_load` carries the `Q36_CUDA_MIN_FREE_MIB` override of it.
+/// Less than this many bytes free after the load is a typed refusal, not an error. This is the
+/// default floor. `min_free_after_load` carries the `Q36_CUDA_MIN_FREE_MIB` override of it.
 const MIN_FREE_AFTER_LOAD_DEFAULT: usize = crate::family::mem::DEVICE.load_headroom as usize;
 const MIN_FREE_MIB_VAR: &str = "Q36_CUDA_MIN_FREE_MIB";
 const MIN_FREE_MIB_FLOOR: usize = 256;
@@ -45,9 +46,10 @@ fn min_free_mib(value: Option<&std::ffi::OsStr>) -> Result<usize, EngError> {
     })
 }
 
-/// The free-after-load floor of the memory admission, the same bytes for the gate's qualified
-/// loop and the server's CUDA start: the default, or the first read of `Q36_CUDA_MIN_FREE_MIB`
-/// cached for the process. Parsed once so the two admission checks cannot diverge mid-run.
+/// The free-after-load floor of the memory admission, identical in bytes for the gate's qualified
+/// loop and the server's CUDA start. It is the default, or the first read of
+/// `Q36_CUDA_MIN_FREE_MIB` cached for the process. Parsed once so the two admission checks cannot
+/// diverge mid-run.
 pub(super) fn min_free_after_load() -> Result<usize, EngError> {
     static FLOOR: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let parsed =

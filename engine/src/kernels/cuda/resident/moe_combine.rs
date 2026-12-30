@@ -1,40 +1,43 @@
-//! The MoE combine of the resident decode step: the residual plus the picks summed in pick order
-//! plus the optional gated shared term, in one launch.
+//! The MoE combine of the resident decode step, executed in one launch. It sums the residual, the
+//! picks in pick order, and the optional gated shared term.
 //!
-//! The combine is a small separate kernel, not fused into the expert kernel, and it sums the
-//! picks in a fixed order in registers so that the result does not depend on scheduling.
+//! The combine is a small separate kernel, not fused into the expert kernel. It sums the picks in a
+//! fixed order in registers. Thus the result does not depend on scheduling.
 //!
 //! [`CudaContext::moe_combine`] queues one kernel on a [`DeviceStream`] and returns. It allocates
-//! nothing, copies nothing and never synchronizes; a fault in the queued work surfaces at the next
-//! synchronize of the stream. The caller owns the order: `down`, `weights`, the shared pair and
-//! `res` must hold their data before the call is queued (an event or the same stream), and `out`
-//! is read only behind the stream.
+//! nothing, copies nothing, and never synchronizes. A fault in the queued work surfaces at the next
+//! synchronize of the stream. The caller owns the order. `down`, `weights`, the shared pair,
+//! and `res` must hold their data before the caller queues the call (via an event or the same
+//! stream). The caller reads `out` only behind the stream.
 //!
-//! For every token `t` and column `j`, each operation rounded alone (no fused multiply-add) and in
-//! this order: `s = w[t][0] * down[t][0][j]` (the sum starts at the first product, so a `-0`
-//! stays `-0` as in ggml); `s = s + w[t][i] * down[t][i][j]` for `i = 1 .. top_k - 1`;
-//! `s = s + shared_gate[t] * shared[t][j]` when the shared pair is given; and
-//! `out[t][j] = res[t][j] + s`. This is the association of the pinned llama.cpp graph,
-//! `res + (S + g * shared)` with `S` the pick-order sum.
+//! For every token `t` and column `j`, the kernel rounds each operation alone (no fused
+//! multiply-add) in four steps. First, `s = w[t][0] * down[t][0][j]`. The initial sum is the
+//! first product, so a `-0` stays `-0` as in ggml. Second, `s = s + w[t][i] * down[t][i][j]` for
+//! `i = 1 .. top_k - 1`. Third, with a shared pair present,
+//! `s = s + shared_gate[t] * shared[t][j]`. Fourth, `out[t][j] = res[t][j] + s`. This matches the
+//! association of the pinned llama.cpp graph, `res + (S + g * shared)`, with `S` as the
+//! pick-order sum.
 //!
-//! The weights and the gate are applied as the router wrote them: it has already applied the
-//! softmax, the renormalization and the sigmoid of the shared gate (and, for a family that has one,
-//! the expert-weights scale). The combine applies no second sigmoid, no softmax and no
-//! renormalization, tests no weight for zero and clamps nothing.
+//! The combine applies the weights and the gate exactly as the router wrote them. The router
+//! already applied the softmax, the renormalization, and the sigmoid of the shared gate. For a
+//! family with an expert-weights scale, the router also applied that scale. The combine applies
+//! no second sigmoid, no softmax, and no renormalization. It tests no weight for zero
+//! and clamps nothing.
 //!
-//! NaN is preserved by IEEE propagation. A faulty router row has ids -1, weights 0 and gate 0;
-//! `matmul_expert` writes NaN to every `down` row of a bad id, and `0 * NaN` is NaN, so the whole
-//! output row is NaN. The limit: the combine trusts the NaN of `matmul_expert`. A faulty row whose
-//! `down` rows are finite (a caller that skipped `matmul_expert`) gives `res`.
+//! IEEE propagation preserves NaN. A faulty router row has ids -1, weights 0, and gate 0.
+//! `matmul_expert` writes NaN to every `down` row of a bad id. Because `0 * NaN` is NaN, the whole
+//! output row is NaN. The limit is that the combine trusts the NaN of `matmul_expert`. A faulty row
+//! whose `down` rows are finite (from a caller that skipped `matmul_expert`) gives `res`.
 //!
 //! In place: [`CombineOut::InPlace`] writes `res`. Each thread reads and writes only its own four
 //! columns, so the result equals the out-of-place one byte for byte.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a rejection from the
-//! native layer latches the backend terminal. In order: the backend is usable; the stream and every
-//! range belong to this context; the shape (see [`check_shape`]); each range holds what the call
-//! uses and starts at its alignment; the range the call writes overlaps no input. The native entry
-//! and the C entry repeat these checks. A refused call changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call, because a native rejection
+//! latches the backend terminal. The rules run in this order. First, the backend is usable. Second,
+//! the stream and every range belong to this context. Third, the shape passes [`check_shape`].
+//! Fourth, each range holds what the call uses and has its required alignment. Fifth, the range
+//! that the call writes overlaps no input. The native entry and the C entry repeat these checks. A
+//! refused call changes nothing.
 
 use std::ffi::c_int;
 
@@ -55,7 +58,7 @@ pub(crate) struct CombineShape {
     pub(crate) m: usize,
     pub(crate) n: usize,
     pub(crate) top_k: usize,
-    /// Floats from the start of one `down` row to the next.
+    /// Floats from the first element of one `down` row to the next.
     pub(crate) ld_down: usize,
 }
 
@@ -101,14 +104,14 @@ fn product(factors: &[usize]) -> Result<usize, EngError> {
     super::super::checked_product(factors, overflow)
 }
 
-/// The bytes of `res`, of `out` and of the shared row: `4 * m * n`. Returns `BadRequest` when the
-/// product overflows.
+/// The bytes of `res`, of `out`, and of the shared row: `4 * m * n`. Returns `BadRequest` on
+/// product overflow.
 pub(crate) fn combine_row_bytes(shape: &CombineShape) -> Result<usize, EngError> {
     product(&[shape.m, shape.n, 4])
 }
 
 /// The bytes of `down`: `4 * ((m * top_k - 1) * ld_down + n)`, the last row without its stride
-/// padding. Returns `BadRequest` when the product overflows or `m * top_k` is 0.
+/// padding. Returns `BadRequest` on product overflow or for `m * top_k` equal to 0.
 pub(crate) fn combine_down_bytes(shape: &CombineShape) -> Result<usize, EngError> {
     let last_row = product(&[shape.m, shape.top_k])?
         .checked_sub(1)

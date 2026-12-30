@@ -5,22 +5,21 @@
 //! output RMSNorm, and the reused decode conv (`gdn_conv`, called unedited with `m = M`) that
 //! feeds it. MoE: `swiglu_rows`, the M-row SwiGLU of the MoE path.
 //!
-//! This tree follows the recipe of `resident/` (its doc says how to add a kernel): one file
-//! per kernel, `prefill/<n>.rs` with `prefill/<n>/tests.rs`, declared by one line at the end
-//! of this file; the raw FFI lives in the child modules of `native/prefill.rs`. A wrapper
-//! checks every argument, then queues its kernels on a [`DeviceStream`] and returns; it
-//! allocates nothing, copies nothing and never synchronizes, and every range is converted
-//! with `raw_range` and queued through `launch_on` with `Claim::of` and `require_apart`.
+//! This tree follows the recipe of `resident/` (its doc says how to add a kernel). It uses one file
+//! per kernel: `prefill/<n>.rs` with `prefill/<n>/tests.rs`, declared by one line at the end of
+//! this file. The raw FFI lives in the child modules of `native/prefill.rs`. A wrapper checks every
+//! argument, then queues its kernels on a [`DeviceStream`] and returns. It allocates nothing,
+//! copies nothing, and never synchronizes. It converts every range with `raw_range` and queues it
+//! through `launch_on` with `Claim::of` and `require_apart`.
 //!
-//! Prefill is eager and no launch reads or writes a `StepParams` field: `p0` and `m` are
-//! launch arguments, checked by the host before any launch and again on the device, and a
-//! bound violation ORs mask 8 of the optional prefill status word. `kernels::cuda` calls into
-//! `family` only to name a capability gate's refusal in the hardware capability record, as the
-//! other family-facing helpers here already do (`kv_ring::ring_admits`). Every geometry value
-//! stays a run-time argument of the entries, the
-//! plan and the sizing: head_dim 256 with 8 query heads per kv head is the compiled attention
-//! case, head_dim 128 is the compiled DeltaNet case, and any other value is a typed refusal
-//! before any launch.
+//! Prefill is eager and no launch reads or writes a `StepParams` field. `p0` and `m` are launch
+//! arguments. The host checks them before any launch, and the device checks them again. A bound
+//! violation ORs mask 8 of the optional prefill status word. `kernels::cuda` calls into `family`
+//! only to name a capability gate's refusal in the hardware capability record. The other
+//! family-facing helpers here already do the same (`kv_ring::ring_admits`). Every geometry value
+//! stays a run-time argument of the entries, the plan, and the sizing. The compiled attention case
+//! is head_dim 256 with 8 query heads per kv head. The compiled DeltaNet case is head_dim 128. Any
+//! other value is a typed refusal before any launch.
 //!
 //! This parent carries no staging attribute (like `resident/mod.rs`): it holds no code, and
 //! each child file carries its own.

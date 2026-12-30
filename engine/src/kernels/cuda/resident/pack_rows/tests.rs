@@ -1,8 +1,8 @@
-//! Tests of the pack kernel of a K-row verify window: the
-//! `[K][ld]` rows come out byte for byte, for the two layouts the step uses (z of a DeltaNet layer
-//! beside the beta/alpha columns, q/k/v of an attention layer), with NaN payloads, signed zeros and
-//! denormals among the data; the columns no segment covers are not written; every refusal is a
-//! `BadRequest` before any native call. A host without a device skips them.
+//! Tests of the pack kernel of a K-row verify window. The `[K][ld]` rows come out byte for byte for
+//! the two layouts the step uses. Those layouts are z of a DeltaNet layer beside the beta/alpha
+//! columns, and q/k/v of an attention layer. The data includes NaN payloads, signed zeros
+//! and denormals. The kernel does not write columns that no segment covers. Every refusal is a
+//! `BadRequest` before any native call. A host without a device skips these tests.
 
 use super::{PackRowsCall, PackSegment};
 use crate::EngError;
@@ -47,7 +47,7 @@ impl Rig {
 }
 
 /// Words that a float instruction could change: NaNs with payloads (quiet and signalling),
-/// infinities, negative zero, denormals, the extremes; the rest random bits.
+/// infinities, negative zero, denormals, and the extremes. The rest hold random bits.
 fn awkward_words(rng: &mut Rng, count: usize) -> Vec<u32> {
     const SPECIAL: [u32; 10] = [
         0x7fc0_dead,

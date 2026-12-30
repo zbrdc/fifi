@@ -1,18 +1,18 @@
 //! The card-fit planner: the largest context and the cache form a CUDA card carries.
 //!
-//! The planner is a pure function of byte counts, so every family feeds it the numbers it already
-//! computes for its own start-up admission and the host tests cover the arithmetic without a
-//! device. A family describes each cache form it can build (fp16, int8, ...) by one function: the
-//! device bytes the load charges beside the weights at a candidate context (cache, fixed state,
-//! staging, workspace and margins). The planner owns the rule that is the same everywhere: the
-//! context ceiling, the search step, the slack band against the measured free bytes, and the
-//! choice between forms.
+//! The planner is a pure function of byte counts. Every family feeds it the numbers it already
+//! computes for its own start-up admission, and the host tests cover the arithmetic without a
+//! device. A family describes each cache form it can build (fp16, int8, ...) by one function.
+//! That function returns the device bytes the load charges beside the weights at a candidate
+//! context (cache, fixed state, staging, workspace and margins). The planner owns the shared
+//! rule: the context ceiling, the search step, the slack band against measured free bytes,
+//! and the form choice.
 //!
-//! The form rule: forms are listed in preference order (the exact and faster form first). The
-//! first form that reaches the lesser of the ceiling and the sufficient context is kept; when
-//! none does, the form that reaches the longest context wins, and an earlier form wins a tie. A
-//! form the config names is the only one weighed. `None` means no form fits even the smallest
-//! context, and the load then reports its own refusal or takes a lower rung.
+//! The form rule lists forms in preference order, with the exact and faster form first. It keeps
+//! the first form that reaches the lesser of the ceiling and the sufficient context. Otherwise, the
+//! form that reaches the longest context wins, and an earlier form wins a tie. A form the config
+//! names is the only one weighed. `None` means no form fits even the smallest context, and the load
+//! then reports its own refusal or takes a lower rung.
 
 // The planner's callers are the CUDA starts; a build without them uses only the context search.
 #![cfg_attr(
@@ -26,8 +26,8 @@ use crate::family::admission_sketch::largest_fitting_context;
 pub(crate) struct CacheForm<'a, K> {
     /// The family's name for the form, returned in the choice.
     pub(crate) form: K,
-    /// Device bytes the load charges beside the weights at `context`, or `None` when the
-    /// arithmetic overflows (the context then does not fit).
+    /// Device bytes the load charges beside the weights at `context`, or `None` on arithmetic
+    /// overflow (the context then does not fit).
     pub(crate) charge: &'a dyn Fn(u32) -> Option<u64>,
 }
 
@@ -41,9 +41,9 @@ pub(crate) struct CardBytes {
     /// Slack that must remain after every charge: the measurement gap between the probe and the
     /// serving process.
     pub(crate) band: u64,
-    /// The device bytes a prefill needs beside the weights and the cache whatever the context: the
-    /// arena (and the attention work buffer) of the smallest chunk the family admits. A context
-    /// whose cache leaves less than this is no context: the start would have no prefill.
+    /// The device bytes a prefill needs beside the weights and the cache for any context. These are
+    /// the arena and the attention work buffer of the smallest chunk the family admits. A context
+    /// whose cache leaves less than this is no context, because the start would have no prefill.
     pub(crate) arena: u64,
 }
 
@@ -74,10 +74,10 @@ fn fits(card: CardBytes, charge: &dyn Fn(u32) -> Option<u64>, context: u32) -> b
 }
 
 /// The longest context at most `ceiling`, a multiple of the search step (or `ceiling` itself), for
-/// which `fits` holds; `None` when not even one step fits. `fits` must be monotone (a longer
-/// context never fits where a shorter one does not). This is the one context search: a plan whose
-/// limit is not a byte count (the expert slots a context leaves, a refusal of the load's own
-/// admission) passes its own predicate; a plan of byte charges goes through [`longest_context`].
+/// which `fits` holds. Returns `None` for no fitting step. `fits` must be monotone: a longer
+/// context never fits where a shorter one does not. This is the one context search. A plan with a
+/// non-byte limit (remaining expert slots, or an admission refusal of the load) passes its own
+/// predicate. A plan of byte charges goes through [`longest_context`].
 pub(crate) fn longest_where(ceiling: u32, fits: &dyn Fn(u32) -> bool) -> Option<u32> {
     if fits(ceiling) {
         return Some(ceiling);
@@ -95,7 +95,7 @@ pub(crate) fn longest_context(
     longest_where(ceiling, &|context| fits(card, charge, context))
 }
 
-/// Plans the form and context; see the module rule.
+/// Plans the form and context. See the module rule.
 pub(crate) fn plan_card_fit<K: Copy>(
     card: CardBytes,
     forms: &[CacheForm<'_, K>],
@@ -120,19 +120,19 @@ pub(crate) fn plan_card_fit<K: Copy>(
     kept(index)
 }
 
-/// Device bytes kept free beside the demand when several sessions are planned: allocations of the
-/// first session that a load's demand does not list (measured on the 3090 for Bolt: the sessions
-/// planner found 196 MiB less free after the first session than the demand predicts), so that a
-/// planned session count survives them.
+/// Device bytes kept free beside the demand for multi-session plans. These cover allocations of the
+/// first session that a load's demand does not list, so a planned session count survives them. On
+/// the 3090 for Bolt, the sessions planner measured 196 MiB less free after the first session
+/// than the demand predicts.
 pub(crate) const SESSION_PLAN_SLACK_BYTES: u64 = 256 << 20;
 
-/// The device bytes a plan keeps free beside its load for `sessions` sessions: every session
-/// after the first takes `part_bytes` (its state beyond the cache both consumers size
-/// separately), `idle_parts` more parts are built beside the sessions' own (the executor's idle
-/// part, which the step runs while no session does), and a plan that serves more than one keeps
+/// The device bytes a plan keeps free beside its load for `sessions` sessions. Every session
+/// after the first takes `part_bytes`, its state beyond the cache both consumers size separately.
+/// The plan builds `idle_parts` more parts beside the sessions' own, for the executor's idle part,
+/// which the step runs while no session does. A plan that serves more than one keeps
 /// [`SESSION_PLAN_SLACK_BYTES`] for what the first session allocates beyond its listed demand.
-/// `None` when the byte count overflows. The one rule the Bolt cell pool (no idle part) and the
-/// Qwen3.6 tiered banks (one idle part) both plan against.
+/// Returns `None` on byte-count overflow. The Bolt cell pool (no idle part) and the Qwen3.6 tiered
+/// banks (one idle part) both plan against this rule.
 pub(crate) fn session_reserve_bytes(
     part_bytes: u64,
     sessions: usize,
@@ -148,16 +148,16 @@ pub(crate) fn session_reserve_bytes(
     part_bytes.checked_mul(parts)?.checked_add(slack)
 }
 
-/// The share of the one-session slots the sessions may take from the banks, in percent: a
+/// The share of the one-session slots the sessions may take from the banks, in percent. A
 /// session is worth its reserve only while the banks keep three quarters of what one session
 /// would have had.
 pub(crate) const SESSION_SLOT_GIVE_UP_PERCENT: usize = 25;
 
-/// How many sessions a card funds beside its banks, at most `target`: the largest count whose
-/// reserve leaves the banks `slots_at(count)` slots, at least their share of the `slots_at(1)`
-/// the one session keeps. `slots_at` answers `None` for a count the card cannot carry at all.
-/// With `exact` the count is the target or nothing (a named `max_seqs`): the card funds it with
-/// whatever slots remain, or the answer is `None` and the caller refuses by name.
+/// How many sessions a card funds beside its banks, at most `target`. Returns the largest count
+/// whose reserve leaves the banks `slots_at(count)` slots, at least their share of the
+/// `slots_at(1)` the one session keeps. `slots_at` answers `None` for a count the card cannot carry
+/// at all. With `exact` (a named `max_seqs`), the count is the target or nothing. The card funds it
+/// with whatever slots remain, or returns `None` and the caller refuses by name.
 pub(crate) fn funded_sessions(
     target: usize,
     exact: bool,
@@ -191,7 +191,7 @@ pub(crate) struct CellFigures {
 }
 
 impl CellFigures {
-    /// The figures of a family, `None` when any of its byte counts overflowed. `fixed` is the
+    /// The figures of a family, or `None` on overflow in any of its byte counts. `fixed` is the
     /// headroom and the per-session fixed bytes.
     pub(crate) fn checked(
         per_position: Option<u64>,
@@ -207,9 +207,9 @@ impl CellFigures {
     }
 
     /// The cells one session may hold and the cells every session shares, for a file of `weights`
-    /// bytes: the pool is what the card carries ([`CellFigures::pool`]), one session holds up to
-    /// the model's context (`ceiling`) of it. A card that carries none gets `fallback`, which the
-    /// admission then refuses with its own figures.
+    /// bytes. The pool is what the card carries ([`CellFigures::pool`]), and one session holds up
+    /// to the model's context (`ceiling`) of it. A card that carries none gets `fallback`,
+    /// which the admission then refuses with its own figures.
     pub(crate) fn planned(
         &self,
         free: u64,
@@ -227,10 +227,9 @@ impl CellFigures {
         pool.min(self.pool(held, 0, sessions).unwrap_or(0))
     }
 
-    /// The cells every session shares: what the card carries beside `weights` once the shared
-    /// scratch, the headroom and the fixed bytes of `sessions` sessions are charged. A single
-    /// session is bounded by the model's context, not by this count. `None` when not even one
-    /// cell fits.
+    /// The cells every session shares: what the card carries beside `weights` after charging the
+    /// shared scratch, the headroom, and the fixed bytes of `sessions` sessions. A single session
+    /// is bounded by the model's context, not by this count. Returns `None` for zero fitting cells.
     pub(crate) fn pool(&self, free: u64, weights: u64, sessions: usize) -> Option<usize> {
         let reserve = session_reserve_bytes(self.seq_fixed, sessions, 0);
         let charge = |cells: u32| {
@@ -257,10 +256,11 @@ impl CellFigures {
         plan_card_fit(card, &[form], limits).map(|fit| fit.context as usize)
     }
 
-    /// The rows of one prefill chunk a card takes: the largest rung of `ladder` (largest first)
-    /// whose scratch, `scratch_for(rows)`, the shared prefill admission leaves room for beside the
-    /// weights, a cache of `cache_cells` and the headroom. A rung that does not fit is skipped; the
-    /// smallest rung is the floor. The variable `cap_var` may name one rung to cap the ladder.
+    /// The rows of one prefill chunk a card takes. Picks the largest rung of `ladder` (largest
+    /// first) whose scratch, `scratch_for(rows)`, fits in the shared prefill admission.
+    /// That admission accounts for the weights, a cache of `cache_cells`, and the headroom. A
+    /// non-fitting rung is skipped, and the smallest rung is the floor. The variable `cap_var` may
+    /// name one rung to cap the ladder.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn prefill_rows(
         &self,

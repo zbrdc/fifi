@@ -1,13 +1,13 @@
-//! Rows of 32-bit words zeroed or copied in one launch: [`CudaContext::zero_word_rows`] and
-//! [`CudaContext::copy_word_rows`] queue one launch, one block per row, where a step would
-//! otherwise queue a device memset or copy for each of many small bookkeeping rows (status
-//! words, receipts). Words move as bits.
+//! Rows of 32-bit words are zeroed or copied in one launch. [`CudaContext::zero_word_rows`]
+//! and [`CudaContext::copy_word_rows`] queue one launch with one block per row. Without this, a
+//! step queues a device memset or copy for each of many small bookkeeping rows (status words,
+//! receipts). Words move as bits.
 //!
-//! Every refusal is a `BadRequest` before any native call, and a refused call changes nothing:
-//! the backend is usable; the call names 1 to [`MAX_WORD_ROWS`] rows; every row is a positive
-//! whole number of words at a 4-byte aligned offset; a copy's pair holds the same number of
-//! words; no written row shares a byte with another row of the call (copy sources may share
-//! bytes with each other).
+//! Every refusal is a `BadRequest` before any native call, and a refused call changes nothing. Each
+//! accepted call meets these rules. The backend is usable. The call names 1 to [`MAX_WORD_ROWS`]
+//! rows. Every row is a positive whole number of words at a 4-byte aligned offset. A copy's pair
+//! holds the same number of words. No written row shares a byte with another row of the call. Copy
+//! sources may share bytes with each other.
 
 #[cfg(test)]
 mod tests;

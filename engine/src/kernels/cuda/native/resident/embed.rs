@@ -3,18 +3,18 @@
 //! `native::resident`, so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this module relies on:
-//! - A device range is proved in bounds by `RawRange::new` before it gets here. This module
-//!   proves, again and on the sizes of the call, that the tiles hold the whole table, that `ids`
-//!   holds `m` ints, that `x` holds `m` rows of `k` floats, that `status` holds one int, that every
-//!   range is aligned, and that `x` and `status`, which the kernel writes, share no byte with
-//!   `ids`, the tiles or each other. The C entry repeats these checks on the addresses.
-//! - The ids are not read by the host: the kernel reads them when it runs. An id outside
-//!   `[0, n_rows)` makes it write NaN to its row of `x`, read no tile, and OR status bit 4 into
-//!   `status`; it never reads or writes outside the ranges above.
+//! - `RawRange::new` proves a device range in bounds before it gets here. On the sizes of the call,
+//!   this module proves again that the tiles hold the whole table and that `ids` holds `m` ints. It
+//!   proves that `x` holds `m` rows of `k` floats, that `status` holds one int, and that every
+//!   range is aligned. It proves that `x` and `status`, which the kernel writes, share no byte with
+//!   `ids`, the tiles, or each other. The C entry repeats these checks on the addresses.
+//! - The host does not read the ids. The kernel reads them at run time. An id outside `[0, n_rows)`
+//!   makes the kernel write NaN to its row of `x`, read no tile, and OR status bit 4 into `status`.
+//!   It never reads or writes outside the ranges above.
 //! - The allocations stay valid until the queued launch finishes because `inference_cuda_free`
 //!   synchronizes the whole device before `cudaFree`.
-//! - The launch entry only queues work on the stream it is given and returns the launch status;
-//!   a fault in the kernel surfaces at the next synchronize.
+//! - The launch entry only queues work on the given stream and returns the launch status. A fault
+//!   in the kernel surfaces at the next synchronize.
 //! - Every call runs under the process dispatch guard and on the thread that owns the context.
 //! - No raw pointer and no unsafe function leaves this module.
 
@@ -65,9 +65,9 @@ const MAX_TOKENS: usize = 4096;
 const MAX_ROWS: usize = 1 << 28;
 const MAX_K: usize = 32768;
 
-/// What one gather reads and writes: `tiles` holds the tiled table of `n_rows` x `k` values of
-/// type `ty`, `ids` the `m` token ids (read when the kernel runs), `x` receives `m` rows of `k`
-/// floats, and `status` is the step status word that a bad id ORs bit 4 into.
+/// What one gather reads and writes: `tiles` holds the tiled table of `n_rows` x `k` values of type
+/// `ty`. `ids` holds the `m` token ids, read at kernel run time. `x` receives `m` rows of `k`
+/// floats. `status` is the step status word that a bad id ORs bit 4 into.
 pub(in crate::kernels::cuda) struct EmbedRaw<'a> {
     pub(in crate::kernels::cuda) ty: TiledType,
     pub(in crate::kernels::cuda) tiles: RawRange<'a>,
@@ -219,8 +219,8 @@ impl DenseEmbedType {
     }
 }
 
-/// What one dense gather reads and writes: `table` holds `n_rows` x `k` values of `ty`, row
-/// major; `ids`, `x` and `status` are as for [`EmbedRaw`].
+/// One dense gather reads and writes these fields. `table` holds `n_rows` x `k` values of `ty`, row
+/// major. `ids`, `x`, and `status` are as for [`EmbedRaw`].
 pub(in crate::kernels::cuda) struct EmbedDenseRaw<'a> {
     pub(in crate::kernels::cuda) ty: DenseEmbedType,
     pub(in crate::kernels::cuda) table: RawRange<'a>,

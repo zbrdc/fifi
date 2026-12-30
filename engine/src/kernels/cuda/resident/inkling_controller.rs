@@ -30,9 +30,9 @@ impl CudaContext {
         self.launch_on(stream, |raw| rebuild_gates(raw, workspace, shape))
     }
 
-    /// Enqueue gate-half RMS normalization and broadcast the shared gamma into
-    /// the controller's raw triples. The five ranges are `[pairs, gamma, triples,
-    /// gate_pairs, half_health]`; health is written separately from controller apply.
+    /// Enqueue gate-half RMS normalization and broadcast the shared gamma into the controller's raw
+    /// triples. The five ranges are `[pairs, gamma, triples, gate_pairs, half_health]`. This call
+    /// writes health separately from controller apply.
     pub(crate) fn inkling_prepare_controller(
         &self,
         stream: &DeviceStream,
@@ -58,10 +58,10 @@ impl CudaContext {
         self.inkling_controller_norm_roles(stream, workspace, health, ([width, 3], eps))
     }
 
-    /// Up to 16 independent controller roles over the caller's rows: per role
-    /// `[input, message, gamma, gain, forget, out]`, `width` floats each, so nothing is packed
-    /// into a workspace. Every output row shares no byte with any other row; `health` (one
-    /// float per role) with none of them.
+    /// Up to 16 independent controller roles run over the caller's rows. Each role has
+    /// `[input, message, gamma, gain, forget, out]`, with `width` floats each, so nothing is packed
+    /// into a workspace. No output row shares a byte with any other row. Likewise, `health` (one
+    /// float per role) shares no byte with any row.
     pub(crate) fn inkling_controller_norm_rows(
         &self,
         stream: &DeviceStream,
@@ -136,9 +136,8 @@ impl CudaContext {
         })
     }
 
-    /// Packs 1..=1536 independent roles: triples, pairs, then outputs.
-    /// Always uses generic arithmetic. Health has one float per role;
-    /// workspace and health must not overlap.
+    /// Packs 1..=1536 independent roles: triples, pairs, then outputs. Always uses generic
+    /// arithmetic. Health has one float per role. The workspace and health must not overlap.
     pub(crate) fn inkling_controller_norm_roles(
         &self,
         stream: &DeviceStream,
@@ -155,7 +154,7 @@ impl CudaContext {
         )
     }
 
-    /// Same packed layout and health contract; grouped prefill may opt into parity.
+    /// Uses the same packed layout and health contract. Grouped prefill may opt into parity.
     pub(crate) fn inkling_controller_norm_with_arithmetic(
         &self,
         stream: &DeviceStream,

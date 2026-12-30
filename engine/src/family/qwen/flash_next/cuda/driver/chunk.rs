@@ -4,8 +4,8 @@
 //! WHAT: [`ChunkDriver`] mirrors [`super::TokenDriver`] at chunk granularity — the prefill
 //! counterpart of the decode step. Per chunk:
 //!
-//! 1. [`super::TokenFeeds::begin`] per token (host reads; a batched pack read can replace the
-//!    loop later without touching this contract).
+//! 1. [`super::TokenFeeds::begin`] per token (host reads). A batched pack read can replace the
+//!    loop later without touching this contract.
 //! 2. The chunk start: step parameters `(token0, pos, m)`, the `m` stream rows, the `m` PLE
 //!    embeddings.
 //! 3. The layers before the PLE layer, `m` rows at `pos`.
@@ -16,14 +16,14 @@
 //!    of its logits row.
 //! 7. The health check and the position advance by `m`.
 //!
-//! The rules carry over from the token driver unchanged: the fed count advances only when the
-//! model state consumed the whole chunk; a failure after the first write to the card poisons the
-//! driver (every later chunk is refused until `reset`); a refused id or an over-long chunk
+//! The rules carry over from the token driver unchanged. The fed count advances solely for a chunk
+//! that the model state consumed in full. A failure after the first write to the card poisons the
+//! driver, so every later chunk is refused until `reset`. A refused id or an over-long chunk
 //! changes nothing and does not poison.
 //!
-//! The device half is [`ChunkDevice`]. It exists so the sequence, the poison rule and the
-//! position accounting run in host tests against fakes; the card implementation is staged for the
-//! chunked prefill step (`step`/`mixer` at `m` rows).
+//! The device half is [`ChunkDevice`]. It lets host tests run the sequence, the poison rule,
+//! and the position accounting against fakes. The card implementation is staged for the chunked
+//! prefill step (`step`/`mixer` at `m` rows).
 
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -44,10 +44,10 @@ pub(in crate::family::qwen::flash_next) mod prof {
     use super::*;
 
     /// The phases of `queue` plus the inside of one layer, in call order. Slots 22-27 walk the
-    /// interior of the ring rows-block, which the one-row block's taps (slots 11-13) never
-    /// reach: the ring issues no admit and no miss pass. Slots 34-42 are the host time blocked
-    /// inside the page-io waits — the `stream_synchronize` of a pageable copy — per site,
-    /// upload and readback separately. They are nested inside the phases above them, so the
+    /// interior of the ring rows-block. The one-row block's taps (slots 11-13) never reach
+    /// that interior because the ring issues no admit and no miss pass. Slots 34-42 are the host
+    /// time blocked inside the page-io waits — the `stream_synchronize` of a pageable copy — per
+    /// site, upload and readback separately. They are nested inside the phases above them, so the
     /// phases sum counts them twice.
     pub(super) const NAMES: [&str; 43] = [
         "begin(host feeds)",
@@ -112,7 +112,7 @@ pub(in crate::family::qwen::flash_next) mod prof {
         )
     }
 
-    /// Zeroes the route counters; tests call this so their reads are deltas.
+    /// Zeroes the route counters. Tests call this so their reads are deltas.
     pub(in crate::family::qwen::flash_next) fn reset_route_counters() {
         PRODUCTS.store(0, AtomicOrdering::Relaxed);
         FALLBACK_ROWS.store(0, AtomicOrdering::Relaxed);
@@ -169,7 +169,7 @@ pub(in crate::family::qwen::flash_next) mod prof {
         check_switch_value(name, read_switch_env(name).as_deref())
     }
 
-    /// Validates the switches for startup's arena/owner binding.
+    /// Checks the switches for startup's arena/owner binding.
     pub(in crate::family::qwen::flash_next) fn check_switch_spelling() -> Result<()> {
         for name in [
             "INFERENCE_FLASH_NEXT_PROFILE",
@@ -181,13 +181,13 @@ pub(in crate::family::qwen::flash_next) mod prof {
         Ok(())
     }
 
-    /// The host-stage measurement switch (`INFERENCE_FLASH_NEXT_DRAIN_TICK`): with the
-    /// profile on, every phase boundary first synchronises the step stream and then closes
-    /// the phase's slot, so a slot carries the wait that finishes its own queued work (the
-    /// queue is empty at its start; the host-only part is the slot minus that wait). Only
-    /// the step stream is drained — the prefill ring's copy stream and the expert bank's
-    /// stream keep running. The mode serialises host and device, so walls under it are
-    /// longer than without it and comparable only to each other.
+    /// The host-stage measurement switch (`INFERENCE_FLASH_NEXT_DRAIN_TICK`). With the profile on,
+    /// every phase boundary first synchronises the step stream and then closes the phase's slot.
+    /// Thus a slot carries the wait that finishes its own queued work. The queue is empty at its
+    /// start, and the host-only part is the slot minus that wait. Only the step stream is drained.
+    /// The prefill ring's copy stream and the expert bank's stream keep running. The mode
+    /// serialises host and device, so walls under it are longer than without it and comparable only
+    /// to each other.
     pub(in crate::family::qwen::flash_next) fn drain_tick() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
@@ -204,8 +204,8 @@ pub(in crate::family::qwen::flash_next) mod prof {
         NS[slot].fetch_add(spent.as_nanos() as u64, AtomicOrdering::Relaxed);
     }
 
-    /// Runs `f`, charging its wall time to `slot` when the profile is on: the page-io
-    /// sites time a call whose internals block on the stream, so the charge is the block.
+    /// Runs `f` and, with the profile on, charges its wall time to `slot`. The page-io sites time a
+    /// call whose internals block on the stream, so the charge is the block.
     pub(in crate::family::qwen::flash_next) fn blocked<R>(
         slot: usize,
         on: bool,
@@ -219,7 +219,7 @@ pub(in crate::family::qwen::flash_next) mod prof {
         spent
     }
 
-    /// Prints one line per phase and resets; call once per prompt, after its sampling row.
+    /// Prints one line per phase and resets. Call once per prompt, after its sampling row.
     pub(super) fn dump_and_reset(total_rows: u64) {
         let spent: Vec<u64> = NS.iter().map(|n| n.load(AtomicOrdering::Relaxed)).collect();
         let sum: u64 = spent.iter().sum();
@@ -261,11 +261,11 @@ pub(in crate::family::qwen::flash_next) mod prof {
     }
 }
 
-/// One phase boundary under the profile: drain first, then charge the elapsed time to
-/// the slot being closed. The drain synchronises the stream the phase just queued, so
-/// its wait belongs inside that phase's slot; draining after the reset would push it
-/// into the next phase. A free function (not the closure) so a host test can pin the
-/// order against a fake device.
+/// One phase boundary under the profile drains first, then charges the elapsed time to the
+/// slot being closed. The drain synchronises the stream the phase just queued, so its wait
+/// belongs inside that phase's slot. Draining after the reset would push that wait into the
+/// next phase. This is a free function (not the closure) so a host test can pin the order
+/// against a fake device.
 fn advance_boundary<D: ChunkDevice>(
     dev: &mut D,
     slot: usize,
@@ -288,7 +288,7 @@ use crate::family::mem::accounting_report::AccountingOwner as Owner;
 use crate::family::mem::accounting_report::forward_accounting_owner as forward_owner;
 
 /// The device side of a chunk. The start writes are the sink of the host feeds at chunk
-/// granularity; every buffer holds `m` rows where the token step holds one.
+/// granularity. Every buffer holds `m` rows where the token step holds one.
 pub(in super::super) trait ChunkDevice: Owner {
     /// Writes the step parameters of the chunk: its first token id, its start position and its
     /// row count.
@@ -297,10 +297,9 @@ pub(in super::super) trait ChunkDevice: Owner {
     fn write_chunk_stream(&mut self, rows: &[f32]) -> Result<()>;
     /// Writes the `m` PLE embedding rows (`m * ple_embed`).
     fn write_chunk_ple(&mut self, rows: &[f32]) -> Result<()>;
-    /// Runs the chunk's PLE projections on the device and returns each row's keys and value,
-    /// behind the queued layers. Only a device with the PLE projections answers; the default
-    /// refuses so a driver with the device route on cannot silently fall back to the host
-    /// projections.
+    /// Runs the chunk's PLE projections on the device and returns each row's keys and value, behind
+    /// the queued layers. Only a device with the PLE projections answers. The default refuses so a
+    /// driver with the device route on cannot silently fall back to the host projections.
     fn ple_project_chunk(&mut self) -> Result<Vec<PleKeyValue>> {
         Err(EngError::BadRequest(
             "this device has no PLE projection route".to_string(),
@@ -318,8 +317,8 @@ pub(in super::super) trait ChunkDevice: Owner {
     fn begin_prefill_logits(&mut self) -> Result<()> {
         Ok(())
     }
-    /// Closes the prefill window after the sampling row ran. The single-token step of later
-    /// decode uses the bank's miss path again; a no-op when no window is open.
+    /// Closes the prefill window after the sampling row ran. The single-token step of later decode
+    /// uses the bank's miss path again. This call is a no-op with no window open.
     fn end_prefill(&mut self) -> Result<()> {
         Ok(())
     }
@@ -333,7 +332,7 @@ pub(in super::super) trait ChunkDevice: Owner {
     fn head(&mut self) -> Result<()>;
     /// The logits row of the last row's head, behind the queued work.
     fn read_logits(&mut self) -> Result<Vec<f32>>;
-    /// Vocabulary width of on-device compact scoring, if supported.
+    /// Vocabulary width of on-device compact scoring, for devices that support it.
     fn compact_vocab(&self) -> Option<usize> {
         None
     }
@@ -345,19 +344,19 @@ pub(in super::super) trait ChunkDevice: Owner {
     ) -> Result<Option<Vec<CompactRow>>> {
         Ok(None)
     }
-    /// Reads the status word and the arithmetic flag; refuses a chunk that set either.
+    /// Reads the status word and the arithmetic flag. Refuses a chunk that set either.
     fn check_health(&mut self) -> Result<()>;
-    /// Synchronises the step stream of this device — the only stream the host-stage
-    /// measurement mode (`INFERENCE_FLASH_NEXT_DRAIN_TICK` with the profile on) drains;
-    /// the prefill ring's copy stream and the expert bank's stream keep running. It runs
-    /// at a phase boundary before the phase's slot closes, so the slot carries the wait
-    /// that finishes its own queued work; the default does nothing.
+    /// Synchronises the step stream of this device. That stream is the only stream drained by the
+    /// host-stage measurement mode (`INFERENCE_FLASH_NEXT_DRAIN_TICK` with the profile on). The
+    /// prefill ring's copy stream and the expert bank's stream keep running. This call runs at a
+    /// phase boundary before the phase's slot closes, so the slot carries the wait that finishes
+    /// its own queued work. The default does nothing.
     fn drain(&mut self) -> Result<()> {
         Ok(())
     }
     /// Zeroes the persistent state: a new sequence.
     fn reset(&mut self) -> Result<()>;
-    /// The bank's miss count for the per-job report, if the device has a bank.
+    /// The bank's miss count for the per-job report, for a device with a bank.
     fn bank_misses(&self) -> Option<u64> {
         None
     }
@@ -381,23 +380,23 @@ pub(in crate::family::qwen::flash_next::cuda) struct ChunkDriver<D: ChunkDevice,
     /// Tokens the state has consumed: the next position.
     pos: usize,
     poisoned: bool,
-    /// Advances once per fresh sequence (at the ATTEMPT of its first row, so a failed or
-    /// partial first write also advances it; the row never needs to commit): the
-    /// in-place rows a resume leaves on the card belong to the generation that wrote them, so a
-    /// snapshot saved at another generation is structurally unusable and never matches.
+    /// Advances once per fresh sequence at the ATTEMPT of its first row. Thus a failed or partial
+    /// first write also advances it, and the row never needs to commit. The in-place rows a resume
+    /// leaves on the card belong to the generation that wrote them. Thus a snapshot saved at
+    /// another generation is structurally unusable and never matches.
     generation: u64,
     shared_window: bool,
-    /// The most rows one device chunk runs; the caller sets it from the memory plan.
+    /// The most rows one device chunk runs. The caller sets it from the memory plan.
     pub(in crate::family::qwen::flash_next::cuda) chunk_cap: usize,
-    /// The multiprocessors of the card the chunks run on (0 when unknown): the piece model
-    /// scales its rows by it.
+    /// The multiprocessors of the card the chunks run on (0 for unknown). The piece model scales
+    /// its rows by it.
     pub(in crate::family::qwen::flash_next::cuda) sm_count: usize,
     /// Whether the PLE projections run on the device (`ChunkDevice::ple_project_chunk`).
     pub(in crate::family::qwen::flash_next::cuda) ple_device: bool,
-    /// The batch host route: the projections of the whole chunk in one blocked product
-    /// (`HostProjection::project_chunk`), each row's pair then feeding the unchanged host
-    /// step through the fixed projection. `None` keeps the per-row projections of
-    /// [`TokenFeeds::ple_update`].
+    /// The batch host route computes the projections of the whole chunk in one blocked
+    /// product (`HostProjection::project_chunk`). Each row's pair then feeds the
+    /// unchanged host step through the fixed projection. `None` keeps the per-row
+    /// projections of [`TokenFeeds::ple_update`].
     pub(in crate::family::qwen::flash_next::cuda) ple_host_batch: Option<Box<HostProjection>>,
 }
 

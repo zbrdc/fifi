@@ -1,9 +1,9 @@
 //! What an engine thread tells its `start` before the weights finish loading, plus the shared
-//! planned-context sizing and worker-launch seam.
+//! planned-context sizing and worker-start seam.
 //!
 //! A start that leaves the context (or another figure) to the card cannot know it until the engine
-//! thread has read the free memory, yet the server's request bound needs it before the engine is
-//! ready. The thread sends the choice once through a one-slot channel and `start` waits for it; a
+//! thread has read the free memory. Yet the server's request bound needs it before the engine is
+//! ready. The thread sends the choice once through a one-slot channel and `start` waits for it. A
 //! failure before the choice travels the same way, so the start fails with the cause instead of
 //! hanging or reporting a closed channel.
 
@@ -16,8 +16,8 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 /// The choice an engine thread announces, or the failure that ended the start before it.
 pub(crate) type Announcement<T> = Result<T, String>;
 
-/// Waits for the announcement. A closed channel means the thread ended without one; `failure`
-/// then supplies the cause the engine recorded. `what` names the engine in the refusal.
+/// Waits for the announcement. A closed channel means the thread ended without one. `failure` then
+/// supplies the cause the engine recorded. `what` names the engine in the refusal.
 #[cfg_attr(
     not(any(test, all(feature = "native-cuda", target_os = "linux"))),
     allow(dead_code, reason = "legacy announcement callers are CUDA-only")
@@ -67,7 +67,7 @@ pub(crate) struct ContextBudget {
     pub(crate) per_position: u64,
     /// Model's maximum supported context (e.g. GGUF `context_length` or `model_max_length`).
     pub(crate) trained: usize,
-    /// Explicit operator override (`config.context_limit`), if set.
+    /// Optional explicit operator override (`config.context_limit`).
     pub(crate) requested: Option<usize>,
     /// Minimum acceptable context.
     pub(crate) floor: usize,
@@ -142,7 +142,8 @@ pub(crate) fn plan_context(family: &str, budget: ContextBudget) -> Result<usize,
     Ok(cells)
 }
 
-/// Validates an optional explicit context limit against `1..=cap`, returning `cap` when unset.
+/// Validates an optional explicit context limit against `1..=cap`. Returns `cap` for an
+/// unset limit.
 pub(crate) fn bounded_context(
     family: &str,
     requested: Option<u32>,
@@ -165,8 +166,8 @@ pub(crate) fn bounded_context(
     }
 }
 
-/// Probes free CUDA device bytes using the served admission policy, returning `None` when no
-/// CUDA device is compiled or available.
+/// Probes free CUDA device bytes using the served admission policy. Returns `None` with no compiled
+/// or available CUDA device.
 pub(crate) fn probe_card_free() -> Option<u64> {
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     {
@@ -222,9 +223,9 @@ fn int8_kv_bytes_per_head(head_dim: u64) -> u64 {
 }
 
 /// Plans served context across optional host and device free-byte readings for a dual-tier KV
-/// model, aligned to 256 positions via [`plan_dual_context`]. Requires the card probe before
-/// extending past `default_ctx.min(trained)` so an unavailable card probe cannot over-commit VRAM
-/// from host RAM alone; requires the host probe whenever `s.copies > 0`.
+/// model, aligned to 256 positions via [`plan_dual_context`]. Requires the card probe
+/// before extending past `default_ctx.min(trained)` so an unavailable card probe cannot over-commit
+/// VRAM from host RAM alone. Requires the host probe for every `s.copies > 0`.
 pub(crate) fn plan_dual_kv_context(
     family: &str,
     s: DualKvShape,
@@ -345,7 +346,7 @@ impl HostPrefillPlan {
         self.host_reserve
     }
 
-    /// Fits optional grouped-verify workspace and upscaled prefill rows into `capacity`.
+    /// Fits optional grouped-verification workspace and upscaled prefill rows into `capacity`.
     #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_verify_and_prefill(
@@ -399,8 +400,8 @@ pub(crate) fn env_positive_usize(name: &str) -> Result<Option<usize>, EngError> 
         .ok_or_else(|| EngError::BadRequest(format!("{name} must be a positive row count")))
 }
 
-/// Checks host state reservation against `HostFacts` on Linux and returns the baseline plan plus
-/// remaining payload capacity when available.
+/// Validates host state reservation against `HostFacts` on Linux. Returns the baseline plan plus
+/// optional remaining payload capacity.
 pub(crate) fn admit_host_state(
     label: &'static str,
     subject: &'static str,
@@ -440,7 +441,7 @@ pub(crate) fn admit_host_state(
     Ok((plan, None))
 }
 
-/// Fits a grouped speculation verify workspace alongside host state and draft workspace.
+/// Fits a grouped speculation verification workspace alongside host state and draft workspace.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn fit_grouped_verify(
     state: u64,
@@ -601,10 +602,10 @@ pub(crate) fn admit_host_state_with_bounds(
 
 /// Fits a grouped prefill row width into the remaining host payload capacity.
 ///
-/// Preserves the exact `requested.min(context)` geometry whenever host memory can afford it.
-/// When host memory constrains the width below that target, quantizes down to the largest
-/// power-of-two bucket (`<= fit`) so small host/cgroup memory fluctuations across restarts do not
-/// shift GEMM chunk boundaries row-by-row. Never rounds upward beyond `fit`.
+/// Preserves the exact `requested.min(context)` geometry where host memory can afford it. On
+/// host-memory constraint below that target, quantizes down to the largest power-of-two bucket
+/// (`<= fit`). This prevents small host/cgroup memory fluctuations across restarts from shifting
+/// GEMM chunk boundaries row-by-row. Never rounds upward beyond `fit`.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn fit_prefill(
     requested: usize,
@@ -660,11 +661,11 @@ pub(crate) struct AutoPrefillShape {
     pub(crate) headroom: u64,
 }
 
-/// Conservative upper bound on transient GPU bytes live during one grouped prefill chunk of
-/// `rows` rows beyond the persistent expert prefill scratch: device prompt streams (active,
-/// prelude, bank), attention/MLP/controller staging, pooled output convolutions (four pooled
-/// plus two open on a distinct tail length), resident MLP controller, and quantized projection
-/// activation planes.
+/// Conservative upper bound on transient GPU bytes live during one grouped prefill chunk of `rows`
+/// rows beyond the persistent expert prefill scratch. Includes device prompt streams (active,
+/// prelude, bank), attention/MLP/controller staging, and pooled output convolutions (four pooled
+/// plus two open on a distinct tail length). Also includes the resident MLP controller
+/// and quantized projection activation planes.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn transient_prefill_device_bytes(
     rows: usize,
@@ -703,9 +704,10 @@ pub(crate) fn transient_prefill_device_bytes(
 }
 
 /// Computes `(post_startup_persistent, decode_admission_floor)` for lazy GPU allocations made
-/// during the first prefill and first decode token (`attention::prefill` 32 MiB arena, up to three
-/// `PlaneGemm` fixup buffers at 16 MiB cap each, and `TokenWorkspace` embedding + per-visit
-/// arenas + `token_growth_reserve` when resident decode is enabled via `embed_bytes > 0`).
+/// during the first prefill and first decode token. Covers the `attention::prefill` 32 MiB arena
+/// and up to three `PlaneGemm` fixup buffers at 16 MiB cap each. Also covers `TokenWorkspace`
+/// embedding, per-visit arenas, and `token_growth_reserve` for enabled resident decode
+/// (`embed_bytes > 0`).
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn post_startup_gpu_reserves(
     embed_bytes: u64,
@@ -751,11 +753,12 @@ pub(crate) fn auto_prefill_candidates(shape: AutoPrefillShape) -> Vec<usize> {
     out
 }
 
-/// Selects the widest automatic prefill row count in `floor_rows..=max_rows` whose persistent
-/// workspace plus transient chunk allocations and post-startup persistent reserves leave at least
-/// `shape.headroom` free VRAM (and preserve `shape.decode_admission_floor` for lazy resident
-/// decode admission), and whose persistent workspace is actually reserved via
-/// `reserve(rows, post_alloc_floor)`. Falls back to `shape.floor_rows` when constrained.
+/// Selects the widest automatic prefill row count in `floor_rows..=max_rows` that fits the VRAM
+/// and reservation constraints. Its persistent workspace, transient chunk allocations,
+/// and post-startup persistent reserves must leave at least `shape.headroom` free VRAM. Those
+/// allocations must also preserve `shape.decode_admission_floor` for lazy resident decode
+/// admission. A candidate qualifies only after `reserve(rows, post_alloc_floor)`
+/// succeeds with a true result. Falls back to `shape.floor_rows` under constraint.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn plan_auto_prefill_rows(
     shape: AutoPrefillShape,
@@ -873,8 +876,8 @@ impl AutoPrefillRequest<'_> {
 }
 
 /// Plans the served context across optional host and device memory budgets `(free, fixed, per_pos)`
-/// using [`plan_context`] aligned to 256 positions, falling back to `default_ctx.min(trained)`
-/// when neither memory tier is probed or a tier admits less than the floor.
+/// using [`plan_context`] aligned to 256 positions. Falls back to `default_ctx.min(trained)` with
+/// no probed memory tier, or for a tier admitting less than the floor.
 pub(crate) fn plan_dual_context(
     family: &str,
     trained: u32,

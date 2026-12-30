@@ -1,34 +1,34 @@
-//! Safe launch wrapper of the split-KV decode attention kernel of the SenseNova Loop family:
-//! [`CudaContext::attn_decode_loop`] queues two kernels on a [`DeviceStream`] (the part kernel
-//! gives every (split, kv head, token) block one partial softmax of its key range, the combine
-//! kernel merges the partials in split-index order, divides and applies `sigmoid(gate)` when
-//! `proj` is given) and returns. The call allocates nothing, copies nothing and never
-//! synchronizes; a fault in the queued work surfaces at the next synchronize of the stream.
+//! Safe launch wrapper of the split-KV decode attention kernel of the SenseNova Loop family.
+//! [`CudaContext::attn_decode_loop`] queues two kernels on a [`DeviceStream`] and returns. The part
+//! kernel gives every (split, kv head, token) block one partial softmax of its key range. The
+//! combine kernel merges the partials in split-index order, divides, and applies `sigmoid(gate)`
+//! with `proj` present. The call allocates nothing, copies nothing, and never synchronizes. A fault
+//! in the queued work surfaces at the next synchronize of the stream.
 //!
-//! The structure and the caller contract are `attn_decode.rs`'s with the Loop geometry fixed:
-//! 4 query heads per kv head, head_dim 256, a linear cache, every position visible (no window,
-//! no ring, no sinks).
+//! The structure and the caller contract are `attn_decode.rs`'s with the Loop geometry fixed. This
+//! uses 4 query heads per kv head, head_dim 256, and a linear cache. Every position is visible (no
+//! window, no ring, no sinks).
 //!
 //! What the caller guarantees:
-//! - `kv_len` is a device `i32` word read when the kernels run, so one captured graph serves
-//!   every position. Token 0 sees the keys `0..kv_len`, token `t` sees `0..kv_len + t`. For a
-//!   decode step `kv_len = pos + 1` after `attn_prep` appended row `pos`; `attn_prep`'s
-//!   `pos_dev` and this word must come from one `StepParams`, because an out-of-range
-//!   `*pos_dev` is a silent out-of-bounds write in `attn_prep` that this kernel cannot repair.
-//! - The cache rows `0..kv_len + m - 1` hold the appended K and V before the call is queued,
-//!   ordered on the same stream or by an event.
+//! - `kv_len` is a device `i32` word read at kernel execution time, so one captured graph serves
+//!   every position. Token 0 sees the keys `0..kv_len`, and token `t` sees `0..kv_len + t`. For a
+//!   decode step, `kv_len = pos + 1` after `attn_prep` appended row `pos`. The `attn_prep`
+//!   `pos_dev` and this word must come from one `StepParams`. An out-of-range `*pos_dev` causes a
+//!   silent out-of-bounds write in `attn_prep` that this kernel cannot remedy.
+//! - The cache rows `0..kv_len + m - 1` hold the appended K and V before queuing the call. This
+//!   ordering comes from the same stream or an event.
 //! - `part` is scratch that is dead after the call.
 //!
 //! A `kv_len` outside `1..=cache_rows - (m - 1)` makes `out` NaN. The host cannot check a
 //! device word, so the non-finite logit check of the step ends the job instead.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, and the local rules
-//! mirror `valid()` of `attn_decode_loop.cu`, so the native entry cannot return
-//! `INVALID_ARGUMENT` (which would latch the backend). In order: the backend is usable; the
-//! integers fit `i32`; `m` is 1 to 16; `n_head == 4 * n_kv_head` with 1 to 64 kv heads;
-//! `ld >= n_head * 512` when `proj` is given; the split plan and scale hold; every range holds
-//! its bytes at its alignment (`q`/`k_cache`/`v_cache`/`part` 16, the rest 4); `out` and `part`
-//! overlap no other range. A refused call changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call. The local rules mirror
+//! `valid()` of `attn_decode_loop.cu`, so the native entry cannot return `INVALID_ARGUMENT`
+//! (which would latch the backend). The checks run in order. First, the backend is usable, and the
+//! integers fit `i32`. `m` is 1 to 16, and `n_head == 4 * n_kv_head` with 1 to 64 kv heads. With
+//! `proj` present, `ld >= n_head * 512`. The split plan and scale hold. Every range holds its bytes
+//! at its alignment (`q`/`k_cache`/`v_cache`/`part` 16, the rest 4). `out` and `part` overlap no
+//! other range. A refused call changes nothing.
 
 use std::ffi::c_int;
 
@@ -40,7 +40,7 @@ use crate::kernels::cuda::native::resident::attn_decode_loop::{
     AttnDecodeLoopRaw, AttnLoopInts, attn_decode_loop_launch,
 };
 
-/// Query heads per kv head; the kernel's lane layout needs exactly 4.
+/// Query heads per kv head. The kernel's lane layout needs exactly 4.
 const GROUP: usize = 4;
 const HEAD_DIM: usize = 256;
 /// The most rows one launch scores.
@@ -53,8 +53,8 @@ const TILE_KEYS: usize = 32;
 const MAX_MIN_KEYS: usize = 1 << 20;
 const SCALE_LIMIT: f32 = 1e30;
 
-/// Geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads (exactly 4
-/// per kv head), head_dim 256, a cache of `cache_rows` rows and the row length `ld` of the
+/// Geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads (exactly 4 per
+/// kv head). head_dim is 256, and the cache has `cache_rows` rows. `ld` is the row length of the
 /// projection (0 or unused without `proj`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttnLoopShape {
@@ -73,13 +73,14 @@ pub(crate) use crate::kernels::cuda::resident::attn_decode::AttnSplit as AttnLoo
 /// One decode attention call. All ranges are device ranges of this context.
 ///
 /// - `q`: f32 `[m][n_head][256]`, 16-byte aligned, after RMSNorm and rope, not scaled.
-/// - `proj`: none (no output gate) or f32 `[m][ld]` with `ld >= n_head * 512`; head `h`'s gate
-///   is at column `h * 512 + 256 + d`.
+/// - `proj`: none (no output gate) or f32 `[m][ld]` with `ld >= n_head * 512`. Head `h`'s gate is
+///   at column `h * 512 + 256 + d`.
 /// - `k_cache`, `v_cache`: fp16 `[cache_rows][n_kv_head][256]`, 16-byte aligned.
 /// - `kv_len`: one device `i32`, 4-byte aligned.
 /// - `part`: f32 scratch of [`attn_loop_part_bytes`] bytes, 16-byte aligned, dead after the call.
 /// - `out`: f32 `[m][n_head * 256]`.
-/// - `scale`: multiplies the scores, finite and in `(0, 1e30)`; `1/sqrt(256) = 0.0625`.
+/// - `scale`: multiplies the scores, finite and in `(0, 1e30)`. For example,
+///   `1/sqrt(256) = 0.0625`.
 pub(crate) struct AttnDecodeLoopCall<'b> {
     pub(crate) shape: AttnLoopShape,
     pub(crate) split: AttnLoopSplit,
@@ -205,17 +206,17 @@ fn needs(call: &AttnDecodeLoopCall<'_>) -> Result<Needs, EngError> {
 }
 
 impl CudaContext {
-    /// Queues the decode attention of `call` on `stream`: the part kernel, then the combine
-    /// kernel. Returns when both are queued; the output is valid after the stream drained.
+    /// Queues the decode attention of `call` on `stream`: the part kernel, then the combine kernel.
+    /// Returns after both are queued. The output is valid after the stream drained.
     ///
-    /// The module doc lists what the caller guarantees (the `kv_len` word, the appended cache
-    /// rows, the ordering of any other-stream use of `part`) and the NaN rule for a `kv_len`
-    /// outside its range.
+    /// The module doc lists the caller guarantees: the `kv_len` word, the appended cache rows,
+    /// and the ordering of any other-stream use of `part`. It also states the NaN rule for an
+    /// out-of-range `kv_len`.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// stream or buffer of another context, an integer that does not fit `i32`, a geometry,
-    /// split or scale the kernel refuses, a range that is too short or misaligned, and an
-    /// `out` or `part` range that overlaps another range of the call.
+    /// Returns `BadRequest`, before any native call and with the backend unchanged, for invalid
+    /// arguments. Invalid cases are a stream or buffer of another context, or an integer outside
+    /// `i32`. Invalid cases also include a refused geometry, split, or scale. Short or misaligned
+    /// ranges, or an `out` or `part` range overlapping another call range, also return that error.
     pub(crate) fn attn_decode_loop(
         &self,
         stream: &DeviceStream,

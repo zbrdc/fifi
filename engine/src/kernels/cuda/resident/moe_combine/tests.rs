@@ -1,10 +1,11 @@
-//! Device tests (3090) of the MoE combine wrapper at seam 1, against `emu` (the sequence in plain
-//! f32, one operation per statement, which Rust never contracts) and `ref_f64` (the same f32
-//! inputs in f64). Inputs are shaped like the router's output, built here with `testkit::Rng`:
-//! no oracle data, no environment variable, no `#[ignore]`; the chain router, `matmul_expert`,
-//! combine is tested with the MoE block of the decode step. Bound: class E3 (final), per token
-//! row, never widened: `max |got - ref| <= 2^-17 * max(max |ref|, 1)`. Bit equality with `emu`
-//! is extra. Run with `--test-threads=1`.
+//! Device tests (3090) of the MoE combine wrapper at seam 1. They compare against `emu`
+//! and `ref_f64`. The first runs the sequence in plain f32, one operation per statement,
+//! which Rust never contracts. The second runs the same f32 inputs in f64. This file builds
+//! inputs shaped like the router's output with `testkit::Rng`. It uses no oracle data, no
+//! environment variable, and no `#[ignore]`. Tests of the MoE block of the decode step cover the
+//! chain router, `matmul_expert`, combine. Bound: class E3 (final), per token row, never
+//! widened: `max |got - ref| <= 2^-17 * max(max |ref|, 1)`. Bit equality with `emu` is extra.
+//! Run with `--test-threads=1`.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{CudaContext, DeviceRange, DeviceStream};
@@ -26,7 +27,8 @@ fn dims(s: &CombineShape) -> (usize, usize, usize, usize) {
     (s.m, s.n, s.top_k, s.ld_down)
 }
 
-/// Host copy of one call: `down` rows are `ld_down` floats (NaN after `n`); `shared` is (gate, row).
+/// Host copy of one call. `down` rows are `ld_down` floats (NaN after `n`). `shared` is
+/// (gate, row).
 struct Inputs {
     shape: CombineShape,
     res: Vec<f32>,
@@ -144,7 +146,7 @@ fn bytes_of(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// Runs one combine (in place or to a poisoned output); the inputs must read back unchanged.
+/// Runs one combine (in place or to a poisoned output). The inputs must read back unchanged.
 fn run(ctx: &CudaContext, stream: &DeviceStream, inp: &Inputs, in_place: bool) -> Vec<f32> {
     let rows = combine_row_bytes(&inp.shape).expect("row bytes");
     let up = |values: &[f32]| testkit::upload_f32(ctx, values);
@@ -176,8 +178,8 @@ fn run(ctx: &CudaContext, stream: &DeviceStream, inp: &Inputs, in_place: bool) -
     testkit::floats(&read(if in_place { &res } else { &out }, rows))
 }
 
-/// Asserts E3 per token row and bit equality with `emu`; returns the largest difference and
-/// the largest difference over its bound.
+/// Asserts E3 per token row and bit equality with `emu`. Returns the largest difference and the
+/// largest difference over its bound.
 fn check(label: &str, inp: &Inputs, got: &[f32]) -> (f64, f64) {
     let (n, mut max) = (inp.shape.n, (0f64, 0f64));
     for t in 0..inp.shape.m {
@@ -439,7 +441,7 @@ fn combine_is_deterministic_and_in_place_equals_out_of_place() {
 /// A buffer, an offset and the bytes of a range.
 type Part<'a> = (&'a DeviceBuffer, usize, usize);
 
-/// The ranges of one call; `out` is `None` for the in-place case. A refusal row changes one field
+/// The ranges of one call. `out` is `None` for the in-place case. A refusal row changes one field
 /// of a valid base.
 #[derive(Clone, Copy)]
 struct Parts<'a> {
@@ -452,7 +454,7 @@ struct Parts<'a> {
     out: Option<Part<'a>>,
 }
 
-/// Two tokens of 64 columns, four picks at a stride of 96: every buffer holds what the call needs
+/// Two tokens of 64 columns, four picks at a stride of 96. Every buffer holds what the call needs
 /// plus 64 bytes, so a shifted range still fits its buffer. `pool` lets two ranges overlap.
 struct Bufs {
     shape: CombineShape,
@@ -769,9 +771,10 @@ fn no_pins() -> CapturePlan<'static> {
     }
 }
 
-/// T6: one captured `moe_combine` replayed three times with the weights and the shared gate
-/// rewritten between replays reads the new values every time: each replay equals the eager
-/// launch on those values byte for byte and the host sequence bit for bit, on a one-node graph.
+/// T6: one captured `moe_combine` replays three times on a one-node graph. The test rewrites
+/// the weights and the shared gate between replays, and the replay reads the new values every
+/// time. Each replay equals the eager call on those values byte for byte and the host sequence
+/// bit for bit.
 #[test]
 fn combine_inside_a_capture_reads_the_new_values_between_replays() {
     let Some((ctx, stream)) = rig("combine_inside_a_capture_reads_the_new_values_between_replays")

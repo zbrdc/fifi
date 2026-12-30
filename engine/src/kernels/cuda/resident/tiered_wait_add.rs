@@ -1,26 +1,27 @@
-//! The tiered wait-add of one layer of the resident decode step: the kernel that waits, with no
-//! host synchronization, for the CPU server's answer through the mailbox and adds its partial into
+//! The tiered wait-add of one layer of the resident decode step. The kernel waits, with no host
+//! synchronization, for the CPU server's answer through the mailbox. It then adds that partial into
 //! the residual row.
 //!
-//! Original code; the kernel and its semantics are documented in
-//! `native/resident/tiered_wait_add.h`.
+//! Original code. `native/resident/tiered_wait_add.h` documents the kernel and its semantics.
 //!
 //! [`CudaContext::tiered_wait_add`] queues one kernel on a [`DeviceStream`] and returns. It
-//! allocates nothing, copies nothing and never synchronizes; a fault in the queued work surfaces at
-//! the next synchronize of the stream. The caller owns the order: `ctrl` must hold the layer's miss
-//! count and expected sequence before the call is queued (classify writes them on the same stream),
-//! the mailbox must belong to this context's tiered runtime, and `resid` and `word` are read only
-//! behind the stream. The kernel blocks its own block until the server answers or the timeout
-//! passes, so it must never be queued on a stream the host must free mid-token.
+//! allocates nothing, copies nothing, and never synchronizes. A fault in the queued work surfaces
+//! at the next synchronize of the stream. The caller owns the order. `ctrl` must hold the layer's
+//! miss count and expected sequence before the caller queues the call (classify writes them on the
+//! same stream). The mailbox must belong to this context's tiered runtime. The caller reads
+//! `resid` and `word` only behind the stream. The kernel blocks its own block until the server
+//! answers or the timeout passes. Thus the caller must never queue it on a stream that the host
+//! must free mid-token.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a rejection from
-//! the native layer latches the backend terminal. In order: the backend is usable; every range
-//! belongs to this context; the shape (see [`check_shape`]); the `hidden` of the call equals the
-//! mailbox's; each caller range holds what the call uses and starts at its alignment; every range
-//! the kernel writes (`resid`, `word`) overlaps no other range; and last, when the launch is
-//! queued, the stream belongs to this context. The two mailbox ranges are exact and aligned by
-//! construction (`Mailbox::answer_range`, `Mailbox::partial_range`), and the native entry and the
-//! C entry repeat every check on the addresses. A refused call changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call, because a native rejection
+//! latches the backend terminal. The rules run in this order. First, the backend is usable. Second,
+//! every range belongs to this context. Third, the shape passes [`check_shape`]. Fourth, the
+//! `hidden` of the call equals the mailbox's. Fifth, each caller range holds what the call uses
+//! and has its required alignment. Sixth, every range that the kernel writes (`resid`, `word`)
+//! overlaps no other range. Last, as the caller queues the launch, the stream belongs to this
+//! context. The two mailbox ranges are exact and aligned by construction (`Mailbox::answer_range`,
+//! `Mailbox::partial_range`). The native entry and the C entry repeat every check on the addresses.
+//! A refused call changes nothing.
 
 use std::ffi::c_int;
 
@@ -31,13 +32,13 @@ use crate::kernels::cuda::context::{
 use crate::kernels::cuda::native::resident::tiered_wait_add::{WaitAddRaw, tiered_wait_add_launch};
 
 const MAX_HIDDEN: usize = 65536;
-/// The longest wait the kernel accepts, 120 seconds; the server's own timeout fires first in
+/// The longest wait that the kernel accepts is 120 seconds. The server's own timeout fires first in
 /// production (the design adds a margin to `TieredPlan.timeout_ms`).
 pub(crate) const MAX_TIMEOUT_NS: u64 = 120_000_000_000;
 /// Bytes of the control block the call reads: u64 `[0]` miss count, `[1]` expected sequence.
 pub(crate) const CTRL_BYTES: usize = 64;
 
-/// Qwen3.6 is `hidden` 2048; the timeout is the tiered plan's plus a margin.
+/// Qwen3.6 is `hidden` 2048. The timeout is the tiered plan's plus a margin.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WaitAddShape {
     /// Must equal the mailbox's `hidden`.
@@ -50,11 +51,11 @@ pub(crate) struct WaitAddCall<'b> {
     pub(crate) hidden: usize,
     /// [`CTRL_BYTES`], 8-byte aligned: the layer's control block, written by classify.
     pub(crate) ctrl: DeviceRange<'b>,
-    /// i32, 4-byte aligned, written: the tiered word; the kernel only ORs bits into it.
+    /// i32, 4-byte aligned, written: the tiered word. The kernel only ORs bits into it.
     pub(crate) word: DeviceRange<'b>,
     /// f32 `[hidden]`, 16-byte aligned, written in place: the residual row.
     pub(crate) resid: DeviceRange<'b>,
-    /// The mailbox whose answer line and partial the kernel waits for; its `hidden` must match.
+    /// The mailbox whose answer line and partial the kernel waits for. Its `hidden` must match.
     pub(crate) mailbox: &'b Mailbox,
     pub(crate) timeout_ns: u64,
 }
@@ -83,12 +84,12 @@ struct Part<'x, 'b> {
     written: bool,
 }
 
-/// The three caller ranges of a call with what the kernel needs of each. The two mailbox ranges
-/// are not here: `Mailbox::answer_range` and `Mailbox::partial_range` hand out exactly the bytes
-/// the kernel reads (128 and the mailbox's `hidden * 4`, which the hidden refusal already matched
-/// to the call) on 128-byte-aligned lines inside the mapping, and the mapping is an allocation of
-/// its own, so it shares no byte with any device buffer; the native entry proves both again on
-/// the addresses.
+/// The three caller ranges of a call, with what the kernel needs of each. The two mailbox ranges
+/// are not here. `Mailbox::answer_range` and `Mailbox::partial_range` hand out exactly the bytes
+/// that the kernel reads (128 and the mailbox's `hidden * 4`). The hidden refusal already matched
+/// that size to the call. These bytes lie on 128-byte-aligned lines inside the mapping. The mapping
+/// is an allocation of its own, so it shares no byte with any device buffer. The native entry
+/// proves alignment and separation again on the addresses.
 fn parts<'x, 'b>(call: &'x WaitAddCall<'b>) -> [Part<'x, 'b>; 3] {
     let row = call.hidden * 4;
     let part = |name, range, bytes, align, written| Part {

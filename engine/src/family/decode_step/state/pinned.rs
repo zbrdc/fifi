@@ -1,4 +1,4 @@
-//! Fixed-capacity host backing; only committed ranges are transferred or imported.
+//! Fixed-capacity host backing. Transfers and imports cover only committed ranges.
 use super::{
     ResidentState, StateIdentity,
     device_tip::{DeviceTip, DeviceTipKey},
@@ -11,9 +11,9 @@ use crate::{
 };
 use std::{cell::RefCell, rc::Rc};
 
-/// The most retained checkpoints one pool keeps, beside its single staging slot. The retained
-/// count follows the host budget; this cap bounds the pinned memory a long-lived server holds
-/// for saved prefixes, however much host memory is free.
+/// The most retained checkpoints one pool keeps, beside its single staging slot. The retained count
+/// follows the host budget. This cap bounds the pinned memory a long-lived server holds for saved
+/// prefixes, however much host memory is free.
 pub(crate) const MAX_RETAINED: usize = 8;
 
 fn invalid(message: &str) -> EngError {
@@ -37,8 +37,8 @@ impl PinnedSnapshot {
         self.tokens
     }
 
-    /// A second owner of the backing slot. While it lives the pool keeps the slot out of its
-    /// rotation and out of Tip recycling, so a reader of the held bytes sees them unchanged.
+    /// A second owner of the backing slot. While it lives, the pool keeps the slot out of its
+    /// rotation and out of Tip recycling. Thus a reader of the held bytes sees them unchanged.
     pub(crate) fn hold(&self) -> Rc<RefCell<PinnedBuf>> {
         Rc::clone(&self.data)
     }
@@ -80,8 +80,8 @@ impl PinnedLanding {
         self.saved.data.borrow_mut().write(offset, bytes)
     }
 
-    /// Runs `read` directly against the slot's page-locked backing slice when unborrowed and
-    /// idle, bypassing chunk queues and host copies. Returns `None` if unavailable.
+    /// Runs `read` directly against the slot's unborrowed, idle page-locked backing slice,
+    /// bypassing chunk queues and host copies. Returns `None` for an unavailable slot.
     pub(crate) fn with_bytes_mut<R>(&self, read: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
         let mut buf = self.saved.data.try_borrow_mut().ok()?;
         let len = buf.len();
@@ -94,9 +94,9 @@ impl PinnedLanding {
     }
 }
 
-/// Bounded persistent backing: `1..=MAX_RETAINED` retained checkpoints plus one independently
-/// owned staging slot. A slot is free when the pool holds its only reference; the store's
-/// entries and the pending save hold the others, so the rotation needs no count of its own.
+/// Bounded persistent backing: `1..=MAX_RETAINED` retained checkpoints plus one independently owned
+/// staging slot. A slot with only the pool's reference is free. The store's entries and the pending
+/// save hold the other references, so the rotation needs no count of its own.
 pub(crate) struct PrefixPinPool {
     slots: Vec<Rc<RefCell<PinnedBuf>>>,
     event: DeviceEvent,
@@ -167,8 +167,8 @@ impl PrefixPinPool {
         self.delta_bytes
     }
 
-    /// Takes a free slot for `tokens` positions that a caller fills with
-    /// [`PinnedLanding::write`]. Fails with `MemoryPlan` when every slot is held.
+    /// Takes a free slot for `tokens` positions that a caller fills with [`PinnedLanding::write`].
+    /// Fails with `MemoryPlan` for a pool with every slot held.
     pub(crate) fn begin_landing(
         &mut self,
         stream: &DeviceStream,
@@ -206,8 +206,8 @@ impl PrefixPinPool {
         })
     }
 
-    /// Turns a filled landing into a snapshot the store can hold. Refused when a reset or
-    /// import invalidated the pool while the landing was open.
+    /// Turns a filled landing into a snapshot the store can hold. Refused after a reset or import
+    /// invalidated the pool while the landing was open.
     pub(crate) fn finish_landing(
         &mut self,
         landing: PinnedLanding,

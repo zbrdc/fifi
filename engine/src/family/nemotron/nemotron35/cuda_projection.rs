@@ -47,10 +47,9 @@ struct CachedWeight {
     ledger_hold: Option<CommittedAllocation>,
 }
 
-/// One admitted device-resident packed pair. The key is a caller-assigned
-/// checkpoint identity (layer, expert, projection), not a pointer: the loader
-/// re-reads packed bytes on every use, so the retained vectors both pin the
-/// host bytes and supply the upload payload.
+/// One admitted device-resident packed pair. The key is a caller-assigned checkpoint identity
+/// (layer, expert, projection), not a pointer. The loader re-reads packed bytes on every use,
+/// so the retained vectors both pin the host bytes and supply the upload payload.
 struct CachedPacked {
     packed: Vec<u8>,
     scale: Vec<u8>,
@@ -90,7 +89,7 @@ pub(crate) struct DeviceStats {
     pub(crate) upload_bytes: u64,
 }
 
-/// Adds the lifetime of one device entry point to the clock when it drops.
+/// Adds the lifetime of one device entry point to the clock on drop.
 struct CallTimer {
     clock: Rc<CallClock>,
     started: Instant,
@@ -134,7 +133,7 @@ struct ResidentF8 {
     codes: DeviceBuffer,
     scale: f32,
     shape: [usize; 2],
-    /// True when the codes are BF16 (bf16_matvec computes; scale unused).
+    /// True for BF16 codes (bf16_matvec computes, and scale is unused).
     is_bf16: bool,
     ledger_hold: Option<CommittedAllocation>,
 }
@@ -274,8 +273,8 @@ impl CudaProjector {
         Ok(())
     }
 
-    /// Loads one MoE layer's shared expert as device-resident NVFP4.
-    /// Uploads once; subsequent calls skip all checkpoint reads and uploads.
+    /// Loads one MoE layer's shared expert as device-resident NVFP4. Uploads once. Subsequent calls
+    /// skip all checkpoint reads and uploads.
     #[allow(clippy::too_many_arguments, reason = "up/down pair per layer")]
     pub(crate) fn ensure_shared_resident(
         &mut self,
@@ -688,8 +687,8 @@ impl CudaProjector {
         }
     }
 
-    /// Loads one dense weight as device-resident codes (FP8 or BF16).
-    /// Uploads once; `is_bf16` dispatches the compute kernel.
+    /// Loads one dense weight as device-resident codes (FP8 or BF16). Uploads once. `is_bf16`
+    /// dispatches the compute kernel.
     #[allow(clippy::too_many_arguments, reason = "mirrors the weight shape")]
     pub(crate) fn ensure_f8_resident(
         &mut self,
@@ -744,8 +743,8 @@ impl CudaProjector {
         )
     }
 
-    /// Every key must already be resident (ensure_packed_resident); repeated
-    /// keys are legal (the same expert serving several tokens).
+    /// Every key must already be resident (ensure_packed_resident). Repeated keys are legal (the
+    /// same expert serving several tokens).
     pub(crate) fn nvfp4_matvec_batch_keyed(
         &mut self,
         keys: &[u64],
@@ -946,13 +945,14 @@ impl CudaProjector {
         self.cache_budget
     }
 
-    /// Device memory the dense weight cache and the staging slot may still take: the part of the
-    /// free VRAM a hybrid must not give to resident experts.
+    /// Device memory that the dense weight cache and the staging slot may still take. A hybrid must
+    /// not give this part of the free VRAM to resident experts.
     pub(crate) fn dense_reserve_bytes(&self) -> u64 {
         self.cache_budget.saturating_add(self.stage_bytes)
     }
 
-    /// Lowers the dense weight cache ceiling; the cache evicts down to it at the next insert.
+    /// Lowers the dense weight cache ceiling. The cache evicts down to the new ceiling at the
+    /// next insert.
     pub(crate) fn clamp_weight_cache_budget(&mut self, bytes: u64) {
         self.cache_budget = self.cache_budget.min(bytes);
     }
@@ -1060,7 +1060,7 @@ impl CudaProjector {
     }
 
     /// Projects one head row on the device and returns the 60-byte compact row reduction without
-    /// copying vocabulary logits back to the host, covering F32, BF16, and F8 resident weights.
+    /// copying vocabulary logits back to the host. Covers F32, BF16, and F8 resident weights.
     pub(crate) fn head_row_score(
         &mut self,
         weight: &Tensor,

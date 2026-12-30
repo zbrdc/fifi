@@ -4,15 +4,15 @@
 )]
 //! Host-RAM-resident KV8 (`Int8G32`) cold-block decode attention partial engine.
 //!
-//! Relocates cold-KV attention computation directly to the host DDR5 memory where parked
-//! `Int8G32` KV blocks reside instead of streaming hundreds of megabytes of cold KV across PCIe
-//! on every decode token.
+//! Relocates cold-KV attention computation directly to the host DDR5 memory where parked `Int8G32`
+//! KV blocks reside. This avoids streaming hundreds of megabytes of cold KV across PCIe on every
+//! decode token.
 //!
 //! Output partial `(m, l, acc)` matches the exact binary layout of one partial slot in
-//! `attn_decode_q8_paged` (`PAGED_SPLITS = 128`), allowing the GPU combine kernel
-//! (`attn_q8_paged_combine_k` / arbitrary-group combine) to merge GPU hot-pool partials and
-//! host-RAM cold partials in one exact FP32 online-softmax pass while reducing cold-KV PCIe H2D
-//! traffic by `>1,000×`.
+//! `attn_decode_q8_paged` (`PAGED_SPLITS = 128`). Thus the GPU combine kernel
+//! (`attn_q8_paged_combine_k` / arbitrary-group combine) merges GPU hot-pool partials
+//! and host-RAM cold partials in one exact FP32 online-softmax pass. This reduces cold-KV PCIe
+//! H2D traffic by `>1,000×`.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -44,9 +44,9 @@ pub(crate) struct Kv8CpuPartial {
     pub(crate) n_head: usize,
     pub(crate) n_kv_head: usize,
     pub(crate) head_dim: usize,
-    /// Per-head running max `m[h]` (`-INFINITY` if empty).
+    /// Per-head running max `m[h]` (`-INFINITY` for an empty partial).
     pub(crate) m: Vec<f32>,
-    /// Per-head unnormalized exp sum `l[h]` (`0.0` if empty).
+    /// Per-head unnormalized exp sum `l[h]` (`0.0` for an empty partial).
     pub(crate) l: Vec<f32>,
     /// Per-head unnormalized weighted V accumulator `acc[h * head_dim .. (h + 1) * head_dim]`.
     pub(crate) acc: Vec<f32>,

@@ -7,14 +7,14 @@
 //! that report it and never enters a digest. An unknown figure is `None` with the reason, never
 //! zero.
 //!
-//! Provenance is each figure's `source` with its sampling instant. Uncertainty is
-//! `unknown_because` for a figure no owner reports and the capability state for an operation; a
-//! measured tolerance arrives with the measurements that calibrate the operation.
+//! Provenance is each figure's `source` with its sampling instant. Uncertainty is `unknown_because`
+//! for a figure no owner reports, and the capability state for an operation. A measured tolerance
+//! arrives with the measurements that calibrate the operation.
 //!
-//! A named operation carries one of the five capability states. The list starts with the
-//! operations whose gates exist on main; a device's arithmetic, quantization and execution names
-//! follow its facts (the device adapter), and the transfer characteristics of a link or a mount are
-//! measured by the calibration pass, the only writer of `Calibrated`.
+//! A named operation carries one of the five capability states. The list starts with the operations
+//! whose gates exist on main. A device's arithmetic, quantization, and execution names follow its
+//! facts (the device adapter). The calibration pass measures the transfer characteristics of a link
+//! or a mount and is the only writer of `Calibrated`.
 //!
 //! Driver, runtime and compiled-kernel compatibility stay `BuildIdentity`'s fields, which the
 //! profile already hashes.
@@ -44,8 +44,8 @@ const THREADS: &str = "std::thread::available_parallelism";
 const LABEL: &str = "the hardware capability record";
 const ROOT_LABEL: &str = "hardware capability record";
 
-/// One volatile figure with its owner and sampling instant. `value` is `None` when no owner
-/// reported it, and `unknown_because` says why.
+/// One volatile figure with its owner and sampling instant. `value` is `None` with no reporting
+/// owner, and `unknown_because` says why.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Observation<T> {
     pub value: Option<T>,
@@ -74,15 +74,15 @@ impl<T> Observation<T> {
     }
 }
 
-/// What is known about one named operation on this build and host. This record owns the
-/// vocabulary; only the calibration pass writes [`CapabilityState::Calibrated`].
+/// What is known about one named operation on this build and host. This record owns the vocabulary.
+/// Only the calibration pass writes [`CapabilityState::Calibrated`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityState {
     /// No owner says whether it exists here.
     Unknown,
     /// It exists in principle and cannot be had right now: no device, a switch off. Reserved:
-    /// nothing at this tip states it. The device adapters write it once a probed device can
+    /// nothing at this tip states it. The device adapters write it after a probed device can
     /// establish it.
     #[allow(
         dead_code,
@@ -134,8 +134,8 @@ pub enum MemoryTopologyClass {
 
 impl MemoryTopologyClass {
     /// Resolves CUDA integrated vs. discrete memory topology through the authoritative capability
-    /// contract. Fails closed to [`Self::Unified`] when the query is unavailable so unknown
-    /// devices keep conservative non-discrete transfer priors.
+    /// contract. Fails closed to [`Self::Unified`] for an unavailable query, so unknown devices
+    /// keep conservative non-discrete transfer priors.
     #[cfg_attr(
         not(any(test, all(feature = "native-cuda", target_os = "linux"))),
         allow(dead_code)
@@ -172,7 +172,7 @@ impl StaticCapability {
     }
 
     /// The static part of a load's probed hardware facts. A figure the driver's query refused
-    /// arrives as zero; here that is unknown.
+    /// arrives as zero. Here zero means unknown.
     #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
     #[cfg_attr(
         not(test),
@@ -270,8 +270,8 @@ pub struct StorageMount {
 }
 
 impl StorageMount {
-    /// The facts of the filesystem that holds `root`, probed through its nearest existing
-    /// ancestor, so a root that does not exist yet is judged on the filesystem that will hold it.
+    /// The facts of the filesystem that holds `root`, probed through its nearest existing ancestor.
+    /// Thus a root that does not exist yet is judged on the filesystem that will hold it.
     pub fn of(root: &Path, at: u64) -> Self {
         let probe = nearest_existing(root);
         let filesystem_id = match filesystem_id_of(probe) {
@@ -295,8 +295,8 @@ impl StorageMount {
     }
 }
 
-/// The roots an engine start knows without configuration; the storage discovery adds the configured
-/// artifact, cache and scratch roots through the same constructor.
+/// The roots an engine start knows without configuration. Storage discovery adds the configured
+/// artifact, cache, and scratch roots through the same constructor.
 fn storage_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(directory) = std::env::current_dir() {
@@ -331,16 +331,15 @@ fn filesystem_id_of(_path: &Path) -> Option<u64> {
 /// The volatile part: every figure read at engine start, each with its owner and instant.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Observations {
-    /// The threads this process may use now; a CPU quota is a figure of the moment, so it stays
-    /// out of the static part.
+    /// The threads this process may use now. A CPU quota is a figure of the moment, so it stays out
+    /// of the static part.
     pub cpu_threads: Observation<u32>,
     pub host_memory_total: Observation<u64>,
-    /// The available host memory. On Linux this is `HostFacts::budget`: `MemAvailable` clamped
-    /// by every enclosing cgroup's remaining bytes when the cgroup tree is verified, and bare
-    /// `MemAvailable` when it is not, in both cases before a plan's own reserve (which
-    /// `host_memory_reserved` reports). Off Linux no owner measures available memory;
-    /// `HostFacts::from_unified` fills that figure with the physical total, so there the
-    /// observation is unknown.
+    /// The available host memory. On Linux, this is [`HostFacts::budget`] before a plan's own
+    /// reserve (which `host_memory_reserved` reports). For a verified cgroup tree, it is
+    /// `MemAvailable` clamped by every enclosing cgroup's remaining bytes. Otherwise it is bare
+    /// `MemAvailable`. Off Linux, no owner measures available memory. [`HostFacts::from_unified`]
+    /// fills that figure with the physical total, so there the observation is unknown.
     pub host_memory_available: Observation<u64>,
     /// The bytes of the host budget a plan keeps back: the OS floor, or the cgroup's clamp.
     pub host_memory_reserved: Observation<u64>,
@@ -403,9 +402,9 @@ impl Observations {
     }
 }
 
-/// The bytes the other live fifisrv processes promised. No ledger figure is read for this
-/// process when the switch is off or the platform's host facts do not read the ledger, and that
-/// is not a known zero.
+/// The bytes the other live fifisrv processes promised. With the switch off, or on a platform
+/// whose host facts do not read the ledger, no ledger figure is read for this process. That missing
+/// figure is not a known zero.
 fn commitments(host: &Result<HostFacts, EngError>, ledger_on: bool, at: u64) -> Observation<u64> {
     match (ledger_on, host) {
         (true, Ok(facts)) => Observation::known(facts.others_promised(), LEDGER, at),
@@ -448,7 +447,7 @@ impl CapabilityRecord {
 
 static RECORD: OnceLock<CapabilityRecord> = OnceLock::new();
 
-/// This process's record: read once at engine start, on every host. It is computed silently;
+/// This process's record: read once at engine start, on every host. It is computed silently.
 /// `print_record` writes the line an operator asked for.
 pub fn record() -> &'static CapabilityRecord {
     RECORD.get_or_init(CapabilityRecord::observe)
@@ -465,31 +464,30 @@ pub fn record_requested(value: Option<&str>) -> bool {
     })
 }
 
-/// Print the record when `FIFI_CAPABILITY_RECORD` asks for it. Ordinary output stays quiet.
+/// Print the record on request from `FIFI_CAPABILITY_RECORD`. Ordinary output stays quiet.
 pub fn print_record_if_requested() {
     if record_requested(std::env::var("FIFI_CAPABILITY_RECORD").ok().as_deref()) {
         print_record();
     }
 }
 
-/// Writes this process's capability record as one line on standard error. The server calls it
-/// only when `FIFI_CAPABILITY_RECORD` asks for it: the record is a diagnostic, and ordinary
-/// startup output stays the banner.
+/// Writes this process's capability record as one line on standard error. The server calls it only
+/// on request from `FIFI_CAPABILITY_RECORD`. The record is a diagnostic, and ordinary startup
+/// output stays the banner.
 pub fn print_record() {
     eprintln!("hardware capability: {}", record().line());
 }
 
 /// This process's execution profile as of now: the static part of the record and every refusal
-/// named so far, never an observation. The identity takes it when it is first asked for.
-/// shortcut: an identity already built keeps its digest, so a refusal named after that question
-/// is in the live list and in no emitted digest, upgrade when the calibration pass makes an
-/// identity rebuildable.
+/// named so far, never an observation. The identity takes it at the first request. shortcut: an
+/// identity already built keeps its digest. Thus a refusal named after that question is in the live
+/// list and in no emitted digest. Upgrade after the calibration pass makes an identity rebuildable.
 pub fn profile_of_this_process(build: BuildIdentity) -> ExecutionProfile {
     profile_of_record(build, record(), &recorded_refusals())
 }
 
-/// The one assembly of a profile from a capability record and the refusals named so far.
-/// Production calls it with this process's record; the volatility test calls it with records
+/// The one assembly of a profile from a capability record and the refusals named so far. Production
+/// calls it with this process's record. The volatility test calls it with records
 /// whose observations differ and compares the assembled profiles.
 fn profile_of_record(
     build: BuildIdentity,
@@ -522,14 +520,14 @@ fn refusal(gate: &str, reason: &str) -> PlanDecision {
     }
 }
 
-/// The reason a refusal row carries; a row this module writes has exactly one alternative.
+/// The reason a refusal row carries. A row this module writes has exactly one alternative.
 fn refusal_reason(row: &PlanDecision) -> &str {
     row.alternatives
         .first()
         .map_or("", |alternative| alternative.reason.as_str())
 }
 
-/// Appends a refusal unless the same gate already refused for the same reason.
+/// Appends a refusal, except for a gate that already refused for the same reason.
 fn push_refusal(refusals: &Mutex<Vec<PlanDecision>>, gate: &str, reason: &str) {
     let mut refusals = refusals.lock().unwrap_or_else(PoisonError::into_inner);
     if refusals
@@ -554,7 +552,7 @@ pub(crate) fn record_refusal(gate: &str, reason: &str) {
     push_refusal(&REFUSALS, gate, reason);
 }
 
-/// Every refusal this process has named, ordered by gate and reason so two starts that hit the
+/// Every refusal this process has named, ordered by gate and reason. Thus two starts that hit the
 /// gates in a different order carry the same profile digest.
 pub fn recorded_refusals() -> Vec<PlanDecision> {
     let mut rows = REFUSALS

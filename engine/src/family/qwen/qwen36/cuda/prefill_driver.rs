@@ -1,16 +1,17 @@
-//! The chunked-prefill driver of the resident step: the admission inputs of the session arena, the
-//! pre-arena half of the chunk gate, the zero spans of the arena fill, and the arena owner itself
-//! with its single zero fill at session build.
+//! The chunked-prefill driver of the resident step. It holds the session arena's admission inputs,
+//! the pre-arena half of the chunk gate, and the arena fill's zero spans. It also holds the arena
+//! owner and its single zero fill at session build.
 //!
-//! The pure pieces are host arithmetic only, no CUDA call: [`AdmitFacts`] and [`admit_m_sess`] feed
-//! the prefill plan's `Admission` the REAL state term, guarded by the planned-against-allocated
-//! equality; [`needs_arena`] is the first three conditions of `chunk_verdict`, the half an
-//! arena-owning session must pass before any device query; [`zero_spans`] cuts the one reused zero
-//! buffer of the arena fill. The device half is [`PrefillArena`]: `QwenResidentStep::admit_prefill`
-//! allocates and zero-fills it once per session, and the per-chunk protocol (the chunk body of
-//! `prefill.rs` and the driver around it) reads its tensors. The `io` counter (test builds only)
-//! pins the I/O rule: no per-chunk allocation, no D2H of intermediate buffers, one status read per
-//! chunk, and the zero fill once at build.
+//! The pure pieces are host arithmetic only, with no CUDA call. [`AdmitFacts`] and [`admit_m_sess`]
+//! feed the prefill plan's `Admission` the REAL state term, guarded by the
+//! planned-against-allocated equality. [`needs_arena`] is the first three conditions of
+//! `chunk_verdict`, the half an arena-owning session must pass before any device query.
+//! [`zero_spans`] cuts the one reused zero buffer of the arena fill. The device half is
+//! [`PrefillArena`]. `QwenResidentStep::admit_prefill` allocates and zero-fills the arena once per
+//! session. The per-chunk protocol (the chunk body of `prefill.rs` and the driver around it) reads
+//! its tensors. The `io` counter (test builds only) pins the I/O rule: no per-chunk allocation
+//! and no D2H of intermediate buffers. It also pins one status read per chunk and the zero fill
+//! once at build.
 
 use super::{
     dims::{KvMode, StepDims},
@@ -89,11 +90,11 @@ pub(super) mod io {
     }
 }
 
-/// Feeds the prefill plan's [`Admission`] with the REAL resident state: the planned term must equal
-/// the allocated layout, so a figure from anywhere else — the KV bytes alone, about 62.8 MiB short
-/// at the 16K window — is a `Checkpoint` refusal BEFORE anything else. [`Admission::admit`] then
-/// picks the largest ladder size at most `cap` whose device sum leaves the spare minimum; `None`
-/// means no size fits and the session keeps the per-token path. The Qwen3.6 constants bind here.
+/// Feeds the prefill plan's [`Admission`] with the REAL resident state. The planned term must equal
+/// the allocated layout. Any other figure (such as the KV bytes alone, about 62.8 MiB short at the
+/// 16K window) gives a `Checkpoint` refusal first. [`Admission::admit`] then picks the largest
+/// ladder size at most `cap` whose device sum leaves the spare minimum. `None` means no size fits,
+/// so the session keeps the per-token path. The Qwen3.6 constants bind here.
 pub(super) fn admit_m_sess(
     facts: &AdmitFacts,
     extras: &[Extra],
@@ -180,8 +181,8 @@ pub(super) struct Kv8Staging<'a> {
     pub(super) planes: [DeviceRange<'a>; 2],
 }
 
-/// Prefer staged attention; keep the legacy all-or-none rule through 64K.
-/// Extended requests shrink to the largest prefix accepted by the same budget predicate.
+/// Prefer staged attention and keep the legacy all-or-none rule through 64K. Extended requests
+/// shrink to the largest prefix accepted by the same budget predicate.
 pub(super) fn admit_with_staging(
     facts: &AdmitFacts,
     extras: &[Extra],
@@ -299,11 +300,11 @@ pub(super) fn admit_fixed(
     Ok(*cost)
 }
 
-/// The full-stage tier bound: the maximum rows a single default stage carries AND
-/// the boundary above which `fixed_staging_rows` shrinks to the 32K tail — a
-/// staging tier bound, not a context cap. The wide CPF candidate is defined from
-/// this tier; retuning the candidate means retuning the tier deliberately.
-/// Canonical value and rule live in `admission_sketch`, shared with preflight.
+/// The full-stage tier bound sets the maximum rows a single default stage carries. Above this
+/// boundary, `fixed_staging_rows` shrinks to the 32K tail. This is a staging tier bound, not a
+/// context cap. The wide CPF candidate derives from this tier. Retuning the candidate means
+/// retuning the tier deliberately. The canonical value and rule live in `admission_sketch`, shared
+/// with preflight.
 pub(super) const FULL_STAGE_TIER_ROWS: usize =
     crate::family::admission_sketch::FULL_STAGE_TIER_ROWS;
 
@@ -328,21 +329,20 @@ impl StageChoice {
     }
 }
 
-/// Selects the fixed-prefill stage under one live snapshot. The wide candidate (131072
-/// rows) is tried first where it applies; any MemoryPlan from it falls back to the default
-/// stage, and only then does the tight-snapshot ladder run: a budget or live-room refusal
-/// halves the stage while the rows halve exactly, down to `fixed_stage_min_rows(kv_capacity)`
-/// — the split bound composed with the performance floor — where `kv_capacity` is the KV
-/// context capacity (not a floor). Above 131,072 rows the ladder adds up to
-/// 48 MiB (64 MiB stage -> 16 MiB floor) of headroom over the 32,768-row default
-/// stage, 240 MiB when the wide fallback ran first; at or below 131,072 rows it runs
-/// from the full-context stage down to the floor instead (240 MiB at 131,072,
-/// 112 MiB at 65,536). A snapshot too tight for every rung down to the
-/// floor refuses the boot with the ORIGINAL full-stage error text; odd stages keep that
-/// refusal too because bytes cannot halve exactly. Every MemoryPlan from an attempt
-/// shrinks — a budget or live-room refusal, a charge overflow (a smaller stage can
-/// un-overflow the sum), or live VRAM below the margin — every other error surfaces
-/// unchanged.
+/// Selects the fixed-prefill stage under one live snapshot. The selector tries the wide candidate
+/// (131072 rows) first where it applies. Any MemoryPlan from the wide candidate falls back to the
+/// default stage. Only then does the tight-snapshot ladder run. A budget or live-room refusal
+/// halves the stage while the rows halve exactly, down to `fixed_stage_min_rows(kv_capacity)`.
+/// That floor is the split bound composed with the performance floor, and `kv_capacity` is the KV
+/// context capacity (not a floor). Above 131,072 rows, the ladder adds up to 48 MiB (64 MiB stage
+/// -> 16 MiB floor) of headroom over the 32,768-row default stage. After a wide fallback,
+/// that headroom is 240 MiB. At or below 131,072 rows, the ladder runs from the full-context stage
+/// down to the floor instead (240 MiB at 131,072, 112 MiB at 65,536). A snapshot too tight for
+/// every rung down to the floor refuses the boot with the ORIGINAL full-stage error text. Odd
+/// stages keep that refusal too because bytes cannot halve exactly. Every MemoryPlan from an
+/// attempt shrinks the stage. That covers a budget or live-room refusal, a charge overflow (a
+/// smaller stage can un-overflow the sum), or live VRAM below the margin. Every other error
+/// surfaces unchanged.
 pub(super) fn admit_fixed_staged(
     facts: &AdmitFacts,
     extras: &[Extra],
@@ -395,10 +395,10 @@ pub(super) fn admit_fixed_staged(
     }
 }
 
-/// Whether the fixed KV8 admission keeps a chunk arena at `context` rows: the admission's own
-/// ladder (`admit_fixed_staged`) over the default stage, the live free bytes left once the state,
-/// the decode arena and the device prefix tip are resident, and the budget the admission compares.
-/// `Ok(false)` is a budget or live-room refusal; any other error surfaces.
+/// Whether the fixed KV8 admission keeps a chunk arena at `context` rows. It runs the admission's
+/// own ladder (`admit_fixed_staged`) over the default stage, the budget, and the live free bytes.
+/// Those free bytes are what remain after the state, decode arena, and device prefix tip are
+/// resident. `Ok(false)` is a budget or live-room refusal. Any other error surfaces.
 pub(super) fn fixed_kv8_passes(
     dims: &StepDims,
     nsm: usize,
@@ -439,15 +439,15 @@ pub(super) fn fixed_stage_floor(kv_capacity: usize) -> usize {
     kv_capacity.div_ceil(crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_MAX_SPLITS)
 }
 
-/// The performance floor: the lowest rung whose cold-prefill TTFT stays within 1.25x
-/// the full stage. Deep rungs re-dequantize the whole prefix per query subtile, so a
-/// silently much slower boot is worse than a clear refusal; rungs below this floor
-/// refuse with the original full-stage text. 8192 is the last rung measured inside
-/// the 1.25x cold-TTFT budget on one 24 GiB card: one cold 131,030-token prefill per
-/// rung at the 180224 profile gave 48.9 s at the wide stage, 58.44 s at 8192 and
-/// 78.67 s at 4096. That establishes the property only at that point (n = 1 per
-/// rung, single prompt depth); at other profiles or prompt depths the sub-floor cost
-/// is unmeasured. The split bound stays the floor for contexts above 1,048,576 rows.
+/// The performance floor is the lowest rung whose cold-prefill TTFT stays within 1.25x the full
+/// stage. Deep rungs re-dequantize the whole prefix per query subtile, so a silently much slower
+/// boot is worse than a clear refusal. Rungs below this floor refuse with the original full-stage
+/// text. 8192 is the last rung measured inside the 1.25x cold-TTFT budget on one 24 GiB card.
+/// Measurements used one cold 131,030-token prefill per rung at the 180224 profile. Times were
+/// 48.9 s at the wide stage, 58.44 s at 8192, and 78.67 s at 4096. That establishes the property
+/// only at that point (n = 1 per rung, single prompt depth). At other profiles or prompt depths,
+/// the sub-floor cost is unmeasured. The split bound stays the floor for contexts above
+/// 1,048,576 rows.
 pub(super) const FIXED_STAGE_PERF_FLOOR_ROWS: usize = 8_192;
 
 /// The admission inputs and stage candidates of one boot, as the gates saw them:
@@ -466,15 +466,13 @@ pub(super) struct LedgerFigures<'a> {
     pub(super) wide: Option<&'a Kv8StagingPlan>,
 }
 
-/// The boot ledger line as one string: every charge the admission gates
-/// compute, printed on accepted and refused boots alike, so a refusal can be
-/// closed by subtraction instead of guessed from the outside. `part_charge`
-/// is the charged law itself (`PART_CHARGE.max(part)`); `extras_fixed` sums
-/// the flat extras — Admission::passes additionally adds each extra's
-/// `bytes_per_token * m` via `extras_bytes`, which no flat figure can
-/// capture; the only production extra (the device-prefix-delta, start.rs)
-/// carries `bytes_per_token` 0, so the printed sum is the whole extras
-/// charge today.
+/// The boot ledger line as one string. It prints every charge the admission gates compute on
+/// accepted and refused boots alike, so subtraction closes a refusal instead of guessing from
+/// outside. `part_charge` is the charged law itself (`PART_CHARGE.max(part)`). `extras_fixed` sums
+/// the flat extras. Admission::passes additionally adds each extra's `bytes_per_token * m` via
+/// `extras_bytes`, which no flat figure can capture. The only production extra (the
+/// device-prefix-delta, start.rs) carries `bytes_per_token` 0, so the printed sum is the whole
+/// extras charge today.
 pub(super) fn ledger_line(f: &LedgerFigures) -> String {
     format!(
         "q36 cuda: fixed admission ledger: budget_post_margin={} \
@@ -499,9 +497,9 @@ default_rows={} chunk_rows={}{}",
     )
 }
 
-/// The boot-line provenance label: a stage below the full default stage came
-/// from the shrink ladder; anything else names the choice that admitted it.
-/// A wide boot (131072 rows over a 32768-row default) is NOT shrunk.
+/// The boot-line provenance label. A stage below the full default stage came from the shrink
+/// ladder. Anything else names the choice that admitted it. A wide boot (131072 rows over a
+/// 32768-row default) is NOT shrunk.
 pub(super) fn stage_label(choice: StageChoice, rows: usize, full_rows: usize) -> &'static str {
     if rows < full_rows {
         "shrunk"
@@ -516,9 +514,9 @@ pub(super) fn fixed_stage_min_rows(kv_capacity: usize) -> usize {
     fixed_stage_floor(kv_capacity).max(FIXED_STAGE_PERF_FLOOR_ROWS)
 }
 
-/// Halves the stage while the capacity stays even and the half stays at or
-/// above the floor. Odd stages cannot halve with exact bytes, so they keep the
-/// full-stage refusal; every shipped profile stage is even (asserted in the tests).
+/// Halves the stage while the capacity stays even and the half stays at or above the floor. Odd
+/// stages cannot halve with exact bytes, so they keep the full-stage refusal. Every shipped profile
+/// stage is even (asserted in the tests).
 fn shrink_once(plan: Kv8StagingPlan, min_capacity: usize) -> Option<Kv8StagingPlan> {
     let next = plan.capacity / 2;
     (next >= min_capacity && next * 2 == plan.capacity).then_some(Kv8StagingPlan {
@@ -567,10 +565,10 @@ pub(super) fn needs_arena(
     layout != WeightLayout::Tiled && supported_kv && !tiered
 }
 
-/// The two session-build guards of `admit_prefill` as a pure seam (condition 8a): the
-/// arena is admitted before the first token (the mode freezes there, the form of
-/// `set_capture_config`'s refusal) and at most once. `admit_prefill` calls this before
-/// anything else, so the host rows pin both texts with the other guard satisfied.
+/// The two session-build guards of `admit_prefill` as a pure seam (condition 8a). Admission runs
+/// before the first token (where the mode freezes, matching `set_capture_config`'s refusal) and at
+/// most once. `admit_prefill` calls this before anything else, so the host rows pin both texts with
+/// the other guard satisfied.
 pub(super) fn admit_guard(started: bool, admitted: bool) -> Result<(), EngError> {
     if started {
         return Err(EngError::BadRequest(
@@ -585,19 +583,20 @@ pub(super) fn admit_guard(started: bool, admitted: bool) -> Result<(), EngError>
     Ok(())
 }
 
-/// The prefill arena of one session: the chunk tensors of the ADMITTED `M_sess` in one device
-/// arena, the attention `part` buffer at [`CPF_ATTN_PART_CAP`], and the facts and budget that
-/// admitted them. Built and zero-filled ONCE per session by [`PrefillArena::allocate`] through
-/// `QwenResidentStep::admit_prefill` — never per request or per chunk — and held by the step for
-/// its life; the step's field is declared before the state, so the arena drops first.
+/// The prefill arena of one session. It holds the ADMITTED `M_sess` chunk tensors in one device
+/// arena. It also holds the attention `part` buffer at [`CPF_ATTN_PART_CAP`] and the facts
+/// and budget that admitted them. [`PrefillArena::allocate`] builds and zero-fills it ONCE per
+/// session through `QwenResidentStep::admit_prefill`, never per request or per chunk. The step
+/// holds the arena for its life. The step declares this field before the state, so the arena
+/// drops first.
 pub(super) struct PrefillArena {
     /// `chunk_tensors(dims, m_sess, nsm)`: the tensor list of the admitted size.
     list: Vec<(ChunkSlot, ArenaTensor)>,
     /// The one allocation that holds the chunk tensors.
     arena: DeviceArena,
-    /// The attention `part` buffer, at `CPF_ATTN_PART_CAP` and never at `ChunkCost::part`: a
-    /// smaller chunk launched with its own split plan can need more than the `M_sess` plan, and the
-    /// flat cap covers both.
+    /// The attention `part` buffer, sized at `CPF_ATTN_PART_CAP` and never at `ChunkCost::part`. A
+    /// smaller chunk run with its own split plan can need more than the `M_sess` plan. The flat cap
+    /// covers both.
     part: DeviceBuffer,
     kv8_staging: Option<(Kv8StagingPlan, DeviceBuffer, bool)>,
     m_sess: usize,
@@ -608,12 +607,12 @@ pub(super) struct PrefillArena {
 }
 
 impl PrefillArena {
-    /// Builds and zero-fills the arena of `m_sess` rows: the tensor list, ONE device arena for it,
-    /// the WHOLE arena (the fixup range included) zeroed via a single stream-ordered
-    /// `DeviceBuffer::zero_at` (`cudaMemsetAsync`, zero host staging), and then the `part` buffer
-    /// at [`CPF_ATTN_PART_CAP`], which is NOT zero-filled (the attention kernel writes what it
-    /// reads). `part` is allocated last, so any refusal drops the whole partly built arena before
-    /// it returns.
+    /// Builds and zero-fills the arena of `m_sess` rows. It builds the tensor list and allocates
+    /// ONE device arena for it. A single stream-ordered `DeviceBuffer::zero_at` (`cudaMemsetAsync`,
+    /// zero host staging) zeroes the WHOLE arena, including the fixup range. It then allocates the
+    /// `part` buffer at [`CPF_ATTN_PART_CAP`] without zero-filling it because the attention kernel
+    /// writes what it reads. `part` is allocated last, so any refusal drops the whole partly built
+    /// arena before it returns.
     pub(super) fn allocate(
         ctx: &CudaContext,
         stream: &DeviceStream,
@@ -743,8 +742,8 @@ impl PrefillArena {
 // `check_chunk_start` moved to the shared prefill core (`family::prefill::arena`); the old
 // path lives as the re-export at the top of this file.
 
-/// The Qwen3.6 pieces of a prompt: the session arena `m_sess` bounds a piece and the piece-time
-/// model cuts it by the depth it ends at on a device of `sm_count` multiprocessors.
+/// The Qwen3.6 pieces of a prompt. The session arena `m_sess` bounds each piece. The piece-time
+/// model cuts a piece by the depth it ends at on a device of `sm_count` multiprocessors.
 pub(super) fn piece_plan(m_sess: usize, sm_count: usize) -> PiecePlan {
     PiecePlan {
         max_rows: m_sess,
@@ -762,10 +761,10 @@ fn checked_plan(m_sess: usize, sm_count: usize) -> Result<PiecePlan, EngError> {
     Ok(piece_plan(m_sess, sm_count))
 }
 
-/// Drives the prompt rows of one feed_rows call through the shared chunk loop: each step gets its
-/// own rows, a feed step exactly one. The start position is the committed row count at the call
-/// (`feed_rows` gets tokens `0..n-1`; the last prompt token goes through decode), so a second
-/// prefill call or a prefix import continues at its own position. The list that ran is returned.
+/// Drives the prompt rows of one feed_rows call through the shared chunk loop. Each step gets its
+/// own rows, and a feed step gets exactly one. The start position is the committed row count at the
+/// call. `feed_rows` gets tokens `0..n-1`, and the last prompt token goes through decode. Thus a
+/// second prefill call or a prefix import continues at its own position. Returns the list that ran.
 pub(super) fn drive_chunks(
     start: usize,
     tokens: &[u32],
@@ -805,11 +804,11 @@ use super::state::ResidentState;
 use super::tiered_step::TieredRuntime;
 use crate::family::prefill::chunk_family::ChunkFamily;
 
-/// What the chunk body captures today, handed to the trait opaquely: the state, the launch, the
-/// host-checked ids with their arena range, the prebuilt model, buffers, rows and sparse
-/// projection. The ids are a PREFLIGHT product (`chunk_ids` runs before the window opens), so a
-/// refused token id changes nothing on the device. The context is single-use: `run_layers`
-/// consumes its sparse projection; each chunk builds a fresh context.
+/// What the chunk body captures today, handed to the trait opaquely. It holds the state, the
+/// context/stream pair, the host-checked ids with their arena range, the prebuilt model, buffers,
+/// rows, and sparse projection. The ids are a PREFLIGHT product (`chunk_ids` runs before the window
+/// opens), so a refused token id changes nothing on the device. The context is single-use.
+/// `run_layers` consumes its sparse projection, and each chunk builds a fresh context.
 pub(super) struct Q36ChunkCtx<'a, 'w> {
     pub(super) state: &'a mut ResidentState,
     pub(super) launch: Launch<'a>,
@@ -821,10 +820,10 @@ pub(super) struct Q36ChunkCtx<'a, 'w> {
     pub(super) sparse: Option<ChunkSparse<'a>>,
 }
 
-/// The Qwen3.6 [`ChunkFamily`]: every method calls the site it replaced verbatim; the
+/// The Qwen3.6 [`ChunkFamily`]. Every method calls the site it replaced verbatim, and the
 /// instruction order inside a chunk is unchanged. `run_layers` stores the run's part count in
-/// `segmented_parts` for the step's report (a Qwen3.6-only figure, so it stays here and not in
-/// the trait).
+/// `segmented_parts` for the step's report. That figure is Qwen3.6-only, so it stays here and not
+/// in the trait.
 pub(super) struct Q36ChunkFamily<'a, 'w> {
     tiered: Option<&'a std::cell::RefCell<TieredRuntime<'w>>>,
     #[cfg(test)]

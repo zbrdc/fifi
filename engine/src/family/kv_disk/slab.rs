@@ -1,13 +1,14 @@
-//! Where the bytes of one prefix entry sit in a family's host slab, and how an entry is cut into
-//! the objects of the disk cache. Pure arithmetic over byte offsets: a family builds the layout
-//! of an entry from its own state geometry and the tier does the rest.
+//! Where the bytes of one prefix entry sit in a family's host slab. Also how an entry is cut into
+//! the objects of the disk cache. Pure arithmetic over byte offsets. A family builds the layout of
+//! an entry from its own state geometry, and the tier does the rest.
 
 use super::SlotBytes;
 use crate::EngError;
 
-/// Sparse host copy of a canonical snapshot when immutable prefix frames (`0..skip_prefix_rows`)
-/// are already persisted on disk. Holds only non-overlapping `(slab_offset, bytes)` segments for
-/// fixed/windowed state and newly appended attention slices at their exact canonical slab offsets.
+/// Sparse host copy of a canonical snapshot with immutable prefix frames (`0..skip_prefix_rows`)
+/// already persisted on disk. Holds only non-overlapping `(slab_offset, bytes)` segments
+/// for fixed/windowed state and newly appended attention slices at their exact canonical
+/// slab offsets.
 #[allow(
     dead_code,
     reason = "used by incremental MLX and Metal snapshot persistence"
@@ -91,15 +92,15 @@ const MANIFEST_DEPENDENCY_MAX: usize = 256;
 /// Default target frame height (in committed token rows) for chunked attention-layer objects.
 pub(crate) const DEFAULT_FRAME_ROWS: usize = 4_096;
 
-/// Target maximum byte size per striped `ObjectRole::FixedState` (balanced) or
-/// `ObjectRole::Pages` (prefix-stable head chunks) object so large monolithic slabs split across
-/// parallel `FinishPool` writers and `extra_read_rings` readers instead of saturating one core's
-/// SHA-256 pipeline. Objects at or below this bound stay single objects.
+/// Target maximum byte size per striped `ObjectRole::FixedState` (balanced) or `ObjectRole::Pages`
+/// (prefix-stable head chunks) object. This splits large monolithic slabs across parallel
+/// `FinishPool` writers and `extra_read_rings` readers instead of saturating one core's SHA-256
+/// pipeline. Objects at or below this bound stay single objects.
 pub(crate) const FIXED_STATE_STRIPE_BYTES: usize = 8 << 20;
 
 /// What one object of an entry holds, which is what the manifest names it by. The envelope fixes
-/// the page size (256 rows), so a family names either a constant-size state kind, all rows of a
-/// layer, or one block-aligned row frame of a layer.
+/// the page size (256 rows). Thus a family names a constant-size state kind, all rows of a layer,
+/// or one block-aligned row frame of a layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObjectRole {
     /// State of constant size whatever the length (recurrent state): `kind` names it.
@@ -243,11 +244,11 @@ impl SlabLayout {
     /// (prefix-stable fixed `FIXED_STATE_STRIPE_BYTES` chunks) objects while staying within
     /// `MANIFEST_DEPENDENCY_MAX` (`256`).
     ///
-    /// Pass 1 stripes `FixedState` first so fixed state is never starved of spare dependency
-    /// slots by later `Pages` layers; Pass 2 stripes `Pages` into fixed-size head chunks so
-    /// row-major / contiguous-prefix growth preserves bit-identical leading objects for
-    /// content-addressed deduplication while all layouts gain multi-worker verified NVMe reads.
-    /// `PageChunk` entries remain untouched.
+    /// Pass 1 stripes `FixedState` first so later `Pages` layers never starve fixed state of spare
+    /// dependency slots. Pass 2 stripes `Pages` into fixed-size head chunks so row-major /
+    /// contiguous-prefix growth preserves bit-identical leading objects for content-addressed
+    /// deduplication. All layouts also gain multi-worker validated NVMe reads. `PageChunk` entries
+    /// remain untouched.
     pub(crate) fn stripe_large_objects(&mut self) {
         self.stripe_large_objects_with(FIXED_STATE_STRIPE_BYTES);
     }

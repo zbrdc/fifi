@@ -33,9 +33,9 @@ impl CaptureOutcome {
     }
 }
 
-/// The host waits the tiered mode adds to a token: each one blocks the host until the stream has
-/// reached it (an event wait, or a blocking host-to-device write, which returns when the copy
-/// finished behind the queued work). A plain step adds none.
+/// The host waits the tiered mode adds to a token. Each one blocks the host until the stream
+/// reaches it (an event wait, or a blocking host-to-device write). A blocking write returns
+/// after the copy finishes behind the queued work. A plain step adds none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct HostSyncs {
     pub(crate) waits: u32,
@@ -56,7 +56,7 @@ pub(crate) struct RunReport {
     /// the waits of every layer's block and of its bank fills (see [`HostSyncs`]), each blocking
     /// write counted as a sync too.
     pub(crate) syncs: u32,
-    /// Blocking host-to-device copies before the launches (the start block of the step).
+    /// Blocking host-to-device copies before the kernel calls (the start block of the step).
     pub(crate) host_writes: u32,
 }
 
@@ -67,8 +67,8 @@ pub(crate) enum StepKind {
     Feed,
 }
 
-/// One prefill step of the report: its first row, its rows, its kind, its host wall time from the
-/// chunk open to the status read, and the status word it read.
+/// One prefill step of the report: its first row, its rows, and its kind. It also holds its host
+/// wall time from the chunk open to the status read, and the status word it read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StepRecord {
     pub(crate) p0: usize,
@@ -224,7 +224,7 @@ impl PrefillReport {
         self.n_prefilled
     }
 
-    /// The arm the last feed_rows call took, once one has run.
+    /// The arm the last feed_rows call took after one ran.
     pub(crate) fn path_taken(&self) -> Option<PathTag> {
         self.path_taken
     }

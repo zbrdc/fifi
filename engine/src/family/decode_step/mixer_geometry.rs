@@ -1,12 +1,12 @@
-//! Column layout of the fused projection rows, the scalar arguments of the mixer kernels and the
-//! shapes of the mixer weights. Pure host arithmetic, derived from `StepDims`; no model number is
+//! Column layout of the fused projection rows, the scalar arguments of the mixer kernels, and the
+//! shapes of the mixer weights. Pure host arithmetic, derived from `StepDims`. No model number is
 //! written here.
 //!
-//! One row of `DeltaProj` is `[qkv | z | beta | alpha]` and one row of `AttnProj` is
-//! `[per q head (q | gate) | k | v]`: the projections are separate matmuls, each writing its own
-//! `rows` columns of the SAME row, which is only possible for ONE row (a matmul writes `y` as
-//! `[m][rows]`). Stage 1 therefore runs the mixers at one row; a verify window or chunked prefill
-//! needs a matmul with a row stride or one concatenated weight.
+//! One row of `DeltaProj` is `[qkv | z | beta | alpha]`, and one row of `AttnProj` is
+//! `[per q head (q | gate) | k | v]`. The projections are separate matmuls, each writing its own
+//! `rows` columns of the SAME row. That is only possible for ONE row, because a matmul writes `y`
+//! as `[m][rows]`. Stage 1 therefore runs the mixers at one row. A verification window or chunked
+//! prefill needs a matmul with a row stride or one concatenated weight.
 
 use crate::family::decode_step::dense_spec::{DenseSpec, check_dense};
 use crate::family::decode_step::shard::ShardTable;
@@ -139,24 +139,20 @@ impl MixerGeometry {
         })
     }
 
-    /// The geometry of `card` of a `table`-sharded model: every field of
-    /// [`Self::new`] with the sharded widths replaced by the card's run —
-    /// its key/value-head runs, its channel segments of `AttnQkv`, its
-    /// query-head run and its K/V projection rows. The replicated widths
-    /// stay full: `hidden` (the residual row every card holds), `value_dim`,
-    /// `head_dim` and the RoPE facts. `heads_kv` is the CARD's own K/V head
-    /// groups (the cache planes are sliced to the card); only the gathered
-    /// full row (`Slot::KRows`/`VRows`) keeps the whole shape's width. A
-    /// card's projection rows (`ld`) are therefore narrower than
-    /// the single-device row, so the plan-width check of `new` does not
-    /// apply; the two table-consistency checks below replace it.
+    /// The geometry of `card` of a `table`-sharded model holds every field of [`Self::new`] with
+    /// the sharded widths replaced by the card's run. That run covers its key/value-head runs, its
+    /// channel segments of `AttnQkv`, its query-head run, and its K/V projection rows. The
+    /// replicated widths stay full: `hidden` (the residual row every card holds), `value_dim`,
+    /// `head_dim`, and the RoPE facts. `heads_kv` is the CARD's own K/V head groups, because the
+    /// card receives sliced cache planes. Only the gathered full row (`Slot::KRows`/`VRows`) keeps
+    /// the whole shape's width. A card's projection rows (`ld`) are therefore narrower than the
+    /// single-device row. Thus the plan-width check of `new` does not apply. The two
+    /// table-consistency checks below replace it.
     ///
-    /// The card's K/V projection rows are its slice of the full row, not a
-    /// head multiple: ops that need the absolute row index (the RoPE phase
-    /// of a K row) read `table.kv_rows(card)`, not this geometry's slice
-    /// length. The full new K/V row still reappears on every card through
-    /// the ring gather, but the append writes only the card's heads into
-    /// its sliced cache planes.
+    /// The card's K/V projection rows are its slice of the full row, not a head multiple. Ops
+    /// that need the absolute row index (the RoPE phase of a K row) read `table.kv_rows(card)`, not
+    /// this geometry's slice length. The full new K/V row still reappears on every card through the
+    /// ring gather. However, the append writes only the card's heads into its sliced cache planes.
     pub(in crate::family) fn for_card(
         dims: &StepDims,
         table: &ShardTable,
@@ -252,10 +248,10 @@ impl MixerGeometry {
     }
 
     /// The dense weights of one layer of `kind`, in launch order. With the GDN input-projection
-    /// fusion (default OFF) the four same-input siblings of a DeltaNet layer become ONE spec of
-    /// their summed rows under `AttnQkv` - the fused upload of `project::cuda` resolves that
-    /// name to the row-concatenated matrix, and the single launch writes the same DeltaProj
-    /// columns (contiguous by construction: `ld` is exactly the sum, re-checked here).
+    /// fusion (default OFF), the four same-input siblings of a DeltaNet layer become ONE spec of
+    /// their summed rows under `AttnQkv`. The fused upload of `project::cuda` resolves that name to
+    /// the row-concatenated matrix. The single launch writes the same DeltaProj columns. They are
+    /// contiguous by construction: `ld` is exactly the sum, re-checked here.
     pub(in crate::family) fn dense_specs(
         &self,
         layout: WeightLayout,
@@ -339,9 +335,10 @@ fn no_mixer(kind: AttentionKind) -> EngError {
     ))
 }
 
-/// Refuses a NATIVE dense weight that is not the launch's shape: the shape rule of [`check_dense`]
-/// plus the MMVQ row-group rule of `matvec_q` (`ROWS_MULTIPLE`), `rows % 4 == 0` — the native
-/// loader accepts any row count, so the refusal belongs to the step's construction.
+/// Refuses a NATIVE dense weight that is not the launch's shape. The required shape combines the
+/// rule of [`check_dense`] and the MMVQ row-group rule of `matvec_q` (`ROWS_MULTIPLE`),
+/// `rows % 4 == 0`. The native loader accepts any row count, so the refusal belongs to the
+/// step's construction.
 pub(in crate::family) fn check_native_dense(
     name: &str,
     have: (usize, usize),

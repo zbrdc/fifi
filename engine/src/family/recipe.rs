@@ -1,26 +1,25 @@
 //! A model as a list of layer visits: the description a resident decode step runs.
 //!
-//! A family used to write its own stepper: the order of the mixer, the feed-forward, the
-//! residual form and the head was in code, per family. A [`Recipe`] puts that order in data.
-//! A model is a list of [`Visit`]s; a visit names the stored layer whose weights it reads, the
-//! mixer (an attention kind or the gated DeltaNet), and the feed-forward (dense, routed experts
-//! with an optional shared expert, or none). Before the visits sit the input stages (the token
-//! embedding and, for a model with them, n-gram rows), after them the head and an optional
-//! multi-token-prediction head. A looped model lists a stored layer more than once: the weights
-//! are shared and each visit keeps its own state (K/V cache, DeltaNet state).
+//! A family used to write its own stepper in code, fixing the order of the mixer, feed-forward,
+//! residual form, and head per family. A [`Recipe`] puts that order in data. A model is a list of
+//! [`Visit`]s. A visit names the stored layer whose weights it reads and the mixer (an attention
+//! kind or the gated DeltaNet). It also names the feed-forward (dense, routed experts with an
+//! optional shared expert, or none). Before the visits sit the input stages: the token embedding
+//! and, for models with them, n-gram rows. After the visits sit the head and an optional
+//! multi-token-prediction head. A looped model lists a stored layer more than once. The weights
+//! stay shared, and each visit keeps its own state (K/V cache, DeltaNet state).
 //!
-//! Weights come through a [`WeightMap`]: the recipe names a [`Role`] of a stored layer and the
-//! map says which tensor of the checkpoint holds it, so one step serves a checkpoint named in
-//! any convention. A family supplies a [`FamilySpec`], its recipe (usually
-//! [`Recipe::from_spec`], then its own adjustments) and a weight map; it writes a layer kernel
-//! only when its math is new.
+//! Weights come through a [`WeightMap`]. The recipe names a [`Role`] of a stored layer, and the map
+//! names the checkpoint tensor that holds it. Thus one step serves a checkpoint named in any
+//! convention. A family supplies a [`FamilySpec`], its recipe (usually [`Recipe::from_spec`], then
+//! its own adjustments), and a weight map. A family writes a layer kernel only for new math.
 //!
-//! Two seams are in the data on purpose. `window_rows` is the number of token rows a step takes:
-//! 1 for plain decoding, more for a window that verifies drafted tokens in one pass, so
-//! speculation is a step that already takes rows, not a second step. And the kernel of a matrix
-//! is chosen by the type of its own tensor ([`WeightMap::storage`]), per stored layer, so a
-//! checkpoint that quantizes layers differently (early layers at one precision, late layers at
-//! another) needs no recipe change.
+//! Two seams sit in the data on purpose. `window_rows` is the number of token rows a step takes:
+//! 1 for plain decoding, more for a window checking drafted tokens in one pass. Thus speculation
+//! is a step that already takes rows, not a second step. The kernel of a matrix is chosen per
+//! stored layer by the type of its own tensor ([`WeightMap::storage`]). Thus a checkpoint
+//! quantizing layers differently (early layers at one precision, late layers at another) needs no
+//! recipe change.
 //!
 //! This module is pure data and checks: no card types, so the rules are tested on the host.
 
@@ -57,7 +56,7 @@ pub(crate) enum Ffn {
         intermediate: u32,
         act: Act,
     },
-    /// Routed experts, with a shared expert of `shared_inter` values when it is not zero.
+    /// Routed experts, with a shared expert of `shared_inter` values for a non-zero width.
     Moe {
         experts: u32,
         top_k: u32,
@@ -88,9 +87,9 @@ pub(crate) enum InputRows {
     },
 }
 
-/// The n-gram input rows of a model, named through a map: the stored layer they fold in after,
-/// the six tensors of the block and the table their rows come from. What a step stages to fold
-/// them in; the execution itself is shared (`family::step::input_rows`).
+/// The n-gram input rows of a model, named through a map. They specify the stored layer they fold
+/// in after, the six tensors of the block, and the source table for their rows. This holds what a
+/// step stages to fold them in. The execution itself is shared (`family::step::input_rows`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NgramInput {
     pub(crate) layer: u32,
@@ -112,7 +111,7 @@ pub(crate) struct NgramInput {
 pub(crate) struct Head {
     /// Whether the output projection is the embedding table.
     pub(crate) tied: bool,
-    /// The logit soft cap, when the model has one.
+    /// The logit soft cap, for a model that has one.
     pub(crate) softcap: Option<f32>,
 }
 
@@ -128,14 +127,14 @@ pub(crate) struct Recipe {
     pub(crate) hidden: u32,
     pub(crate) vocab: u32,
     pub(crate) residual: Residual,
-    /// The geometry of the indexer of `Qsa` visits when the family fixes it in its spec;
-    /// `None` for a family that reads it from its checkpoint, or when no visit mixes by Qsa.
+    /// The geometry of the indexer of `Qsa` visits, as a spec value. `None` for a family reading
+    /// it from its checkpoint or with no Qsa visits.
     pub(crate) indexer: Option<IndexerGeometry>,
     pub(crate) input: InputRows,
     pub(crate) visits: Vec<Visit>,
     pub(crate) head: Head,
     pub(crate) mtp: Option<MtpHead>,
-    /// Token rows one step takes: 1 to decode, more to verify a drafted window.
+    /// Token rows one step takes: 1 to decode, more to check a drafted window.
     pub(crate) window_rows: u32,
 }
 
@@ -411,9 +410,10 @@ pub(crate) enum SiteTensor {
 }
 
 impl SiteTensor {
-    /// Whether a Q8_0 tensor of this part stays as stored on the device: a mixing matrix, which
-    /// the hyper-connection kernels decode value by value, so nothing rounds it again. The GGUF
-    /// loader stages such a matrix as stored and charges its stored bytes; a vector is F16.
+    /// Whether a Q8_0 tensor of this part stays as stored on the device. A mixing matrix stays
+    /// as stored because the hyper-connection kernels decode it value by value, avoiding extra
+    /// rounding. The GGUF loader stages such a matrix as stored and charges its stored bytes. A
+    /// vector is F16.
     pub(crate) fn q80_stays_stored(self) -> bool {
         matches!(self, Self::Down | Self::Up)
     }
@@ -432,7 +432,7 @@ pub(crate) enum Global {
 
 /// Which tensor of a checkpoint holds a role: the one place a naming convention lives.
 pub(crate) trait WeightMap {
-    /// The tensor of `role` in stored layer `layer`, or `None` when this checkpoint has none.
+    /// The tensor of `role` in stored layer `layer`, or `None` for a checkpoint without one.
     fn layer(&self, layer: u32, role: Role) -> Option<String>;
     fn global(&self, role: Global) -> Option<String>;
     /// The stored type of the tensor of `role` in `layer`, which selects its kernel. The expert
@@ -498,9 +498,9 @@ const PLE: [Role; 6] = [
 ];
 
 impl Visit {
-    /// The tensors of its stored layer that it reads under `residual`: the site of each half,
-    /// its mixer and its feed-forward. A hyper-connected model holds the norm of a half in its
-    /// site; a plain one holds it as a tensor of the layer.
+    /// The tensors of its stored layer that it reads under `residual`: the site of each half, its
+    /// mixer, and its feed-forward. A hyper-connected model holds the norm of a half in its site. A
+    /// plain model holds that norm as a tensor of the layer.
     pub(crate) fn roles(&self, residual: Residual) -> Vec<Role> {
         let mut roles = match residual {
             Residual::Hyper(_) => SITES
@@ -535,8 +535,9 @@ impl Visit {
 }
 
 impl Recipe {
-    /// The tensors outside the layers that the model reads: the embedding, the head unless it
-    /// is the embedding, the final norm or the site that feeds the head, and the n-gram table.
+    /// The model reads these tensors outside the layers: the embedding, the n-gram table, and the
+    /// final norm (or the site that feeds the head). It also reads the head, except where the head
+    /// is the embedding.
     pub(crate) fn globals(&self) -> Vec<Global> {
         let mut globals = vec![Global::Embedding];
         if !self.head.tied {
@@ -556,8 +557,8 @@ impl Recipe {
         globals
     }
 
-    /// The n-gram input rows of the model, when it has them, named through `map`: what a step
-    /// stages to fold them in. `None` for a model without them.
+    /// The n-gram input rows of the model, named through `map`, holding what a step stages to fold
+    /// them in. `None` for a model without them.
     pub(crate) fn input_rows(&self, map: &dyn WeightMap) -> Result<Option<NgramInput>, EngError> {
         let InputRows::Ngram { layer } = self.input else {
             return Ok(None);
@@ -580,9 +581,9 @@ impl Recipe {
         }))
     }
 
-    /// `Ok` when `map` names every tensor the model reads, so that no step meets a missing
-    /// tensor partway through a layer. The error names the first role the map lacks. The visits
-    /// of an MTP head are not checked: no map names their tensors yet.
+    /// `Ok` for a `map` that names every tensor the model reads, so no step meets a missing tensor
+    /// partway through a layer. The error names the first role the map lacks. The visits of an MTP
+    /// head are not checked: no map names their tensors yet.
     pub(crate) fn check_map(&self, map: &dyn WeightMap) -> Result<(), EngError> {
         let mut wanted: Vec<(u32, Role)> = self
             .visits

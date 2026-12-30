@@ -1,13 +1,13 @@
 //! The tiered runtime of the resident step: what the step needs, beyond the plain weights, to run
 //! the tiered MoE block of `moe/tiered.rs` in every layer.
 //!
-//! WHAT: [`TieredRuntime`] owns the per-layer expert banks, the scratch buffers and the host
-//! (`TieredHost`: policy, residency ledger, CPU pool), and borrows each layer's router and shared
-//! expert weights from the loaded model ([`LayerParts`]); the routed expert stacks are NOT loaded
-//! in this mode (the bank holds the hot experts). [`TieredRuntime::run_layer`] runs one layer's
-//! block, [`TieredRuntime::end_token`] runs the token boundary: policy P decides the swaps and the
-//! copy stream fills bank slots asynchronously. Physical reads must follow those writes even
-//! for zero-weight picks that bypass the published residency map.
+//! WHAT: [`TieredRuntime`] owns the per-layer expert banks, the scratch buffers, and the host
+//! (`TieredHost`: policy, residency ledger, CPU pool). It borrows each layer's router and shared
+//! expert weights from the loaded model ([`LayerParts`]). This mode does NOT load the routed expert
+//! stacks. The bank holds the hot experts. [`TieredRuntime::run_layer`] runs one layer's block.
+//! [`TieredRuntime::end_token`] runs the token boundary. Policy P decides the swaps and the copy
+//! stream fills bank slots asynchronously. Physical reads must follow those writes even for
+//! zero-weight picks that bypass the published residency map.
 
 use crate::family::decode_step::launch::{Launch, MoeDims};
 pub(super) use crate::family::expert_bank::cold_staging::ColdStaging;
@@ -31,12 +31,12 @@ use crate::kernels::cuda::{
 };
 
 /// The cold staging banks of the chunked prefill, one per distinct record-type triple of the
-/// layers: a staging bank is typed like the stacks it serves, so a file that mixes types across
-/// layers gets one bank per triple, each of the same depth.
+/// layers. Each staging bank carries the types of the stacks it serves. Thus a file with mixed
+/// types across layers gets one bank per triple, each of the same depth.
 #[derive(Default)]
 pub(super) struct ColdSet {
     stagings: Vec<ColdStaging>,
-    /// The staging of each layer, `None` when admission built none.
+    /// The staging of each layer, or `None` with no admission-built staging.
     of_layer: Vec<Option<usize>>,
 }
 
@@ -55,7 +55,7 @@ impl ColdSet {
         self.of_layer.get(layer).copied().flatten()
     }
 
-    /// The staging depth of `layer` (0 when admission built none).
+    /// The staging depth of `layer` (0 with no admission-built staging).
     pub(super) fn cap(&self, layer: usize) -> usize {
         self.of(layer)
             .and_then(|index| self.stagings.get(index))
@@ -80,10 +80,10 @@ fn host_error(error: HostError) -> EngError {
     }
 }
 
-/// The block-side view of the host: converts the plain route into the host's slices and its
-/// plan and errors back, and issues the router-guess prefetch fills of the advice that
-/// arrived for this layer (advice exists to be early: it publishes at the token boundary
-/// and serves a later token, so issuing it here cannot change this token's result).
+/// The block-side view of the host. It converts the plain route into the host's slices and converts
+/// its plan and errors back. It also issues the router-guess prefetch fills of the advice
+/// that arrived for this layer. Advice exists to be early. It publishes at the token boundary
+/// and serves a later token, so issuing it here cannot change this token's result.
 struct HostAdapter<'h, 'd> {
     host: &'h mut TieredHost,
     fills: BankFill<'d>,
@@ -211,7 +211,7 @@ impl FillQueue {
         Ok(())
     }
 
-    /// Waits for every fill queued so far. Nothing is waited when none is queued.
+    /// Waits for every fill queued so far. For an empty queue, it waits for nothing.
     pub(super) fn wait(&mut self) -> Result<(), EngError> {
         if self.unrecorded {
             // The last successful event can predate a partially submitted fill.
@@ -276,10 +276,9 @@ impl BankDevice for BankFill<'_> {
     }
 }
 
-/// The prefill warm-up's one-shot switch: `Q36_TIERED_PREFILL_WARM=1` arms it for the
-/// session, it fires for the first chunk that commits with at least [`WARM_MIN_ROWS`]
-/// rows, and it stays off afterwards. A shorter chunk carries too few rows for its last
-/// 32 to mean anything.
+/// The prefill warm-up's one-shot switch. `Q36_TIERED_PREFILL_WARM=1` arms it for the session. It
+/// fires for the first chunk that commits with at least [`WARM_MIN_ROWS`] rows, and it stays off
+/// afterwards. A shorter chunk carries too few rows for its last 32 to mean anything.
 pub(super) struct WarmGate {
     armed: bool,
 }
@@ -312,8 +311,8 @@ pub(super) struct TieredRuntime<'w> {
     banks: Vec<ExpertBank>,
     scratch: TieredScratch,
     host: TieredHost,
-    /// The cold staging banks of the chunked prefill: empty when admission left no spare VRAM
-    /// for them (the chunk path then keeps the CPU pool for every miss).
+    /// The cold staging banks of the chunked prefill. They are empty with no spare VRAM left by
+    /// admission. The chunk path then keeps the CPU pool for every miss.
     cold: ColdSet,
     /// The bank depth (slots per layer) every bank was built with.
     slot_count: usize,
@@ -326,25 +325,25 @@ pub(super) struct TieredRuntime<'w> {
     probe_start: Option<crate::kernels::cuda::TimingEvent>,
     probe_end: Option<crate::kernels::cuda::TimingEvent>,
     probe_waits_ns: u128,
-    /// Probe: the per-layer host-phase sums (parse, begin, plan, launch, finish) —
-    /// the host-paced phases where the 52%-util decode idles the device.
+    /// Probe: the per-layer host-phase sums (parse, `begin`, plan, launch, finish) — the
+    /// host-paced phases where the 52%-util decode idles the device.
     probe_phases_ns: [u128; 5],
     /// Probe: the host wall of `end_token` (policy decision, bank fills, publish), summed
     /// over the window.
     probe_end_ns: u128,
     probe_tokens: u64,
-    /// Probe: one timing event per layer start, layer 1 on (layer 0's start IS
-    /// `probe_start`), for the span-interior split of the device timeline.
+    /// Probe: one timing event per layer entry, layer 1 on (the entry of layer 0 is `probe_start`),
+    /// for the span-interior split of the device timeline.
     probe_layers: Vec<crate::kernels::cuda::TimingEvent>,
     /// Probe: the token-report sum since the last print — bank hits and CPU serves
     /// per token are the bytes/token crossing PCIe.
     probe_report: TokenReport,
     /// Probe: `probe_tokens` at the last counter print, the window's denominator.
     probe_report_base: u64,
-    /// Reusable buffers of the chunk route readback and the pool-partial add. A fresh
-    /// 15.85 MB pinned allocation (cudaHostAlloc + full memset) whose drop runs a
-    /// device-wide synchronize, per layer, measured 5-27 ms/layer at m up to 2,048
-    /// (the round-2 panel); these grow only when the piece's m grows.
+    /// Reusable buffers of the chunk route readback and the pool-partial add. A fresh 15.85 MB
+    /// pinned allocation (cudaHostAlloc + full memset) drops with a device-wide synchronize, per
+    /// layer. That measured 5-27 ms/layer at m up to 2,048 (the round-2 panel). These buffers grow
+    /// only for a larger piece m.
     route: RouteScratch,
     ledger: crate::family::mem::ExpertLedgerBinding,
 }
@@ -357,8 +356,9 @@ pub(super) struct RouteLayout {
     pub(super) total: usize,
 }
 
-/// Persistent pinned/device buffers of the chunk route readback and the overflow
-/// partial upload (grow-only in `m`; a few tens of MiB, below any admission ledger).
+/// Persistent pinned/device buffers of the chunk route readback and the overflow partial upload.
+/// They never shrink and grow only for a larger `m`. They stay at a few tens of MiB, below any
+/// admission ledger.
 #[derive(Default)]
 pub(super) struct RouteScratch {
     pinned: Option<PinnedBuf>,
@@ -402,8 +402,8 @@ impl<'w> TieredRuntime<'w> {
         u64::try_from(ring + route).unwrap_or(u64::MAX)
     }
 
-    /// Total host bytes this runtime pins: the page-locked checkpoint region when CUDA host
-    /// registration succeeded, plus the cold staging ring and route scratch.
+    /// Total host bytes this runtime pins: the cold staging ring, route scratch, and the
+    /// page-locked checkpoint region for a successful CUDA host registration.
     pub(super) fn pinned_bytes(&self) -> u64 {
         self.staging_pinned_bytes()
             .saturating_add(self.host.host_pinned_bytes)
@@ -480,9 +480,9 @@ impl<'w> TieredRuntime<'w> {
         self.layer_weights(layer)
     }
 
-    /// The weights of `layer` for any MoE launch — the per-token block today, the chunk
-    /// arm of batched prefill (MR #20 slice 4) tomorrow: the router and shared parts from
-    /// the loaded model, the three BANK stacks in place of the full-depth stacks.
+    /// The weights of `layer` for any MoE launch: the per-token block today, the chunk arm of
+    /// batched prefill (MR #20 slice 4) tomorrow. Uses the router and shared parts from the loaded
+    /// model. Uses the three BANK stacks in place of the full-depth stacks.
     pub(super) fn layer_weights(&self, layer: usize) -> Result<MoeLayerWeights<'_>, EngError> {
         let missing = || EngError::BadRequest(format!("tiered runtime: layer {layer} has no bank"));
         let (parts, bank) = (
@@ -501,8 +501,8 @@ impl<'w> TieredRuntime<'w> {
         })
     }
 
-    /// The types of each layer's shared and routed projections as loaded, for the chunk path's
-    /// checks: every weight is read in the type its file stores.
+    /// The loaded types of each layer's shared and routed projections, for the chunk path's checks.
+    /// Every weight is read in the type its file stores.
     pub(super) fn types(&self) -> Vec<super::prefill::TieredTypes> {
         let of = |weight: &DenseWeight<'_>| match weight {
             DenseWeight::Native(native) => Some(native.quant()),
@@ -549,9 +549,9 @@ impl<'w> TieredRuntime<'w> {
         Ok((parts.router, parts.router_shared))
     }
 
-    /// Starts the grouped pool serving of a chunk layer's misses (the delegate to
-    /// the host's `start_chunk_pool`): one GroupedExpertJob per DISTINCT missed expert,
-    /// started BEFORE the GPU stages so the CPU work overlaps them.
+    /// Launches the grouped pool serving of a chunk layer's misses (the delegate to the host's
+    /// `start_chunk_pool`). It queues one GroupedExpertJob per DISTINCT missed expert BEFORE the
+    /// GPU stages, so the CPU work overlaps them.
     pub(super) fn start_chunk_pool(
         &mut self,
         layer: usize,
@@ -565,8 +565,8 @@ impl<'w> TieredRuntime<'w> {
         self.host.start_chunk_pool(layer, misses, block, m)
     }
 
-    /// Enqueues the batched route readback (ids, weights, normed rows) into the
-    /// REUSABLE pinned buffer, growing it only when the piece's `m` grows.
+    /// Enqueues the batched route readback (ids, weights, normed rows) into the REUSABLE pinned
+    /// buffer. It grows the buffer only for a larger piece `m`.
     #[allow(clippy::too_many_arguments)] // The buffer ranges and their shape form one transfer.
     pub(super) fn route_enqueue(
         &mut self,
@@ -644,11 +644,10 @@ impl<'w> TieredRuntime<'w> {
         ))
     }
 
-    /// Dispatches the overflow pool jobs with the hidden block read out of the pinned
-    /// route buffer through the word-wide `read_f32` (the per-byte read plus per-value
-    /// f32 conversion of 3.9 M values measured 4-15 ms/layer at m 1,922 — the round-2
-    /// panel's MoeStart decomposition). Skips the read entirely when there is no
-    /// overflow (the pool is hidden's only consumer).
+    /// Dispatches the overflow pool jobs with the hidden block read from the pinned route buffer
+    /// through word-wide `read_f32`. The per-byte read plus per-value f32 conversion of 3.9 M
+    /// values measured 4-15 ms/layer at m 1,922 (the round-2 panel's MoeStart decomposition). Skips
+    /// the read entirely with no overflow, because the pool is hidden's only consumer.
     pub(super) fn pool_dispatch(
         &mut self,
         layer: usize,
@@ -680,10 +679,9 @@ impl<'w> TieredRuntime<'w> {
             })
     }
 
-    /// Uploads the pool partial through the REUSED pinned staging and device buffer
-    /// and adds it in place (1.0 * partial, top_k 1) — the pageable `ctx.upload` per
-    /// layer (fresh device alloc + 15.7 MB pageable copy + device free) was the
-    /// MoeCombine interval's growth to 14.8 ms/layer at m 1,922.
+    /// Uploads the pool partial through the REUSED pinned staging and device buffer and adds it in
+    /// place (1.0 * partial, top_k 1). The pageable `ctx.upload` per layer (fresh device alloc +
+    /// 15.7 MB pageable copy + device free) pushed MoeCombine to 14.8 ms/layer at m 1,922.
     pub(super) fn add_pool_partial(
         &mut self,
         ctx: &CudaContext,
@@ -837,8 +835,8 @@ impl<'w> TieredRuntime<'w> {
         self.host.cold_region()
     }
 
-    /// Queues one layer's cold staging fills (the delegate over [`ColdStaging::stage`]);
-    /// a no-op without a staging bank or cold experts.
+    /// Queues one layer's cold staging fills (the delegate over [`ColdStaging::stage`]). It is a
+    /// no-op without a staging bank or cold experts.
     pub(super) fn stage_cold(
         &mut self,
         layer: usize,
@@ -1076,10 +1074,9 @@ impl<'w> TieredRuntime<'w> {
         Ok(report)
     }
 
-    /// The prefill warm-up, once per session after a chunk commits
-    /// (Q36_TIERED_PREFILL_WARM=1): the commit's revalidation synchronized the compute
-    /// stream, so the chunk's bank readers are done before any fill overwrites a slot.
-    /// Returns the swaps it made.
+    /// The prefill warm-up, once per session after a chunk commits (Q36_TIERED_PREFILL_WARM=1). The
+    /// commit's revalidation synchronized the compute stream. Thus the chunk's bank readers finish
+    /// before any fill overwrites a slot. Returns the swaps it made.
     pub(super) fn warm_after_prefill(&mut self, rows: usize) -> Result<usize, EngError> {
         if !self.warm.fire(rows) {
             return Ok(0);

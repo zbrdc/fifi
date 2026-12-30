@@ -6,8 +6,8 @@ use crate::kernels::cuda::{
 
 use super::{ConvCall, MAX_TAPS, MAX_WIDTH};
 
-/// Tolerance of the device result against the host mirror: 1e-6 relative, on a scale that never
-/// drops below 1 (the outputs are O(1) sums of at most 8 products of standard normal values).
+/// Tolerance of the device result against the host mirror is 1e-6 relative, on a scale that never
+/// drops below 1. The outputs are O(1) sums of at most 8 products of standard normal values.
 const RELATIVE: f32 = 1e-6;
 
 fn bytes(values: &[f32]) -> Vec<u8> {
@@ -77,9 +77,9 @@ enum Output {
     InPlace,
 }
 
-/// The first `steps` rows are inputs; the trailing `taps - 1` rows are one history that
-/// the kernel advances in place. Keeping both in the same allocation also exercises
-/// range validation for disjoint subranges of one buffer.
+/// The first `steps` rows are inputs. The trailing `taps - 1` rows are one history that the kernel
+/// advances in place. Keeping both in the same allocation also exercises range validation
+/// for disjoint subranges of one buffer.
 struct Sequence {
     rows: DeviceBuffer,
     kernel: DeviceBuffer,
@@ -148,8 +148,8 @@ impl Sequence {
         download(&self.health, stream, 0, 1)[0]
     }
 
-    /// Upload only the current input. The next step must see the raw input in the
-    /// newest history row, even when this step overwrites the input with its output.
+    /// Upload only the current input. The next step must see the raw input in the newest history
+    /// row. This holds even where this step overwrites the input with its output.
     fn conv(
         &self,
         ctx: &CudaContext,
@@ -200,9 +200,9 @@ fn assert_within_relative(actual: &[f32], expected: &[f32], what: &str) {
     }
 }
 
-/// The device follows the host's summation order with round-to-nearest operations, so
-/// bit-identical results are expected; this test does not rely on them and keeps a frozen
-/// tolerance of 1e-6 relative. The history is the device's own, carried across the calls.
+/// The device follows the host's summation order with round-to-nearest operations, so bit-identical
+/// results are expected. This test does not rely on them and keeps a frozen tolerance of 1e-6
+/// relative. The history is the device's own, carried across the calls.
 #[test]
 fn conv_matches_the_host_across_a_sequence_within_rounding() {
     if !device_present("short conv sequence") {
@@ -268,8 +268,8 @@ fn a_zero_padded_short_history_is_bit_identical_to_the_host_with_fewer_rows() {
     }
 }
 
-/// `out` may be the input row itself: the kernel reads `x` before it writes `out[c]`, so the
-/// result equals the one of a disjoint output bit for bit at every step of a sequence.
+/// `out` may be the input row itself. The kernel reads `x` before it writes `out[c]`. Thus the
+/// result equals the result of a disjoint output bit for bit at every step of a sequence.
 #[test]
 fn an_output_aliasing_the_input_equals_a_disjoint_output() {
     if !device_present("short conv in place") {
@@ -297,8 +297,8 @@ fn an_output_aliasing_the_input_equals_a_disjoint_output() {
     }
 }
 
-/// A NaN or infinite input, kernel value or history value, or a non-finite output, puts a quiet
-/// NaN into the health word; the launch itself succeeds.
+/// A NaN or infinite input, kernel value, or history value puts a quiet NaN into the health word. A
+/// non-finite output does the same. The launch itself succeeds.
 #[test]
 fn non_finite_values_are_reported_in_the_health_word() {
     if !device_present("short conv health") {
@@ -530,9 +530,9 @@ fn wrapper_rejects_bad_shapes_and_shared_bytes_by_error_text() {
     call(good_input, good_history, good_out, (width, taps)).unwrap();
 }
 
-/// A `state` row takes `state += out` as the add launch would (bit-exact, one rounded add) while
-/// the output is the plain convolution's; a `state` that overlaps the output or the history is
-/// refused before any launch.
+/// A `state` row takes `state += out` as the add launch would (bit-exact, one rounded add).
+/// Meanwhile, the output is the plain convolution's. Before any launch, the call refuses a `state`
+/// that overlaps the output or the history.
 #[test]
 fn a_state_row_takes_the_convolved_row_as_the_add_launch_would() {
     use crate::kernels::cuda::resident::depth_attention::AddCall;

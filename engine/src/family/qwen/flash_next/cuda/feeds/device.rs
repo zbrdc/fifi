@@ -1,30 +1,31 @@
-//! The device half of the feeds: the PLE key and value projections on the card, and the sink that
-//! writes a token start to the device.
+//! The device half of the feeds. It holds the PLE key and value projections on the card and the
+//! sink that writes a token start to the device.
 //!
-//! [`DevicePle`] borrows the trunk's stored F16 or BF16 `key_proj` (`width x ple_embed`) and
-//! `value_proj` (`hidden x ple_embed`) and runs them with `CudaContext::dense_gemv`. [`DevicePle::enqueue`] writes the embedding
-//! and queues the two launches on the step stream; [`DevicePle::collect`] reads the keys and the
-//! value back (50 KiB), behind the queued work. [`DeviceStart`] is the [`StartSink`] over the
-//! device words block and two F32 buffers: it builds the `StepParams` block (token and position)
-//! and writes the initial stream and the PLE embedding, all ordered on the step stream.
+//! [`DevicePle`] borrows the trunk's stored F16 or BF16 `key_proj` (`width x ple_embed`)
+//! and `value_proj` (`hidden x ple_embed`). It runs them with `CudaContext::dense_gemv`.
+//! [`DevicePle::enqueue`] writes the embedding and queues the two kernel calls on the step stream.
+//! [`DevicePle::collect`] reads the keys and the value back (50 KiB), behind the queued work.
+//! [`DeviceStart`] is the [`StartSink`] over the device words block and two F32 buffers. It builds
+//! the `StepParams` block (token and position) and writes the initial stream and the PLE embedding,
+//! all ordered on the step stream.
 //!
-//! WHY the projections run here: they depend on the token only, but the token is known when the
-//! step starts, so the host would have the 12,800 x 2,560 product to finish while the device runs
-//! layers 0 and 1 (about 1 ms). Measured on this machine under load 13-20 (8 threads, F16 weights),
-//! the host product took 1.57 ms at best and 2.6 ms at p50 (p99 7.6 ms), 4-5 ms at p50 on 1-4
-//! threads, and it reads 65 MiB (131 MiB as F32) from host memory per token, which competes
+//! WHY the projections run here: they depend on the token only, but the token is known at step
+//! start. Thus the host would have to finish the 12,800 x 2,560 product while the device runs
+//! layers 0 and 1 (about 1 ms). Measured under load 13-20 on this machine (8 threads, F16 weights),
+//! the host product took 1.57 ms at best. It took 2.6 ms at p50 (p99 7.6 ms), and 4-5 ms at p50
+//! on 1-4 threads. It reads 65 MiB (131 MiB as F32) from host memory per token. That read competes
 //! with the pinned expert copies and keeps 8 host threads busy. The kernel reads the 65 MiB on the
-//! device in well under 0.1 ms (the kernel's own measured time; the route's own time, with the copies and the
-//! read-back, is not measured yet). The rest of the PLE block (norms, gate, convolution ring, about
-//! 100 us) stays on the host in `ple::step`, which takes the downloaded keys and value in place of
-//! its two `linear` calls.
+//! device in well under 0.1 ms. That is the kernel's own measured time. The route's own time, with
+//! the copies and the read-back, is not measured yet. The rest of the PLE block (norms, gate,
+//! convolution ring, about 100 us) stays on the host in `ple::step`. It takes the downloaded keys
+//! and value in place of its two `linear` calls.
 //!
-//! SYNCHRONIZATION: `DeviceBuffer::write_at` and `read_at` are pageable copies that return when the
-//! copy finished, and `collect` reads behind the queued work. So [`DevicePle::project`] (and the
-//! [`DevicePleRoute`] built on it) is a host-device synchronization in the middle of the step: it
-//! waits for everything queued on the stream before it. A captured graph of the token therefore
-//! must be cut at the PLE layer, or capture only the segments before and after it. The start sink
-//! writes are the same kind of copy.
+//! SYNCHRONIZATION: `DeviceBuffer::write_at` and `read_at` are pageable copies that return
+//! after the copy finishes. `collect` reads behind the queued work. So [`DevicePle::project`]
+//! (and the [`DevicePleRoute`] built on it) is a host-device synchronization in the middle of the
+//! step. It waits for everything queued on the stream before it. A captured graph of the token
+//! therefore must be cut at the PLE layer, or capture only the segments before and after it. The
+//! start sink writes are the same kind of copy.
 
 use crate::{
     EngError,
@@ -212,8 +213,8 @@ impl<'w> DevicePle<'w> {
         self.collect(stream)
     }
 
-    /// Writes the `m` embeddings of one chunk (already scaled) and queues both projections as
-    /// one launch per matrix. Each GEMV block handles one token row. The results stay on the
+    /// Writes the `m` embeddings of one chunk (already scaled) and queues both projections as one
+    /// kernel call per matrix. Each GEMV block handles one token row. The results stay on the
     /// device until [`Self::collect_chunk`].
     pub(in crate::family) fn enqueue_chunk(
         &mut self,
@@ -276,8 +277,8 @@ impl<'w> DevicePle<'w> {
 }
 
 /// The device route of the PLE step: [`PleProjection`] over [`DevicePle`], for `PleFeed`. It owns
-/// shared handles to the step's context and stream, so the projection queues behind the layers
-/// already enqueued on that stream and `project` returns when its results are read back.
+/// shared handles to the step's context and stream. Thus the projection queues behind the layers
+/// already enqueued on that stream. `project` returns after reading its results back.
 pub(in crate::family) struct DevicePleRoute<'w> {
     ple: DevicePle<'w>,
     context: Rc<CudaContext>,

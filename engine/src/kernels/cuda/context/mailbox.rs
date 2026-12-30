@@ -1,6 +1,6 @@
-//! The CPU-expert mailbox of the tiered decode step: one page-locked, device-mapped block
-//! through which a layer's kernels hand the CPU server a request and the server hands back an
-//! answer, with no host synchronization inside the token.
+//! The CPU-expert mailbox of the tiered decode step is one page-locked, device-mapped block. A
+//! layer's kernels hand the CPU server a request through it. The server hands back an answer
+//! through it, with no host synchronization inside the token.
 //!
 //! ```text
 //!   0    request line, 128 B   seq u64 (the release word) | layer u32 | count u32 | ids i32[8] @16 | weights f32[8] @48
@@ -10,32 +10,33 @@
 //!   ...  partial, 4 * hidden B the CPU experts' partial sum (the host writes it before it releases `done`)
 //! ```
 //!
-//! WHAT: [`Mailbox`] owns the mapping and is `!Send`; [`MailboxPort`] is the `Send + Sync` handle a server thread
-//! polls and answers with, and holds no CUDA type. WHY a port: the server must run without touching the context.
+//! WHAT: [`Mailbox`] owns the mapping and is `!Send`. [`MailboxPort`] is the `Send + Sync` handle a
+//! server thread polls and answers with, and holds no CUDA type. WHY a port: the server must run
+//! without touching the context.
 //!
-//! Protocol, one request in flight: the device writes row and header, then releases `seq`; the
-//! port acquires `seq`, reads header and row, writes the partial and `code`, then releases
-//! `done = seq`. The one-in-flight invariant is stream order: the next layer's classify runs after
-//! the wait kernel of the previous request has returned, and a layer without a miss publishes
-//! nothing, so no word is read while it is written. Until the step queues the wait kernel nothing
-//! on the device enforces it and the callers serialize on the host (the stress test does). A wait
-//! that times out poisons the token and the mailbox is not reused before the reset.
-//! Soundness: the memory is written by the device, so no `&[f32]` or `&mut [f32]` is ever formed
-//! over it; every access goes through the atomic word accessors of `native::resident::mailbox`,
+//! Protocol, one request in flight: the device writes row and header, then releases `seq`. The port
+//! acquires `seq`, reads header and row, writes the partial and `code`, then releases `done = seq`.
+//! The one-in-flight invariant is stream order: the next layer's classify runs after the wait
+//! kernel of the previous request returns. A layer without a miss publishes nothing, so neither
+//! side reads a word while the other writes it. Until the step queues the wait kernel, nothing on
+//! the device enforces that order. Until then, the callers serialize on the host (the stress test
+//! does). A wait that times out poisons the token, and the mailbox is not reused before the reset.
+//! Soundness: the device writes the memory, so the code never forms `&[f32]` or `&mut [f32]` over
+//! it. Every access goes through the atomic word accessors of `native::resident::mailbox`,
 //! which export no slice or pointer. Both ends are real atomics, because the Jetson hosts are
-//! aarch64 and not TSO.
-//! Memory model: the host's `Release` and `Acquire` are CPU-thread-scope atomics and std has no
-//! scope operand, while the device uses system scope (`st.release.sys`, `ld.acquire.sys`). The
-//! pairing rests on the platform (x86 TSO posted writes; aarch64 `STLR`/`LDAR` observed through
-//! the coherent fabric), not on a proof in the PTX model; the device loads of the wait kernel are
-//! reviewed against these accessors on the Jetson, and a test run on the Xavier kills the
-//! host-side ordering mutants that the x86 hosts cannot show.
+//! aarch64 and not TSO. Memory model: the host's `Release` and `Acquire` are CPU-thread-scope
+//! atomics and std has no scope operand. The device uses system scope (`st.release.sys`,
+//! `ld.acquire.sys`). The pairing rests on the platform (x86 TSO posted writes, and aarch64
+//! `STLR`/`LDAR` observed through the coherent fabric). It does not rest on a proof in the PTX
+//! model. The device loads of the wait kernel on the Jetson are reviewed against these accessors.
+//! A test run on the Xavier kills the host-side ordering mutants that the x86 hosts cannot show.
 //!
-//! There is no read-modify-write on the mapping, ever: the Tegra pinned pages are uncached without I/O coherence, so an
-//! atomic RMW there is not guaranteed, and the protocol needs only loads and stores.
+//! There is no read-modify-write on the mapping, ever. The Tegra pinned pages are uncached without
+//! I/O coherence, so an atomic RMW there is not guaranteed. The protocol needs only loads
+//! and stores.
 //!
-//! Dropping the [`Mailbox`] frees the mapping (after a device wait) only when no port is alive;
-//! otherwise the pages are leaked, because a server thread may still read them.
+//! Dropping the [`Mailbox`] frees the mapping (after a device wait) only with no live port. With a
+//! live port, the drop leaks the pages because a server thread may still read them.
 
 use std::{array, marker::PhantomData, rc::Rc, sync::Arc, sync::atomic::Ordering};
 
@@ -50,7 +51,7 @@ use crate::kernels::cuda::resident::tiered_classify::{
     BASE_PICKS, MAX_TOP_K, REQUEST_BYTES, request_pick_at,
 };
 
-/// Bytes of the answer line; every line starts on a 128-byte boundary.
+/// Bytes of the answer line. Every line is aligned to a 128-byte boundary.
 const ANSWER_BYTES: usize = 128;
 const LINE: usize = 128;
 const MAX_HIDDEN: usize = 65536;
@@ -74,7 +75,8 @@ pub(crate) struct MailboxLayout {
 }
 
 impl MailboxLayout {
-    /// `BadRequest` unless `hidden` is a multiple of 4 from 4 to 65536 (the limits of the classify kernel).
+    /// `BadRequest` for a `hidden` that is not a multiple of 4 from 4 to 65536 (the limits of the
+    /// classify kernel).
     pub(crate) fn new(hidden: usize) -> Result<Self, EngError> {
         if !(4..=MAX_HIDDEN).contains(&hidden) || !hidden.is_multiple_of(4) {
             return Err(refuse(format!(
@@ -105,7 +107,8 @@ impl MailboxLayout {
     }
 }
 
-/// What the owner and its ports share. The mapping is freed only when the owner holds the last handle.
+/// What the owner and its ports share. Freeing the mapping requires the owner to hold the
+/// last handle.
 struct Shared {
     raw: RawMapped,
     layout: MailboxLayout,
@@ -127,15 +130,15 @@ pub(crate) struct Request {
     pub(crate) seq: u64,
     /// The layer that asked.
     pub(crate) layer: u32,
-    /// Number of valid entries of `ids` and `weights`, then `tail_ids` and `tail_weights`; a value above
-    /// [`MAX_TOP_K`] is a device bug the server must refuse.
+    /// Number of valid entries of `ids` and `weights`, then `tail_ids` and `tail_weights`. A value
+    /// above [`MAX_TOP_K`] is a device bug the server must refuse.
     pub(crate) count: u32,
     /// The expert ids of the first eight misses in pick order, -1 after the first `count`.
     pub(crate) ids: [i32; 8],
     /// The router weights of the first eight misses in pick order, 0.0 after the first `count`.
     pub(crate) weights: [f32; 8],
-    /// The ids of misses 8 to 11. Written only by a launch of more than 8 picks; otherwise stale, so read
-    /// them only when `count` is above 8.
+    /// The ids of misses 8 to 11. Only a launch of more than 8 picks writes them. Otherwise they
+    /// are stale, so read them only for `count` above 8.
     pub(crate) tail_ids: [i32; TAIL_PICKS],
     /// The router weights of misses 8 to 11, with the same rule as `tail_ids`.
     pub(crate) tail_weights: [f32; TAIL_PICKS],
@@ -168,8 +171,9 @@ pub(crate) struct MailboxPort {
 impl CudaContext {
     /// Allocates a zeroed mailbox for rows of `hidden` floats.
     ///
-    /// Returns `BadRequest` for a bad `hidden`, a call inside a capture window, and a device that cannot map
-    /// host memory or has no unified addressing (the caller falls back to option B there).
+    /// Returns `BadRequest` for a bad `hidden` or a call inside a capture window. It also returns
+    /// that error for a device that cannot map host memory or has no unified addressing. The caller
+    /// falls back to option B there.
     pub(crate) fn mailbox(&self, hidden: usize) -> Result<Mailbox, EngError> {
         self.ensure_usable()?;
         ensure_closed("a mailbox allocation")?;
@@ -202,14 +206,15 @@ impl Mailbox {
             .ok_or_else(|| refuse("the CUDA mailbox was already freed"))
     }
 
-    /// A handle for a server thread. The mapping is freed only when no port is alive: dropping the mailbox while one is alive leaks it.
+    /// A handle for a server thread. The mapping is freed only with no live port. Dropping the
+    /// mailbox while a port is alive leaks the mapping.
     pub(crate) fn port(&self) -> Result<MailboxPort, EngError> {
         Ok(MailboxPort {
             shared: Arc::clone(self.shared()?),
         })
     }
 
-    /// `BadRequest` unless this mailbox was made by `ctx` (the adapter that owns its mapping).
+    /// `BadRequest` for a mailbox not made by `ctx` (the adapter that owns its mapping).
     pub(in crate::kernels::cuda) fn check_adapter(
         &self,
         ctx: &CudaContext,

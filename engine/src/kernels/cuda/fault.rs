@@ -5,17 +5,15 @@
 //! test and `INFERENCE_CUDA_FAULT_CHILD=1`, then checks the child's exit and
 //! output. The parent never touches the device after the child runs.
 //!
-//! The child orders its steps so each one is reachable. The illegal-address
-//! kernel runs first because it creates the sticky error. The vendored launch
-//! functions only return their error status after that: on a healthy context
-//! the null-pointer launch would start a kernel that faults asynchronously and
-//! is never reported at the launch stage.
+//! The child orders its steps so each one is reachable. The illegal-address kernel runs first
+//! because it creates the sticky error. The vendored launch functions only return their error
+//! status after that. On a healthy context, the null-pointer call would launch a kernel that faults
+//! asynchronously and is never reported at the launch stage.
 //!
-//! The vendored launch reaches the GEMM launch path in `gemm.cuh`, the site
-//! whose failure handling a patch of the vendored copy changes: before the patch
-//! a failed launch or shared-memory opt-in ended the whole process from inside
-//! the vendored code (at `gemm.cuh:350`), so the child would never print
-//! `fault child: done`.
+//! The vendored launch reaches the GEMM launch path in `gemm.cuh`. A patch of the vendored copy
+//! changes the failure handling at that site. Before the patch, a failed launch or shared-memory
+//! opt-in ended the whole process from inside the vendored code (at `gemm.cuh:350`). Thus the child
+//! would never print `fault child: done`.
 
 use std::ffi::c_int;
 use std::process::{Command, Output};
@@ -142,13 +140,11 @@ pub(crate) fn assert_child_finishes(test: &str) {
     );
 }
 
-/// A failed destroy is terminal. The fault is not mapped through
-/// `backend_error`, so the latch is still clear when the owners drop: the first
-/// destroy runs, reports the pending fault at entry (sticky-prior) and
-/// latches, and the rest are skipped.
-/// The stream is the first field of `Owners`, so it is the one dropped first.
-/// That the C destroy then frees nothing is not observable here; the test pins
-/// the Rust half (one attempt, the latch, the counts left as they were).
+/// A failed destroy is terminal. The fault is not mapped through `backend_error`, so the latch is
+/// still clear as the owners drop. The first destroy runs, reports the pending fault at entry
+/// (sticky-prior), and latches. The rest are skipped. The stream is the first field of `Owners`,
+/// so it is the one dropped first. That the C destroy then frees nothing is not observable here.
+/// The test pins the Rust half (one attempt, the latch, the counts left as they were).
 #[test]
 fn failed_destroy_child_latches_terminal() {
     if !std::env::var(CHILD_ENV).is_ok_and(|value| value == "1") {
@@ -182,8 +178,8 @@ fn failed_destroy_child_latches_terminal() {
     println!("fault child: done");
 }
 
-/// A fault inside a replayed graph surfaces at the next synchronize, latches the backend, and the
-/// graph is then skipped by its drop: no native destroy and the live count stays.
+/// A fault inside a replayed graph surfaces at the next synchronize and latches the backend.
+/// Dropping the graph then skips it: no native destroy runs, and the live count stays.
 #[test]
 fn fault_replay_child_latches_terminal() {
     if !std::env::var(CHILD_ENV).is_ok_and(|value| value == "1") {
@@ -408,8 +404,8 @@ fn refuse_resident_calls(ctx: &CudaContext, owners: &Owners) {
     assert_eq!(error, terminal_error());
 }
 
-/// A pack and a matmul with valid ranges and a valid stream are refused by the
-/// latch alone, before any argument check could reach the native layer.
+/// The latch alone refuses a pack and a matmul with valid ranges and a valid stream. This happens
+/// before any argument check could reach the native layer.
 fn refuse_launches(ctx: &CudaContext, owners: &Owners, stack: &CudaWeight) {
     let CudaWeight::Tiled { weight, .. } = stack else {
         panic!("the fault child builds a tiled stack");

@@ -7,8 +7,8 @@
 //! - Each entry is called only through `CudaContext::launch_on`, on the owning thread and under the
 //!   dispatch guard. The entries only enqueue and return.
 //! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. Sizes,
-//!   alignment and disjointness (`super::Span`) are proved again here, before the call, on the
-//!   extents the kernels touch; the C entries repeat the alignment checks on the addresses.
+//!   alignment and disjointness (`super::Span`) are proved again here before the call on the
+//!   extents the kernels touch. The C entries verify the alignment on the addresses again.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
 //! - The C argument structs are live locals that the entries read only during the call. Their
@@ -326,8 +326,9 @@ pub(in crate::kernels::cuda) fn window_status_fold_launch(
     checked(status, stage)
 }
 
-/// What one `verify_greedy` launch reads and writes: the `m` window ids, and the result table (the
-/// `m` pairs are read; the two words after the window word and its pad are written).
+/// What one `verify_greedy` launch reads and writes: the `m` window ids and the result table. In
+/// the result table, the launch reads the `m` pairs and writes the two words after the window word
+/// and its pad.
 pub(in crate::kernels::cuda) struct VerifyGreedyRaw<'a> {
     pub(in crate::kernels::cuda) ids: RawRange<'a>,
     pub(in crate::kernels::cuda) result: RawRange<'a>,

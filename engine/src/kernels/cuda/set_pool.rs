@@ -1,10 +1,10 @@
 //! Sets of device buffers a caller keeps between calls of the same shape.
 //!
-//! Returning a device buffer to the allocator synchronizes the device whenever more than one
-//! stream is live (see `context::alloc_cache`), and a fresh allocation queries free memory first.
-//! A caller that runs the same shapes call after call keeps its finished sets here instead and
-//! takes back the one whose sizes match. The caller owns the ordering: a set goes back only after
-//! every stream that used it has been drained.
+//! Returning a device buffer to the allocator synchronizes the device with more than one live
+//! stream (see `context::alloc_cache`). A fresh allocation queries free memory first. A caller
+//! that runs the same shapes call after call keeps its finished sets here instead. It takes back
+//! the one whose sizes match. The caller owns the ordering: a set goes back only after the caller
+//! drains every stream that used it.
 
 use std::cell::RefCell;
 
@@ -33,7 +33,7 @@ impl<S> SetPool<S> {
         Some(sets.remove(at))
     }
 
-    /// Keeps `set`, dropping the oldest one when the pool is full (a zero cap keeps nothing).
+    /// Keeps `set`. For a full pool, it drops the oldest one (a zero cap keeps nothing).
     pub(crate) fn put(&self, set: S) {
         let mut sets = self.sets.borrow_mut();
         if sets.len() >= self.cap {
@@ -47,9 +47,9 @@ impl<S> SetPool<S> {
 }
 
 impl<const N: usize> SetPool<[DeviceBuffer; N]> {
-    /// The set of buffers of exactly `sizes` bytes: a kept one, or fresh ones when the device
-    /// keeps `headroom` bytes free around them. `None` when it does not, or when the allocator
-    /// refuses the plan.
+    /// Returns a set of buffers of exactly `sizes` bytes. This is a kept set, or fresh buffers for
+    /// a device that keeps `headroom` bytes free around them. With no kept set, it returns `None`
+    /// without that headroom or for a plan that the allocator refuses.
     pub(crate) fn take_or_allocate(
         &self,
         context: &CudaContext,

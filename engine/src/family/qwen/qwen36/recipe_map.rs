@@ -1,12 +1,13 @@
 //! Qwen3.6 as a recipe: its layer list and the names and stored types of its GGUF tensors.
 //!
-//! The spec already holds the layer pattern (a full-attention layer every fourth, the gated
-//! DeltaNet in between, routed experts with a shared expert in every layer), so the recipe is the
-//! shared one built from it. What is Qwen3.6's own is the naming convention of its GGUF files,
-//! which the weight map answers from the tensor inventory the loader already checks a file
-//! against: the map names a tensor only when the inventory lists it for that layer's mixer, so a
-//! role a layer does not have is `None`. The stored type of a tensor comes from the file's header
-//! through `types`, so a file that quantizes layers differently is read as it is.
+//! The spec already holds the layer pattern: a full-attention layer every fourth, and the gated
+//! DeltaNet in between. Every layer also holds routed experts with a shared expert. Thus the recipe
+//! is the shared one built from the spec. Qwen3.6 owns the naming convention of its GGUF files. The
+//! weight map answers this convention from the tensor inventory that the loader already checks a
+//! file against. The map names a tensor only for a role that the inventory lists for that layer's
+//! mixer. Thus a role absent from a layer is `None`. The stored type of a tensor comes from the
+//! file's header through `types`. Thus the loader reads a file that quantizes layers differently
+//! as it is.
 
 use crate::family::{
     QWEN3_6_35B_A3B,
@@ -20,7 +21,7 @@ pub(crate) fn recipe() -> Result<Recipe, EngError> {
     Recipe::from_spec(&QWEN3_6_35B_A3B)
 }
 
-/// The GGUF role a recipe role is stored as, when Qwen3.6 has one.
+/// The GGUF role that stores a recipe role present in Qwen3.6.
 fn layer_role(role: Role) -> Option<GgufRole> {
     Some(match role {
         Role::AttnNorm => GgufRole::AttnNorm,

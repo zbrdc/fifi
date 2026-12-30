@@ -1,27 +1,24 @@
 //! The admission arithmetic of the tiered offload.
 //!
-//! WHAT: a pure planner that decides, in bytes, how the card is split at
-//! load. [`plan_vram`] gives the KV cache of the configured context VRAM first
-//! and the per-layer expert bank the rest, spilling KV positions to the host
-//! only when they do not fit or when the minimum bank needs the room. The host
-//! side is planned from the shared host facts (`family::mem`) by each
-//! family's host plan. WHY (REV4 c.4, north
-//! star = coding agents with long context): a 6 GiB card cannot hold the
-//! model's experts, so the split must be settled before the first token, and a
-//! context that cannot fit is refused with a typed error that names the budget
-//! instead of dying mid-decode. Every number is an input measured by the
-//! caller; no model constant lives here. All sizes are bytes (`u64`), every
-//! operation is checked (an absurd input is refused as [`BudgetError`] — never
-//! wrapped, never a panic), and the split is deterministic: no I/O, no clocks,
-//! no randomness, no threads. The tiered load uses its VRAM plan.
+//! WHAT: a pure planner that decides the card split in bytes at load. [`plan_vram`] gives the
+//! configured context KV cache VRAM first and the per-layer expert bank the rest. It spills KV
+//! positions to the host only for positions that do not fit or for minimum-bank room. Each
+//! family's host plan computes the host side from the shared host facts (`family::mem`). WHY (REV4
+//! c.4, north star = coding agents with long context): a 6 GiB card cannot hold the model's
+//! experts. Thus the planner must settle the split before the first token. A context that cannot
+//! fit is refused with a typed
+//! error that names the budget instead of dying mid-decode. The caller measures every input number.
+//! No model constant lives here. All sizes are bytes (`u64`), and every operation is checked. An
+//! absurd input is refused as [`BudgetError`] — never wrapped, never a panic. The split is
+//! deterministic: no I/O, no clocks, no randomness, no threads. The tiered load uses its VRAM plan.
 
-/// The default stall window of the tiered host pool, in milliseconds: the wait for one layer's
-/// CPU experts fails only when no expert job has answered for this long, so a slow disk that
-/// keeps answering never trips it. The one default every start path and the plan read.
+/// The default stall window of the tiered host pool, in milliseconds. The wait for one layer's CPU
+/// experts fails only after no expert job answers for this long. Thus a slow disk that keeps
+/// answering never trips it. Every start path and the plan read this one default.
 pub const TIERED_STALL_WINDOW_MS: u32 = 60_000;
 
-/// What the card has and what is already spoken for (the caller measures these
-/// at load; none of them is guessed here). All fields are bytes.
+/// What the card has and what is already spoken for. The caller measures these values at load,
+/// and this planner guesses none of them. All fields are bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VramBudget {
     pub usable: u64,
@@ -53,9 +50,9 @@ pub enum BudgetError {
         needed: u64,
         available: u64,
     },
-    /// The KV cache did not fit: it wants `kv_bytes`, VRAM grants
-    /// `vram_for_kv` of them and the host is allowed `host_allowed`, so the
-    /// remainder `kv_bytes - vram_for_kv` exceeds what the host may take.
+    /// The KV cache did not fit. It wants `kv_bytes`, VRAM grants `vram_for_kv` of them, and the
+    /// host is allowed `host_allowed`. Thus the remainder `kv_bytes - vram_for_kv` exceeds what the
+    /// host may take.
     KvDoesNotFit {
         /// Total KV bytes the configured context wants.
         kv_bytes: u64,
@@ -63,21 +60,21 @@ pub enum BudgetError {
         vram_for_kv: u64,
         host_allowed: u64,
     },
-    /// A structurally invalid input (a zero size or dimension, or a sum that
-    /// overflows `u64`); nothing was computed.
+    /// A structurally invalid input (a zero size or dimension, or a sum that overflows `u64`).
+    /// Nothing was computed.
     BadInput(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VramPlan {
     pub kv_vram_positions: u64,
-    /// KV positions spilled to host RAM. Invariant:
-    /// `kv_vram_positions + kv_host_positions == KvPlan::positions` when `nvme_kv_allowed == 0`;
-    /// with local NVMe spill enabled via [`plan_vram_tiered_kv`], [`KvTierPlacement`] records all
-    /// three tiers with `vram_positions + host_positions + nvme_positions == KvPlan::positions`.
+    /// KV positions spilled to host RAM. Invariant for `nvme_kv_allowed == 0`:
+    /// `kv_vram_positions + kv_host_positions == KvPlan::positions`. With local NVMe spill enabled
+    /// via [`plan_vram_tiered_kv`], [`KvTierPlacement`] records all three tiers with
+    /// `vram_positions + host_positions + nvme_positions == KvPlan::positions`.
     pub kv_host_positions: u64,
-    /// Bank slots per layer, uniform over the layers; at least the requested
-    /// minimum whenever the plan is `Ok`.
+    /// Bank slots per layer, uniform over the layers. For an `Ok` plan, this count is at least the
+    /// requested minimum.
     pub bank_slots_per_layer: usize,
     pub bank_bytes: u64,
     /// VRAM left after KV and the bank: the floor remainder, always less than
@@ -87,11 +84,11 @@ pub struct VramPlan {
 
 /// The shared whole-position KV division between the device and their remaining backing tier.
 ///
-/// `vram_for_kv` is the device bytes the caller has already reserved for KV after every fixed
-/// commitment and the expert bank minimum. The split takes the largest whole number of positions
-/// that fit in that device budget and assigns the remainder to the spill tier, failing with
-/// [`BudgetError::KvDoesNotFit`] when the remainder exceeds `spill_allowed`. This is the one
-/// arithmetic [`plan_vram`], [`plan_vram_tiered_kv`], and step admission use; no second split
+/// `vram_for_kv` is the device bytes the caller reserved for KV after every fixed commitment
+/// and the expert bank minimum. The split takes the largest whole number of positions that fit
+/// in that device budget and assigns the remainder to the spill tier. A remainder above
+/// `spill_allowed` fails with [`BudgetError::KvDoesNotFit`]. [`plan_vram`],
+/// [`plan_vram_tiered_kv`], and step admission use this one arithmetic. No second split
 /// planner exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvTierSplit {
@@ -109,9 +106,9 @@ pub struct KvTierSplit {
 
 /// Splits a whole-position KV requirement across device bytes and spill backing.
 ///
-/// `spill_allowed` is the total bytes the caller has authorized on the spill tiers (host RAM,
-/// local NVMe, or their sum when the caller has a whole-position split between them). Unknown or
-/// unavailable spill capacity must be passed as `0`, never assumed.
+/// `spill_allowed` is the total bytes the caller authorized on the spill tiers. These tiers are
+/// host RAM, local NVMe, or their sum for a whole-position split between them. Pass unknown
+/// or unavailable spill capacity as `0`, never assume it.
 pub fn split_kv_tiers(
     vram_for_kv: u64,
     kv: &KvPlan,
@@ -154,9 +151,9 @@ pub fn split_kv_tiers(
 /// `nvme_kv_allowed = 0`, `vram_kv_cap_bytes = None`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KvTierSpec {
-    /// Optional cap on KV bytes placed in VRAM so long-context workloads can bound the resident
-    /// VRAM KV window and preserve hot expert-bank capacity when active host or NVMe KV tiers are
-    /// configured. `None` lets VRAM hold as much KV as fits above `min_bank_slots_per_layer`.
+    /// Optional cap on KV bytes placed in VRAM. With active host or NVMe KV tiers configured,
+    /// long-context workloads can bound the resident VRAM KV window and preserve hot expert-bank
+    /// capacity. `None` lets VRAM hold as much KV as fits above `min_bank_slots_per_layer`.
     pub vram_kv_cap_bytes: Option<u64>,
     /// Maximum KV bytes allowed to reside in Host RAM.
     pub host_kv_allowed: u64,
@@ -201,10 +198,10 @@ impl KvTierPlacement {
     }
 }
 
-/// WHY: REV4 c.4 orders the tiers exactly this way — KV is 8-bit on every
-/// backend and takes VRAM first, the expert bank gets the remainder, and KV
-/// spills to host RAM only when it does not fit; a decode that started without
-/// its minimum bank would fall through to the CPU from the first token.
+/// WHY: REV4 c.4 orders the tiers exactly this way — KV is 8-bit on every backend and takes VRAM
+/// first. The expert bank gets the remainder, and KV spills to host RAM only for bytes that do
+/// not fit in VRAM. A decode that started without its minimum bank would fall through to the CPU
+/// from the first token.
 pub fn plan_vram(
     v: &VramBudget,
     kv: &KvPlan,
@@ -341,7 +338,7 @@ pub fn plan_vram_tiered_kv(
 /// `cold_target`, or default `legacy`/`0`).
 pub const TIERED_JOINT_FIT_VAR: &str = "FIFI_TIERED_JOINT_FIT";
 
-/// Optional MiB override replacing the post-arena load reserve when attaching tiered banks
+/// Optional MiB override replacing the post-arena load reserve during tiered-bank attachment
 /// after weights, state, KV, and prefill scratch are already allocated.
 pub const TIERED_RESERVE_MIB_VAR: &str = "FIFI_TIERED_RESERVE_MIB";
 
@@ -354,8 +351,9 @@ pub enum JointTieredMode {
     /// Fits maximum hot expert slots per layer first, then sizes cold staging purely from
     /// remaining fractional slack.
     HotFirst,
-    /// Reserves `cold_target_slots` only when `min_slots` fit (stepping cold down before failing),
-    /// then packs all remaining room with hot slots without capping against `top_k`.
+    /// Reserves `cold_target_slots` only for a fit of `min_slots` (stepping cold down
+    /// before failing). Then it packs all remaining room with hot slots without capping
+    /// against `top_k`.
     ColdTarget,
 }
 
@@ -417,7 +415,8 @@ fn decode_opt_utf8(
     }
 }
 
-/// Resolves [`TIERED_JOINT_FIT_VAR`] from the environment with default-off (`Legacy`) when unset.
+/// Resolves [`TIERED_JOINT_FIT_VAR`] from the environment, defaulting to off (`Legacy`) for an
+/// unset variable.
 #[cfg_attr(
     not(any(test, all(feature = "native-cuda", target_os = "linux"))),
     allow(
@@ -468,8 +467,8 @@ pub struct TieredFitInput {
     pub exact_slots: bool,
     /// Bytes of 1 cold-staging slot summed across all distinct expert quant triples.
     pub cold_unit_bytes: u64,
-    /// Conservative legacy unit (`widest_per_expert * stagings`), used only in `Legacy` mode to
-    /// preserve exact compatibility when distinct quant triples differ.
+    /// Conservative legacy unit (`widest_per_expert * stagings`). Only `Legacy` mode uses it to
+    /// preserve exact compatibility for differing distinct quant triples.
     pub legacy_cold_unit_bytes: u64,
     pub cold_min_slots: usize,
     /// Desired cold staging depth (`0` disables cold staging).

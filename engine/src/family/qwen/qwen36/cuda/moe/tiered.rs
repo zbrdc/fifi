@@ -1,24 +1,25 @@
 //! The tiered MoE block of one layer.
 //!
 //! WHAT: [`run_moe_block_tiered`] runs the native ten-op block with a host decision between the
-//! router and the expert launches. The router runs as usual; its normed row, ids and weights
-//! are copied to a pinned buffer and the host (a [`TieredLayerHost`]) maps each pick to a bank
-//! slot (resident) or to slot 0 with weight 0.0 (missed, served on the CPU); the slot ids and
-//! the device weights are written to two small device buffers; the nine remaining native ops
-//! then run UNCHANGED over the bank stacks with those buffers in place of the router's ids and
-//! weights; the host joins its CPU experts and, only when there are any, their partial sum is
-//! added to the block output by a second `moe_combine` launch (top_k 1, weight 1.0, in place).
-//! WHY: the existing launches, kernels and arena phases stay untouched; the only new device
-//! objects are plain buffers (`TieredScratch`).
+//! router and the expert launches. The router runs as usual. Its normed row, ids and weights
+//! are copied to a pinned buffer. The host (a [`TieredLayerHost`]) maps each pick to a bank
+//! slot (resident) or to slot 0 with weight 0.0 (missed, served on the CPU). The slot ids
+//! and device weights are written to two small device buffers. The nine remaining native ops
+//! then run UNCHANGED over the bank stacks with those buffers in place of the router's ids
+//! and weights. The host joins its CPU experts. Only with one or more CPU experts does a second
+//! `moe_combine` launch (top_k 1, weight 1.0, in place) add their partial sum to the block output.
+//! WHY: the
+//! existing launches, kernels and arena phases stay untouched. The only new device objects are
+//! plain buffers (`TieredScratch`).
 //!
-//! The block syncs with the host: the event wait after the router outputs are copied, and the
-//! blocking writes of the slot list and of the CPU partial. It is therefore eager only (a
-//! captured window refuses every one of these calls with a typed error) and never part of the
-//! captured step.
+//! The block syncs with the host for the event wait after the router outputs are copied. It also
+//! syncs for the blocking writes of the slot list and the CPU partial. Therefore it is eager only
+//! and never part of the captured step. A captured window refuses every one of these calls with a
+//! typed error.
 //!
-//! `check_block` stays as it is. Its router checks run against the real expert count with the
-//! stack facts of the bank replaced by full-depth facts (the real stacks are not in VRAM); the
-//! bank stacks get their own checks in [`check_bank`].
+//! `check_block` stays as it is. Its router checks run against the real expert count with the bank
+//! stack facts replaced by full-depth facts. The real stacks are not in VRAM. The bank stacks get
+//! their own checks in [`check_bank`].
 
 use super::super::run_report::HostSyncs;
 use super::{
@@ -42,10 +43,10 @@ pub(in super::super) struct RouteRead {
     pub(in super::super) weights: Vec<f32>,
     /// The normed row the CPU experts read.
     pub(in super::super) hidden: Vec<f32>,
-    /// The RAW residual before the block's norm (`resid_in`), the input a router guess of a
-    /// LATER layer wants: the guess applies its own rmsnorm with the target layer's norm
-    /// weight, so it must not be fed the normed row. Read back under the same event as the
-    /// rest of the route (no extra host sync).
+    /// The RAW residual before the block's norm (`resid_in`). A router guess of a LATER layer wants
+    /// this input. The guess applies its own rmsnorm with the target layer's norm weight, so it
+    /// must not be fed the normed row. Read back under the same event as the rest of the route (no
+    /// extra host sync).
     pub(in super::super) resid: Vec<f32>,
 }
 
@@ -60,10 +61,11 @@ pub(in super::super) struct LayerPlan {
 
 /// The host side of one layer: classifies the picks and runs the CPU experts.
 pub(in super::super) trait TieredLayerHost {
-    /// Classifies `route`, starts the CPU jobs of the missed picks and returns the device plan.
+    /// Classifies `route`, dispatches the CPU jobs of the missed picks, and returns the
+    /// device plan.
     fn begin_layer(&mut self, layer: usize, route: &RouteRead) -> Result<LayerPlan, EngError>;
-    /// Joins the CPU jobs of `layer`: the partial sum (length `hidden`), or `None` when no pick
-    /// was served on the CPU.
+    /// Joins the CPU jobs of `layer`: the partial sum (length `hidden`), or `None` with no pick
+    /// served on the CPU.
     fn finish_layer(&mut self, layer: usize) -> Result<Option<Vec<f32>>, EngError>;
 }
 
@@ -76,10 +78,10 @@ pub(in super::super) struct TieredScratch {
     ones: DeviceBuffer,
     host: PinnedBuf,
     event: DeviceEvent,
-    /// The pinned staging of the per-layer plan (ids at 0, weights at `top_k * F32`) and of
-    /// the CPU partial: the decode uploads flow through them with `copy_from_pinned` + one
-    /// event instead of `write_at`, which drains the stream per upload (the round-4 panel's
-    /// async-write port; the chunk path runs the same pattern in `RouteScratch`).
+    /// The pinned staging of the per-layer plan (ids at 0, weights at `top_k * F32`) and of the CPU
+    /// partial. The decode uploads flow through them with `copy_from_pinned` + one event instead of
+    /// `write_at`. That call drains the stream per upload (the round-4 panel's async-write port).
+    /// The chunk path runs the same pattern in `RouteScratch`.
     plan_host: PinnedBuf,
     plan_event: Option<DeviceEvent>,
     partial_host: PinnedBuf,
@@ -89,10 +91,10 @@ pub(in super::super) struct TieredScratch {
     /// The last route readback's host wait, nanoseconds (Q36_TIERED_PROBE only) —
     /// the TCAP sync-vs-drain probe's per-layer sample.
     pub(in super::super) probe_route_ns: std::cell::Cell<u64>,
-    /// Per-layer host-phase timings of the decode block, nanoseconds (probe only):
-    /// parse (route bytes -> RouteRead), begin_layer (classify + pool dispatch),
-    /// plan upload, the expert launch loop, finish_layer (+ partial). The idle of
-    /// the 52%-util decode lives in these host-paced phases.
+    /// Per-layer host-phase timings of the decode block, nanoseconds (probe only). The phases are
+    /// parse (route bytes -> RouteRead), begin_layer (classify + pool dispatch), plan upload, the
+    /// expert launch loop, and finish_layer (+ partial). The idle of the 52%-util decode lives in
+    /// these host-paced phases.
     pub(in super::super) probe_parse_ns: std::cell::Cell<u64>,
     pub(in super::super) probe_begin_ns: std::cell::Cell<u64>,
     pub(in super::super) probe_plan_ns: std::cell::Cell<u64>,
@@ -142,8 +144,8 @@ impl TieredScratch {
     }
 }
 
-/// The bank facts: every bank stack holds `slots` experts of the dims' shape, and `slots` is at
-/// least `top_k` (the expert launch needs `n_used <= n_expert`) and at most the layer's experts.
+/// The bank facts: every bank stack holds `slots` experts of the dims' shape. `slots` is at least
+/// `top_k` (the expert launch needs `n_used <= n_expert`) and at most the layer's experts.
 fn check_bank(dims: &MoeDims, facts: &WeightFacts) -> Result<usize, EngError> {
     let slots = facts.gate.experts;
     if slots < dims.top_k || slots > dims.n_expert {
@@ -172,7 +174,7 @@ fn check_bank(dims: &MoeDims, facts: &WeightFacts) -> Result<usize, EngError> {
 }
 
 /// Every pure refusal of the tiered block: the bank facts, then `check_block` against the real
-/// expert count with the stacks replaced by full-depth facts (they decide nothing else).
+/// expert count. The stacks are replaced by full-depth facts (they decide nothing else).
 fn check_tiered(
     dims: &MoeDims,
     weights: &MoeLayerWeights<'_>,
@@ -184,8 +186,8 @@ fn check_tiered(
     Ok(slots)
 }
 
-/// The weight facts `check_block` judges the router and the buffers against: the real facts
-/// with the three bank stacks replaced by stacks of the layer's full depth.
+/// The weight facts `check_block` judges the router and the buffers against. These are the real
+/// facts with the three bank stacks replaced by stacks of the layer's full depth.
 fn router_view(dims: &MoeDims, facts: WeightFacts) -> WeightFacts {
     let full = |rows_per_expert: usize, k: usize| StackFacts {
         rows: dims.n_expert * rows_per_expert,
@@ -293,7 +295,8 @@ fn route_to_host(
 }
 
 /// What one tiered block call works on: the real router and shared weights with the layer's BANK
-/// stacks, the real buffer ranges, the scratch and the real dims (the router's expert count).
+/// stacks. It also holds the real buffer ranges, the scratch, and the real dims (the router's
+/// expert count).
 pub(in super::super) struct TieredBlock<'a, 'w, 'b> {
     pub(in super::super) weights: &'a MoeLayerWeights<'w>,
     pub(in super::super) bufs: &'a MoeBuffers<'b>,
@@ -301,8 +304,8 @@ pub(in super::super) struct TieredBlock<'a, 'w, 'b> {
     pub(in super::super) dims: &'a MoeDims,
 }
 
-/// The buffers of the nine ops after the router: the real ranges with the pick ids and weights
-/// replaced by the scratch buffers the host plan was written to.
+/// The buffers of the nine ops after the router. These are the real ranges with the pick ids
+/// and weights replaced by the scratch buffers holding the host plan.
 fn tiered_bufs<'x>(
     bufs: &MoeBuffers<'x>,
     scratch: &'x TieredScratch,
@@ -330,7 +333,7 @@ fn tiered_bufs<'x>(
 }
 
 /// Adds the CPU partial to the block output: `resid_out += 1.0 * partial` through a second
-/// `moe_combine` (top_k 1, in place; `1.0 * x` is exact and the kernel has no FMA).
+/// `moe_combine` (top_k 1, in place). `1.0 * x` is exact and the kernel has no FMA.
 fn add_cpu_partial(
     launch: &Launch<'_>,
     block: &mut TieredBlock<'_, '_, '_>,
@@ -387,11 +390,11 @@ fn add_cpu_partial(
 
 /// The MoE block of one layer with a host decision between the router and the expert launches.
 ///
-/// The caller keeps the block eager (it syncs with the host); a capture window refuses it. An
-/// error from the host or from a device call is returned as it is: the step then poisons the
-/// token, so nothing here undoes the launches already queued. On success it returns the host
-/// waits it made: the route event wait, the plan uploads (pinned-staged, one event per layer),
-/// and the CPU partial upload when a pick was served on the CPU.
+/// The caller keeps the block eager because it syncs with the host. A capture window refuses it. An
+/// error from the host or from a device call is returned as it is. The step then poisons the token,
+/// so nothing here undoes the launches already queued. On success it returns the host waits it
+/// made. These are the route event wait and the plan uploads (pinned-staged, one event per layer).
+/// It also includes the CPU partial upload for any pick served on the CPU.
 pub(in super::super) fn run_moe_block_tiered(
     launch: &Launch<'_>,
     host: &mut dyn TieredLayerHost,

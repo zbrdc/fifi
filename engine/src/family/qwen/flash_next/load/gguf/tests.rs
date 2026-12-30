@@ -2781,10 +2781,10 @@ fn the_tensor_map_type_is_send() {
     let _ = EngError::BadRequest(String::new());
 }
 
-/// Real-file checks: set FIFI_FLASH_GGUF to the model directory (or its first shard) and run
-/// with `--nocapture`. Skipped with the inventory's SKIPPING notice when the location is
-/// unresolved, and refused under FIFI_TEST_REQUIRE_DATA=1. Set FIFI_FLASH_EXL3 to the EXL3 pack
-/// directory to also compare the configuration and the n-gram hash constants with the pack's.
+/// Real-file checks: set FIFI_FLASH_GGUF to the model directory (or its first shard) and run with
+/// `--nocapture`. An unresolved location skips the test with the inventory's SKIPPING notice. Under
+/// FIFI_TEST_REQUIRE_DATA=1, an unresolved location is refused. Set FIFI_FLASH_EXL3 to the EXL3
+/// pack directory to also compare the configuration and the n-gram hash constants with the pack's.
 fn real_model() -> Option<GgufModel> {
     let path = crate::test_paths::or_skip("FIFI_FLASH_GGUF")?;
     Some(
@@ -3358,9 +3358,9 @@ fn pinned_prompt_single_layer_host_capture() {
     );
 }
 
-/// The whole model on the host: a plain-text prompt and the five most likely next tokens, of which the first must be Paris.
-/// Needs FIFI_FLASH_GGUF, FIFI_FLASH_EXL3 (for `tokenizer.json`) and FIFI_FLASH_FULL=1; it
-/// decodes every layer of every token at CPU speed (minutes).
+/// The whole model on the host: a plain-text prompt and the five most likely next tokens, of
+/// which the first must be Paris. Needs FIFI_FLASH_GGUF, FIFI_FLASH_EXL3 (for `tokenizer.json`)
+/// and FIFI_FLASH_FULL=1. It decodes every layer of every token at CPU speed (minutes).
 #[test]
 fn real_file_host_forward_continues_a_sentence() {
     let (Some(model), Ok(exl3), Ok(_)) = (
@@ -3401,7 +3401,7 @@ fn real_file_host_forward_continues_a_sentence() {
 
 /// The prompt whose oracle this test writes. Without a setting it is the prompt of the pinned
 /// oracle, whose content hash fixes its rows. `FIFI_FLASH_GGUF_ORACLE_PROMPT` (token ids separated
-/// by commas) names another prompt; pair it with a new `FIFI_FLASH_GGUF_ORACLE_OUT`, because the
+/// by commas) names another prompt. Pair it with a new `FIFI_FLASH_GGUF_ORACLE_OUT`, because the
 /// pinned oracle is never rewritten.
 fn oracle_prompt() -> Vec<u32> {
     let text = match std::env::var("FIFI_FLASH_GGUF_ORACLE_PROMPT") {
@@ -3652,11 +3652,11 @@ fn real_gguf_expert_stacks_stage_byte_exact_from_file_and_pinned_memory() {
     }
 }
 
-/// The rate of the real file's expert extents: one buffered `pread` of a stack against the
-/// direct parallel reads of every candidate plan, on a layer far from the ones other runs read
-/// (`FIFI_FLASH_EXTENT_LAYER`, default 40), and the bytes of the best plan against the buffered
-/// bytes. A direct read bypasses the page cache, so its rates are cold-cache rates by
-/// construction; the buffered rate is for the pages as found.
+/// Measures the rate of the real file's expert extents. It compares one buffered `pread` of a stack
+/// against the direct parallel reads of every candidate plan. It uses a layer far from the ones
+/// other runs read (`FIFI_FLASH_EXTENT_LAYER`, default 40). It also compares the bytes of the best
+/// plan against the buffered bytes. A direct read bypasses the page cache, so its rates are
+/// cold-cache rates by construction. The buffered rate is for the pages as found.
 #[test]
 fn real_file_extents_read_in_parallel_with_direct_io() {
     use crate::family::expert_bank::{
@@ -3823,9 +3823,9 @@ fn the_feeds_of_a_synthetic_model_have_the_widths_the_driver_expects() {
     );
 }
 
-/// The feed the GGUF engine starts with, with and without its read-ahead hint: the start
-/// vectors, the PLE updates and the PLE state are the same values. The hint asks the kernel for
-/// the token's rows; it decides nothing about what they are.
+/// Compares the feed the GGUF engine starts with, with and without its read-ahead hint. The start
+/// vectors, the PLE updates and the PLE state are the same values. The hint asks the kernel for the
+/// token's rows. It decides nothing about what they are.
 #[test]
 fn the_token_feed_reads_the_same_rows_with_and_without_the_read_ahead_hint() {
     use super::token_feed::GgufTokenFeeds;
@@ -3869,13 +3869,13 @@ fn the_token_feed_reads_the_same_rows_with_and_without_the_read_ahead_hint() {
     assert_eq!(hinted_ring, plain_ring);
 }
 
-/// A measurement, not a check of a bound: what the GGUF engine's feed pays per token for its
-/// n-gram rows without and with its read-ahead hint, and how many of the planned rows repeat.
-/// Cold: the table's and the embedding's pages were dropped first (`POSIX_FADV_DONTNEED` on
-/// their byte ranges). As found: tokens whose pages this test neither read nor dropped, one set
-/// per feed. Warm: an earlier pass of the same tokens read the pages. Decode-like: 64 tokens in
-/// turn after one drop, each read behind the token before, as a decode step feeds them. Prints
-/// one line per cell; checks that every value read is finite.
+/// A measurement, not a check of a bound. It reports what the GGUF engine's feed pays per token for
+/// its n-gram rows, without and with its read-ahead hint. It also reports how many of the planned
+/// rows repeat. Cold: the table's and the embedding's pages were dropped first
+/// (`POSIX_FADV_DONTNEED` on their byte ranges). As found: tokens whose pages this test neither
+/// read nor dropped, one set per feed. Warm: an earlier pass of the same tokens read the pages.
+/// Decode-like: 64 tokens in turn after one drop, each read behind the token before, as a decode
+/// step feeds them. Prints one line per cell. It checks that every value read is finite.
 #[cfg(target_os = "linux")] // it drops the table's pages with `posix_fadvise` to time cold reads
 #[test]
 #[ignore = "a measurement on the real model: needs FIFI_FLASH_GGUF, no card; prints"]
@@ -4035,9 +4035,9 @@ fn real_file_ngram_gather_feed_without_and_with_read_ahead_timing() {
     );
 }
 
-/// The GGUF feed against the host step: the same tokens through the feed (preloaded F32
-/// projections, gathered rows) and through `ple::step` over a projector that decodes from the
-/// file on every call. Needs FIFI_FLASH_GGUF.
+/// Compares the GGUF feed against the host step. It runs the same tokens through the feed
+/// (preloaded F32 projections, gathered rows). It also runs them through `ple::step` over a
+/// projector that decodes from the file on every call. Needs FIFI_FLASH_GGUF.
 #[test]
 fn real_file_feed_equals_the_host_ple_step() {
     use crate::family::qwen::flash_next::{cuda::driver::TokenFeeds, ple};
@@ -4216,10 +4216,10 @@ const QWEN4_KV: &str = include_str!("../../../../../../tests/fixtures/qwen4_35b_
 const QWEN4_TENSORS: &str =
     include_str!("../../../../../../tests/fixtures/qwen4_35b_a3b_gguf_tensors.json");
 
-/// The Qwen4 kit writes the published file's `qwen4exp` metadata key for key and value for
-/// value (the fixture is shard 1 of `ggml-org/Qwen4-35B-A3B-GGUF`, sha `5582a44e`), and the
-/// engine reads the written file as Qwen4's geometry: the Qwen4 spec without a difference,
-/// Flash-Next's with differences, and Qwen4's protocol.
+/// The Qwen4 kit writes the published file's `qwen4exp` metadata key for key and value for value.
+/// The fixture is shard 1 of `ggml-org/Qwen4-35B-A3B-GGUF` (sha `5582a44e`). The engine reads the
+/// written file as Qwen4's geometry. The geometry has no differences from the Qwen4 spec, differs
+/// from Flash-Next's spec, and yields Qwen4's protocol.
 #[test]
 fn the_qwen4_kit_writes_the_published_metadata_and_the_file_names_qwen4() {
     use crate::family::qwen::identity::protocol_of_dims;
@@ -4264,9 +4264,9 @@ fn the_qwen4_kit_writes_the_published_metadata_and_the_file_names_qwen4() {
 }
 
 /// The Qwen4 kit's tensor table is the published one exactly (882 names with their dimensions,
-/// the n-gram table of 160,003,584 rows included; the fixture is shards 2 and 3 of the same
-/// file): the kit writes the four pairs fused as that file does, and the written file maps
-/// every role. Written apart, the Flash-Next layout, the same inventory is 280 tensors more.
+/// including the n-gram table of 160,003,584 rows). The fixture is shards 2 and 3 of the same file.
+/// The kit writes the four pairs fused as that file does, and the written file maps every role.
+/// Written apart, the Flash-Next layout, the same inventory is 280 tensors more.
 #[test]
 fn the_qwen4_kit_writes_the_published_tensor_table() {
     use std::collections::BTreeMap;
@@ -4335,10 +4335,10 @@ fn the_qwen4_kit_writes_the_published_tensor_table() {
     assert_eq!(apart.len(), tensors.len() + 140, "the Flash-Next layout");
 }
 
-/// Qwen4's recipe asks only for tensors its file holds: a spec of the small model's layer list
-/// through the production path (`Recipe::from_spec`, then n-gram rows after layer 1) against
-/// the map of a Qwen4-shaped file, written fused and apart. A recipe that reads a DeltaNet
-/// layer as a sparse attention layer is refused by layer and role.
+/// Qwen4's recipe asks only for tensors its file holds. It runs a spec of the small model's layer
+/// list through the production path (`Recipe::from_spec`, then n-gram rows after layer 1). It
+/// compares that against the map of a Qwen4-shaped file, written fused and apart. A recipe
+/// that reads a DeltaNet layer as a sparse attention layer is refused by layer and role.
 #[test]
 fn qwen4_recipe_reads_only_tensors_its_file_holds_in_both_layouts() {
     use super::smallmodel::{small_qwen4, write_shaped_layout};
@@ -4373,11 +4373,11 @@ fn qwen4_recipe_reads_only_tensors_its_file_holds_in_both_layouts() {
     }
 }
 
-/// The published Qwen4 file serves its recipe: the three Q4_K shards of
-/// `ggml-org/Qwen4-35B-A3B-GGUF` (the S4c package's checkpoints, 882 tensors in shards 2 and 3)
-/// opened by the production loader, checked by the Qwen4 recipe through the production path,
-/// and every published tensor named by the map. Runs when `QWEN4_PUBLISHED` names the directory
-/// holding the shards; prints and returns otherwise.
+/// The published Qwen4 file serves its recipe. The production loader opens the three Q4_K shards of
+/// `ggml-org/Qwen4-35B-A3B-GGUF` (the S4c package's checkpoints, 882 tensors in shards 2 and 3).
+/// The Qwen4 recipe checks them through the production path, and the map names every published
+/// tensor. This test runs with `QWEN4_PUBLISHED` naming the shard directory. Without that variable
+/// set, it prints and returns.
 #[test]
 fn the_published_file_serves_the_qwen4_recipe() {
     use crate::family::recipe::Recipe;
@@ -4410,10 +4410,10 @@ fn the_published_file_serves_the_qwen4_recipe() {
     );
 }
 
-/// The small model of a geometry carries the same bytes for every role in both layouts: read
-/// role by role, the fused file and the apart file agree, and the map places each fused role on
-/// its rows of the pair's tensor (the gate after the qkv rows, the alpha after the beta rows,
-/// the inject after the down rows). Qwen4's small geometry in both layouts: the layout is the
+/// The small model of a geometry carries the same bytes for every role in both layouts. Read role
+/// by role, the fused file and the apart file agree. The map places each fused role on its rows of
+/// the pair's tensor. It puts the gate after the qkv rows, the alpha after the beta rows, and the
+/// inject after the down rows. This tests Qwen4's small geometry in both layouts: the layout is the
 /// file's, not the geometry's. (Flash-Next's small model keeps its inject rows in F32, the pin
 /// below, so it has no byte-identical fused twin.)
 #[test]
@@ -4559,12 +4559,13 @@ fn the_host_forward_is_the_same_from_both_layouts() {
     assert_eq!(apart, fused);
 }
 
-/// The small models' bytes, pinned: SHA-256 over the file's tensors in header order (the name,
-/// each dimension as a u64, the type code as a u32, the stored bytes). Flash-Next's small model
-/// at seed 5 is `7b4540c6...`, as at tip 5e2e574a37 before the layout views; the Qwen4-shaped
-/// small model written apart is `cac79537...` (its inject rows are Q8_0 since the layout views:
-/// `6b49bb4f...` at that tip stored them F32). Written fused, the same bytes come out role for
-/// role (the test above), so its pin differs only by the fused names and dimensions.
+/// The small models' bytes, pinned: SHA-256 over the file's tensors in header order. The hash
+/// covers the name, each dimension as a u64, the type code as a u32, and the stored bytes.
+/// Flash-Next's small model at seed 5 is `7b4540c6...`, as at tip 5e2e574a37 before the layout
+/// views. The Qwen4-shaped small model written apart is `cac79537...`. (Its inject rows are Q8_0
+/// since the layout views. At that tip, `6b49bb4f...` stored them F32.) Written fused, the same
+/// bytes come out role for role (the test above). Thus its pin differs only by the fused names
+/// and dimensions.
 #[test]
 fn the_small_models_bytes_are_pinned() {
     use super::smallmodel::{small_qwen4, write_shaped_layout, write_small};

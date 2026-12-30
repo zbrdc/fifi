@@ -1,40 +1,38 @@
-//! The step plan of the Flash-Next CUDA decode: which activation tensors one token needs, how big
-//! they are, and when each is live. The lifetimes go through `plan_arena`, so the tensors of
-//! different phases share addresses and the whole step is ONE `DeviceArena` that never grows.
+//! The step plan of the Flash-Next CUDA decode: which activation tensors one token needs, their
+//! sizes, and their live intervals. The lifetimes go through `plan_arena`, so the tensors of
+//! different phases share addresses. Thus the whole step is ONE `DeviceArena` that never grows.
 //!
-//! Pure host arithmetic. Every size comes from the geometry of [`FlashGeometry`] (which reads the
-//! host reference's `ModelShape`) or from the size function of the kernel wrapper that uses the
-//! tensor (`hyper_read_bytes`, `conv_bytes`, `cpf_dn_chunk_bytes`, `QsaAttnShape::part_bytes`,
-//! `router_logits_bytes`), so each size has one owner. The pattern is `qwen36/cuda/step_plan.rs`:
-//! the lifetimes are in phases of ONE layer, every layer reuses the same offsets, and a DeltaNet
-//! layer and a QSA layer run different phases of the same axis, so their tensors may share
-//! addresses.
+//! Pure host arithmetic. Every size has one owner. It comes from [`FlashGeometry`] (which reads the
+//! host reference's `ModelShape`), or from the kernel wrapper's size function. Those size functions
+//! are `hyper_read_bytes`, `conv_bytes`, `cpf_dn_chunk_bytes`, `QsaAttnShape::part_bytes`,
+//! and `router_logits_bytes`. The pattern is `qwen36/cuda/step_plan.rs`. The lifetimes are in
+//! phases of ONE layer, and every layer reuses the same offsets. A DeltaNet layer and a QSA layer
+//! run different phases of the same axis. Thus their tensors may share addresses.
 //!
 //! # Phases of one token
 //!
-//! `StepBegin`, `Embed` (the hyper stream is the embedding row in every branch), `Ple` (at the PLE
-//! layer only), then per layer `HyperReadA`, `MixerIn` (the in-projections of either mixer), the
-//! DeltaNet phases `DeltaConv`, `DeltaRule` or the QSA phases `AttnPrep`, `Index`, `Score`,
-//! `Select`, `AttnCore`, then `MixerOut` (the out-projection of either mixer), `HyperApplyA`,
-//! `HyperReadM`, `Route`, `GateUp`, `Swiglu`, `Down`, `Combine`, `HyperApplyM`; after the last
-//! layer `FinalMix`, `LmHead`, `Argmax`, `Advance`. The EXL3 MoE block runs the routed and shared
-//! experts as one op in stream order (`family/exl3/moe.rs`), so the tensors it touches are live
-//! from `GateUp` to `Combine`.
+//! Prologue phases: `StepBegin`, `Embed` (the hyper stream is the embedding row in every branch),
+//! and `Ple` (at the PLE layer only). Per-layer phases: `HyperReadA`, and `MixerIn` (the
+//! in-projections of either mixer). Next are the DeltaNet phases (`DeltaConv`, `DeltaRule`) or the
+//! QSA phases (`AttnPrep`, `Index`, `Score`, `Select`, `AttnCore`). Then come `MixerOut` (the
+//! out-projection of either mixer), `HyperApplyA`, `HyperReadM`, `Route`, `GateUp`, `Swiglu`,
+//! `Down`, `Combine`, and `HyperApplyM`. After the last layer come `FinalMix`, `LmHead`, `Argmax`,
+//! and `Advance`. The EXL3 MoE block runs the routed and shared experts as one op in stream order
+//! (`family/exl3/moe.rs`). Thus the tensors it touches are live from `GateUp` to `Combine`.
 //!
 //! # Rows
 //!
-//! A plan is for `rows` in `1..=MAX_STEP_ROWS`: plain decode is 1, a verify window more. Prefill has
-//! its own tensor list (F3 of the plan); nothing here is a chunk size.
+//! A plan is for `rows` in `1..=MAX_STEP_ROWS`: plain decode is 1, a verify window more. Prefill
+//! has its own tensor list (F3 of the plan). Nothing here is a chunk size.
 //!
 //! # Context
 //!
 //! Only `Scores` (`[rows][cap_blocks]`) and `AttnPart` (its `rows` argument) depend on the context.
 //! `Chosen` and `AttnPart` are sized for the full indexer budget (512 blocks) at every context. At
-//! a context shorter than the budget the select and attention launches must be given
-//! `min(budget_blocks, cap_blocks)` (`qsa_select` refuses a larger budget), and the plan then
-//! over-allocates, which is harmless.
-//! [`footprint`] reports the state and the scratch together for one context, which is what the
-//! context budget charges.
+//! a context shorter than the budget, the select and attention launches must receive
+//! `min(budget_blocks, cap_blocks)`. `qsa_select` refuses a larger budget. The plan then
+//! over-allocates, which is harmless. [`footprint`] reports the state and the scratch together for
+//! one context. This sum is what the context budget charges.
 
 use super::state::{FlashGeometry, StateBytes, StatePlan, overflow, product, sum};
 use crate::capability::tuning::attention_splits;
@@ -66,10 +64,10 @@ pub(super) const MAX_STEP_ROWS: usize = DEFAULT_PREFILL_ROWS;
 /// Shared by the arena charge and prefill job planning.
 pub(super) const PREFILL_TILE_ROWS: usize = 256;
 
-/// Splits of the QSA attention in a decode step on the 82-SM card it was tuned on, unless the
-/// options say otherwise. The attended
-/// positions of a token are the selected blocks (2,048 at most) and the open tail; the part
-/// scratch grows linearly with the count (`n_head x splits x 258` f32 per row).
+/// Default splits of the QSA attention in a decode step on the 82-SM card it was tuned on. The
+/// options can override this count. The attended positions of a token are the selected blocks
+/// (2,048 at most) and the open tail. The part scratch grows linearly with the count
+/// (`n_head x splits x 258` f32 per row).
 pub(super) const DEFAULT_QSA_SPLITS: usize = 16;
 
 /// Choices fixed for a session that change a size of the plan.
@@ -80,8 +78,8 @@ pub(super) struct StepOptions {
 }
 
 impl StepOptions {
-    /// The options of a device of `sm_count` multiprocessors: the default split count, scaled so
-    /// the attention fills the multiprocessors as it did on the card it was tuned on.
+    /// The options of a device of `sm_count` multiprocessors. Uses the default split count, scaled
+    /// so the attention fills the multiprocessors as on the card it was tuned on.
     pub(super) fn for_sm_count(sm_count: u32) -> Self {
         Self {
             qsa_splits: attention_splits(DEFAULT_QSA_SPLITS, sm_count),
@@ -89,8 +87,9 @@ impl StepOptions {
     }
 }
 
-/// A hyper-connection site: the read before the attention (or DeltaNet) block, the read before the
-/// MoE block, and the final mixer that feeds the head (no inject, so no gate and no block output).
+/// A hyper-connection site: the read before the attention (or DeltaNet) block, or the read
+/// before the MoE block. It can also be the final mixer that feeds the head (no inject, so no gate
+/// and no block output).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Site {
     Attn,
@@ -105,10 +104,10 @@ pub(super) enum Slot {
     /// f32 `[rows][hidden]`: the embedding row, written by the feeds before the step.
     EmbedRow,
     /// f32 `[rows][ple_embed]`: the n-gram embedding row of the PLE block, written by the feeds
-    /// before the step. It is live for the whole step: the PLE block runs inside the layer loop
-    /// (after layer `ple_layer - 1`), so the row has to survive every layer before it, and the
-    /// phase axis cannot place the `Ple` phase there. Any feed written ahead of a consumer that
-    /// runs mid-layer follows the same rule.
+    /// before the step. It is live for the whole step. The PLE block runs inside the layer loop
+    /// (after layer `ple_layer - 1`), so the row must survive every prior layer. Thus the phase
+    /// axis cannot place the `Ple` phase there. Any feed written ahead of a consumer that runs
+    /// mid-layer follows the same rule.
     PleEmbed,
     /// The scratch of a hyper read: f32 `[rows][width]` normed, `[rows][rank]` low, `[rows][width]`
     /// mix.
@@ -177,7 +176,7 @@ pub(super) enum Slot {
     PrefillY,
 }
 
-/// Phases of one layer plus the prologue and epilogue; the discriminant is the lifetime number.
+/// Phases of one layer plus the prologue and epilogue. The discriminant is the lifetime number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(super) enum Phase {
@@ -240,7 +239,7 @@ pub(super) const PHASES: [Phase; 25] = [
     Phase::Advance,
 ];
 
-/// The table is strictly ascending and starts at 0, so a phase number is also its position.
+/// The table is strictly ascending and counts from 0, so a phase number is also its position.
 const fn phases_ordered() -> bool {
     let mut at = 0;
     while at < PHASES.len() {
@@ -608,7 +607,7 @@ impl StepPlan {
     }
 
     /// The aligned arena of a single-row GGUF owner. A zero width means no mapped native
-    /// projections; it does not imply that other GGUF formats can already execute.
+    /// projections. It does not imply that other GGUF formats can already execute.
     pub(super) fn gguf_decode(
         geometry: &FlashGeometry,
         positions: usize,
@@ -619,9 +618,9 @@ impl StepPlan {
     }
 
     /// The aligned arena of a GGUF decode owner with `rows` decode rows (1..=8). The one-row
-    /// activation scratch slots and the one-row DeltaNet tile are still one row: a multi-row
-    /// projection uses the global activation pack or loops rows through that scratch in stream
-    /// order.
+    /// activation scratch slots and the one-row DeltaNet tile are still one row. A multi-row
+    /// projection uses the global activation pack or loops rows through that scratch in
+    /// stream order.
     pub(super) fn gguf_decode_rows(
         geometry: &FlashGeometry,
         rows: usize,
@@ -663,8 +662,8 @@ impl StepPlan {
         Ok(self)
     }
 
-    /// Add scratch for one serialized GGUF decode projection. This does not enable GGUF
-    /// execution or size multi-row prefill; its caller must account for the resulting arena.
+    /// Add scratch for one serialized GGUF decode projection. This does not enable GGUF execution
+    /// or size multi-row prefill. Its caller must account for the resulting arena.
     pub(super) fn with_gguf_decode_q8(mut self, max_k: usize) -> Result<Self, EngError> {
         if max_k == 0 || !max_k.is_multiple_of(32) {
             return Err(refuse(
@@ -686,7 +685,7 @@ impl StepPlan {
         Ok(self)
     }
 
-    /// The full aligned scratch of the shared owner; no shared list is built while it is off.
+    /// The full aligned scratch of the shared owner. No shared list is built while it is off.
     pub(super) fn prefill_bytes(
         enabled: bool,
         geometry: &FlashGeometry,
@@ -741,7 +740,7 @@ impl StepPlan {
         self.arena.total
     }
 
-    /// The sum of every tensor, as if none shared an address.
+    /// The sum of every tensor without address sharing.
     pub(super) fn unaliased_bytes(&self) -> Result<usize, EngError> {
         sum(&self
             .slots
@@ -752,10 +751,10 @@ impl StepPlan {
 }
 
 /// Everything the Flash-Next step puts on the device apart from weights and the expert bank, for
-/// one context: the state arena and the step arena. The expert slots take the remainder of the
-/// card, so the context budget charges [`Self::total_bytes`] (S0 today: it charges
-/// `StateBytes::delta_state_bytes` in `vram.non_expert` and the K/V in its `KvPlan`; F2 charges the
-/// whole footprint).
+/// one context. It consists of the state arena and the step arena. The expert slots take the
+/// remainder of the card, so the context budget charges [`Self::total_bytes`]. S0 today charges
+/// `StateBytes::delta_state_bytes` in `vram.non_expert` and the K/V in its `KvPlan`. F2 charges the
+/// whole footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DeviceFootprint {
     pub(super) positions: usize,
@@ -775,7 +774,7 @@ impl DeviceFootprint {
     }
 
     /// The part that does not grow with the context: fixed state plus the step arena of this
-    /// context (the scratch grows by about one byte per position and row).
+    /// context. The scratch grows by about one byte per position and row.
     pub(super) fn non_context_bytes(&self) -> Result<usize, EngError> {
         self.state
             .fixed_bytes()

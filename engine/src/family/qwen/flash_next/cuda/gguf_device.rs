@@ -1,6 +1,6 @@
 //! The card implementation of [`TokenDevice`] for a Flash-Next GGUF: the decode step with the
-//! native MoE block over resident experts (`gguf_moe`). The driver calls are the same as
-//! [`CardDevice`](super::device::CardDevice)'s; this device has no expert bank, so it reports no
+//! native MoE block over resident experts (`gguf_moe`). The driver calls are the same
+//! as [`CardDevice`](super::device::CardDevice)'s. This device has no expert bank, so it reports no
 //! bank counters.
 
 use std::{ops::Range, rc::Rc, sync::Arc, time::Duration};
@@ -54,11 +54,11 @@ crate::family::mem::accounting_report::forward_accounting_owner!(GgufRun, step.a
 
 type Owner = EngineOwner<GgufRun, Box<GgufModel>, CudaWeights, DeviceStream, CudaContext>;
 
-/// The token driver of a Flash-Next GGUF over resident experts, for `positions` cached positions:
-/// the decode step, the native MoE block and the host feeds of the file. The device is an
-/// [`EngineOwner`]: it keeps the card handle, the stream, the uploaded weights and the model, and
-/// the step shares them, so dropping the driver quiesces the stream and frees the card in a fixed
-/// order. `chunk_limit` is the host bytes one tensor upload reads at a time and `threads` the
+/// The token driver of a Flash-Next GGUF over resident experts, for `positions` cached positions.
+/// It holds the decode step, the native MoE block and the host feeds of the file. The device is an
+/// [`EngineOwner`]: it keeps the card handle, the stream, the uploaded weights and the model. The
+/// step shares those resources, so dropping the driver quiesces the stream and frees the card in a
+/// fixed order. `chunk_limit` is the host bytes one tensor upload reads at a time and `threads` the
 /// host PLE projection's thread count.
 #[cfg(test)]
 pub(in crate::family::qwen::flash_next) fn gguf_driver(
@@ -173,8 +173,8 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
     )
 }
 
-/// The shared memory receipt of the start: the card's use, the dense core, the experts on the
-/// card and the bytes pinned or streamed, from this model's own per-layer sizes.
+/// The shared memory receipt of the start, from this model's own per-layer sizes. It covers the
+/// card's use, the dense core, the experts on the card, and the bytes pinned or streamed.
 fn memory_receipt(
     ctx: &CudaContext,
     model: &GgufModel,
@@ -249,7 +249,7 @@ impl StartSink for GgufDevice {
             .write_at_enqueue(&step.stream, range.offset(), &f32_le_bytes(stream))
     }
 
-    /// The PLE projections run on the host; the start needs no copy of the embedding.
+    /// The PLE projections run on the host. The start needs no copy of the embedding.
     fn write_ple_embedding(&mut self, _embedding: &[f32]) -> Result<(), EngError> {
         Ok(())
     }

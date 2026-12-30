@@ -1,19 +1,19 @@
 //! Safe wrapper of the step parameter kernels: the `StepParams` block, `step_begin`, `step_advance`
 //! and the greedy `argmax` with token chaining.
 //!
-//! Per-launch data lives in a small device table, so one captured graph serves every position, and
-//! the next token is written on the device (greedy only, no device sampler).
+//! Per-launch data lives in a small device table, so one captured graph serves every position. The
+//! device writes the next token directly (greedy only, no device sampler).
 //!
-//! The order of one resident step, which the caller must keep: `step_begin` first, the layers, then
-//! `argmax` as the LAST kernel that writes `status`, then `step_advance`, then one 8-byte copy of
-//! the result pair. Before every launch the caller checks [`ensure_rows`] for the whole look-ahead
-//! window: a device word out of range is a silent out-of-bounds access in a consumer kernel that
-//! nothing can repair.
+//! The caller must keep this order for one resident step. Run `step_begin` first, then the layers,
+//! then `argmax` as the LAST kernel that writes `status`. Run `step_advance` next, then one 8-byte
+//! copy of the result pair. Before every launch, the caller checks [`ensure_rows`] for the whole
+//! look-ahead window. A device word out of range causes a silent out-of-bounds access in a consumer
+//! kernel. Nothing can repair that access.
 //!
-//! Every call checks all arguments first and answers `BadRequest`; the ranges are converted with
-//! `raw_range` before `launch_on`, so on a latched context a call with a bad range or argument
-//! still answers `BadRequest`, and a call with good arguments answers the latch error
-//! (`launch_on` checks the terminal flag itself).
+//! Every call checks all arguments first and answers `BadRequest`. The wrapper converts the ranges
+//! with `raw_range` before `launch_on`. Thus on a latched context, a call with a bad range
+//! or argument still answers `BadRequest`. A call with good arguments answers the latch error.
+//! `launch_on` checks the terminal flag itself.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "staged for the resident decode step")
@@ -54,23 +54,24 @@ pub(crate) const MAX_LOGITS: usize = raw::MAX_LOGITS;
 /// The per-step parameter block that the resident kernels read from device memory.
 ///
 /// 32 bytes, 4-byte aligned for the kernels (256-byte aligned in the arena). A valid state is
-/// `0 <= pos <= POS_MAX`, `kv_len == pos + 1` and `kv_slot == pos`. `token_id` and `status` stay
-/// the device source of truth; the [`ResultPair`] is a copy.
+/// `0 <= pos <= POS_MAX`, `kv_len == pos + 1`, and `kv_slot == pos`. `token_id` and `status` stay
+/// the device source of truth. The [`ResultPair`] is a copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub(crate) struct StepParams {
-    /// The token the next step embeds; written by the host, then by `argmax` (token chaining).
+    /// The token the next step embeds. The host writes it first, and then `argmax` writes it
+    /// (token chaining).
     pub(crate) token_id: i32,
     /// Position of token 0 of the step.
     pub(crate) pos: i32,
     /// Key count after the append of the step: `pos + 1`.
     pub(crate) kv_len: i32,
-    /// Reserved; equals `pos`.
+    /// Reserved. It equals `pos`.
     pub(crate) kv_slot: i32,
     pub(crate) status: i32,
-    /// `pad[0]` holds winning logit bits (IEEE 754 `f32`) written by `argmax` so sharded
-    /// multi-card greedy merges avoid a second D2H read into the logits buffer; `pad[1..]` remain
-    /// unused.
+    /// `pad[0]` holds winning logit bits (IEEE 754 `f32`) written by `argmax`. Thus sharded
+    /// multi-card greedy merges avoid a second D2H read into the logits buffer. `pad[1..]`
+    /// remain unused.
     pub(crate) pad: [i32; 3],
 }
 
@@ -153,12 +154,12 @@ impl StepParams {
     }
 }
 
-/// The host check before a launch: `BadRequest` unless `pos <= POS_MAX`, `advance >= 1` and
-/// `pos + advance <= min(rows, POS_MAX)`.
+/// The host check before a launch. It returns `BadRequest` for any call that breaks
+/// `pos <= POS_MAX`, `advance >= 1`, or `pos + advance <= min(rows, POS_MAX)`.
 ///
-/// `advance` is the total advance of every step enqueued before the host next reads a result
-/// pair: with token chaining the host may enqueue several replays ahead, and each one runs on the
-/// words the previous one left. The device cannot refuse a step; a word out of range is an
+/// `advance` is the total advance of every step enqueued before the host next reads a result pair.
+/// With token chaining, the host may enqueue several replays ahead. Each replay runs on the words
+/// the previous replay left. The device cannot refuse a step. A word out of range is an
 /// out-of-bounds access in a consumer kernel.
 pub(crate) fn ensure_rows(pos: usize, advance: usize, rows: usize) -> Result<(), EngError> {
     let top = usize::try_from(POS_MAX).map_or(0, |top| top.min(rows));
@@ -173,10 +174,11 @@ pub(crate) fn ensure_rows(pos: usize, advance: usize, rows: usize) -> Result<(),
 
 /// The status word of a step, by mask: 1 router fault, 2 non-finite logits, 4 invalid step state.
 ///
-/// Mask 4 has two sources: a defect (the host check [`ensure_rows`] missed a case), or the
-/// embedding gather, which sets it for a token id outside the vocabulary. The word cannot tell the
-/// causes apart. Either way the resident state of the session is invalid until the executor resets
-/// it. The wrapper never latches on a status word; it only returns the error value.
+/// Mask 4 has two sources. The first source is a defect where the host check [`ensure_rows`] missed
+/// a case. The second source is the embedding gather, which sets it for a token id outside the
+/// vocabulary. The word cannot tell the causes apart. Either way, the resident state of the session
+/// is invalid until the executor resets it. The wrapper never latches on a status word. It only
+/// returns the error value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StepStatus(pub(crate) i32);
 
@@ -220,9 +222,9 @@ impl StepStatus {
 /// The two words one 8-byte device-to-host copy gives the host after `argmax`.
 ///
 /// Three conditions hold. (a) `result` is 8-byte aligned in its buffer. (b) `argmax` is the LAST
-/// kernel that writes `status` in the step; a late writer makes the pair stale, and
-/// [`ResultPair::matches_params`] detects it in tests. (c) The [`StepParams`] fields stay the
-/// device source of truth; the pair is a copy, nothing on the device reads it, and no call writes
+/// kernel that writes `status` in the step. A late writer makes the pair stale,
+/// and [`ResultPair::matches_params`] detects it in tests. (c) The [`StepParams`] fields stay the
+/// device source of truth. The pair is a copy, nothing on the device reads it, and no call writes
 /// `StepParams` from a pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResultPair {
@@ -241,14 +243,15 @@ impl ResultPair {
         }
     }
 
-    /// True when the pair equals the `token_id` and `status` words of `params`. A test aid: it
-    /// needs an extra copy of the block, so it is for tests and the eager path, not the graph.
+    /// True for a pair equal to the `token_id` and `status` words of `params`. This is a test aid.
+    /// It needs an extra copy of the block, so it is for tests and the eager path, not the graph.
     pub(crate) fn matches_params(&self, params: &StepParams) -> bool {
         self.token == params.token_id && self.status.0 == params.status
     }
 
-    /// The token, unless the status maps to an error. The host maps the status to the error
-    /// before it reads the token, so the filler token of a flagged row never reaches the sampler.
+    /// Returns the token, except for a status that maps to an error. The host maps the status to
+    /// the error before it reads the token. Thus the filler token of a flagged row never reaches
+    /// the sampler.
     pub(crate) fn into_token(self) -> Result<i32, EngError> {
         self.status.error().map_or(Ok(self.token), Err)
     }
@@ -267,7 +270,7 @@ pub(crate) struct ArgmaxCall<'b> {
     pub(crate) n: usize,
     /// The logits row: `4 * n` bytes of f32, 4-byte aligned. Read only.
     pub(crate) logits: DeviceRange<'b>,
-    /// Scratch of [`ARGMAX_PART_BYTES`], 4-byte aligned; needs no initialization.
+    /// Scratch of [`ARGMAX_PART_BYTES`], 4-byte aligned. It needs no initialization.
     pub(crate) part: DeviceRange<'b>,
     /// The [`StepParams`] block: `token_id` and `status` are written.
     pub(crate) params: DeviceRange<'b>,
@@ -276,8 +279,8 @@ pub(crate) struct ArgmaxCall<'b> {
 }
 
 impl CudaContext {
-    /// Enqueues `step_begin` on `stream`: the status of `params` becomes 0, or 4 when the step
-    /// state is invalid. Must be the first kernel of the step.
+    /// Enqueues `step_begin` on `stream`. The status of `params` becomes 0, or 4 for an invalid
+    /// step state. This must be the first kernel of the step.
     pub(crate) fn step_begin(
         &self,
         stream: &DeviceStream,
@@ -304,10 +307,10 @@ impl CudaContext {
         })
     }
 
-    /// Enqueues the fold of the EXL3 arithmetic flag word into `params.status`: when bit 0 of
-    /// `flag` is set, mask [`STATUS_EXL3_ARITHMETIC`] is OR-ed into the status; the word is zeroed
-    /// either way. Runs after the last EXL3 projection and before `argmax`, so the result pair
-    /// carries the verdict. `flag` and `params` must not overlap.
+    /// Enqueues the fold of the EXL3 arithmetic flag word into `params.status`. With bit 0 of
+    /// `flag` set, the kernel ORs mask [`STATUS_EXL3_ARITHMETIC`] into the status. The kernel
+    /// zeroes the word either way. It runs after the last EXL3 projection and before `argmax`,
+    /// so the result pair carries the verdict. `flag` and `params` must not overlap.
     pub(crate) fn exl3_flag_fold(
         &self,
         stream: &DeviceStream,
@@ -327,10 +330,10 @@ impl CudaContext {
         })
     }
 
-    /// Enqueues `step_advance` by `m` (`1..=MAX_ADVANCE`) on `stream`: `pos`, `kv_len` and
-    /// `kv_slot` move together when the state is valid and `pos + m <= POS_MAX`; in every other
-    /// case all three become -1. `token_id` and `status` are never written. Must be the last
-    /// kernel of the step; the caller has checked [`ensure_rows`] for the whole look-ahead window.
+    /// Enqueues `step_advance` by `m` (`1..=MAX_ADVANCE`) on `stream`. `pos`, `kv_len`,
+    /// and `kv_slot` move together for a valid state with `pos + m <= POS_MAX`. In every other
+    /// case, all three become -1. The kernel never writes `token_id` or `status`. This must be the
+    /// last kernel of the step. The caller checked [`ensure_rows`] for the whole look-ahead window.
     pub(crate) fn step_advance(
         &self,
         stream: &DeviceStream,
@@ -354,11 +357,11 @@ impl CudaContext {
     }
 
     /// Enqueues the greedy argmax over one logits row on `stream` (two kernels). The token is
-    /// the largest value, the lowest index on a tie; it is written to `params.token_id`. Status
-    /// mask 2 is OR-ed into `params.status` when any logit is not finite, and the result pair
-    /// (when given) gets the token and the status after the OR. Must be the last kernel that
-    /// writes `status`; the host maps the status to its error before it reads the token
-    /// ([`ResultPair::into_token`]).
+    /// the largest value, with the lowest index on a tie. The kernel writes it to
+    /// `params.token_id`. The kernel ORs status mask 2 into `params.status` for any non-finite
+    /// logit. An optional result pair gets the token and the status after the OR. This must be
+    /// the last kernel that writes `status`. The host maps the status to its error before it
+    /// reads the token ([`ResultPair::into_token`]).
     pub(crate) fn argmax(
         &self,
         stream: &DeviceStream,

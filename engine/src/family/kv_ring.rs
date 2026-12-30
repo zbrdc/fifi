@@ -1,8 +1,8 @@
 //! The cell geometry of a sliding-window layer's KV cache. A layer that attends to the last
-//! `window` positions needs `window + rows - 1` cells, not the whole context: position `p` lives
-//! in cell `p % ring`. A layer without a window keeps `cell = position`. The kernels take the same
-//! `ring` number (`kv8_append`, `attn_decode_gemma`), and the host side (plane sizes, the cells a
-//! snapshot copies) reads it from here, so a family states its window once.
+//! `window` positions needs `window + rows - 1` cells, not the whole context. Position `p` lives in
+//! cell `p % ring`. A layer without a window keeps `cell = position`. The kernels take the same
+//! `ring` number (`kv8_append`, `attn_decode_gemma`). The host side (plane sizes, the cells a
+//! snapshot copies) reads the number from here, so a family states its window once.
 
 // The snapshot and append rules below are read by the CUDA Bolt executor; portable builds keep
 // them for the unit tests.
@@ -18,9 +18,9 @@ use std::ops::Range;
 
 use super::spec::{AttentionKind, FamilySpec};
 
-/// The cells a sliding layer needs when it takes at most `rows` tokens in one append: the window
-/// plus the rows, less the one position both count. `None` if the sum overflows. This is the one
-/// formula of the ring size and of the admission check below.
+/// The cells a sliding layer needs for at most `rows` tokens in one append. The count is the window
+/// plus the rows, less the one position both count. An overflowing sum yields `None`. This is the
+/// one formula of the ring size and of the admission check below.
 pub(crate) fn ring_cells(window: usize, rows: usize) -> Option<usize> {
     window.checked_add(rows.max(1))?.checked_sub(1)
 }
@@ -39,9 +39,9 @@ pub(crate) fn ring_admits(ring: usize, window: usize, rows: usize, cells: usize)
 /// The cache geometry of one layer kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KvRing {
-    /// Positions a query can reach; 0 for a layer that reaches the whole context.
+    /// Positions a query can reach, or 0 for a layer that reaches the whole context.
     window: usize,
-    /// Cells a sliding layer keeps: `window + rows - 1`; 0 when `window` is 0.
+    /// Cells a sliding layer keeps: `window + rows - 1`, or 0 for a `window` of 0.
     ring: usize,
 }
 
@@ -70,8 +70,8 @@ impl KvRing {
         }
     }
 
-    /// Whether one append of `rows` tokens keeps the whole window of every query readable. A
-    /// linear plane takes any count; a ring takes at most [`Self::widest_append`].
+    /// Whether one append of `rows` tokens keeps the whole window of every query readable. A linear
+    /// plane takes any count. A ring takes at most [`Self::widest_append`].
     pub(crate) fn admits(self, rows: usize) -> bool {
         self.ring == 0 || ring_admits(self.ring, self.window, rows, self.ring)
     }
@@ -86,7 +86,7 @@ impl KvRing {
         }
     }
 
-    /// The positions a query reaches; 0 for a linear layer.
+    /// The positions a query reaches, or 0 for a linear layer.
     pub(crate) fn window(self) -> usize {
         self.window
     }
@@ -128,8 +128,9 @@ impl KvRing {
         }
     }
 
-    /// The cell runs that hold the kept positions of one head, in position order: one run for a
-    /// linear plane or a ring that has not wrapped over them, two when they wrap.
+    /// The cell runs that hold the kept positions of one head, in position order. There is one run
+    /// for a linear plane or a ring that has not wrapped over the positions. Wrapped positions
+    /// produce two runs.
     pub(crate) fn runs(self, context: usize, fed: usize) -> Vec<CellRun> {
         let kept = self.kept(fed);
         if kept.is_empty() {
@@ -177,9 +178,9 @@ impl KvRing {
 }
 
 impl FamilySpec {
-    /// The cache geometry of a layer of `kind` that is fed at most `rows` tokens at a time. A
-    /// sliding layer reaches `sliding_window` positions; every other kind reaches the whole
-    /// context.
+    /// The cache geometry of a layer of `kind` that takes at most `rows` tokens at a time.
+    /// A sliding layer reaches `sliding_window` positions. Every other kind reaches the
+    /// whole context.
     pub(crate) fn kv_ring(&self, kind: AttentionKind, rows: usize) -> KvRing {
         match kind {
             AttentionKind::Sliding => KvRing::sliding(self.sliding_window as usize, rows),

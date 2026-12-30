@@ -2,12 +2,12 @@
 //! (`staged_moe.rs`) over the routed-expert owner, for the opt-in serving path
 //! (`INFERENCE_FLASH_NEXT_GGUF_SERVE`, `load/gguf/start.rs`).
 //!
-//! WHAT: [`GgufCardDevice`] owns a [`GgufStep`] and the [`GgufMoeOwner`] bound to it and maps the
-//! driver's calls onto the step's launches, method for method as the EXL3 pack's `CardDevice`
-//! (`device.rs`) does. The token start is written with synchronous copies on the step's stream
-//! (the step parameters in the words block, the stream in the step arena), ordered before the
-//! first layer; the stream read-back at the PLE layer and the logits read-back wait for the
-//! queued work.
+//! WHAT: [`GgufCardDevice`] owns a [`GgufStep`] and the [`GgufMoeOwner`] bound to it. It maps
+//! the driver's calls onto the step's kernel calls, method for method as the EXL3 pack's
+//! `CardDevice` (`device.rs`) does. Synchronous copies on the step's stream write the token
+//! start before the first layer. These copies write the step parameters in the words block
+//! and the stream in the step arena. The stream read-back at the PLE layer and the logits
+//! read-back wait for the queued work.
 //!
 //! Each side of the PLE update is a separate layer walk with one MoE binding. The step refuses
 //! ranges outside its layer window or across the PLE boundary.
@@ -46,7 +46,7 @@ pub(in crate::family::qwen::flash_next) struct GgufCardDevice<'a> {
     stream_width: usize,
     /// The width of the head's output (the padded vocabulary).
     logits_width: usize,
-    /// The bank's counters at the last report; `None` until the first.
+    /// The bank's counters at the last report. Holds `None` until the first report.
     reported: Option<BankStats>,
     /// Cached `(row_cap, sampler_vocab, buffers)` for batched decode windows so repeated windows
     /// reuse device draw scratch and `probs` instead of allocating and freeing per step.
@@ -56,7 +56,7 @@ pub(in crate::family::qwen::flash_next) struct GgufCardDevice<'a> {
 crate::family::mem::accounting_report::forward_accounting_owner!(['a] GgufCardDevice<'a>, step);
 
 impl<'a> GgufCardDevice<'a> {
-    /// `moe` must have been built from `step` (`GgufMoeOwner::new`); every bind below checks it.
+    /// The caller must build `moe` from `step` (`GgufMoeOwner::new`). Every bind below checks it.
     pub(super) fn new(step: GgufStep<'a>, moe: GgufMoeOwner<'a>) -> Self {
         let inner = step.step();
         let stream_width = inner.geometry.branches * inner.geometry.hidden;
@@ -113,7 +113,7 @@ impl StartSink for GgufCardDevice<'_> {
             .write_at_enqueue(&step.stream, range.offset(), &f32_le_bytes(stream))
     }
 
-    /// The GGUF feed stages its own PLE rows on the host (`GgufTokenFeeds`); the start needs no
+    /// The GGUF feed stages its own PLE rows on the host (`GgufTokenFeeds`). The start needs no
     /// copy of the embedding, as for the pack.
     fn write_ple_embedding(&mut self, _embedding: &[f32]) -> Result<(), EngError> {
         Ok(())
@@ -121,9 +121,9 @@ impl StartSink for GgufCardDevice<'_> {
 }
 
 impl GgufCardDevice<'_> {
-    /// Runs one exact batched decode window: row starts are written into each part's state
-    /// words and the shared stream slot; layers run in two walks around the host PLE update;
-    /// the head projects all rows and draws each row from its own sampler.
+    /// Runs one exact batched decode window. It writes row starts into each part's state words
+    /// and the shared stream slot. Layers run in two walks around the host PLE update. The head
+    /// projects all rows and draws each row from its own sampler.
     pub(super) fn step_parts<F: TokenFeeds>(
         &mut self,
         parts: &mut [&mut FlashStatePart],

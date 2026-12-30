@@ -1,12 +1,12 @@
-//! Tests of the context mailbox. The host-only tests run the port over ordinary memory; the
-//! device tests use the real mapping and the real classify kernel as the publisher:
-//! `mailbox_orders_the_row_before_the_sequence_under_stress` is the 10,000-request stress test,
-//! the one that must kill the ordering mutants of the publication in `tiered_classify.cu`.
+//! Tests of the context mailbox. The host-only tests run the port over ordinary memory. The device
+//! tests use the real mapping and the real classify kernel as the publisher.
+//! `mailbox_orders_the_row_before_the_sequence_under_stress` is the 10,000-request stress test.
+//! This test must kill the ordering mutants of the publication in `tiered_classify.cu`.
 //!
-//! Every device phase is a function that creates its own context, stream and buffers, has only `?` inside, drops
-//! every owner when it returns and hands back plain host records; the tests assert on those records afterwards
-//! (an assertion that panics while a context is alive would latch the backend for the rest of a one-process run).
-//! Run with `--test-threads=1`.
+//! Every device phase is a function that creates its own context, stream and buffers. It has only
+//! `?` inside, drops every owner on return, and hands back plain host records. The tests assert on
+//! those records afterwards. An assertion that panics while a context is alive would latch the
+//! backend for the rest of a one-process run. Run with `--test-threads=1`.
 
 use super::*;
 use crate::kernels::cuda::context::DeviceStream;
@@ -29,8 +29,9 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Element `j` of the row (`kind` 0) or the partial (`kind` 1) of request `k`: a finite float in [1, 2) derived from a
-/// hash of `(k, j)`, so a stale or torn word equals the expected one only by a 2^-23 collision per element.
+/// Element `j` of the row (`kind` 0) or the partial (`kind` 1) of request `k`. It is a finite float
+/// in [1, 2) derived from a hash of `(k, j)`. Thus a stale or torn word equals the expected one
+/// only by a 2^-23 collision per element.
 fn pattern(kind: u64, k: u64, j: usize) -> f32 {
     f32::from_bits(0x3F80_0000 | (mix((k << 24) ^ ((j as u64) << 1) ^ kind) as u32 & 0x007F_FFFF))
 }
@@ -98,8 +99,8 @@ fn the_layout_puts_every_line_on_a_boundary_and_refuses_bad_widths() {
     }
 }
 
-/// The request line's pick table: picks 0 to 7 sit where they always sat (Qwen3.6 reads them there), picks 8 to 11
-/// use the tail of the 128-byte line, and no two entries share a word.
+/// The request line's pick table. Picks 0 to 7 sit where they always sat (Qwen3.6 reads them
+/// there). Picks 8 to 11 use the tail of the 128-byte line. No two entries share a word.
 #[test]
 fn the_request_line_keeps_the_first_eight_picks_in_place_and_adds_four_in_the_tail() {
     for index in 0..8 {
@@ -237,12 +238,12 @@ fn the_port_polls_the_header_once_per_sequence_and_answers_with_the_partial_or_a
     assert!(port.read_row(&mut vec![0f32; 256]));
 }
 
-/// The reader's result when its wait for `done` ran out of time (no word was judged).
+/// The reader's result after its wait for `done` ran out of time (no word was judged).
 const TIMED_OUT: u64 = u64::MAX;
 
-/// The host half of the answer: a reader that sees `done = n` must see the partial and the code of answer `n`. The
-/// reader plays the device; the port answers from this thread. A `done` released before the partial is written (or
-/// a code written after it) shows as a stale word.
+/// The host half of the answer: a reader that sees `done = n` must see the partial and the code of
+/// answer `n`. The reader plays the device. The port answers from this thread. A `done` released
+/// before the partial is written (or a code written after it) shows as a stale word.
 #[test]
 fn an_answer_writes_the_partial_and_the_code_before_it_releases_done() {
     const ROUNDS: u64 = 4000;
@@ -328,8 +329,8 @@ fn weights_of(k: u64) -> [f32; TOP_K] {
     std::array::from_fn(|i| (i as f32 + 1.0) / 64.0 + (k % 7) as f32)
 }
 
-/// The picks of request `k` that are resident: one in four requests has one hit, one in 101 is all hits (no
-/// publication at all), the rest miss everywhere.
+/// The picks of request `k` that are resident. One in four requests has one hit. One in 101 is all
+/// hits (no publication at all). The rest miss everywhere.
 fn hits_of(k: u64) -> Vec<usize> {
     if k.is_multiple_of(101) {
         (0..TOP_K).collect()
@@ -522,8 +523,9 @@ fn drive(
     Ok(())
 }
 
-/// The stress: `requests` requests of `hidden`-wide rows through the real classify kernel into the real mapping,
-/// a server thread checking each one. Returns what the server saw; a device-side failure is the `Err`.
+/// The stress: `requests` requests of `hidden`-wide rows go through the real classify kernel into
+/// the real mapping. A server thread checks each one. Returns what the server saw. A device-side
+/// failure is the `Err`.
 fn stress(hidden: usize, requests: u64) -> Result<Outcome, EngError> {
     let ctx = CudaContext::new()?;
     let stream = ctx.stream()?;
@@ -617,8 +619,9 @@ struct Lifecycle {
     refusals: Vec<String>,
 }
 
-/// The device phase of the lifecycle test: allocation count, zeroing, the leak with a live port, the free without one,
-/// and the refusals (a bad width, a call inside a capture window).
+/// The device phase of the lifecycle test. It covers allocation count, zeroing, the leak with a
+/// live port, and the free without one. It also covers the refusals (a bad width, a call inside a
+/// capture window).
 fn lifecycle() -> Result<Lifecycle, EngError> {
     let q8_len = q8_1_bytes(256, 1).ok_or_else(|| refuse("the q8 size"))?;
     let ctx = CudaContext::new()?;
@@ -797,10 +800,11 @@ fn the_host_side_keeps_its_acquire_and_release_and_the_steps_in_protocol_order()
     );
 }
 
-/// The compiled kernel: nvcc turns the embedded source into PTX and the LAST store of the kernel, the sequence, must be a
-/// system-scope release, or a strong (relaxed or volatile) store behind a system fence. Comments and statements that only
-/// look right in the source cannot fool it, and the PTX-equivalent variants (a missing fence behind a release store,
-/// `st.relaxed.sys` behind the fences) pass. Skipped when there is no nvcc, unless `INFERENCE_CUDA_REQUIRE_DEVICE` is set.
+/// The compiled kernel: nvcc turns the embedded source into PTX. The LAST store of the kernel, the
+/// sequence, must be a system-scope release, or a strong (relaxed or volatile) store behind a
+/// system fence. Comments and statements that only look right in the source cannot fool this test.
+/// The PTX-equivalent variants (a missing fence behind a release store, `st.relaxed.sys` behind the
+/// fences) pass. Skipped without nvcc and without `INFERENCE_CUDA_REQUIRE_DEVICE` set.
 #[test]
 fn the_compiled_kernel_ends_with_a_system_scope_release_of_the_sequence() {
     let files = [

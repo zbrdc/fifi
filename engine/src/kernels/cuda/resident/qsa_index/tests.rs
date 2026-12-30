@@ -1,10 +1,10 @@
-//! Device tests (3090) of the QSA indexer wrapper: every refusal answers `BadRequest` with its
-//! rule's text before any native call and writes nothing, and the device poison rule of a
-//! position word outside the cache (or a chunk running past it) writes NaN queries, no key, ring,
-//! score or selection, and raises status bits 4. The selection is checked against a host ranking
-//! at the 256K-token size (65536 blocks, budget 512) with ties at the threshold, and one score and
-//! selection call of 32768 tokens equals 32768 single-token calls bit for bit. The numerics
-//! against the host indexer are in `family::qwen::flash_next::qsa::cuda_tests`.
+//! Device tests (3090) of the QSA indexer wrapper. Every refusal answers `BadRequest` with its
+//! rule's text before any native call and writes nothing. The device poison rule applies to a
+//! position word outside the cache or a chunk running past it. That rule writes NaN queries, no
+//! key, ring, score or selection, and raises status bits 4. A host ranking checks the selection at
+//! the 256K-token size (65536 blocks, budget 512) with ties at the threshold. One score
+//! and selection call of 32768 tokens equals 32768 single-token calls bit for bit. The numerics
+//! against the host indexer live in `family::qwen::flash_next::qsa::cuda_tests`.
 
 use super::{
     QsaIndexCall, QsaIndexKeyFormat, QsaIndexer, QsaPosition, QsaScoreCall, QsaSelectCall,
@@ -595,7 +595,7 @@ fn qsa_select_matches_the_host_ranking_at_256k_tokens() -> Result<(), EngError> 
 }
 
 /// The selection over the largest cache, 2^24 blocks at the last position. The scores take 2^20
-/// values, so about 16 blocks share each and the threshold is tied; the host ranking is a
+/// values, so about 16 blocks share each value and the threshold ties. The host ranking is a
 /// partial sort by (score descending, block ascending).
 #[test]
 fn qsa_select_ranks_a_cache_of_2_pow_24_blocks() -> Result<(), EngError> {
@@ -670,9 +670,9 @@ fn noise(state: &mut u64, count: usize) -> Vec<u8> {
         .collect()
 }
 
-/// One score and one selection call of the most tokens (32768, ratio 64, filling a cache of 512
-/// blocks, the position at a device word) against one call per token at a host position: every
-/// written score and block, and every byte left unwritten, must agree.
+/// Compares one score and one selection call of the most tokens against one call per token at a
+/// host position. The batch call uses 32768 tokens, ratio 64, a cache of 512 blocks, and a
+/// device-word position. Every written score and block, and every byte left unwritten, must agree.
 #[test]
 fn qsa_score_and_select_of_32768_tokens_equal_single_token_calls() -> Result<(), EngError> {
     if !device_present("qsa_score_and_select_of_32768_tokens_equal_single_token_calls") {

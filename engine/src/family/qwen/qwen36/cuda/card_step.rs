@@ -1,25 +1,21 @@
 //! The per-card execution owner of the multi-device step (v1 eager).
 //!
-//! [`CardStack`] owns the whole distributed step: one [`CardShard`] per
-//! card (its arena, its full-size state, its ring status word), the
-//! contexts, the ONE stream per card (the coordinator invariant of
-//! `multi.rs`), and the [`PeerRing`] spanning them. Contexts and streams
-//! sit at the STACK, not inside the shards, because the ring operations
-//! take the participating contexts and streams as whole slices; the
-//! shard's buffers hold their own device leases, so they stay valid
-//! wherever the handles live.
+//! [`CardStack`] owns the whole distributed step. It owns one [`CardShard`] per card (its arena,
+//! its full-size state, and its ring status word). It also owns the contexts, the ONE stream per
+//! card (the coordinator invariant of `multi.rs`), and the [`PeerRing`] spanning them. Contexts
+//! and streams sit at the STACK, not inside the shards. The reason is that the ring operations take
+//! the participating contexts and streams as whole slices. The shard's buffers hold their own
+//! device leases, so they stay valid wherever the handles live.
 //!
 //! What each shard holds:
 //!
-//! * the arena built from `StepPlan::for_card`'s tensor list through the
-//!   same planner, so arena tensor `i` IS plan slot `i` at the plan's
-//!   offset;
-//! * a FULL-SIZE `ResidentState` on the card's own context: the card
-//!   touches its head slice at the same offsets a single-device state
-//!   would, so no `StateLayout` surgery is owed (the waste is the unused
-//!   tail of the delta buffer, accepted for v1);
-//! * the card's ring status word, zeroed at construction, ORed by every
-//!   ring wait of the session, folded at read-back (`fold_ring_status`).
+//! * the arena built from `StepPlan::for_card`'s tensor list through the same planner. Thus arena
+//!   tensor `i` IS plan slot `i` at the plan's offset.
+//! * a FULL-SIZE `ResidentState` on the card's own context. The card touches its head slice at the
+//!   same offsets as a single-device state, so no `StateLayout` surgery is owed. The waste is the
+//!   unused tail of the delta buffer, accepted for v1.
+//! * the card's ring status word, zeroed at construction, ORed by every ring wait of the session,
+//!   and folded at read-back (`fold_ring_status`).
 //!
 //! Weights are not owned here yet: they arrive with the shard's weight
 //! views (the next slice), loaded through `shard_loads` + `load_sliced`.
@@ -79,8 +75,8 @@ fn card_yarn(dims: &StepDims) -> Result<Option<crate::family::yarn_policy::YarnP
 }
 
 impl CardStack {
-    /// Eager unchunked placement only. Preserve both loader and post-load floors;
-    /// include rotary tables and optionally one bounded resident replacement.
+    /// Eager unchunked placement only. Preserve both loader and post-load floors. Include rotary
+    /// tables and optionally one bounded resident replacement.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn startup_demand(
         dims: &StepDims,
@@ -164,7 +160,7 @@ impl CardStack {
             .collect()
     }
 
-    /// The least free VRAM over the cards now, `None` when any card cannot be read.
+    /// The least free VRAM over the cards now, or `None` with an unreadable card.
     pub(crate) fn least_free_vram(&self) -> Option<u64> {
         self.transport.least_free_vram()
     }

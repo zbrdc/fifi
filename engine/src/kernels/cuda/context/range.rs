@@ -1,8 +1,8 @@
 //! A checked byte range of one device allocation.
 //!
-//! The pinned-word copy takes a [`DeviceRange`] instead of a raw pointer, so
-//! the bounds are proved once, in safe code, when the range is made. The
-//! native layer checks them again (`native::resident::RawRange`).
+//! The pinned-word copy takes a [`DeviceRange`] instead of a raw pointer. Thus safe
+//! code proves the bounds once as it makes the range. The native layer checks them
+//! again (`native::resident::RawRange`).
 
 use super::DeviceBuffer;
 use crate::EngError;
@@ -65,9 +65,9 @@ impl DeviceBuffer {
         })
     }
 
-    /// A compile-time lifetime-bound range into a VMM-backed [`DeviceBuffer`] validated against
-    /// an active [`VmmBackingLease`]. Refuses non-VMM buffers, inactive/foreign/stale leases, and
-    /// out-of-lease offsets fail-closed.
+    /// A compile-time lifetime-bound range into a VMM-backed [`DeviceBuffer`] checked against an
+    /// active [`VmmBackingLease`]. Refuses non-VMM buffers, inactive/foreign/stale leases,
+    /// and out-of-lease offsets fail-closed.
     pub(crate) fn leased_range<'b>(
         &'b self,
         lease: &'b VmmBackingLease,
@@ -89,8 +89,8 @@ impl DeviceBuffer {
         })
     }
 
-    /// Convenience adapter for callers polymorphic over conventional and VMM-backed buffers:
-    /// requires `Some(lease)` when `self` is VMM-backed and `None` when conventional.
+    /// Convenience adapter for callers polymorphic over conventional and VMM-backed buffers.
+    /// Requires `Some(lease)` for a VMM-backed `self` and `None` for a conventional buffer.
     pub(crate) fn range_or_leased<'b>(
         &'b self,
         lease: Option<&'b VmmBackingLease>,
@@ -132,7 +132,7 @@ impl<'b> DeviceRange<'b> {
         self.buffer
     }
 
-    /// True when `self` and `other` address overlapping byte intervals within the same backing
+    /// True for `self` and `other` that address overlapping byte intervals within the same backing
     /// allocation (including disjoint vs overlapping [`super::BufferStorage::ArenaSlice`] views).
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
         if !std::ptr::eq(self.buffer, other.buffer) {

@@ -1,25 +1,28 @@
-//! The receipts of a start's memory plan: how much of the card the start used, how much of the
-//! experts it holds resident and where the rest lives, and the least free VRAM the engine saw
-//! while it served.
+//! The receipts of a start's memory plan. They record how much of the card the start used, the
+//! resident expert share, and where the rest lives. They also record the least free VRAM the engine
+//! saw while it served.
 //!
-//! A family supplies its own counts and byte sizes; the arithmetic and the words of the line are
-//! here once, so every family's start reports the same figures the same way and a headroom
-//! constant can be judged against what the engine measured, not what a plan assumed.
+//! A family supplies its own counts and byte sizes. The arithmetic and the words of the line live
+//! here once. Thus every family's start reports the same figures the same way. This lets a headroom
+//! constant be judged against what the engine measured, not what a plan assumed.
 //!
 //! The API for a family that serves through the shared executors:
-//! - at start, build a [`TierReceipt`] from [`TierReceipt::from_layers`] (experts), or
-//!   [`TierReceipt::dense_only`] (a model with no routed experts), and print [`TierReceipt::line`];
-//! - in the engine, own a [`FreeMarks`] and call [`FreeMarks::record`] with the load-time reading,
-//!   then [`FreeMarks::sample`] on decode, [`FreeMarks::sample_prefill`] on each prefill piece and
-//!   [`FreeMarks::sample_sessions`] when a session opens. Each takes the read as a closure that
-//!   runs only when the throttle lets it, so the hot path pays one clock read.
+//! - at start, build a [`TierReceipt`] from [`TierReceipt::from_layers`]
+//!   (experts) or [`TierReceipt::dense_only`] (a model with no routed experts),
+//!   and print [`TierReceipt::line`].
+//! - in the engine, own a [`FreeMarks`] and call [`FreeMarks::record`] with the
+//!   load-time reading. Then call [`FreeMarks::sample`] on decode,
+//!   [`FreeMarks::sample_prefill`] on each prefill piece,
+//!   and [`FreeMarks::sample_sessions`] at session open. Each takes the read as a
+//!   closure that runs only as the throttle lets it, so the hot path pays one
+//!   clock read.
 
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 
 /// One layer's bank: the experts it holds on the card and the bytes of one expert record in the
-/// file's type for that layer (a file that mixes types has different sizes per layer).
+/// file's type for that layer. A file that mixes types has different sizes per layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LayerTier {
     /// Experts of this layer resident on the card.
@@ -42,12 +45,12 @@ pub(crate) struct CacheFigure {
 pub(crate) struct TierReceipt {
     /// The card's total bytes.
     pub(crate) card_total: u64,
-    /// The card's free bytes when the receipt was taken. The card is the whole device: every
+    /// The card's free bytes at the time the receipt was taken. The card is the whole device: every
     /// process on it counts, not only this engine.
     pub(crate) card_free: u64,
     /// The dense core on the card: every weight that is not a routed expert.
     pub(crate) dense_bytes: u64,
-    /// The key-value cache, when the family reports it.
+    /// The key-value cache, for a family that reports it.
     pub(crate) cache: Option<CacheFigure>,
     /// Routed experts of the model, over all layers.
     pub(crate) experts_total: u64,
@@ -62,9 +65,9 @@ pub(crate) struct TierReceipt {
 }
 
 impl TierReceipt {
-    /// A model whose experts are `experts_per_layer` in each layer, with `layers` holding the
-    /// slots and slot bytes each keeps; `pinned` is the engine's pinned pool in bytes. A slot
-    /// count above the layer's experts is clamped. Every expert byte is on the card or streamed.
+    /// A model whose experts are `experts_per_layer` in each layer, with `layers` holding the slots
+    /// and slot bytes each keeps. `pinned` is the engine's pinned pool in bytes. A slot count above
+    /// the layer's experts is clamped. Every expert byte is on the card or streamed.
     pub(crate) fn from_layers(
         (card_total, card_free): (u64, u64),
         dense_bytes: u64,
@@ -174,9 +177,9 @@ pub(crate) fn report_line(label: &str, receipt: Result<TierReceipt, crate::EngEr
     }
 }
 
-/// The receipt line of a unified-memory start (the Mac): the machine's memory, Metal's working
-/// set when known and the bytes of the checkpoint. There is no card to subtract from and no pinned
-/// pool: the placement line of the start says which experts stream.
+/// The receipt line of a unified-memory start (the Mac). It lists the machine's memory, Metal's
+/// working set where known, and the bytes of the checkpoint. There is no card to subtract from
+/// and no pinned pool. The placement line of the start says which experts stream.
 pub(crate) fn unified_line(
     label: &str,
     physical: u64,
@@ -205,10 +208,10 @@ fn percent(part: u64, whole: u64) -> f64 {
     }
 }
 
-/// The least free VRAM an engine has seen at named points of its life. A reading is taken the
-/// first time a point is reached and then at most once per [`FreeMarks::INTERVAL`], so a decode
-/// loop pays a clock read per token, not a driver query. The least is kept exactly; the log gets
-/// a point's first reading and a new low that is lower by more than [`FreeMarks::STEP`].
+/// The least free VRAM an engine has seen at named points of its life. It takes a reading on the
+/// first visit to a point and then at most once per [`FreeMarks::INTERVAL`]. Thus a decode loop
+/// pays a clock read per token, not a driver query. It keeps the least value exactly. The log gets
+/// a point's first reading and a new low lower by more than [`FreeMarks::STEP`].
 #[derive(Debug, Default)]
 pub(crate) struct FreeMarks {
     seen: Vec<String>,
@@ -227,7 +230,8 @@ impl FreeMarks {
     /// The least time between two driver reads of a point already seen.
     pub(crate) const INTERVAL: Duration = Duration::from_secs(5);
 
-    /// Takes a reading at `label`; the line to print when it is the label's first or a new low.
+    /// Takes a reading at `label`. Returns the line to print for the label's first reading or a
+    /// new low.
     pub(crate) fn record(&mut self, label: &str, free: u64) -> Option<String> {
         let first = !self.seen.iter().any(|seen| seen == label);
         if first {
@@ -255,9 +259,9 @@ impl FreeMarks {
             .is_none_or(|last| now.duration_since(last) >= Self::INTERVAL)
     }
 
-    /// A throttled reading: the first time `label` is reached it reads at once, later it reads
-    /// only when [`FreeMarks::INTERVAL`] has passed since the last read. `read` is the driver
-    /// query and runs only when the throttle allows it.
+    /// A throttled reading. On the first visit to `label`, it reads at once. Later visits read only
+    /// after [`FreeMarks::INTERVAL`] elapses since the last read. `read` is the driver query
+    /// and runs only as the throttle allows it.
     pub(crate) fn sample(
         &mut self,
         label: &str,
@@ -273,8 +277,8 @@ impl FreeMarks {
         self.record(label, free)
     }
 
-    /// A prefill piece of `rows` rows: read when it is the largest yet (the working set peaks
-    /// there), else throttled like any other point.
+    /// A prefill piece of `rows` rows. It reads for the largest piece yet (the working set peaks
+    /// there). Otherwise it is throttled like any other point.
     pub(crate) fn sample_prefill(
         &mut self,
         rows: usize,
@@ -290,7 +294,7 @@ impl FreeMarks {
         self.sample("a prefill piece", now, read)
     }
 
-    /// A session opened with `live` sessions now: read when it is the most live yet.
+    /// A session opened with `live` sessions now. It reads for the highest live count yet.
     pub(crate) fn sample_sessions(
         &mut self,
         live: usize,

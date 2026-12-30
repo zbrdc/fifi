@@ -4,27 +4,25 @@
 //! The resident step keeps its state in buffers it allocates itself and moves
 //! bytes in and out of them between stream work. Invariants:
 //!
-//! - [`CudaContext::allocate`] makes an uninitialized allocation that shares the
-//!   lease of the context and counts in the live bytes like every buffer.
-//! - [`DeviceBuffer::read_at`] and [`DeviceBuffer::write_at`] take the stream that
-//!   owns the work on the buffer. The copy is queued on that stream, so it runs
-//!   after everything queued there earlier, and the call synchronizes that stream
-//!   before it returns. The order is part of the call, not a rule for the caller:
-//!   a kernel queued on the stream that writes the buffer is finished before a
-//!   `read_at` on the same stream returns its bytes, and a `write_at` lands after
-//!   the queued work that precedes it.
-//! - Work queued on another stream is not waited for. A caller that moves bytes
-//!   between streams joins them with events first ([`super::stream`]).
-//! - Both calls are blocking, run inside the dispatch guard, and need no context:
-//!   a buffer owns its lease, and the stream must hold the same one.
-//! - Every range is proved in bounds here, before any native call, so a caller
-//!   mistake is a `BadRequest` and never a terminal adapter failure;
-//!   `native::resident` checks it again.
-//! - Pageable copies use owned chunks of at most 64 MiB. A failed fence retains
-//!   that storage until process exit; a failed D2H chunk never reaches the caller.
-//! - [`DeviceBuffer::zero_at`] is the fill counterpart of `write_at` for known-zero
-//!   bytes: one stream-ordered device-side memset, no host staging and no wait. It
-//!   exists so the state clears never need pageable copies (or their syncs) at all.
+//! - [`CudaContext::allocate`] makes an uninitialized allocation that shares the lease of the
+//!   context and counts in the live bytes like every buffer.
+//! - [`DeviceBuffer::read_at`] and [`DeviceBuffer::write_at`] take the stream that owns the work on
+//!   the buffer. The copy is queued on that stream, so it runs after everything queued there
+//!   earlier. The call synchronizes that stream before it returns. The order is part of the call,
+//!   not a rule for the caller. A kernel queued on the stream that writes the buffer is finished
+//!   before a `read_at` on the same stream returns its bytes. A `write_at` lands after the queued
+//!   work that precedes it.
+//! - Work queued on another stream is not waited for. A caller that moves bytes between streams
+//!   joins them with events first ([`super::stream`]).
+//! - Both calls are blocking, run inside the dispatch guard, and need no context. A buffer owns its
+//!   lease, and the stream must hold the same one.
+//! - Every range is proved in bounds here, before any native call. Thus a caller mistake is a
+//!   `BadRequest` and never a terminal adapter failure. `native::resident` checks it again.
+//! - Pageable copies use owned chunks of at most 64 MiB. A failed fence retains that storage
+//!   until process exit. A failed D2H chunk never reaches the caller.
+//! - [`DeviceBuffer::zero_at`] is the fill counterpart of `write_at` for known-zero bytes: one
+//!   stream-ordered device-side memset, no host staging and no wait. It exists so the state clears
+//!   never need pageable copies (or their syncs) at all.
 
 use super::graph::ensure_closed;
 use super::stream::{DeviceStream, same_adapter};
@@ -168,8 +166,8 @@ impl CudaContext {
     }
 
     /// Queues an asynchronous device-to-device copy between two strictly non-overlapping byte
-    /// ranges inside the same allocation (or distinct allocations), enforcing active VMM backing
-    /// leases when either range targets a VMM-backed buffer.
+    /// ranges inside the same allocation (or distinct allocations). The call enforces active VMM
+    /// backing leases for either range that targets a VMM-backed buffer.
     pub(crate) fn copy_device_nonoverlapping(
         &self,
         stream: &DeviceStream,
@@ -195,11 +193,11 @@ impl CudaContext {
         })
     }
 
-    /// The capture-legal form of [`Self::copy_device`]: the same launch-only D2D enqueue,
-    /// allowed inside an open capture window, where it becomes a memcpy node of the graph.
-    /// CONTRACT: the caller pins both allocations for the whole life of any graph that records
-    /// the copy (a graph bakes their addresses in), so the ordinary [`Self::copy_device`] stays
-    /// closed to capture and only callers that own their pinning use this form.
+    /// The capture-legal form of [`Self::copy_device`]: the same launch-only D2D enqueue, allowed
+    /// inside an open capture window, where it becomes a memcpy node of the graph. CONTRACT: the
+    /// caller pins both allocations for the whole life of any graph that records the copy (a graph
+    /// bakes their addresses in). Thus the ordinary [`Self::copy_device`] stays closed to capture,
+    /// and only callers that own their pinning use this form.
     pub(crate) fn copy_device_pinned(
         &self,
         stream: &DeviceStream,
@@ -330,9 +328,8 @@ impl CudaContext {
 
     /// Allocates `bytes` of uninitialized device memory that shares this context's lease.
     ///
-    /// Returns `BadRequest` for zero bytes (the adapter would reject it with a
-    /// status that latches the backend) and `MemoryPlan` when the device cannot
-    /// hold the bytes.
+    /// Returns `BadRequest` for zero bytes (the adapter would reject it with a status that latches
+    /// the backend). Returns `MemoryPlan` for bytes that the device cannot hold.
     pub(crate) fn allocate(&self, bytes: usize) -> Result<DeviceBuffer, EngError> {
         self.ensure_usable()?;
         if bytes == 0 {
@@ -364,9 +361,9 @@ impl CudaContext {
 }
 
 impl DeviceBuffer {
-    /// Copies `out.len()` bytes from byte `offset` of the buffer into `out`,
-    /// behind the work queued on `stream`, and returns when `out` holds them.
-    /// On failure, only fully completed chunks may have been written to `out`.
+    /// Copies `out.len()` bytes from byte `offset` of the buffer into `out`, behind the work queued
+    /// on `stream`. The call returns after `out` holds them. On failure, only fully completed
+    /// chunks may have been written to `out`.
     ///
     /// Returns `BadRequest` for an empty `out`, a range past the buffer, a
     /// stream of another adapter or a buffer that was already freed.
@@ -423,8 +420,8 @@ impl DeviceBuffer {
         Ok(())
     }
 
-    /// Copies `bytes` into the buffer at byte `offset`, behind the work queued
-    /// on `stream`, and returns when the copy finished.
+    /// Copies `bytes` into the buffer at byte `offset`, behind the work queued on `stream`,
+    /// and returns after the copy finished.
     ///
     /// Returns `BadRequest` for the conditions of [`Self::read_at`].
     pub(crate) fn write_at(
@@ -458,18 +455,16 @@ impl DeviceBuffer {
         Ok(())
     }
 
-    /// Enqueues `bytes` into the buffer at byte `offset` behind the work queued on
-    /// `stream` and returns without waiting for the copy: the next work on the stream
-    /// sees it. The caller's bytes must stay valid and unchanged until `stream`
-    /// completes the copy: `cudaMemcpyAsync` on a **pageable** source is fully
-    /// consumed before this returns (reuse/drop is then fine), but a **pinned**
-    /// source is re-read by the DMA engine after return and may not be freed,
-    /// moved or written until the stream's next synchronization point. The
-    /// expert-bank refills rely on this: they enqueue the store's pinned record
-    /// slices, and the store is immutable and process-long-lived (leaked by the
-    /// server), while tests end on readbacks that drain the stream. That
-    /// immutability is enforced, not just conventional: `PartStore::pin` seals
-    /// the store and its writers refuse afterwards.
+    /// Enqueues `bytes` into the buffer at byte `offset` behind the work queued on `stream`
+    /// and returns without waiting for the copy. The next work on the stream sees it. The caller's
+    /// bytes must stay valid and unchanged until `stream` completes the copy. `cudaMemcpyAsync` on
+    /// a **pageable** source is fully consumed before this returns (reuse/drop is then fine).
+    /// However, a **pinned** source is re-read by the DMA engine after return. The pinned source
+    /// may not be freed, moved or written until the stream's next synchronization point. The
+    /// expert-bank refills rely on this: they enqueue the store's pinned record slices. The store
+    /// is immutable and process-long-lived (leaked by the server), while tests end on readbacks
+    /// that drain the stream. That immutability is enforced, not just conventional:
+    /// `PartStore::pin` seals the store and its writers refuse afterwards.
     ///
     /// Returns `BadRequest` for the conditions of [`Self::read_at`].
     pub(crate) fn write_at_enqueue(
@@ -488,13 +483,13 @@ impl DeviceBuffer {
         Ok(())
     }
 
-    /// Enqueues a device-side zero fill of `bytes` at byte `offset`, behind the work queued
-    /// on `stream`, and returns without waiting: the next work on the stream sees the zeros
-    /// (the state clears of `family::qwen::qwen36` ride this, so a boot or reset never pages host
-    /// zeros through `copy_h2d_pageable` and its blocking per-chunk sync).
+    /// Enqueues a device-side zero fill of `bytes` at byte `offset`, behind the work queued on
+    /// `stream`, and returns without waiting. The next work on the stream sees the zeros. The state
+    /// clears of `family::qwen::qwen36` ride this, so a boot or reset never pages host zeros
+    /// through `copy_h2d_pageable` and its blocking per-chunk sync.
     ///
-    /// Returns `BadRequest` for the conditions of [`Self::read_at`]; a rejected enqueue from
-    /// the adapter is terminal like every native failure.
+    /// Returns `BadRequest` for the conditions of [`Self::read_at`]. A rejected enqueue from the
+    /// adapter is terminal like every native failure.
     pub(crate) fn zero_at(
         &self,
         stream: &DeviceStream,
@@ -511,8 +506,8 @@ impl DeviceBuffer {
         Ok(())
     }
 
-    /// Enqueues a device-side zero fill over a leased VMM range (or conventional buffer when
-    /// `lease` is `None`). Caller MUST record a completion fence onto `lease` before releasing it.
+    /// Enqueues a device-side zero fill over a leased VMM range (or a conventional buffer for a
+    /// `None` `lease`). Caller MUST record a completion fence onto `lease` before releasing it.
     pub(crate) fn zero_at_leased(
         &self,
         stream: &DeviceStream,

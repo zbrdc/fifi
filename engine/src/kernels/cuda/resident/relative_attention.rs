@@ -1,10 +1,9 @@
 //! One F32 decode step for grouped attention with learned relative logits.
 //!
-//! Q and relative coefficients arrive scaled and clipped, K arrives convolved and
-//! clipped, and V arrives convolved and RMS-normalized. Attention adds a learned bias
-//! by distance from the current token, includes one zero-value sink per query head,
-//! and applies a sigmoid gate per output channel. Softmax uses the sum of the
-//! scaled QK logit and the learned bias directly.
+//! Q and relative coefficients arrive scaled and clipped. K arrives convolved and clipped, and V
+//! arrives convolved and RMS-normalized. Attention adds a learned bias by distance from the current
+//! token. It includes one zero-value sink per query head and applies a sigmoid gate per output
+//! channel. Softmax uses the sum of the scaled QK logit and the learned bias directly.
 //!
 //! The caller owns and orders the rings. Before position p, the previous
 //! `min(p, capacity - 1)` rows must be present at their modulo-capacity slots.
@@ -32,8 +31,9 @@ pub(crate) const INT8_HEAD_CODES_BYTES: usize = HEAD_DIM;
 pub(crate) const INT8_HEAD_SCALES_BYTES: usize = INT8_GROUPS * 2;
 const INT8_HEAD_BYTES: usize = INT8_HEAD_CODES_BYTES + INT8_HEAD_SCALES_BYTES;
 
-/// The storage format of the relative-attention K and V rings (`native/resident/relative_attention.h`).
-/// Staged inputs and outputs stay F32; only the ring cells narrow.
+/// The storage format of the relative-attention K and V rings
+/// (`native/resident/relative_attention.h`). Staged inputs and outputs stay F32. Only the ring
+/// cells narrow.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i32)]
 pub(crate) enum RelativeKvFormat {
@@ -102,7 +102,8 @@ impl RelativeKvFormat {
         }
     }
 
-    /// Parses a ring format override (`""` or `"auto"` -> `None`; `"f32"`, `"f16"`, `"q8"`/`"int8"`).
+    /// Parses a ring format override: `""` or `"auto"` -> `None`. Accepts `"f32"`,
+    /// `"f16"`, `"q8"`/`"int8"`.
     pub(crate) fn parse_override(raw: &str) -> Option<Option<Self>> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Some(None),
@@ -174,8 +175,8 @@ impl RelativeKvFormat {
     }
 
     /// Encodes one F32 K or V row (`kv_heads * HEAD_DIM` floats) into this ring format, appending
-    /// to `out`. For `Int8`, appends packed `[codes][scales]` per head; use
-    /// [`Self::encode_int8_row_split`] when addressing the split-plane device ring directly.
+    /// to `out`. For `Int8`, it appends packed `[codes][scales]` per head. Use
+    /// [`Self::encode_int8_row_split`] to address the split-plane device ring directly.
     pub(crate) fn encode_row(self, row: &[f32], out: &mut Vec<u8>) {
         debug_assert_eq!(row.len() % HEAD_DIM, 0);
         match self {
@@ -248,8 +249,8 @@ impl RelativeKvFormat {
         )
     }
 
-    /// Variant of [`Self::download_ring_plane`] that applies inverse `D_l * H_128` after
-    /// dequantization when `hadamard_sign_seed` is present so host snapshots keep canonical rows.
+    /// Variant of [`Self::download_ring_plane`]. With `hadamard_sign_seed` present, it applies
+    /// inverse `D_l * H_128` after dequantization so host snapshots keep canonical rows.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn download_ring_plane_transformed(
         self,
@@ -437,8 +438,8 @@ impl RelativeKvFormat {
     }
 
     /// Reads `count` raw native rows (`first_pos..first_pos + count`) from a K or V device ring
-    /// into canonical per-row bytes (`[codes(128)|scales(8)]` per head for `Int8`; raw native
-    /// elements for `F16`/`F32`), without dequantization or inverse transform.
+    /// into canonical per-row bytes. It writes `[codes(128)|scales(8)]` per head for `Int8`,
+    /// and raw native elements for `F16`/`F32`. It does no dequantization or inverse transform.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn download_ring_raw_range(
         self,
@@ -627,7 +628,7 @@ impl RelativeKvFormat {
 
     /// Copies the leading `populated_rows` of an unwrapped K or V ring plane (`0..populated_rows`)
     /// directly device-to-device from `src` (capacity `old_capacity`) into `dst` (capacity
-    /// `new_capacity`), preserving bit-exact `F32`, `F16`, or split-plane `Int8` codes and scales
+    /// `new_capacity`). It preserves bit-exact `F32`, `F16`, or split-plane `Int8` codes and scales
     /// without host bounce or re-quantization.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn copy_ring_plane_d2d(
@@ -946,8 +947,8 @@ pub(crate) fn split_scratch_bytes(query_heads: usize, splits: usize) -> Option<u
         .checked_mul(4)
 }
 
-/// Split-K count for local-window and long-context decode (`1` when capacity does not exceed
-/// [`SPLIT_MIN_COUNT`]).
+/// Split-K count for local-window and long-context decode. Returns `1` for a capacity at
+/// or below [`SPLIT_MIN_COUNT`].
 pub(crate) fn decode_splits(shape: RelativeAttentionShape) -> usize {
     if shape.capacity <= SPLIT_MIN_COUNT
         || !(1..=MAX_HEADS).contains(&shape.query_heads)
@@ -1001,8 +1002,8 @@ impl RelativeAttentionShape {
 }
 
 impl CudaContext {
-    /// Clips Q and relative coefficients in the packed prefill sidecar in place; with a `log`
-    /// scale and the first row's position, scales them by each row's position.
+    /// Clips Q and relative coefficients in the packed prefill sidecar in place. With a `log` scale
+    /// and the first row's position, it scales them by each row's position.
     pub(crate) fn relative_attention_clip_queries(
         &self,
         stream: &DeviceStream,

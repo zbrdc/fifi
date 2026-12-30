@@ -3,16 +3,16 @@
 //!
 //! # Read-back
 //!
-//! One host wait per token. The pair copy is queued and an event recorded behind it; the logits
-//! row (when wanted) is read next, which waits for the stream; the pair is read last and its
-//! event is complete by then. See [`ReadbackPlan`]. The start block of the token is one blocking
-//! host-to-device copy before the launches ([`HOST_WRITES_PER_TOKEN`]); the report counts it
-//! apart from the wait.
+//! One host wait per token. The pair copy is queued and an event recorded behind it. A wanted
+//! logits row is read next, which waits for the stream. The pair is read last, and its event is
+//! complete by then. See [`ReadbackPlan`]. The token's start block is one blocking
+//! host-to-device copy before the kernel dispatches ([`HOST_WRITES_PER_TOKEN`]). The report counts
+//! that copy apart from the wait.
 //!
 //! # Modes
 //!
-//! `INFERENCE_CUDA_SYNC_EACH=1` makes the eager step synchronize after every launch, for
-//! compute-sanitizer. A synchronize inside a capture window is refused, so the mode and a capture
+//! For compute-sanitizer, `INFERENCE_CUDA_SYNC_EACH=1` makes the eager step synchronize after every
+//! kernel dispatch. A synchronize inside a capture window is refused. Thus the mode and a capture
 //! exclude each other.
 
 use super::run_report::{CaptureOutcome, HostSyncs, RunReport};
@@ -37,9 +37,9 @@ pub(crate) fn device_sampling_supported(
         && (params.is_greedy() || (!sync_each && (1..=20).contains(&params.top_k())))
 }
 
-/// The open-vocabulary draw (`top_k` 0 at a positive temperature) rides the same device
-/// shortlist with the softmax mass of the whole row beside it; the sampler certifies each draw
-/// against the mass bound and reads the full row only when it cannot.
+/// The open-vocabulary draw (`top_k` 0 at a positive temperature) rides the same device shortlist
+/// with the softmax mass of the whole row beside it. The sampler certifies each draw against the
+/// mass bound. It reads the full row only for an uncertified draw.
 pub(crate) fn device_open_supported(
     params: SamplingParams,
     sync_each: bool,

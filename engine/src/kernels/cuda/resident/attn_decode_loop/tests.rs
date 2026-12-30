@@ -1,14 +1,14 @@
 //! Device tests of the Loop decode attention wrapper against a plain f64 host reference.
 //!
-//! One query head is spread over 8 lanes of the warp (lane bits 4, 1 and 0) and the reduction
-//! sums those lanes into the score. A reduction that missed a lane bit scores every key with
-//! part of the dot product, and the first position of a real step cannot show it (one key:
-//! the softmax is the identity). So every case here has many keys, and the two half cases put
-//! the query's nonzero dimensions in one 16-lane half of the warp only (dims 0..64 and
-//! 128..192 are lanes 0..16; dims 64..128 and 192..256 are lanes 16..32): each half must reach
-//! the score alone. K and V are read from the same fp16 bits as the device. Cache rows no
-//! token reads, `part` and `out` start as NaN, so an out-of-range read or an unwritten output
-//! element poisons the result. The suite runs with `--test-threads=1`.
+//! One query head is spread over 8 lanes of the warp (lane bits 4, 1, and 0). The reduction sums
+//! those lanes into the score. A reduction that missed a lane bit scores every key with part of the
+//! dot product. The first position of a real step cannot show that miss because one key makes the
+//! softmax the identity. So every case here has many keys. The two half cases put the query's
+//! nonzero dimensions in only one 16-lane half of the warp. Dims 0..64 and 128..192 are lanes
+//! 0..16, and dims 64..128 and 192..256 are lanes 16..32. Each half must reach the score alone. K
+//! and V use the same fp16 bits as the device. Cache rows no token reads, `part`, and `out` start
+//! as NaN. Thus an out-of-range read or an unwritten output element poisons the result. The suite
+//! runs with `--test-threads=1`.
 
 use super::{AttnDecodeLoopCall, AttnLoopShape, AttnLoopSplit, attn_loop_part_bytes};
 use crate::kernels::cuda::testkit::{self, Rng, f16_bits, f16_to_f32};
@@ -177,8 +177,8 @@ fn launch(rig: &Rig, p: &Problem, spec: &Spec) -> Vec<u8> {
     testkit::read_bytes(&rig.ctx, &out, out_len)
 }
 
-/// Head `h` of token `t` in f64 from the same fp16 bits: softmax attention over the
-/// `kv_len + t` keys of its kv head, then `sigmoid(gate)` when `spec` has one.
+/// Head `h` of token `t` in f64 from the same fp16 bits. This function computes softmax attention
+/// over the `kv_len + t` keys of its kv head, then `sigmoid(gate)` for a `spec` with a gate.
 fn reference(p: &Problem, spec: &Spec, t: usize, h: usize) -> Vec<f64> {
     let kvh = h / GROUP;
     let q = &p.q[(t * spec.n_head() + h) * DIM..][..DIM];

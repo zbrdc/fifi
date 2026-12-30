@@ -1,29 +1,28 @@
-//! Safe launch wrapper of the KV8 split-KV decode attention kernel: the split-KV decode
-//! attention of `attn_decode` over the int8 code and fp16 scale planes of the KV8 format, read
-//! in contiguous 64-cell tiles and dequantized in registers.
+//! Safe launch wrapper of the KV8 split-KV decode attention kernel. It runs the split-KV decode
+//! attention of `attn_decode` over the int8 code and fp16 scale planes of the KV8 format. It reads
+//! those planes in contiguous 64-cell tiles and dequantizes them in registers.
 //!
 //! The packed-int8 layout follows Strata's laguna_kv8 flash decode.
 //!
-//! [`CudaContext::attn_decode_q8`] queues two kernels on a [`DeviceStream`] and returns: the
-//! part kernel gives every (split, kv head, token) block one partial softmax of its key range,
-//! dequantizing `code * f32(stored scale)` in registers, and the combine kernel merges the
-//! partials in split-index order (no float atomic), divides and applies `sigmoid(gate)` when
-//! `proj` is given. There is no scratch beyond `part` and no arena term. A fault in the queued
-//! work surfaces at the next synchronize of the stream and latches the backend there.
+//! [`CudaContext::attn_decode_q8`] queues two kernels on a [`DeviceStream`] and returns. The part
+//! kernel gives every (split, kv head, token) block one partial softmax of its key range. It
+//! dequantizes `code * f32(stored scale)` in registers. The combine kernel merges the partials in
+//! split-index order (no float atomic), divides, and applies `sigmoid(gate)` for a given `proj`.
+//! There is no scratch beyond `part` and no arena term. A fault in the queued work surfaces at the
+//! next synchronize of the stream and latches the backend there.
 //!
-//! The contract is that of [`super::attn_decode`] (module doc there): the device `kv_len` word
-//! is authoritative, token `t` sees the keys `0..kv_len + t` cut to the last `window`
-//! positions, a linear cache (`ring` 0) needs `kv_len <= cells - (m - 1)` and a ring needs a
-//! window that fits it, `out` is NaN for a `kv_len` outside its range, and the appended cells
-//! must hold K and V before the call is queued. One difference: `min_keys` is a multiple of the
-//! KV8 tile 64 (the fp16 kernel takes 32), so the split plans of the two kernels are not
-//! interchangeable.
+//! The contract matches [`super::attn_decode`] (module doc there). The device `kv_len` word is
+//! authoritative. Token `t` sees the keys `0..kv_len + t` cut to the last `window` positions. A
+//! linear cache (`ring` 0) needs `kv_len <= cells - (m - 1)`, and a ring needs a window that fits
+//! it. `out` is NaN for an out-of-range `kv_len`. The appended cells must hold K and V before the
+//! call is queued. One difference: `min_keys` is a multiple of the KV8 tile 64, while the fp16
+//! kernel takes 32. Thus the split plans of the two kernels are not interchangeable.
 //!
-//! Every argument is checked here, before any native call, and refused as `BadRequest`: the
-//! rules mirror `valid()` of `attn_decode_q8.cu`, so the native entry cannot return
-//! `INVALID_ARGUMENT` (which would latch the backend). Local rules carry the tag
-//! `attn_decode_q8: <rule>`; size, alignment and overlap are refused by `require_fit` and
-//! `require_apart` with their own texts.
+//! This wrapper checks every argument before any native call and refuses invalid ones
+//! as `BadRequest`. The rules mirror `valid()` of `attn_decode_q8.cu`, so the native entry cannot
+//! return `INVALID_ARGUMENT` (which would latch the backend). Local rules carry the tag
+//! `attn_decode_q8: <rule>`. `require_fit` and `require_apart` refuse size, alignment, and overlap
+//! violations with their own texts.
 
 use std::ffi::c_int;
 
@@ -37,7 +36,7 @@ use crate::kernels::cuda::native::resident::attn_decode_q8::{
 };
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 
-/// Query heads per kv head; the lane layout of the kernel needs exactly 8.
+/// Query heads per kv head. The lane layout of the kernel needs exactly 8.
 pub(crate) const GROUP: usize = 8;
 /// The most tokens one call takes.
 const MAX_TOKENS: usize = 16;
@@ -49,9 +48,12 @@ const TILE_KEYS: usize = 64;
 pub(crate) const MAX_MIN_KEYS: usize = 1 << 20;
 const SCALE_LIMIT: f32 = 1e30;
 
-/// Geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads (4 or 8
-/// per kv head, or 16 at `head_dim` 128), `head_dim` 128 or 256, `cells` plane cells per kv head
-/// (the KV capacity) and the row length `ld` of the projection (0 or unused without `proj`).
+/// Geometry of one call:
+/// - `m` tokens, and `n_head` query heads over `n_kv_head` kv heads (4 or 8 per kv head, or 16 at
+///   `head_dim` 128).
+/// - `head_dim` 128 or 256.
+/// - `cells` plane cells per kv head (the KV capacity).
+/// - The row length `ld` of the projection (0 or unused without `proj`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttnQ8Shape {
     pub(crate) m: usize,
@@ -65,15 +67,15 @@ pub(crate) struct AttnQ8Shape {
 /// One KV8 decode attention call. All ranges are device ranges of this context.
 ///
 /// - `q`: f32 `[m][n_head][head_dim]`, 16-byte aligned, after RMSNorm and rope, not scaled.
-/// - `proj`: none (no output gate) or f32 `[m][ld]` with `ld >= n_head * 2 * head_dim`; head
-///   `h`'s gate is at column `h * 2 * head_dim + head_dim + d`.
+/// - `proj`: none (no output gate) or f32 `[m][ld]` with `ld >= n_head * 2 * head_dim`. Head `h`'s
+///   gate is at column `h * 2 * head_dim + head_dim + d`.
 /// - `k_codes`, `v_codes`: int8 `[n_kv_head][cells][head_dim]`, 4-byte aligned.
 /// - `k_scales`, `v_scales`: fp16 `[n_kv_head][cells][head_dim / 32]`, 4-byte aligned.
 /// - `kv_len`: one device `i32`, 4-byte aligned.
 /// - `part`: f32 scratch of [`attn_q8_part_bytes_for`] (or [`attn_q8_part_bytes`] for 8:1) bytes,
 ///   16-byte aligned, needs no initialization.
 /// - `out`: f32 `[m][n_head * head_dim]`.
-/// - `scale`: multiplies the scores, finite and in `(0, 1e30)`; `1/16` for head 256.
+/// - `scale`: multiplies the scores, finite and in `(0, 1e30)`. It is `1/16` for head 256.
 pub(crate) struct AttnDecodeQ8Call<'b> {
     pub(crate) shape: AttnQ8Shape,
     pub(crate) span: AttnSpan,
@@ -294,8 +296,8 @@ fn check_fit(call: &AttnDecodeQ8Call<'_>, need: &Needs) -> Result<(), EngError> 
     require_fit("out", &call.out, need.out, 4)
 }
 
-/// Disjointness: `out` and `part` are written, so each is apart from every other range; the
-/// inputs may overlap each other.
+/// Disjointness: `out` and `part` are written, so each is apart from every other range. The inputs
+/// may overlap each other.
 fn check_apart(call: &AttnDecodeQ8Call<'_>, need: &Needs) -> Result<(), EngError> {
     let out = Claim::of("out", &call.out, need.out);
     let part = Claim::of("part", &call.part, need.part);
@@ -321,18 +323,18 @@ fn check_apart(call: &AttnDecodeQ8Call<'_>, need: &Needs) -> Result<(), EngError
 }
 
 impl CudaContext {
-    /// Queues the KV8 decode attention of `call` on `stream`: the part kernel, then the
-    /// fixed-order combine kernel. Returns when both are queued; the output is valid after the
-    /// stream drained.
+    /// Queues the KV8 decode attention of `call` on `stream`: the part kernel, then the fixed-order
+    /// combine kernel. Returns after queuing both. The output is valid after the stream drains.
     ///
-    /// The module doc lists what the caller guarantees (the `kv_len` word, the appended cells,
-    /// the ordering of any other-stream use of `part`) and the NaN rule for a `kv_len` outside
-    /// its range.
+    /// The module doc lists the caller guarantees: the `kv_len` word, the appended cells,
+    /// and ordering of any other-stream use of `part`. It also states the NaN rule for an
+    /// out-of-range `kv_len`.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// stream or buffer of another context, an integer that does not fit `i32`, a geometry,
-    /// window, ring, split or scale the kernel refuses, a range that is too short or misaligned,
-    /// and an `out` or `part` range that overlaps another range of the call.
+    /// Returns `BadRequest` before any native call, with the backend unchanged, for invalid inputs.
+    /// It refuses a stream or buffer of another context, or an integer that does not fit `i32`.
+    /// It also refuses a geometry, window, ring, split, or scale the kernel refuses. Finally, it
+    /// refuses a short or misaligned range, or an `out` or `part` range that overlaps another range
+    /// of the call.
     pub(crate) fn attn_decode_q8(
         &self,
         stream: &DeviceStream,
@@ -354,8 +356,8 @@ impl CudaContext {
         self.attn_decode_q8_inner(stream, call, out_q8, sinks, hadamard_seed)
     }
 
-    /// Adds one raw F32 zero-value softmax logit per query head, without QK scaling.
-    /// Sinks must be disjoint from out/part; the device kv_len and capture contract is unchanged.
+    /// Adds one raw F32 zero-value softmax logit per query head, without QK scaling. Sinks must be
+    /// disjoint from out/part. The device kv_len and capture contract is unchanged.
     #[allow(dead_code)] // Staged until a model caller is qualified.
     pub(crate) fn attn_decode_q8_sinks(
         &self,
@@ -366,9 +368,9 @@ impl CudaContext {
         self.attn_decode_q8_inner(stream, call, None, Some(sinks), None)
     }
 
-    /// Fused Walsh-Hadamard (`D_l * H_D`, `head_dim` in `{128, 256}`) KV8 decode attention:
-    /// rotates Q in shared memory inside the part kernel and applies inverse `D_l * H_D` before
-    /// `sigmoid(gate)` inside the combine kernel (zero extra launches).
+    /// Fused Walsh-Hadamard (`D_l * H_D`, `head_dim` in `{128, 256}`) KV8 decode attention. The
+    /// part kernel rotates Q in shared memory. The combine kernel applies inverse `D_l * H_D`
+    /// before `sigmoid(gate)` with zero extra launches.
     pub(crate) fn attn_decode_q8_hadamard(
         &self,
         stream: &DeviceStream,
@@ -471,10 +473,10 @@ impl CudaContext {
     }
 }
 
-/// One local, nonempty page contributes to one group of the full stride-128 scratch.
-/// Only one query row and all-visible linear attention are supported.
-/// Low-level producers must use the same query, scale and geometry for every group;
-/// preceding pages are full and the last has the remaining visible keys. Use the checked pass.
+/// One local, nonempty page contributes to one group of the full stride-128 scratch. Only one query
+/// row and all-visible linear attention are supported. Low-level producers must use the same query,
+/// scale, and geometry for every group. Preceding pages are full, and the last has the remaining
+/// visible keys. Use the checked pass.
 pub(crate) struct AttnQ8PartialCall<'b> {
     pub(crate) shape: AttnQ8Shape,
     pub(crate) visible_keys: usize,
@@ -488,11 +490,11 @@ pub(crate) struct AttnQ8PartialCall<'b> {
     pub(crate) part: DeviceRange<'b>,
 }
 
-/// Combines the populated page groups once; cells is the logical KV capacity.
-/// visible_keys is the positive global visible count, not an append position.
-/// Low-level callers must populate every active group in the same scratch generation,
-/// with matching producer geometry and no concurrent writes, ordered before this merge.
-/// Production uses the checked pass instead of composing these primitives directly.
+/// Combines the populated page groups once. cells is the logical KV capacity. visible_keys is the
+/// positive global visible count, not an append position. Low-level callers must populate every
+/// active group in the same scratch generation before this merge. Those groups need matching
+/// producer geometry and no concurrent writes. Production uses the checked pass instead of
+/// composing these primitives directly.
 pub(crate) struct AttnQ8CombineCall<'b> {
     pub(crate) shape: AttnQ8Shape,
     pub(crate) page_cells: usize,
@@ -630,8 +632,8 @@ fn combine_ranges(call: &AttnQ8CombineCall<'_>) -> Result<(), EngError> {
 }
 
 impl CudaContext {
-    /// Queues one local page into one group of the full stride-128 scratch.
-    /// Capture is refused; other-stream uses must be joined before this call.
+    /// Queues one local page into one group of the full stride-128 scratch. Capture is refused.
+    /// Other-stream uses must be joined before this call.
     pub(super) fn attn_decode_q8_partial(
         &self,
         stream: &DeviceStream,

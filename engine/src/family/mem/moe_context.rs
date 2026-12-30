@@ -140,8 +140,8 @@ impl HostPinPlan {
     }
 
     /// Reports placement for a [`HeterogeneousBankGeometry`] with exact summed physical device
-    /// bytes, omitting `slots_per_layer` and populating `layer_slots_min_max` whenever layers
-    /// hold distinct slot counts.
+    /// bytes. Omits `slots_per_layer` and populates `layer_slots_min_max` for geometries
+    /// whose layers hold distinct slot counts.
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "heterogeneous layer-capacity contract")
@@ -384,7 +384,7 @@ impl TierShape {
     }
 }
 
-/// Pooled indexer key bytes per position (`0` when `idx_dim == 0` and `ratio > 0`) under `format`.
+/// Pooled indexer key bytes per position under `format` (`0` for `idx_dim == 0` and `ratio > 0`).
 pub(crate) fn indexer_key_bytes_for_format(
     idx_dim: u64,
     ratio: u64,
@@ -412,7 +412,7 @@ pub(crate) fn indexer_key_bytes_for_format(
     Ok(block_bytes.div_ceil(ratio))
 }
 
-/// Pooled f32 indexer key bytes per position (`0` when `idx_dim == 0` and `ratio > 0`).
+/// Pooled f32 indexer key bytes per position (`0` for `idx_dim == 0` and `ratio > 0`).
 pub(crate) fn indexer_key_bytes(idx_dim: u64, ratio: u64) -> Result<u64, EngError> {
     indexer_key_bytes_for_format(
         idx_dim,
@@ -577,9 +577,9 @@ impl TierPlan {
 
     /// Tier-aware physical KV admission alongside routed-expert VRAM/host/disk planning.
     ///
-    /// Deducts settled Host RAM KV (`kv_placement.host_bytes`) from host headroom before
-    /// selecting the expert store tier (`Inclusive`, `Exclusive`, or `Disk`) so active multi-tier
-    /// KV and pinned expert weights never double-count or overcommit Host RAM.
+    /// Deducts settled Host RAM KV (`kv_placement.host_bytes`) from host headroom before selecting
+    /// the expert store tier (`Inclusive`, `Exclusive`, or `Disk`). This prevents active multi-tier
+    /// KV and pinned expert weights from double-counting or overcommitting Host RAM.
     pub(crate) fn new_joint_with_kv_tiers(
         inputs: &TierInputs,
         staging: Option<TierStagingSpec>,

@@ -1,11 +1,12 @@
-//! One routed (grouped, per-expert) GEMM of a MoE stage, for any family: selects the in-house
-//! Ampere INT8 Tensor Core grouped GEMM (`gemm_q_mmid`, reading universal packed Q8_1 columns
-//! quantized on demand) on Ampere+ for all prefill-eligible formats (standard and codebook/2-bit
-//! formats via [`GemmQType::of_prefill`], respecting `FIFI_CUDA_GEMM_Q_CODEBOOK=0` and
-//! `FIFI_CUDA_GEMM_Q_Q5K=0` rollbacks) when `k` sits on the format's grid and each expert's byte
-//! stride is 16-byte aligned, and falls back to the in-house dequantizing grouped GEMM
-//! (`gemm_dq_mmid`, reading FP32 activation rows directly) for pre-Ampere GPUs, off-grid `k`,
-//! unaligned expert strides, rolled-back formats, and dequantizing-only quant types.
+//! One routed (grouped, per-expert) GEMM of a MoE stage, for any family. It selects the in-house
+//! Ampere INT8 Tensor Core grouped GEMM (`gemm_q_mmid`), which reads universal packed Q8_1 columns
+//! quantized on demand. That path runs on Ampere+ for all prefill-eligible formats. Those formats
+//! include standard and codebook/2-bit formats via [`GemmQType::of_prefill`], respecting
+//! `FIFI_CUDA_GEMM_Q_CODEBOOK=0` and `FIFI_CUDA_GEMM_Q_Q5K=0` rollbacks. It requires `k` on the
+//! format's grid and a 16-byte aligned byte stride for each expert. Otherwise it falls back to the
+//! in-house dequantizing grouped GEMM (`gemm_dq_mmid`), which reads FP32 activation rows directly.
+//! Fallback applies to pre-Ampere GPUs, off-grid `k`, unaligned expert strides, rolled-back
+//! formats, and dequantizing-only quant types.
 
 use super::{DqMmidCall, GroupedWeight, grouped_dq_serves};
 use crate::EngError;
@@ -16,8 +17,9 @@ use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream, NativeWeight};
 use crate::kernels::vmm_core::VmmBackingLease;
 
-/// The [`GroupedWeight`] of one routed stack: the active stack range, its type, `k` values per
-/// expert row, the expert's `n` rows, and the per-expert byte stride derived from the type.
+/// The [`GroupedWeight`] of one routed stack. It holds the active stack range, its type, `k` values
+/// per expert row, and the expert's `n` rows. It also holds the per-expert byte stride derived from
+/// the type.
 fn routed_weight_leased<'a>(
     stack: &'a NativeWeight,
     k: usize,
@@ -39,15 +41,15 @@ fn routed_weight_leased<'a>(
     })
 }
 
-/// Tracks whether a shared universal Q8_1 activation buffer has already been quantized for the
+/// Records whether a shared universal Q8_1 activation buffer already holds quantized data for the
 /// current stage. All prefill-eligible `gemm_q` weight formats (standard and codebook/2-bit) read
-/// the same packed Q8_1 layout, so at most one quantize launch runs per stage regardless of mixed
-/// weight types.
+/// the same packed Q8_1 layout. Thus at most one quantize launch runs per stage, regardless of
+/// mixed weight types.
 #[derive(Default)]
 pub(crate) struct Q8Cursor(std::cell::Cell<bool>);
 
 impl Q8Cursor {
-    /// Runs `quantize` unless the buffer already holds quantized activations for this stage.
+    /// Runs `quantize` only for a buffer without quantized activations for this stage.
     pub(crate) fn ensure(
         &self,
         quantize: impl FnOnce() -> Result<(), EngError>,
@@ -66,15 +68,15 @@ impl Q8Cursor {
     }
 }
 
-/// How the universal Q8_1 columns of a routed stage are built when a stack uses `gemm_q_mmid`.
+/// How a routed stage builds its universal Q8_1 columns for a stack that uses `gemm_q_mmid`.
 pub(crate) struct RoutedQuant<'q> {
     pub(crate) ids: &'q GemmQIds<'q>,
     pub(crate) cursor: Q8Cursor,
 }
 
-/// What one routed GEMM of a stage reads: `gemm_q_mmid` reads the Q8_1 columns `q8` (built on
-/// demand), while `gemm_dq_mmid` reads the FP32 `rows` directly (token rows for gate/up when
-/// `!per_slot`, or slot rows for down when `per_slot`).
+/// What one routed GEMM of a stage reads. `gemm_q_mmid` reads the Q8_1 columns `q8`, which the
+/// stage builds on demand. `gemm_dq_mmid` reads the FP32 `rows` directly: token rows for gate/up
+/// with `!per_slot`, or slot rows for down with `per_slot`.
 pub(crate) struct RoutedX<'a, 'q> {
     pub(crate) q8: DeviceRange<'a>,
     pub(crate) rows: DeviceRange<'a>,
@@ -118,8 +120,8 @@ fn routed_gemm_q_stride_for(
     Some(stride)
 }
 
-/// Returns the 16-byte-aligned per-expert byte stride when a grouped stack of `(ty, n, k)` is
-/// eligible for Ampere INT8 `gemm_q_mmid` on `ctx`, or `None` when it must stay on fallback.
+/// Returns the 16-byte-aligned per-expert byte stride for a grouped stack of `(ty, n, k)` eligible
+/// for Ampere INT8 `gemm_q_mmid` on `ctx`. Returns `None` for a stack that must stay on fallback.
 pub(crate) fn routed_gemm_q_stride(
     ctx: &CudaContext,
     ty: GemmQType,
@@ -152,9 +154,9 @@ fn routed_gemm_q_type_for(
     (buf_bytes >= need).then_some(ty)
 }
 
-/// The Ampere INT8 Tensor Core grouped GEMM type serving `weight` on `ctx`, or `None` when
-/// `weight` must fall back to `gemm_dq_mmid` (pre-Ampere, rolled-back/dequantizing-only format,
-/// off-grid `k`, or unaligned expert stride).
+/// The Ampere INT8 Tensor Core grouped GEMM type serving `weight` on `ctx`. Returns `None` for a
+/// `weight` that must fall back to `gemm_dq_mmid`. Fallback reasons are pre-Ampere,
+/// rolled-back/dequantizing-only format, off-grid `k`, or unaligned expert stride.
 fn gemm_q_weight_type(ctx: &CudaContext, weight: &NativeWeight) -> Option<GemmQType> {
     let is_ampere = ctx.is_ampere().unwrap_or(false);
     let (quant, k) = (weight.quant(), weight.k());
@@ -189,10 +191,10 @@ pub(crate) fn routed_serves(weight: &NativeWeight) -> bool {
             .is_some_and(|need| weight.active_bytes() >= need)
 }
 
-/// Shared grouped routed-expert GEMM dispatcher: runs `gemm_q_mmid` (quantizing universal Q8_1
-/// activations on demand through `call.quant.cursor`) when `call.tc_weight` and `call.q8` satisfy
-/// Ampere INT8 eligibility and expert count bounds, and falls back to `gemm_dq_mmid` via
-/// `call.dq_weight` otherwise.
+/// Shared grouped routed-expert GEMM dispatcher. For `call.tc_weight` and `call.q8` meeting Ampere
+/// INT8 eligibility and expert count bounds, it runs `gemm_q_mmid`. That path quantizes universal
+/// Q8_1 activations on demand through `call.quant.cursor`. Otherwise it falls back to
+/// `gemm_dq_mmid` via `call.dq_weight`.
 pub(crate) fn routed_gemm_grouped(
     ctx: &CudaContext,
     stream: &DeviceStream,

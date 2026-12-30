@@ -1,12 +1,12 @@
-//! Seam-1 device tests (3090) of the gated DeltaNet wrapper: the Rust wrapper against the C shim
-//! against `gated_delta_k`, compared with an f64 host reference written for the Qwen3.6 GGUF
-//! semantics; the llama.cpp dumps are the oracle data of the six `delta_oracle_*` tests. Run with
-//! `--test-threads=1`.
+//! Seam-1 device tests (3090) of the gated DeltaNet wrapper compare the Rust wrapper against the C
+//! shim against `gated_delta_k`. They compare against an f64 host reference written for the Qwen3.6
+//! GGUF semantics. The llama.cpp dumps are the oracle data of the six `delta_oracle_*` tests. Run
+//! with `--test-threads=1`.
 //!
-//! E4 is 2^-12 (E-form, provisional until the first GPU step; domain one DeltaNet layer, 128 to
-//! 1,152 steps). Every group prints its UNROUNDED maximum with the head and the step; a failed
-//! comparison is reported, never widened. Argued, not tested: a freed buffer cannot be written as
-//! a row (a `DeviceRange` borrows its buffer); the kernel reads no position word
+//! E4 is 2^-12 (E-form, provisional until the first GPU step). The domain is one DeltaNet layer,
+//! 128 to 1,152 steps. Every group prints its UNROUNDED maximum with the head and the step. A
+//! failed comparison is reported, never widened. Argued, not tested: a freed buffer cannot be
+//! written as a row (a `DeviceRange` borrows its buffer). The kernel reads no position word
 //! (`check_no_position.py`), so no poisoned `StepParams` test applies.
 #![allow(
     non_snake_case,
@@ -20,10 +20,10 @@ use crate::EngError;
 use crate::kernels::cuda::testkit::{self, Rng, fnv1a64, read_f32_file, silu_f64, softplus_f64};
 use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
-/// E4, provisional: `max |d| <= E4 * max(max |ref|, 1)` per step vector and for the end state;
-/// it is tightened after the first GPU step.
+/// E4, provisional: `max |d| <= E4 * max(max |ref|, 1)` per step vector and for the end state. It
+/// is tightened after the first GPU step.
 const E4: f64 = 1.0 / 4096.0;
-/// x <= X_STOP (2^-14) makes E4 final; above it E4 is not final.
+/// x <= X_STOP (2^-14) makes E4 final. Above it E4 is not final.
 const X_STOP: f64 = 1.0 / 16384.0;
 /// The reference proves itself against `attn_output` within 2^-18.
 const SELF_CHECK: f64 = 1.0 / 262_144.0;
@@ -71,7 +71,8 @@ impl Layout {
     }
 }
 
-/// Host inputs of a launch sequence; `conv` and `proj` hold the exact reach and every column the kernel does not read is NaN.
+/// Host inputs of a launch sequence. `conv` and `proj` hold the exact reach, and every column the
+/// kernel does not read is NaN.
 #[derive(Clone)]
 struct Inputs {
     nk: usize,
@@ -137,9 +138,10 @@ fn uniform(rng: &mut Rng, lo: f64, hi: f64) -> f64 {
     lo + (hi - lo) * rng.unit()
 }
 
-/// The T1 generator: conv q, k ~ N(0,1), v ~ N(0,7^2), z ~ N(0,3^2), beta logit ~ N(0,2.5^2),
-/// `a = -exp(U(-4, 4.3))`, `dt_bias ~ U(-5.3, 15.6)`, a target decay exponent `10^U(-5, 1.5)` per head times
-/// `exp(0.3 N)` per step, start state N(0, 0.1^2). With `forced` and 32 heads, heads 29 to 31 get 3e-8, 1e-6, 1e-5.
+/// The T1 generator uses conv q, k ~ N(0,1), v ~ N(0,7^2), z ~ N(0,3^2), and beta logit ~
+/// N(0,2.5^2). It uses `a = -exp(U(-4, 4.3))`, `dt_bias ~ U(-5.3, 15.6)`, and a target decay
+/// exponent `10^U(-5, 1.5)` per head times `exp(0.3 N)` per step. Its initial state is N(0, 0.1^2).
+/// With `forced` and 32 heads, heads 29 to 31 get 3e-8, 1e-6, 1e-5.
 fn generate(nk: usize, nv: usize, m: usize, lay: Layout, seed: u64, forced: bool) -> Inputs {
     let mut rng = Rng::new(seed);
     let mut inp = Inputs::blank(nk, nv, m, lay);
@@ -1095,7 +1097,8 @@ fn attempt(rig: &Rig, other: &Rig, plan: &Plan) -> (Result<(), EngError>, bool, 
 
 type Edit = fn(&mut Plan);
 
-/// The Rust rows of the refusal table (label, text the refusal must contain, edit); every edit starts from `Plan::base()`.
+/// The Rust rows of the refusal table (label, text the refusal must contain, edit). Every edit
+/// builds on `Plan::base()`.
 fn refusals() -> Vec<(&'static str, &'static str, Edit)> {
     vec![
         ("m 0", "gdn_delta: tokens", |p| p.shape.m = 0),
@@ -1306,8 +1309,9 @@ fn delta_accepts_the_exact_sizes() {
 
 // ---- T2
 
-/// The oracle and fixture directories. The oracle tests are `#[ignore]`d (REQUIRE_DEVICE governs the device, never
-/// data); a deliberate run with `--ignored` and a missing variable panics, so a skip never counts as a pass.
+/// The oracle and fixture directories. The oracle tests are `#[ignore]`d (REQUIRE_DEVICE governs
+/// the device, never data). A deliberate run with `--ignored` and a missing variable panics, so a
+/// skip never counts as a pass.
 fn oracle_dirs() -> (PathBuf, PathBuf) {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
     match (var("QWEN36_ORACLE_DIR"), var("RD7B_FIXTURES")) {
@@ -1316,8 +1320,8 @@ fn oracle_dirs() -> (PathBuf, PathBuf) {
     }
 }
 
-/// A dumped q or k row (already L2-normalized, `x1`) scaled by `c = sqrt(eps / (1 - r))` so that the kernel's own
-/// norm returns `x1`; `c = 1` when `1 - r < 1e-12`.
+/// A dumped q or k row (already L2-normalized, `x1`) scaled by `c = sqrt(eps / (1 - r))`
+/// so that the kernel's own norm returns `x1`. `c = 1` for `1 - r < 1e-12`.
 fn prescale(row: &[f32]) -> Vec<f32> {
     let r: f64 = row.iter().map(|&x| f64::from(x).powi(2)).sum();
     let c = if 1.0 - r < 1e-12 {
@@ -1369,8 +1373,9 @@ fn load_oracle(root: &Path, prompt: &str, layer: usize) -> Oracle {
     o
 }
 
-/// Conv rows `[q | k | v]` with q and k pre-scaled, proj rows `[z | beta | alpha]` with a synthetic `z` in [1.5, 3.0), the
-/// fixture scalars (`a`, `dt_bias`, `norm_w`, then alpha and beta logits per step), zero start state.
+/// Conv rows `[q | k | v]` with q and k pre-scaled. Proj rows `[z | beta | alpha]` with a synthetic
+/// `z` in [1.5, 3.0). Fixture scalars (`a`, `dt_bias`, `norm_w`, then alpha and beta logits per
+/// step), and zero initial state.
 fn oracle_inputs(fixture: &[f32], o: &Oracle) -> Inputs {
     let steps = (fixture.len() - 192) / 64;
     assert_eq!(
@@ -1558,7 +1563,7 @@ fn no_pins() -> CapturePlan<'static> {
 
 /// T6: one `gdn_delta` call captured and replayed twice equals the eager run bit for bit (out
 /// and end state), on a one-node graph. The warm-up launch and the eager reference run on scratch
-/// buffers, so the captured buffers still hold their start state.
+/// buffers, so the captured buffers still hold their initial state.
 #[test]
 fn delta_inside_a_capture_equals_eager() {
     if !testkit::device_present("delta_inside_a_capture_equals_eager") {

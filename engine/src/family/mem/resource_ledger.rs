@@ -11,16 +11,17 @@
 //! On [`MemoryTopology::Unified`] hosts (Apple Silicon Metal, Apple Silicon MLX, and NVIDIA
 //! Jetson/Tegra integrated memory), CPU and GPU share one physical DRAM pool. Aggregate physical
 //! rollups enforce single-pool capacity and deduplicate mirrored host/device views of the same
-//! resource category so shared physical RAM is never double-counted as both host and device
+//! resource category. Thus shared physical RAM is never double-counted as both host and device
 //! capacity. `LocalNvme` accounts spill and KV disk quotas separately from physical RAM/VRAM.
 //!
 //! Authoritative production construction runs through [`ResourceLedger::from_production_topology`]
-//! (or its convenience wrappers [`ResourceLedger::from_current_host`] and
-//! [`ResourceLedger::cuda_contexts_arc`]), keeping **physical topology, static capacity, dynamic
-//! availability, working-set policy ceilings, and outstanding commitments** strictly distinct.
-//! Runtime owners construct one shared `Arc<ResourceLedger>` at the coordinator/runtime boundary
-//! and inject it into workers, executors, steppers, KV pools, and [`ResourceLedgerVmmHooks`].
-//! `TierPlan` remains the placement-planning authority; `ResourceLedger` owns accounting only.
+//! (or its convenience wrappers [`ResourceLedger::from_current_host`]
+//! and [`ResourceLedger::cuda_contexts_arc`]). It keeps **physical topology, static capacity,
+//! dynamic availability, working-set policy ceilings, and outstanding commitments** strictly
+//! distinct. Runtime owners construct one shared `Arc<ResourceLedger>` at the coordinator/runtime
+//! boundary and inject it into workers, executors, steppers, KV pools,
+//! and [`ResourceLedgerVmmHooks`]. `TierPlan` remains the placement-planning authority.
+//! `ResourceLedger` owns accounting only.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -243,8 +244,8 @@ impl MemoryTopology {
 pub(crate) struct ResourceMetrics {
     /// Capacity exposed to the workload (e.g. advertised max context KV or full MoE checkpoint).
     pub(crate) logical_bytes: u64,
-    /// Actual physical memory currently allocated or mapped (including unmapped-allocated and
-    /// owner-independent quarantined handles whose physical release is not yet confirmed).
+    /// Actual physical memory currently allocated or mapped (including unmapped-allocated
+    /// and owner-independent quarantined handles whose physical release is unconfirmed so far).
     pub(crate) backed_bytes: u64,
     /// Physical storage currently holding valid, useful data (numerical payload plus sidecars).
     pub(crate) occupied_bytes: u64,
@@ -727,8 +728,8 @@ impl ResourceLedgerSnapshot {
         }
     }
 
-    /// Converts a snapshot view of `domain` into [`MemoryHeadroomInput`] for estimator checks,
-    /// using the deduplicated aggregate when the platform shares one unified physical pool.
+    /// Converts a snapshot view of `domain` into [`MemoryHeadroomInput`] for estimator checks. Uses
+    /// the deduplicated aggregate on platforms that share one unified physical pool.
     #[allow(
         clippy::wrong_self_convention,
         reason = "ResourceLedgerSnapshot is large (~2 KiB); pass by reference"
@@ -961,8 +962,8 @@ struct VmmPhysicalEntry {
     quarantine_reason: Option<&'static str>,
 }
 
-/// Error returned when [`ResourceLedger::try_reserve`] or a cross-pool transfer cannot be admitted
-/// against authoritative domain/topology capacity.
+/// Error returned for [`ResourceLedger::try_reserve`] or a cross-pool transfer that cannot be
+/// admitted against authoritative domain/topology capacity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResourceReserveError {
     pub(crate) owner: ResourceOwnerId,
@@ -1063,7 +1064,7 @@ pub(crate) struct IssueWorkerGrantInput {
     pub(crate) parent_backed_bytes: [u64; PhysicalMemoryDomain::COUNT],
     pub(crate) unified_accel_authorized: u64,
     pub(crate) unified_accel_parent_backed: u64,
-    /// The version of the commitment this grant carries; see `WorkerGrantSpec::commitment_version`.
+    /// The version of the commitment this grant carries. See `WorkerGrantSpec::commitment_version`.
     pub(crate) commitment_version: u64,
     /// What the parent admitted, per category. Both issuance paths carry the same representation.
     pub(crate) category_commitments: Vec<CategoryCommitment>,
@@ -1088,7 +1089,7 @@ pub(crate) struct IssuedWorkerGrantGuard {
     /// The newest allocation generation accepted for this grant. A stale report from an older
     /// backing generation is refused before any release.
     settled_allocation_generation: AtomicU64,
-    /// Changes whenever the parent changes what this grant commits, so an eligibility decision
+    /// Changes each time the parent changes what this grant commits. Thus an eligibility decision
     /// taken against an earlier state cannot authorize a release against a later one.
     reservation_version: AtomicU64,
     authorized_bytes: Mutex<[u64; PhysicalMemoryDomain::COUNT]>,
@@ -1106,8 +1107,8 @@ impl IssuedWorkerGrantGuard {
             reason = "grant identity accessor used in tests and telemetry"
         )
     )]
-    /// Accepts a snapshot sequence only when it is newer than every sequence already reconciled
-    /// against this grant, so a duplicate, reordered or replayed report settles nothing.
+    /// Accepts only a snapshot sequence newer than every sequence already reconciled against this
+    /// grant. Thus a duplicate, reordered, or replayed report settles nothing.
     pub(crate) fn claim_sequence(&self, sequence: u64) -> bool {
         let mut current = self.settled_sequence.load(Ordering::Acquire);
         loop {
@@ -1187,8 +1188,8 @@ impl IssuedWorkerGrantGuard {
             .clone()
     }
 
-    /// Replaces what the parent requires and still owes for one category. Only the parent may
-    /// call this; a report never changes a commitment.
+    /// Replaces what the parent requires and still owes for one category. Only the parent may call
+    /// this. A report never changes a commitment.
     pub(crate) fn set_category_commitment(
         &self,
         category: ResourceCategory,
@@ -1346,8 +1347,8 @@ impl IssuedWorkerGrantGuard {
         )
     }
 
-    /// Atomically records committed backing (checking grant-deduplicated headroom when `check_headroom`
-    /// is true) and associates it with this worker grant.
+    /// Atomically records committed backing (checking grant-deduplicated headroom for
+    /// `check_headroom` set to true) and associates it with this worker grant.
     pub(crate) fn record_committed_under_grant(
         &self,
         owner: ResourceOwnerId,
@@ -1453,8 +1454,8 @@ impl LedgerReservation {
     /// Atomically transitions `self.reserved_bytes` out of `outstanding_credits` and commits
     /// `actual_backed_bytes` of backed physical memory with `occupied_bytes` and `live_bytes`.
     ///
-    /// When `actual_backed_bytes > self.reserved_bytes`, admission checks the extra delta against
-    /// domain headroom atomically before transitioning; on refusal, `self` stays untouched and the
+    /// For `actual_backed_bytes > self.reserved_bytes`, admission checks the extra delta against
+    /// domain headroom atomically before transitioning. On refusal, `self` stays untouched and the
     /// reservation can still be rolled back cleanly on drop.
     pub(crate) fn commit_bytes(
         self,
@@ -1487,8 +1488,8 @@ impl LedgerReservation {
 
     /// Atomically migrates this reservation across owners, categories, or physical domains.
     ///
-    /// Crossing into a different physical memory pool verifies headroom on the destination pool
-    /// before releasing the source credits; on error, the original reservation remains intact.
+    /// Crossing into a different physical memory pool checks headroom on the destination pool
+    /// before releasing the source credits. On error, the original reservation remains intact.
     pub(crate) fn try_transfer(
         &mut self,
         to_owner: ResourceOwnerId,
@@ -1633,8 +1634,8 @@ impl Drop for LogicalReservation {
 
 /// Scoped RAII handle owning committed physical backing in [`ResourceLedger`].
 ///
-/// Automatically decrements backed, occupied, and live bytes for both category and registered
-/// owner when released on teardown, rollback, or drop.
+/// Automatically decrements backed, occupied, and live bytes for both category and registered owner
+/// upon release on teardown, rollback, or drop.
 #[derive(Debug)]
 pub(crate) struct CommittedAllocation {
     ledger: Arc<ResourceLedger>,
@@ -1727,11 +1728,11 @@ impl CommittedAllocation {
 
     /// Releases committed backing the parent no longer requires, in one cross-process
     /// transaction, using only a [`VerifiedExcess`] token produced by an authoritative accounting
-    /// report. The token must match this allocation's domain, category, current backed bytes and
-    /// generation, so a stale, foreign, absent or unbound claim releases nothing. Occupied and live
-    /// watermarks shrink with the backing that held them, so `live <= occupied <= backed` still
-    /// holds; logical reservation and reserved VA are untouched. Returns the bytes actually
-    /// released.
+    /// report. The token must match this allocation's domain, category, current backed bytes,
+    /// and generation. Thus a stale, foreign, absent, or unbound claim releases nothing. Occupied
+    /// and live watermarks shrink with the backing that held them,
+    /// so `live <= occupied <= backed` still holds. Logical reservation and reserved VA are
+    /// untouched. Returns the bytes actually released.
     pub(crate) fn release_backed(&mut self, authorization: VerifiedExcess) -> u64 {
         if !self.active
             || authorization.bytes() == 0
@@ -2946,9 +2947,10 @@ impl ResourceLedger {
         });
     }
 
-    /// Returns remaining reservable physical headroom (in bytes) for `domain` without double-counting
-    /// on unified memory topologies, including live cross-process [`HostLedger`] commitments and
-    /// surviving quarantines when attached (failing closed to `0` on ledger read error).
+    /// Returns remaining reservable physical headroom (in bytes) for `domain` without
+    /// double-counting on unified memory topologies. Includes live cross-process
+    /// [`HostLedger`] commitments and surviving quarantines where attached. Fails closed to
+    /// `0` on ledger read error.
     pub(crate) fn domain_headroom(&self, domain: PhysicalMemoryDomain) -> u64 {
         self.with_cross_process_book_lock(|cp, book| {
             self.domain_headroom_with_cp_locked(cp, book, domain)
@@ -2956,10 +2958,10 @@ impl ResourceLedger {
         })
     }
 
-    /// Attaches a cross-process [`HostLedger`] physical-coordination directory onto this ledger,
-    /// reaping stale dead-PID records, reconciling initial backed peer/quarantine usage out of
-    /// local startup external baselines, publishing this instance's commitments atomically, and
-    /// optionally claiming a parent worker grant.
+    /// Attaches a cross-process [`HostLedger`] physical-coordination directory onto this ledger.
+    /// Reaps stale dead-PID records and reconciles initial backed peer/quarantine usage out of
+    /// local startup external baselines. Publishes this instance's commitments atomically,
+    /// and optionally claims a parent worker grant.
     pub(crate) fn attach_host_ledger(
         &self,
         directory: PathBuf,
@@ -3104,8 +3106,8 @@ impl ResourceLedger {
         self.cross_process_active.load(Ordering::Acquire)
     }
 
-    /// Returns true if any other live process or surviving quarantine record exists in the
-    /// attached cross-process `HostLedger` directory for this ledger's physical pool/device.
+    /// Returns true for any other live process or surviving quarantine record in the attached
+    /// cross-process `HostLedger` directory for this ledger's physical pool/device.
     pub(crate) fn has_cross_process_peers(&self) -> Result<bool, EngError> {
         self.with_cross_process_book_lock(|cp, _book| match cp {
             CrossProcessLock::Detached => Ok(false),
@@ -3117,13 +3119,13 @@ impl ResourceLedger {
         })
     }
 
-    /// Returns the live bridge instance identifier when cross-process coordination is attached.
+    /// Returns the live bridge instance identifier with cross-process coordination attached.
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "read by cross-process quarantine recovery tests")
     )]
     /// The parent commitment this worker's ledger was admitted under: the reservation identity the
-    /// worker reports with, and the parent's commitment version. `None` when no parent issued a
+    /// worker reports with, and the parent's commitment version. `None` without a parent-issued
     /// grant, in which case a report cannot bind and the parent keeps its commitment.
     pub(crate) fn claim_grant_commitment(&self) -> Option<(String, u64)> {
         let book = self.lock_book();
@@ -3234,8 +3236,8 @@ impl ResourceLedger {
     }
 
     /// Issues an explicit parent-to-worker budget grant without creating new reservations in the
-    /// parent ledger (suitable when caller already reserved/committed backing in parent or wants a
-    /// strict dynamic ceiling on child allocations).
+    /// parent ledger. Suitable for a caller that already reserved/committed backing in parent
+    /// or wants a strict dynamic ceiling on child allocations.
     pub(crate) fn issue_worker_grant(
         self: &Arc<Self>,
         input: IssueWorkerGrantInput,
@@ -3683,7 +3685,8 @@ impl ResourceLedger {
         }
     }
 
-    /// Returns the total physical capacity configured on `domain` (`0` when absent/unprobed).
+    /// Returns the total physical capacity configured on `domain` (`0` for
+    /// absent/unprobed domains).
     pub(crate) fn domain_capacity(&self, domain: PhysicalMemoryDomain) -> u64 {
         let book = self.lock_book();
         self.domain_capacity_for_reserve(&book, domain)
@@ -3907,8 +3910,8 @@ impl ResourceLedger {
     }
 
     /// Reclassifies initial pre-allocated device KV and recurrent backing onto an owner-scoped
-    /// overlay (deducting startup baseline only when `reclassify_external` is true so shared
-    /// multi-stepper adoption neither clobbers nor double-deducts sibling steppers).
+    /// overlay. Deducts startup baseline only for `reclassify_external` set to true. Thus shared
+    /// multi-stepper adoption neither clobbers nor double-deducts sibling steppers.
     #[cfg_attr(
         not(feature = "native-cuda"),
         allow(
@@ -4026,8 +4029,8 @@ impl ResourceLedger {
 
     /// Atomically checks available capacity on `domain` and reserves `bytes` under `owner`.
     ///
-    /// Returns a scoped [`LedgerReservation`] RAII handle; dropping it before [`LedgerReservation::commit`]
-    /// automatically releases 100% of the reserved credits.
+    /// Returns a scoped [`LedgerReservation`] RAII handle. Dropping it
+    /// before [`LedgerReservation::commit`] automatically releases 100% of the reserved credits.
     pub(crate) fn try_reserve(
         self: &Arc<Self>,
         owner: ResourceOwnerId,
@@ -4147,8 +4150,8 @@ impl ResourceLedger {
     }
 
     /// Releases a previously quarantined VMM physical handle ONLY once after external resolution
-    /// positively confirms `cuMemRelease` succeeded. Refuses live (non-quarantined) handles,
-    /// double-release, or unknown/mismatched tokens without underflow.
+    /// positively establishes that `cuMemRelease` succeeded. Refuses live (non-quarantined)
+    /// handles, double-release, or unknown/mismatched tokens without underflow.
     pub(crate) fn confirm_quarantined_release(
         &self,
         token: VmmPhysicalToken,
@@ -4187,7 +4190,7 @@ impl ResourceLedger {
         })
     }
 
-    /// Releases virtual address reservation accounting conservatively left behind when a buffer
+    /// Releases virtual address reservation accounting conservatively left behind after a buffer
     /// entered quarantine and deferred `cuMemAddressFree` until physical handles resolved.
     pub(crate) fn confirm_vmm_va_release(
         &self,
@@ -4972,9 +4975,9 @@ impl ResourceLedger {
         let _ = self.sync_slot_locked(&book, slot_dom, category);
     }
 
-    /// Domain-normalized additive increment of `pinned_bytes` (returns combined value).
-    /// Reserve the pinned subset before allocating buffers. The host reservation
-    /// already pays for the RAM; this guard only consumes the tighter pin allowance.
+    /// Domain-normalized additive increment of `pinned_bytes` (returns combined value). Reserve the
+    /// pinned subset before allocating buffers. The host reservation already pays for the RAM. This
+    /// guard only consumes the tighter pin allowance.
     #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
     pub(crate) fn try_pin_staging(self: &Arc<Self>, bytes: u64) -> Result<StagingPin, EngError> {
         self.with_cross_process_book_lock(|cp, book| {
@@ -5157,7 +5160,7 @@ impl ResourceLedger {
         Ok(Some(self.snapshot().audit_json(engine, stage)))
     }
 
-    /// Emits a structured JSON receipt line to stderr when `FIFI_RESOURCE_AUDIT` resolves to `true`
+    /// Emits a structured JSON receipt line to stderr for `FIFI_RESOURCE_AUDIT` resolving to `true`
     /// (`default_for_qualified_path = false` until qualified).
     pub(crate) fn maybe_emit_audit_receipt(&self, engine: &str, stage: &str) -> Option<String> {
         if !resource_audit_enabled() {
@@ -5169,7 +5172,7 @@ impl ResourceLedger {
     }
 
     /// Derives and records [`ResourceCategory::GlobalKv`], [`ResourceCategory::SlidingWindowKv`],
-    /// and [`ResourceCategory::RecurrentState`] entries from a validated [`StepStateLayout`].
+    /// and [`ResourceCategory::RecurrentState`] entries from a checked [`StepStateLayout`].
     pub(crate) fn record_step_state_layout(
         &self,
         input: StepLayoutLedgerInput<'_>,
@@ -5383,9 +5386,9 @@ impl ResourceLedger {
     /// Derives [`ResourceCategory::GlobalKv`] and [`ResourceCategory::RecurrentState`] metrics from
     /// authoritative pooled KV backing, avoiding ceiling-as-physical billing and GPU CoW blow-ups.
     ///
-    /// Reconciles cleanly with concurrent additive allocations (`CommittedAllocation`, `Quota`, and
-    /// VMM physical/quarantined handles) on `(domain, GlobalKv)` so pooled snapshot updates never
-    /// clobber live additive commitments or cause double-subtraction on RAII drops.
+    /// Reconciles cleanly with concurrent additive allocations (`CommittedAllocation`, `Quota`,
+    /// and VMM physical/quarantined handles) on `(domain, GlobalKv)`. Thus pooled snapshot updates
+    /// never clobber live additive commitments or cause double-subtraction on RAII drops.
     pub(crate) fn record_pooled_kv(&self, input: PooledKvLedgerInput<'_>) {
         self.record_pooled_kv_for_owner(None, input);
     }
@@ -5407,7 +5410,7 @@ impl ResourceLedger {
 
     /// Publishes expert `ExpertWeights`/`StagingBuffers` and pooled KV `GlobalKv`/`RecurrentState`
     /// in ONE ledger transaction under the shared progressive arbitrator. The KV summary remains
-    /// authoritative for physical backing, liveness and shared-block metrics; the arbitrator
+    /// authoritative for physical backing, liveness, and shared-block metrics. The arbitrator
     /// contributes only the logical KV ceiling and the model's total logical expert bytes.
     pub(crate) fn record_coordinated_expert_kv(&self, input: CoordinatedExpertKvLedgerInput<'_>) {
         let slot_dom = self.slot_domain(input.pooled_kv.domain);
@@ -5893,9 +5896,9 @@ impl ResourceLedger {
     /// Builds a unified-memory [`ResourceLedger`] from [`crate::family::mem::mac_memory`] without
     /// double-counting shared RAM across host and Metal working-set views.
     ///
-    /// Uses `metal_bytes_override` when a caller (such as a `native-metal` runner built without
-    /// `native-mlx`) already queried Metal's recommended working set. Falls back to
-    /// [`Self::host_arc`] when `mac_memory()` returns `None`.
+    /// Uses `metal_bytes_override` for a caller (such as a `native-metal` runner built without
+    /// `native-mlx`) that already queried Metal's recommended working set. Falls back to
+    /// [`Self::host_arc`] on `mac_memory()` returning `None`.
     #[cfg(all(
         target_os = "macos",
         target_arch = "aarch64",
@@ -5920,8 +5923,9 @@ impl ResourceLedger {
         )
     }
 
-    /// Builds a unified-memory [`ResourceLedger`] from a `(dense_bytes, total_weight_bytes, stage_bytes)`
-    /// split when routed experts stream from disk.
+    /// Builds a unified-memory [`ResourceLedger`] from a
+    /// `(dense_bytes, total_weight_bytes, stage_bytes)` split for routed experts streaming
+    /// from disk.
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn from_current_mac_split(
         dense_bytes: u64,
@@ -6054,9 +6058,9 @@ impl ResourceLedger {
         ledger
     }
 
-    /// Constructs an authoritative [`ResourceLedger`] from live [`ProductionLedgerTopology`] inputs,
-    /// keeping physical topology, static capacity, dynamic availability, working-set policy ceiling,
-    /// and outstanding commitments strictly distinct across discrete and unified hosts.
+    /// Constructs an authoritative [`ResourceLedger`] from live [`ProductionLedgerTopology`]
+    /// inputs. Keeps physical topology, static capacity, dynamic availability, working-set policy
+    /// ceiling, and outstanding commitments strictly distinct across discrete and unified hosts.
     pub(crate) fn from_production_topology(input: ProductionLedgerTopology<'_>) -> Self {
         match input {
             ProductionLedgerTopology::Discrete {
@@ -6291,8 +6295,8 @@ impl ResourceLedger {
         Ok(())
     }
 
-    /// Fail-closed variant of [`Self::from_current_host`] returning `Err` if
-    /// `FIFI_HOST_LEDGER_WORKER_GRANT` is malformed or `HostLedger` cross-process attachment fails.
+    /// Fail-closed variant of [`Self::from_current_host`] returning `Err` on malformed
+    /// `FIFI_HOST_LEDGER_WORKER_GRANT` or failed `HostLedger` cross-process attachment.
     pub(crate) fn try_from_current_host_with_device_key(
         device_total_bytes: u64,
         device_free_bytes: u64,
@@ -6358,10 +6362,10 @@ impl ResourceLedger {
         Ok(ledger)
     }
 
-    /// Authoritative startup constructor reading [`HostFacts`] once cleanly and resolving either
+    /// Authoritative startup constructor reading [`HostFacts`] once cleanly. Resolves either
     /// unified (Apple Silicon Metal/MLX or Tegra/Jetson UMA) or discrete topology for the current
-    /// host without duplicating host capacity. Fails closed to zero headroom if an explicit worker
-    /// grant or active cross-process `HostLedger` fails validation/attachment.
+    /// host without duplicating host capacity. Fails closed to zero headroom on an explicit worker
+    /// grant or active cross-process `HostLedger` failing validation/attachment.
     pub(crate) fn from_current_host(
         device_total_bytes: u64,
         device_free_bytes: u64,
@@ -6389,8 +6393,8 @@ impl ResourceLedger {
         Arc::new(Self::from_current_host(0, 0, 0))
     }
 
-    /// Returns a process-wide shared `Arc<ResourceLedger>` keyed by canonical `device_key`, or
-    /// inserts one built by `build()` when no live reference exists for that physical device.
+    /// Returns a process-wide shared `Arc<ResourceLedger>` keyed by canonical `device_key`,
+    /// or inserts one built by `build()` with no live reference existing for that physical device.
     /// Returns `(ledger, is_new_shared)` where `is_new_shared` is `true` only for the creator.
     #[cfg_attr(
         not(feature = "native-cuda"),
@@ -6435,8 +6439,8 @@ impl ResourceLedger {
     }
 
     /// Convenience shared CUDA + host ledger reading live device memory info across one or more
-    /// `contexts` without duplicating host memory reads. Uses unified physical accounting when all
-    /// attached CUDA contexts report integrated/UMA topology (e.g., NVIDIA Jetson/Tegra).
+    /// `contexts` without duplicating host memory reads. Uses unified physical accounting for
+    /// attached CUDA contexts that all report integrated/UMA topology (e.g., NVIDIA Jetson/Tegra).
     #[cfg(feature = "native-cuda")]
     pub(crate) fn cuda_contexts_arc(
         contexts: &[crate::kernels::cuda::CudaContext],
@@ -6710,9 +6714,9 @@ impl ResourceLedger {
             .store(others_promised_bytes, Ordering::Relaxed);
     }
 
-    /// Records cross-process host memory promises admitted through `HostLedger` into the
-    /// canonical host domain (`HostRam` on discrete hosts, `UnifiedMemory` on unified systems) so
-    /// concurrently loading processes show in `outstanding_credits` without double-counting host RAM.
+    /// Records cross-process host memory promises admitted through `HostLedger` into the canonical
+    /// host domain (`HostRam` on discrete hosts, `UnifiedMemory` on unified systems). Concurrently
+    /// loading processes thus appear in `outstanding_credits` without double-counting host RAM.
     pub(crate) fn record_host_ledger_promises(&self, others_promised_bytes: u64) {
         let book = self.lock_book();
         self.record_host_ledger_promises_locked(&book, others_promised_bytes);
@@ -6738,8 +6742,8 @@ impl ResourceLedger {
         }
     }
 
-    /// Clears any standalone `source_id` published to `prev_ledger` when rebinding onto a different
-    /// [`ResourceLedger`] instance.
+    /// Clears any standalone `source_id` published to `prev_ledger` during rebinding onto a
+    /// different [`ResourceLedger`] instance.
     pub(crate) fn clear_local_nvme_source_on_rebind(
         slot: &AtomicU64,
         prev_ledger: Option<&Arc<Self>>,
@@ -6867,8 +6871,8 @@ impl ResourceLedger {
         });
     }
 
-    /// Clears a previously published `source_id` entry when that storage tier tears down or
-    /// transfers ownership onto a shared [`crate::family::kv_disk::SharedDiskBudget`].
+    /// Clears a previously published `source_id` entry after that storage tier tears down
+    /// or transfers ownership onto a shared [`crate::family::kv_disk::SharedDiskBudget`].
     pub(crate) fn clear_local_nvme_budget_for(&self, source_id: u64) {
         self.with_cross_process_book_lock(|cp, book| {
             if book.local_nvme_sources.remove(&source_id).is_some() {
@@ -6881,7 +6885,7 @@ impl ResourceLedger {
     /// [`crate::expert_tier::LayerBlockTable`] / [`crate::expert_tier::LayerOccupancySnapshot`])
     /// across canonical device and host domains without double-counting unified-memory hosts.
     ///
-    /// When `input.adopt_preallocated` is `true`, startup allocations are reclassified out of
+    /// For `input.adopt_preallocated` set to `true`, startup allocations are reclassified out of
     /// `snapshot_unattributed_external` / `snapshot_unattributed_rss` so total committed physical
     /// bytes are conserved. Explicitly pinned CUDA host buffers (`host_pinned_*`) are recorded in
     /// `pinned_bytes` independently of OS page-cache mapped weights.
@@ -6891,9 +6895,9 @@ impl ResourceLedger {
 
     /// Owner-scoped variant of [`Self::record_expert_residency`] that publishes block-granular
     /// expert weights and staging (device VRAM, pinned host RAM, and pageable host transfer
-    /// staging) under a dedicated [`ResourceOwnerId`] overlay (`ResourceOwnerKind::ExpertPool`)
-    /// so concurrent KV/Honeycomb `StagingBuffers` or `SessionState` overlays on the same
-    /// [`ResourceLedger`] are summed additively and never overwritten.
+    /// staging) under a dedicated [`ResourceOwnerId`] overlay (`ResourceOwnerKind::ExpertPool`).
+    /// Concurrent KV/Honeycomb `StagingBuffers` or `SessionState` overlays on the same
+    /// [`ResourceLedger`] are thus summed additively and never overwritten.
     pub(crate) fn record_expert_residency_for_owner(
         &self,
         owner: Option<ResourceOwnerId>,
@@ -7071,9 +7075,10 @@ impl ResourceLedger {
         }
     }
 
-    /// Synthesizes shared device + host headroom inputs for [`super::moe_evict::MemoryPressureDemand::from_shared_headroom`]
-    /// from the authoritative ledger snapshot, optionally folding in a fresher live driver
-    /// `live_device_free` observation conservatively (taking the higher committed figure).
+    /// Synthesizes shared device + host headroom inputs for
+    /// [`super::moe_evict::MemoryPressureDemand::from_shared_headroom`] from the authoritative
+    /// ledger snapshot. Optionally folds in a fresher live driver `live_device_free` observation
+    /// conservatively (taking the higher committed figure).
     pub(crate) fn pressure_headroom(
         &self,
         live_device_free: Option<u64>,
@@ -7345,8 +7350,8 @@ pub(crate) struct ExpertLedgerBinding {
     host_pinned_staging_bytes: u64,
     device_staging_reclaimable: bool,
     /// Authoritative pageable host staging commitment for this binding. `sync_input` updates it
-    /// monotonically (`fetch_max`) so stale caller snapshots passing `0` (such as
-    /// `input_for_bank_tier`) never erase a previously committed pageable staging allocation.
+    /// monotonically (`fetch_max`) so stale caller snapshots passing `0` (such
+    /// as `input_for_bank_tier`) never remove a previously committed pageable staging allocation.
     host_pageable_staging_bytes: AtomicU64,
 }
 
@@ -7690,8 +7695,8 @@ pub(crate) struct LocalNvmeBudgetInput {
     pub(crate) honeycomb_active_readers: u64,
     pub(crate) kv_disk_padding_bytes: u64,
     pub(crate) honeycomb_padding_bytes: u64,
-    /// Strictly unfenced trailing slab holes eligible for truncation when set; otherwise falls back
-    /// to `honeycomb_physical_bytes - honeycomb_used_bytes`.
+    /// Strictly unfenced trailing slab holes eligible for truncation where set. Otherwise falls
+    /// back to `honeycomb_physical_bytes - honeycomb_used_bytes`.
     pub(crate) honeycomb_trailing_reclaimable_bytes: Option<u64>,
 }
 
@@ -7724,10 +7729,11 @@ impl LocalNvmeBudgetInput {
     /// blocks, outstanding admission commitments, in-flight writes, and shrinkable trailing slots).
     ///
     /// Note that [`SharedDiskBudgetSnapshot::honeycomb_used_bytes`] tracks the hole-inclusive
-    /// high-water committed slab footprint, whereas [`SlabPhysicalAccounting::aligned_extent_bytes`]
-    /// reports the occupied live-slot extents; keeping `honeycomb_used_bytes` /
-    /// `honeycomb_committed_bytes` at `slab.aligned_extent_bytes` preserves interior holes and
-    /// trailing shrinkable slots separately from occupied live payload.
+    /// high-water committed slab footprint. In contrast,
+    /// [`SlabPhysicalAccounting::aligned_extent_bytes`] reports the occupied live-slot extents.
+    /// Keeping `honeycomb_used_bytes` / `honeycomb_committed_bytes` at
+    /// `slab.aligned_extent_bytes` preserves interior holes and trailing shrinkable slots
+    /// separately from occupied live payload.
     #[cfg_attr(
         not(test),
         allow(
@@ -7771,23 +7777,24 @@ pub(crate) struct StepLayoutLedgerInput<'a> {
 /// Builder inputs for [`ResourceLedger::record_progressive_kv_arbitrator`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProgressiveKvLedgerInput<'a> {
-    /// Owner whose overlay receives these metrics; `None` records the shared base overlay.
+    /// Owner whose overlay receives these metrics. `None` records the shared base overlay.
     pub(crate) owner: Option<ResourceOwnerId>,
     pub(crate) domain: PhysicalMemoryDomain,
     pub(crate) arbitrator: &'a ProgressiveKvArbitrator,
     pub(crate) config: &'a ProgressiveKvConfig,
     pub(crate) total_expert_logical_bytes: u64,
     pub(crate) populated_tokens: usize,
-    /// Actual physical KV bytes backed by the owner's parts when known. `None` falls back to
-    /// the arbitrary rung geometry (`kv_bytes_for(physical_tokens)`) for unit-test callers.
+    /// Actual physical KV bytes backed by the owner's parts where known. `None` falls back to the
+    /// arbitrary rung geometry (`kv_bytes_for(physical_tokens)`) for unit-test callers.
     pub(crate) backed_kv_bytes: Option<u64>,
-    /// Actual materialized KV bytes owned by live/retained parts when known.
+    /// Actual materialized KV bytes owned by live/retained parts where known.
     pub(crate) occupied_kv_bytes: Option<u64>,
-    /// Actual reclaimable idle KV bytes when known.
+    /// Actual reclaimable idle KV bytes where known.
     pub(crate) reclaimable_kv_bytes: Option<u64>,
     /// Whether to derive `ExpertWeights` from the arbitrator's allocation plan. Production calls
-    /// this `false` when the real expert store owns `ExpertWeights` through `record_expert_residency`;
-    /// recording the plan on top would bill a logical budget as physical backing.
+    /// this `false` while the real expert store owns `ExpertWeights` through
+    /// `record_expert_residency`. Recording the plan on top would bill a logical budget
+    /// as physical backing.
     pub(crate) record_expert_weights: bool,
 }
 
@@ -7798,11 +7805,11 @@ struct CoordinatedPooledKvBudget {
 
 /// Builder inputs for [`ResourceLedger::record_coordinated_expert_kv`].
 ///
-/// One ledger transaction publishes both the actual pooled KV backing/reclaimability (including
-/// shared-GPU CoW owner liveness) and the actual routed-expert `ExpertWeights` + staging
-/// occupancy derived from the same [`ProgressiveKvArbitrator`] budget. Physical facts remain
-/// authoritative; the arbitrator only supplies the logical KV ceiling and expert model total, so
-/// no plan budget is billed as physical backing and no category is written twice.
+/// One ledger transaction publishes both actual pooled KV backing/reclaimability (including
+/// shared-GPU CoW owner liveness) and actual routed-expert `ExpertWeights` + staging occupancy from
+/// the same [`ProgressiveKvArbitrator`] budget. Physical facts remain authoritative. The arbitrator
+/// only supplies the logical KV ceiling and expert model total. Thus no plan budget is billed
+/// as physical backing and no category is written twice.
 #[derive(Clone, Copy)]
 pub(crate) struct CoordinatedExpertKvLedgerInput<'a> {
     pub(crate) owner: Option<ResourceOwnerId>,
@@ -7810,7 +7817,7 @@ pub(crate) struct CoordinatedExpertKvLedgerInput<'a> {
     pub(crate) arbitrator: &'a ProgressiveKvArbitrator,
     pub(crate) config: &'a ProgressiveKvConfig,
     pub(crate) populated_tokens: usize,
-    /// Actual routed-expert residency owned by the shared expert store, when present. `None`
+    /// Actual routed-expert residency owned by the shared expert store, where present. `None`
     /// leaves expert metrics absent rather than publishing a synthetic zero or budget figure.
     pub(crate) expert: Option<ExpertResidencyLedgerInput>,
     /// Owner overlay under which [`CompactedExpertStore`] tracks its `ExpertWeights` /
@@ -7843,14 +7850,16 @@ pub(crate) enum PooledKvBackingSummary {
         pending_unpin_blocks: usize,
         reserved_private_blocks: usize,
         transient_cow_blocks: usize,
-        /// Unique physical blocks pinned by active CoW handles, when owner pins were verified.
+        /// Unique physical blocks pinned by active CoW handles (owner-pin checks passed).
         active_owner_blocks: Option<usize>,
-        /// Unique physical blocks pinned by dormant/recall/retained handles, when verified.
+        /// Unique physical blocks pinned by dormant/recall/retained handles
+        /// (owner-pin checks passed).
         dormant_owner_blocks: Option<usize>,
-        /// Unique live physical blocks (`active ∪ dormant ∪ transient ∪ pending-unpin`), or
-        /// `None` when the pool contains a pin no named owner accounts for.
+        /// Unique live physical blocks (`active ∪ dormant ∪ transient ∪ pending-unpin`), or `None`
+        /// for a pool containing a pin no named owner accounts for.
         owner_live_blocks: Option<usize>,
-        /// Unique physical blocks referenced only by the prefix cache, when verified.
+        /// Unique physical blocks referenced only by the prefix cache
+        /// (owner-pin checks passed).
         cache_only_blocks: Option<usize>,
     },
 }
@@ -7983,8 +7992,8 @@ pub(crate) struct PooledKvVmmTelemetryInput {
     pub(crate) padding_bytes: u64,
     pub(crate) shared_bytes: u64,
     pub(crate) reclaimable_bytes: u64,
-    /// Verified owner-pin live bytes when the caller's shared-slab owner verifier established
-    /// every pin; `None` keeps the previous occupancy-minus-reclaimable estimate.
+    /// Checked owner-pin live bytes after the caller's shared-slab owner verifier established every
+    /// pin. `None` keeps the previous occupancy-minus-reclaimable estimate.
     pub(crate) live_bytes: Option<u64>,
     pub(crate) transient_peak_bytes: u64,
     pub(crate) recurrent_backed_bytes: u64,
@@ -7995,8 +8004,8 @@ pub(crate) struct PooledKvVmmTelemetryInput {
 /// Authoritative [`ResourceLedger`]-backed implementation of [`VmmAccountingHooks`].
 ///
 /// Binds VMM virtual reservations, admission credits, aggregate `VmmCreditSubdivider` slices,
-/// `cuMemCreate` physical commitments, owner-independent quarantine survival, and confirmed physical
-/// releases directly onto one shared `Arc<ResourceLedger>`.
+/// `cuMemCreate` physical commitments, owner-independent quarantine survival, and established
+/// physical releases directly onto one shared `Arc<ResourceLedger>`.
 #[derive(Clone, Debug)]
 pub(crate) struct ResourceLedgerVmmHooks {
     ledger: Arc<ResourceLedger>,
@@ -8145,8 +8154,9 @@ impl VmmAccountingHooks for ResourceLedgerVmmHooks {
     }
 }
 
-/// Parses a tri-state environment override (`None` when unset/`auto`, `Some(false)` for `0`/`false`/`off`/`no`,
-/// `Some(true)` for `1`/`true`/`on`/`yes`) so switches resolve via `env_override.unwrap_or(default_for_qualified_path)`.
+/// Parses a tri-state environment override (`None` for unset/`auto`, `Some(false)` for
+/// `0`/`false`/`off`/`no`, `Some(true)` for `1`/`true`/`on`/`yes`) so switches resolve
+/// via `env_override.unwrap_or(default_for_qualified_path)`.
 pub(crate) fn parse_tristate_switch(
     var_name: &str,
     raw: Option<&str>,
@@ -8155,8 +8165,9 @@ pub(crate) fn parse_tristate_switch(
 }
 
 /// Resolves a tri-state user override against the hardware/path qualification default.
-/// Starts `false` during qualification; becomes `true` automatically on qualified hardware/paths
-/// while preserving `=0` (`Some(false)`) rollback and `=1` (`Some(true)`) opt-in on unqualified paths.
+/// The default starts `false` during qualification and becomes `true` automatically on
+/// qualified hardware/paths while preserving `=0` (`Some(false)`) rollback and `=1`
+/// (`Some(true)`) opt-in on unqualified paths.
 #[inline]
 pub(crate) const fn resolve_qualified_switch(
     env_override: Option<bool>,
@@ -8189,7 +8200,7 @@ pub(crate) fn resource_audit_enabled_for_path(default_for_qualified_path: bool) 
     resolve_qualified_switch(env_override, default_for_qualified_path)
 }
 
-/// Returns `true` when `FIFI_RESOURCE_AUDIT` is armed (`default_for_qualified_path = false`).
+/// Returns `true` for an armed `FIFI_RESOURCE_AUDIT` (`default_for_qualified_path = false`).
 pub(crate) fn resource_audit_enabled() -> bool {
     resource_audit_enabled_for_path(false)
 }

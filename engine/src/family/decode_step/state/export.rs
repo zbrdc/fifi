@@ -1,13 +1,13 @@
 //! `export_state` and `import_state`: the host value of the committed session state.
 //!
 //! [`ExportedState`] is a plain host value (`Send`) for the checkpoint store. It carries the device
-//! element orders unchanged (see `state_layout.rs` for the orders and for the transposes against
-//! llama.cpp and the Q36 host reference), the committed position count, and an identity that
-//! includes the KV mode. `import_state` refuses a value whose identity differs and checks every
-//! length before the first device write. Export reads slot 0 and the first `tokens` KV positions
-//! only and never the words. `import_state` writes the same range from the snapshot and does the
-//! rest of reset's work (the words block rewritten with zeros, the other slots cleared), so it may
-//! leave a poisoned state; the host writes `StepParams` (`write_step_params`) before the next step.
+//! element orders unchanged, the committed position count, and an identity that includes the KV
+//! mode. See `state_layout.rs` for the orders and the transposes against llama.cpp and the Q36 host
+//! reference. `import_state` refuses a value whose identity differs and checks every length
+//! before the first device write. Export reads slot 0 and the first `tokens` KV positions only
+//! and never the words. `import_state` writes the same range from the snapshot and does the rest of
+//! reset's work. It rewrites the words block with zeros and clears the other slots, so it may leave
+//! a poisoned state. The host writes `StepParams` (`write_step_params`) before the next step.
 //!
 //! Each copy is stream ordered (`DeviceBuffer::read_at` / `write_at`): it runs behind the work
 //! queued on the given stream and waits for that stream only. The caller passes the stream that
@@ -41,7 +41,7 @@ pub(crate) struct ExportedState {
     pub(crate) kv: Vec<KvExport>,
 }
 
-/// Exclusive access keeps the validated stream, destination and snapshot paired until the copy.
+/// Exclusive access keeps the checked stream, destination, and snapshot paired until the copy.
 pub(crate) struct PreparedImport<'a> {
     state: &'a mut ResidentState,
     stream: &'a DeviceStream,
@@ -78,18 +78,18 @@ const _: () = {
 /// rewritten, status zeroed, the other slots cleared), so a `Poisoned` state may be imported.
 pub(crate) const IMPORT_REWRITES_WORDS: bool = true;
 
-/// Refuses an export that does not fit `layout` and `identity`; reads no device memory.
+/// Refuses an export that does not fit `layout` and `identity`. Reads no device memory.
 ///
-/// **Contract.** It validates STRUCTURE only: the layout tag, the KV mode and the geometry (the
-/// identity), the DeltaNet layer count and vector lengths, the attention layer count, the plane
-/// lengths for `tokens` positions, and `tokens <= capacity`. It accepts ANY finite snapshot of that
-/// shape at any depth `N <= capacity` (the start block of such a state is `pos = N`,
-/// `kv_len = N + 1`, written by `write_step_params`), and it never compares values against a real
-/// run. It does not inspect values at all: it promises NO finiteness check, so a snapshot holding
-/// NaN or infinity also passes (a non-finite state is caught by the status word of the first step,
-/// which poisons). A depth past the capacity is refused as `ContextLimit` before any plane length
-/// is looked at. A state imported at `N = capacity` is accepted but cannot take a decode step;
-/// decoding at depth `D` needs `capacity >= D + 1`.
+/// **Contract.** It checks STRUCTURE only: the layout tag, the KV mode, and the geometry (the
+/// identity). It also checks the DeltaNet layer count and vector lengths, and the attention layer
+/// count. It checks the plane lengths for `tokens` positions and `tokens <= capacity`. It accepts
+/// ANY finite snapshot of that shape at any depth `N <= capacity`. The start block of such a state
+/// is `pos = N` and `kv_len = N + 1`, which `write_step_params` writes. It never compares values
+/// against a real run. It does not inspect values at all: it promises NO finiteness check, so a
+/// snapshot holding NaN or infinity also passes. The status word of the first step catches a
+/// non-finite state and poisons. This function refuses a depth past the capacity as `ContextLimit`
+/// before examining any plane length. It accepts a state imported at `N = capacity`, but that state
+/// cannot take a decode step. Decoding at depth `D` needs `capacity >= D + 1`.
 pub(crate) fn check_import(
     layout: &StateLayout,
     identity: &StateIdentity,
@@ -149,8 +149,8 @@ pub(crate) use crate::family::session_park::{f32_from_le, f32_to_le, host_zeroed
 impl ResidentState {
     /// Copies the committed state (slot 0 and the first `tokens` KV positions) to the host.
     ///
-    /// Every copy runs behind the work queued on `stream`, so no launch of the step on that
-    /// stream is still writing the pools.
+    /// Every copy runs behind the work queued on `stream`, so no run of the step on that stream is
+    /// still writing the pools.
     pub(crate) fn export_state(&self, stream: &DeviceStream) -> Result<ExportedState, EngError> {
         self.resident_kv()?; // Paged snapshots must not silently export physical staging.
         self.book.begin_export(stream.id())?;
@@ -189,11 +189,11 @@ impl ResidentState {
         self.resident_kv().map(|_| ())
     }
 
-    /// Replaces the committed state with `exported`, doing ALL of reset's work: the words block is
-    /// rewritten with zeros (so `StepParams` and `status` are zeroed and a start block is owed:
-    /// `write_step_params` must follow), the DeltaNet slots above 0 are cleared, slot 0 and the
+    /// Replaces the committed state with `exported` and does ALL of reset's work. It rewrites the
+    /// words block with zeros, zeroing `StepParams` and `status`. That leaves a start block owed,
+    /// so `write_step_params` must follow. It clears the DeltaNet slots above 0. Slot 0 and the
     /// first `tokens` KV positions come from the snapshot. That is what lets it leave a `Poisoned`
-    /// state; the book would refuse a poisoned state otherwise.
+    /// state. Otherwise, the book would refuse a poisoned state.
     ///
     /// Every check runs before the first device write, so a refused value changes nothing. A
     /// device failure after `check_import` leaves the state `Poisoned` (never a partly imported

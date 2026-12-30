@@ -5,21 +5,23 @@
 //! Original code.
 //!
 //! Safety invariants this file relies on:
-//! - A [`RawMapped`] is created once by [`mapped_alloc`] and consumed once by [`mapped_free`]. It has no `Drop`:
-//!   the owner in `context` frees it, so that a failed free is reported.
-//! - After publication, the device may write while the host reads, so mailbox accesses are atomic: acquire
-//!   and release for the 8-byte sequence words, relaxed for the 4-byte payload words. The only references
-//!   to a published mailbox are the `&AtomicU32` / `&AtomicU64` of `from_ptr`; no pointer or slice escapes.
-//!   Reading a payload only after an acquire load of
-//!   the word the device releases it with is the caller's protocol, documented in
-//!   `context/mailbox.rs`; so is keeping the 4-byte payload regions and the 8-byte sequence words disjoint, because
-//!   atomic accesses of different sizes to the same bytes do not synchronize with each other.
-//! - Offsets and lengths are proved inside the allocation and word-aligned before any access (`cudaHostAlloc`
-//!   memory is aligned like any host allocation, to at least 16 bytes). The device view ([`RawMapped::device`]) is
-//!   never passed to the device free: it only lets `RawRange::new` prove ranges of the mapping for a launch.
-//!   Extern declarations and raw pointers stay private.
-//! - `UnpublishedMapped` has no device view. It alone may expose a temporary mutable slice
-//!   to initialize immutable expert weights before publishing the device view.
+//! - A [`RawMapped`] is created once by [`mapped_alloc`] and consumed once by [`mapped_free`]. It
+//!   has no `Drop`: the owner in `context` frees it so that a failed free is reported.
+//! - After publication, the device may write while the host reads, so mailbox accesses are atomic.
+//!   They use acquire and release ordering for the 8-byte sequence words and relaxed ordering
+//!   for the 4-byte payload words. The only references to a published mailbox are the
+//!   `&AtomicU32` / `&AtomicU64` of `from_ptr`. No pointer or slice escapes. The caller's protocol
+//!   in `context/mailbox.rs` reads a payload only after an acquire load of the word the device
+//!   releases it with. That protocol also keeps the 4-byte payload regions and the 8-byte sequence
+//!   words disjoint. The reason is that atomic accesses of different sizes to the same bytes do not
+//!   synchronize with each other.
+//! - Offsets and lengths are proved inside the allocation and word-aligned before any access.
+//!   Memory from `cudaHostAlloc` is aligned like any host allocation, to at least 16 bytes. The
+//!   device view ([`RawMapped::device`]) is never passed to the device free. The device view only
+//!   lets `RawRange::new` prove ranges of the mapping for a launch. Extern declarations and raw
+//!   pointers stay private.
+//! - `UnpublishedMapped` has no device view. It alone may expose a temporary mutable slice to
+//!   initialize immutable expert weights before publishing the device view.
 
 #![cfg_attr(
     not(test),
@@ -127,8 +129,8 @@ pub(in crate::kernels::cuda) fn mapped_alloc(bytes: usize) -> Result<RawMapped, 
     })
 }
 
-/// Waits for the device, then frees the memory (the pinned free; `cudaFreeHost` frees mapped memory too).
-/// When the wait fails nothing is freed and the failure is returned.
+/// Waits for the device, then frees the memory through the pinned free. `cudaFreeHost` frees mapped
+/// memory too. On a failed wait, mapped_free frees nothing and returns the failure.
 pub(in crate::kernels::cuda) fn mapped_free(mapped: RawMapped) -> Result<(), DeviceFailure> {
     let bytes = mapped.device.bytes;
     pinned_free(RawPinned {
@@ -173,8 +175,8 @@ impl RawMapped {
         Some(unsafe { AtomicU64::from_ptr(address.cast()) }.load(Ordering::Acquire))
     }
 
-    /// Payload words written before it are visible to the device once it loads this word with
-    /// acquire ordering.
+    /// Payload words written before this store are visible to the device after the device loads
+    /// this word with acquire ordering.
     pub(in crate::kernels::cuda) fn store_release(&self, offset: usize, value: u64) -> bool {
         let Some(address) = self.word_address(offset, 1, 8) else {
             return false;

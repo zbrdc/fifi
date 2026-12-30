@@ -1,13 +1,12 @@
-//! The configuration of the on-disk prefix cache, shared by every family that wires it: the
-//! `kv_cache` object of an engine config, its validation, and the build default.
+//! The configuration of the on-disk prefix cache, shared by every family that wires it. It covers
+//! the `kv_cache` object of an engine config, its validation, and the build default.
 
 use serde::Deserialize;
 use std::path::PathBuf;
 
-/// The default of the on-disk prefix cache when the config and the environment say nothing: on,
-/// at the default directory and quota. `kv_cache.enabled: false` or `FIFI_KV_CACHE=0` turns it
-/// off; the cache also stays off when the host cannot name a directory or has too little free
-/// space.
+/// The default of the on-disk prefix cache with no config or environment override is on, at the
+/// default directory and quota. `kv_cache.enabled: false` or `FIFI_KV_CACHE=0` turns it off. The
+/// cache also stays off on a host that cannot name a directory or has too little free space.
 pub(crate) const KV_CACHE_DEFAULT_ON: bool = true;
 
 /// The least quota an operator may set.
@@ -17,12 +16,12 @@ const QUOTA_MIN_BYTES: u64 = 1 << 30;
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct KvCacheOptions {
-    /// The cache directory, absolute. Naming it turns the cache on. Created 0700 when missing;
-    /// one process owns it at a time. Absent means the user cache directory
+    /// The cache directory, absolute. Naming it turns the cache on. A missing directory is
+    /// created 0700. One process owns it at a time. Absent means the user cache directory
     /// (`$XDG_CACHE_HOME/fifi/kv`, else `$HOME/.cache/fifi/kv`).
     pub dir: Option<PathBuf>,
-    /// The byte quota of the directory, from 1 GiB. Absent means a quarter of the free space of
-    /// the filesystem at start, at most 64 GiB; under 4 GiB the cache stays off.
+    /// The byte quota of the directory, from 1 GiB. Absent means a quarter of the free space of the
+    /// filesystem at start, at most 64 GiB. Under 4 GiB, the cache stays off.
     pub quota_bytes: Option<u64>,
     /// `true` turns the cache on at the default directory, `false` keeps it off whatever else
     /// is set. Absent follows the default of the build.

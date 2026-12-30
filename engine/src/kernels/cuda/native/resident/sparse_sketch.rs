@@ -5,9 +5,9 @@
 //! Safety invariants this file relies on:
 //! - The launch entries are called only through `CudaContext::launch_on`, on the thread that owns
 //!   the context and under the dispatch guard. They only enqueue.
-//! - Every range is a `RawRange`, proved inside a live allocation. Sizes, alignment and
-//!   disjointness (`super::Span`) are proved again here, on the extents the kernel touches,
-//!   before the call; the C entries repeat the alignment and shape checks on the addresses.
+//! - Every range is a `RawRange`, proved inside a live allocation. This file proves sizes,
+//!   alignment, and disjointness (`super::Span`) again on the extents the kernel touches before the
+//!   call. The C entries repeat the alignment and shape checks on the addresses.
 //! - The C argument structs are built in one `unsafe` block that cites those checks.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.

@@ -1,41 +1,41 @@
-//! Safe launch wrapper of the SwiGLU + fp16 pack of one expert: from the f32 gate and up rows `gu`
-//! the fp16 matmul input `xf = fp16(silu(gate) * up)`, in the layout [`CudaContext::pack`] writes
-//! (fragment order for `m <= 16`, row-major above), with an optional padded width `k_pad >= n_ff`
-//! whose tail is exactly zero.
+//! Safe launch wrapper of the SwiGLU + fp16 pack of one expert. From the f32 gate and up rows `gu`,
+//! it produces the fp16 matmul input `xf = fp16(silu(gate) * up)`. The layout is the one
+//! [`CudaContext::pack`] writes (fragment order for `m <= 16`, row-major above). An optional padded
+//! width `k_pad >= n_ff` has a tail that is exactly zero.
 //!
 //! [`CudaContext::swiglu_pack`] and [`CudaContext::swiglu_pack_padded`] queue their work on a
-//! [`DeviceStream`] and return. They allocate nothing, copy nothing and never synchronize; a fault
-//! in the queued work surfaces at the next synchronize of the stream and latches the backend
-//! there. The caller owns the order: `gu` must hold its data before the call, and `xf` is read by
-//! the matmul queued behind it.
+//! [`DeviceStream`] and return. They allocate nothing, copy nothing, and never synchronize. A fault
+//! in the queued work surfaces at the next synchronize of the stream and latches the backend there.
+//! The caller owns the order: `gu` must hold its data before the call, and the matmul queued behind
+//! it reads `xf`.
 //!
-//! What a call queues, in order: for `n_ff < k_pad` two 2-D memsets that zero columns `n_ff..k_pad`
-//! of both halves of every row of `gu`; then the kernel (with `n_ff = k_pad`, so `silu(0) * 0 = +0`
-//! fills the tail of `xf`, and with the zero tail entry of a fragment-order `xf` written by the
-//! kernel itself).
+//! What a call queues, in order. For `n_ff < k_pad`, it queues two 2-D memsets that zero columns
+//! `n_ff..k_pad` of both halves of every row of `gu`. Then it queues the kernel with
+//! `n_ff = k_pad`, so `silu(0) * 0 = +0` fills the tail of `xf`. The kernel itself writes the zero
+//! tail entry of a fragment-order `xf`.
 //!
 //! Layout of `gu`: f32 `[m][2 * k_pad]`, 4-byte aligned. Row `t` holds the gate in columns
-//! `0..k_pad` (live `0..n_ff`) and the up values in columns `k_pad..2 * k_pad` (live
-//! `k_pad..k_pad + n_ff`). For `m = 1` the gate and up matmuls write the two halves as two
-//! `MatmulIo.y` ranges of one buffer; `m > 1` is a capability of this entry that the resident step
+//! `0..k_pad` (live `0..n_ff`). It holds the up values in columns `k_pad..2 * k_pad` (live
+//! `k_pad..k_pad + n_ff`). For `m = 1`, the gate and up matmuls write the two halves as two
+//! `MatmulIo.y` ranges of one buffer. `m > 1` is a capability of this entry that the resident step
 //! does not call (the matmul wrapper writes `ldy = rows`). **The call overwrites the tails of `gu`
-//! with zeros**; the live columns are only read.
+//! with zeros**. The call reads the live columns without modifying them.
 //!
-//! `xf` is `native::xf_bytes(m, k_pad)` bytes (1,048,592 for `m <= 16`), 16-byte aligned; for
-//! `m <= 16` the kernel writes the data lanes of the `m` rows and the zero tail entry the padding
-//! lanes read, and the bytes no consumer reads are left untouched; above 16 rows it is written in
-//! full. `gu` and `xf` must not overlap.
+//! `xf` is `native::xf_bytes(m, k_pad)` bytes (1,048,592 for `m <= 16`), 16-byte aligned. For
+//! `m <= 16`, the kernel writes the data lanes of the `m` rows and the zero tail entry that the
+//! padding lanes read. The kernel leaves untouched the bytes that no consumer reads. Above 16 rows,
+//! the kernel writes the buffer in full. `gu` and `xf` must not overlap.
 //!
-//! Numerics: the fp16 result equals the round to nearest even of the float64 `silu(gate) * up`, or
-//! the adjacent value when the reference lies within 2^-20 (relative) of the rounding midpoint. The
-//! kernel uses the fast `__expf`; the statement is a measured domain, not an analytic bound: any
-//! finite `up` for `|gate| <= 12`, and `up` of sd up to 100 for `12 < |gate| <= 219`. The 15 misses
-//! at `up` sd 10^4 in `|gate|` [-30, -12] (found by an expf probe) are recorded as the measured
-//! edge of the domain, not tuned away.
+//! Numerics: the fp16 result equals the round to nearest even of the float64 `silu(gate) * up`. For
+//! a reference within 2^-20 (relative) of the rounding midpoint, it equals either that value or the
+//! adjacent value. The kernel uses the fast `__expf`. This statement is a measured domain, not an
+//! analytic bound. It covers any finite `up` for `|gate| <= 12`, and `up` of sd up to 100 for
+//! `12 < |gate| <= 219`. An expf probe found 15 misses at `up` sd 10^4 in `|gate|` [-30, -12].
+//! Those misses are recorded as the measured edge of the domain, not tuned away.
 //!
-//! Every argument is checked here, before any native call: shape rules carry the tag
-//! `swiglu_pack: <rule>`; sizes and alignment come from `require_fit` and overlap from
-//! `require_apart`. On a latched context a bad argument still answers `BadRequest` and a good one
+//! Every argument is checked here, before any native call. Shape rules carry the tag
+//! `swiglu_pack: <rule>`. Sizes and alignment come from `require_fit`, and overlap comes from
+//! `require_apart`. On a latched context, a bad argument still answers `BadRequest` and a good one
 //! answers the latch error (`launch_on` checks the terminal flag itself).
 #![cfg_attr(
     not(test),

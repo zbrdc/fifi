@@ -1,7 +1,8 @@
-//! Prepare the rows of a relative attention step: the query and relative-coefficient clips by
-//! head, the key and value short convolutions with their histories, the key clip and the value
-//! norm by head; and the row ops beside it (the weighted norm, the output convolution of many
-//! rows, the effective taps of a convolution with projected deltas).
+//! Prepare the rows of a relative attention step. The step covers the query
+//! and relative-coefficient clips by head. It also covers the key and value short convolutions
+//! with their histories, the key clip, and the value norm by head. The row ops beside the step
+//! cover the weighted norm and the output convolution of many rows. They also cover the effective
+//! taps of a convolution with projected deltas.
 
 use std::mem::size_of;
 
@@ -46,10 +47,10 @@ impl PrepShape {
         ]
     }
 
-    /// The words of the fifteen ranges of [`CudaContext::relative_prep_direct`]: the
-    /// eight rows of [`Self::words`], then the caller's `q_scale`, `rel_scale`, key and value
-    /// conv kernels and the K and V conv histories (which the kernel shifts in place), then
-    /// the status words.
+    /// The words of the fifteen ranges of [`CudaContext::relative_prep_direct`]. First come the
+    /// eight rows of [`Self::words`]. Next come the caller's `q_scale`, `rel_scale`, key and value
+    /// conv kernels, and the K and V conv histories. The kernel shifts those histories in place.
+    /// Last come the status words.
     pub(crate) fn direct_words(self) -> [usize; 15] {
         let Self { queries, kv, dims } = self;
         let q = queries * Self::WIDTH;
@@ -76,9 +77,9 @@ impl PrepShape {
         ]
     }
 
-    /// The aux block of [`Self::words`] split into the six ranges the kernel reads: the
-    /// position word leads, then `q_scale`, `rel_scale`, the key and value kernels, the K and
-    /// V histories.
+    /// The aux block of [`Self::words`], split into the six ranges the kernel reads. The
+    /// position word leads, followed by `q_scale`, `rel_scale`, the key and value kernels,
+    /// and the K and V histories.
     pub(crate) fn split_aux(self, aux: DeviceRange<'_>) -> Result<[DeviceRange<'_>; 6], EngError> {
         let words = self.direct_words();
         let mut at = 1;
@@ -96,8 +97,8 @@ pub(crate) struct PrepMath {
     pub qk_limit: f32,
     pub rel_limit: f32,
     pub eps: f32,
-    /// The scale of the clipped query and relative coefficients by the row's position, for a
-    /// visit that attends over the whole context; `None` leaves them as clipped.
+    /// The scale of the clipped query and relative coefficients by the row's position, for a visit
+    /// that attends over the whole context. `None` leaves them as clipped.
     pub log: Option<LogScale>,
 }
 
@@ -124,8 +125,8 @@ impl OutputConvShape {
     }
 }
 
-/// The prompt rows of one K/V preparation launch: each row's raw K and V sit `raw` floats into
-/// rows `raw_stride` floats apart, and the prepared rows go to the same places of `out`.
+/// The prompt rows of one K/V preparation launch. Each row's raw K and V sit `raw` floats into rows
+/// `raw_stride` floats apart. The prepared rows go to the same places of `out`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KvPrepShape {
     pub rows: usize,
@@ -148,8 +149,8 @@ pub(crate) struct KvPrepShape {
 impl KvPrepShape {
     pub(crate) const MAX_ROWS: usize = 4096;
 
-    /// Words of raw rows, history, taps (weights, then per-row coefficients when dynamic),
-    /// output rows and status.
+    /// Words of raw rows, history, taps (weights, then per-row coefficients in dynamic mode),
+    /// output rows, and status.
     pub(crate) fn words(self) -> Option<[usize; 5]> {
         let taps = PrepShape::TAPS;
         let kv = self.kv_heads.checked_mul(PrepShape::WIDTH)?;
@@ -193,7 +194,7 @@ impl KvPrepShape {
         ])
     }
 
-    /// The integer arguments of the launch, in the kernel's order; a missing position word is
+    /// The integer arguments of the launch, in the kernel's order. A missing position word is
     /// `usize::MAX`, which the launch passes as -1.
     pub(crate) fn geometry(self) -> [usize; 12] {
         let (position, first) = self.positions.unwrap_or((usize::MAX, 0));
@@ -255,8 +256,8 @@ fn validate_planes<const N: usize>(
 }
 
 impl CudaContext {
-    /// Launch-only, single-row RMSNorm/gamma. The transaction owns the status
-    /// word until its final fence; validation still precedes the launch.
+    /// Launch-only, single-row RMSNorm/gamma. The transaction owns the status word until its final
+    /// fence. Validation still precedes the launch.
     pub(crate) fn enqueue_row_weighted_norm(
         &self,
         stream: &DeviceStream,

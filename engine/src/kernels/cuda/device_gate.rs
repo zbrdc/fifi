@@ -1,26 +1,25 @@
 //! Shared CUDA device-presence gate and structured qualification receipts.
 //!
 //! Crate unit tests (`kernels::cuda::device_present`) and integration suites
-//! (`tests/cuda_smoke.rs`) share this gate so no test duplicates driver-probing
-//! logic or panics with CUDA status 35 (`cudaErrorInsufficientDriver`) when
-//! executed without a GPU.
+//! (`tests/cuda_smoke.rs`) share this gate. Thus no test duplicates driver-probing logic
+//! or panics with CUDA status 35 (`cudaErrorInsufficientDriver`) during a run without a GPU.
 
 use std::sync::OnceLock;
 
 use crate::EngError;
 
-/// `cudaErrorInsufficientDriver` of `cuda_runtime_api.h` (the build image's CUDA 12.2): the
-/// runtime cannot use the host's driver library, the status a host with no CUDA driver at
-/// all reports from `cudaDeviceCount`.
+/// `cudaErrorInsufficientDriver` of `cuda_runtime_api.h` (the build image's CUDA 12.2). The
+/// runtime cannot use the host's driver library. A host with no CUDA driver at all reports this
+/// status from `cudaDeviceCount`.
 const CUDA_ERROR_INSUFFICIENT_DRIVER: i32 = 35;
 
-/// `cudaErrorNoDevice` of `cuda_runtime_api.h`: a usable driver but no device. The adapter
-/// already maps this status to a count of zero (`native/abi.h`), so reading it here is
-/// defensive; like 35 it means "no usable CUDA driver or device".
+/// `cudaErrorNoDevice` of `cuda_runtime_api.h`: a usable driver with no device. The adapter already
+/// maps this status to a count of zero (`native/abi.h`), so reading it here is defensive. Like
+/// 35, it means "no usable CUDA driver or device".
 const CUDA_ERROR_NO_DEVICE: i32 = 100;
 
-/// The panic text of a run that demands a device on a host without one: the message the
-/// `assert!` of the old per-file copies printed, kept so logs read the same.
+/// The panic text of a run that demands a device on a host without one. The `assert!` of the old
+/// per-file copies printed this message, kept so logs read the same.
 const REQUIRE_DEVICE_MESSAGE: &str =
     "INFERENCE_CUDA_REQUIRE_DEVICE is set but no CUDA device is visible";
 
@@ -61,22 +60,22 @@ pub fn record_device_test_passed(test: &str) {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Presence {
-    /// A device is visible; the test runs.
+    /// A device is visible. The test runs.
     Present,
-    /// No driver or device, and none is required; the test prints SKIPPED.
+    /// No driver or device exists, and none is required. The test prints SKIPPED.
     Skip,
-    /// The probe failed a way that is not a missing driver or device, or a device is
-    /// required and missing; the test panics with the message.
+    /// The probe failed for a reason other than a missing driver or device, or a required device is
+    /// missing. The test panics with the message.
     Fail(String),
 }
 
-/// The decision of [`device_present`], pure so each of its branches is testable on a host
-/// without a driver: a visible device is [`Presence::Present`] whatever `required` says;
-/// a count of zero, or an error whose status means "no usable CUDA driver or device"
-/// (35 and 100), skips unless a device is required; every other error fails, required or
-/// not, keeping its text.
-/// Whether a failed CUDA device query reflects an absent driver or GPU (`35` or `100`)
-/// rather than a runtime or topology failure.
+/// The decision of [`device_present`], pure so each branch is testable on a host without a driver.
+/// A visible device gives [`Presence::Present`] whatever `required` says. Without a device
+/// requirement, a count of zero skips. Without a device requirement, an error whose status means
+/// "no usable CUDA driver or device" (35 and 100) also skips. With a device requirement, those
+/// cases fail. Every other error fails, required or not, keeping its text. Reports whether a failed
+/// CUDA device query reflects an absent driver or GPU (`35` or `100`) rather than a runtime
+/// or topology failure.
 pub(in crate::kernels::cuda) fn missing_device_status(
     error: &EngError,
     latched: Option<i32>,
@@ -105,10 +104,9 @@ fn presence(count: Result<i32, EngError>, required: bool) -> Presence {
     }
 }
 
-/// The runtime status of a failed count query. `EngError` has no structured status field,
-/// so the "(status N)" suffix that `native_error` writes into every `Backend` message is
-/// the only place it survives; other variants, and a message without the suffix, give
-/// `None`.
+/// The runtime status of a failed count query. `EngError` has no structured status field. Thus the
+/// "(status N)" suffix that `native_error` writes into every `Backend` message is the only place
+/// the status survives. Other variants, and a message without the suffix, give `None`.
 fn status_of(error: &EngError) -> Option<i32> {
     let EngError::Backend { message, .. } = error else {
         return None;
@@ -126,10 +124,10 @@ fn probe_count() -> Result<i32, EngError> {
     recover_latched_status(count, super::latched_status())
 }
 
-/// A terminal backend's count refusal carries no "(status N)" suffix, so `presence`
-/// would fail it. When a native failure stored its status with the latch, re-emit the
-/// refusal carrying that status so the probe classifies it exactly as the first probe
-/// would: Skip on 35/100, Fail on every other cause. Pure, so it is host-testable.
+/// A terminal backend's count refusal carries no "(status N)" suffix, so `presence` would fail it.
+/// For a native failure that stored its status with the latch, this function re-emits the refusal
+/// with that status. Thus the probe classifies it exactly as the first probe would: Skip on 35/100,
+/// Fail on every other cause. Pure, so it is host-testable.
 fn recover_latched_status(
     count: Result<i32, EngError>,
     latched: Option<i32>,
@@ -147,10 +145,10 @@ fn recover_latched_status(
 /// made of it with `required` false (`Present` and `Skip` do not depend on `required`).
 #[derive(Debug)]
 struct Probed {
-    /// The visible count, `None` when the probe failed.
+    /// The visible count, or `None` after a failed probe.
     visible: Option<i32>,
-    /// The decision for `required` false; a cached `Skip` still fails every test of a
-    /// run that sets `INFERENCE_CUDA_REQUIRE_DEVICE`.
+    /// The decision for `required` false. A cached `Skip` still fails every test of a run
+    /// that sets `INFERENCE_CUDA_REQUIRE_DEVICE`.
     decision: Presence,
 }
 
@@ -164,12 +162,11 @@ impl Probed {
     }
 }
 
-/// Caches one probe decision for a whole process: the no-driver
-/// count error latches the backend TERMINAL inside `native_error`, so only the FIRST
-/// probe sees status 35; every later `device_count()` of the same process would return
-/// the terminal refusal instead. The gate therefore probes once and every test shares
-/// the outcome, because device presence cannot change inside a process. The production
-/// `device_count()` and its latch stay unchanged.
+/// Caches one probe decision for a whole process. The no-driver count error latches the backend
+/// TERMINAL inside `native_error`, so only the FIRST probe sees status 35. Every later
+/// `device_count()` of the same process would return the terminal refusal instead. The gate
+/// therefore probes once and every test shares the outcome, because device presence cannot change
+/// inside a process. The production `device_count()` and its latch stay unchanged.
 struct ProbeCache {
     probed: OnceLock<Probed>,
 }
@@ -202,12 +199,12 @@ fn reset_terminal_latch_before_probe() {
 #[cfg(not(test))]
 fn reset_terminal_latch_before_probe() {}
 
-/// A host with no driver or device skips the test, unless `INFERENCE_CUDA_REQUIRE_DEVICE`
-/// (non-empty and not "0") turns the missing device into a failure; a count-query error
-/// that is not a missing driver still panics, with its text. Every CUDA device test of the
-/// crate and integration tests (`tests/cuda_smoke.rs`) shares this gate. The count comes
-/// from the one cached probe ([`DEVICE_PROBE`]): a second probe would see the TERMINAL
-/// latch the first no-driver error set, not status 35.
+/// By default, a host with no driver or device skips the test. Setting
+/// `INFERENCE_CUDA_REQUIRE_DEVICE` (non-empty and not "0") turns the missing device into a
+/// failure. A count-query error that is not a missing driver still panics, with its text. Every
+/// CUDA device test of the crate and integration tests (`tests/cuda_smoke.rs`) shares this gate.
+/// The count comes from the one cached probe ([`DEVICE_PROBE`]). A second probe would see the
+/// TERMINAL latch the first no-driver error set, not status 35.
 pub fn device_present(test: &str) -> bool {
     reset_terminal_latch_before_probe();
     let probed = DEVICE_PROBE.decision(probe_count);
@@ -239,7 +236,7 @@ pub fn device_present(test: &str) -> bool {
     }
 }
 
-/// The pure cases of the device-presence decision; they run on any host, driver or not.
+/// The pure cases of the device-presence decision. They run on any host, driver or not.
 #[cfg(test)]
 mod tests {
     use super::*;

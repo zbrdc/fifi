@@ -1,25 +1,25 @@
 //! The hyper-connection (four-branch gated residual) read and apply of Qwen3.8 Flash-Next on the
-//! device. The formulas and layouts are in `native/resident/hyper.h`; they follow the gated
-//! residual of the Qwen3.8-Next architecture report (arXiv 2608.30320, Eq. 30-34) and the host
-//! code of `family::qwen::flash_next::hyper`.
+//! device. The formulas and layouts are in `native/resident/hyper.h`. They follow the gated
+//! residual of the Qwen3.8-Next architecture report (arXiv 2608.30320, Eq. 30-34) and the host code
+//! of `family::qwen::flash_next::hyper`.
 //!
-//! [`CudaContext::hyper_read`] queues four kernels on a [`DeviceStream`] and returns: the
-//! per-branch RMS norm with `(1 + w)` weights, the low-rank down projection with SiLU and the
-//! inject projection with `2 * sigmoid`, the up projection, and the sigmoid-gated branch mean.
-//! [`CudaContext::hyper_apply`] queues the write `x[t][b][d] += gate[t][b] * block[t][d]`. The
-//! calls allocate nothing, copy nothing and never synchronize; a fault in the queued work
-//! surfaces at the next synchronize of the stream. The outputs are valid only to work queued
-//! later on the same stream, or after it is synchronized. A read writes the `gate` range that
-//! its apply consumes, so that range must not be handed to another read before the matching
-//! apply is queued on the same stream.
+//! [`CudaContext::hyper_read`] queues four kernels on a [`DeviceStream`] and returns. Those kernels
+//! run the per-branch RMS norm with `(1 + w)` weights. They run the low-rank down projection with
+//! SiLU and the inject projection with `2 * sigmoid`. They also run the up projection and the
+//! sigmoid-gated branch mean. [`CudaContext::hyper_apply`] queues the write
+//! `x[t][b][d] += gate[t][b] * block[t][d]`. The calls allocate nothing, copy nothing and never
+//! synchronize. A fault in the queued work surfaces at the next synchronize of the stream. The
+//! outputs are valid only to work queued later on the same stream, or after synchronizing the
+//! stream. A read writes the `gate` range that its apply consumes. Thus callers must not hand
+//! that range to another read before queuing the matching apply on the same stream.
 //!
 //! The residual stream and every intermediate are f32. The weights stay in their stored dtype
-//! (binary16 for the EXL3 packs, bfloat16 for the official checkpoint) and are widened exactly to
-//! f32 inside the kernels; the caller names the dtype, which is never guessed.
+//! (binary16 for the EXL3 packs, bfloat16 for the official checkpoint). The kernels widen them
+//! exactly to f32. The caller names the dtype, and the kernels never guess it.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from the
-//! native layer other than an allocation failure latches the backend terminal. A refused call
-//! changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call. The reason is that any
+//! status from the native layer other than an allocation failure latches the backend terminal. A
+//! refused call changes nothing.
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 pub(crate) use crate::kernels::cuda::native::resident::hyper::HyperDtype;
@@ -52,8 +52,8 @@ impl HyperShape {
 }
 
 /// The dense weights of one hyper-connection site: `norm` `[width]`, `down` `[rank][width]`, `up`
-/// `[width][rank]` and `inject` `[branches][width]` (absent for the final mixer), of `dtype` and
-/// each 2-byte aligned; `read_need` gives the bytes of each.
+/// `[width][rank]`, and `inject` `[branches][width]` (absent for the final mixer). Each weight has
+/// type `dtype` and 2-byte alignment. `read_need` gives the bytes of each.
 pub(crate) struct HyperWeights<'b> {
     pub(crate) dtype: HyperDtype,
     pub(crate) norm: DeviceRange<'b>,
@@ -69,8 +69,8 @@ pub(crate) struct HyperScratch<'b> {
     pub(crate) mix: DeviceRange<'b>,
 }
 
-/// One read: `x` f32 `[m][width]` is read; `mixed` f32 `[m][hidden]` and, with `inject`, `gate`
-/// f32 `[m][branches]` are written.
+/// One call reads `x` f32 `[m][width]`. It writes `mixed` f32 `[m][hidden]` and, with `inject`,
+/// `gate` f32 `[m][branches]`.
 pub(crate) struct HyperReadCall<'b> {
     pub(crate) shape: HyperShape,
     pub(crate) eps: f32,
@@ -101,9 +101,9 @@ pub(crate) struct HyperMixApplyCall<'b> {
     pub(crate) block: DeviceRange<'b>,
 }
 
-/// The bytes each range of a read of `shape` must hold, with F16 weights: the sizes of the
-/// scratch ranges, which are the same for every weight dtype. A read sizes its weight ranges by
-/// [`read_bytes`].
+/// The bytes each range of a read of `shape` must hold, with F16 weights. This gives the sizes of
+/// the scratch ranges, which are the same for every weight dtype. A read sizes its weight ranges
+/// by [`read_bytes`].
 pub(crate) fn hyper_read_bytes(shape: HyperShape) -> Result<HyperReadBytes, EngError> {
     read_bytes(shape, HyperDtype::F16)
 }
@@ -146,10 +146,10 @@ fn check_dims(shape: HyperShape) -> Result<usize, EngError> {
 impl CudaContext {
     /// Queues the hyper-connection read of `call.shape.m` tokens on `stream`.
     ///
-    /// Returns `BadRequest` for a stream or buffer of another adapter, for a shape outside the
-    /// limits, for a negative or non-finite `eps`, for an `inject` without a `gate` or the
-    /// reverse, for a short or misaligned range, and for a written range that overlaps another
-    /// range.
+    /// Returns `BadRequest` for a stream or buffer of another adapter, or for a shape outside the
+    /// limits. It also returns that error for a negative or non-finite `eps`, or for an `inject`
+    /// without a `gate` or the reverse. It returns that error for a short or misaligned range,
+    /// or for a written range that overlaps another range.
     pub(crate) fn hyper_read(
         &self,
         stream: &DeviceStream,

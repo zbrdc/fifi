@@ -1,11 +1,12 @@
-//! Unified-memory planning shared by the MLX families (the `Facts` of a Mac): the share of unified memory a start may
-//! use, the bytes of a checkpoint's routed experts read from its shard headers, and whether a
-//! model, a session reserve and a saved prefix fit a budget. Pure functions, compiled on every
-//! host so the settings of every family and the tests read the same numbers.
+//! Unified-memory planning shared by the MLX families (the `Facts` of a Mac). It computes the share
+//! of unified memory a start may use and the bytes of a checkpoint's routed experts from its shard
+//! headers. It also checks whether a model, a session reserve, and a saved prefix fit a budget.
+//! These are pure functions compiled on every host, so the settings of every family and the tests
+//! read the same numbers.
 
-/// The bytes of a checkpoint's routed expert tensors, from the shard headers: all layers
-/// together, and the largest layer, which is what one decode or prefill stage reads when the
-/// experts stream from disk.
+/// The bytes of a checkpoint's routed expert tensors, from the shard headers. It holds all layers
+/// together and the largest layer. For experts streaming from disk, one decode or prefill stage
+/// reads that largest layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ExpertBytes {
     pub(crate) total_bytes: u64,
@@ -20,8 +21,8 @@ pub(crate) fn staged_model_bytes(model_bytes: u64, experts: ExpertBytes) -> u64 
         .saturating_add(experts.stage_bytes)
 }
 
-/// The share of unified memory a model and its sessions may use: the memory minus an OS floor
-/// of one sixth, at least 4 GiB, rounded up to whole MiB.
+/// The share of unified memory a model and its sessions may use. It equals the memory minus an OS
+/// floor of one sixth (at least 4 GiB), rounded up to whole MiB.
 pub(crate) fn host_budget(memory_bytes: u64) -> u64 {
     const MIB: u64 = 1 << 20;
     let floor = (memory_bytes / 6)
@@ -31,11 +32,11 @@ pub(crate) fn host_budget(memory_bytes: u64) -> u64 {
     memory_bytes.saturating_sub(floor)
 }
 
-/// What an MLX start reads about the machine, once: the unified memory, what Metal recommends as
-/// a working set (`None` where there is no Metal), and the owner's ceiling
-/// (`FIFI_MLX_WORKING_SET_MIB`). Every Apple Silicon family plans and loads from this one value,
-/// so a plan that accepts a start is the budget the load enforces. The type holds numbers only;
-/// reading them is `mac_memory`.
+/// What an MLX start reads about the machine, once. It holds the unified memory, Metal's
+/// recommended working set (`None` where there is no Metal), and the owner's ceiling
+/// (`FIFI_MLX_WORKING_SET_MIB`). Every Apple Silicon family plans and loads from this one value.
+/// Thus a plan that accepts a start is the budget the load enforces. The type holds numbers only.
+/// Reading those numbers is `mac_memory`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MacMemory {
     pub(crate) physical_bytes: u64,
@@ -44,7 +45,7 @@ pub(crate) struct MacMemory {
 }
 
 impl MacMemory {
-    /// The bytes a model and its sessions may take: the host budget (the memory less the OS
+    /// The bytes a model and its sessions may take. This is the host budget (the memory less the OS
     /// floor), bounded by Metal's recommended working set and by the ceiling. A ceiling above the
     /// others never raises it.
     pub(crate) fn budget(self) -> u64 {
@@ -53,9 +54,9 @@ impl MacMemory {
             .min(self.ceiling_bytes.unwrap_or(u64::MAX))
     }
 
-    /// The budget a start that sets no device budget of its own sizes itself from: `budget()`
-    /// when a resident model of `model_bytes` does not fit it, and `None` when it fits, so a start
-    /// that fits is not sized and behaves as it always did.
+    /// The budget for sizing a start that sets no device budget of its own. Returns `budget()` for
+    /// a resident model of `model_bytes` that does not fit it. Returns `None` for a model
+    /// that fits, so that start is not sized and behaves as it always did.
     #[cfg(any(
         test,
         all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -66,10 +67,10 @@ impl MacMemory {
     }
 }
 
-/// Why a Qwen start with no device budget of its own takes the memory budget anyway, or `None`
-/// when it runs unsized as it always did. The decision reads facts only: the host plan already
-/// chose to stream (`staged_cap`), the owner forces streaming, or the resident model of
-/// `model_bytes` does not fit the budget.
+/// Why a Qwen start with no device budget of its own takes the memory budget anyway. Returns `None`
+/// for a start that runs unsized as it always did. The decision reads facts only: the host plan
+/// already chose to stream (`staged_cap`), or the owner forces streaming. It also applies where the
+/// resident model of `model_bytes` does not fit the budget.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -140,8 +141,8 @@ impl EntryFit {
     }
 }
 
-/// Reads the machine and the checkpoint under `artifact` and says whether a start with no budget
-/// of its own is sized from the memory budget, and why (`sized_because`).
+/// Reads the machine and the checkpoint under `artifact`. Reports whether a start with no budget of
+/// its own is sized from the memory budget, and why (`sized_because`).
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn sizing_for(
     artifact: &Path,
@@ -178,9 +179,9 @@ pub(crate) fn parse_ceiling(value: &std::ffi::OsStr) -> Result<u64, crate::EngEr
         })
 }
 
-/// Reads the machine: the physical memory, Metal's recommendation where this build has Metal, and
-/// the ceiling. `None` when the memory is unknown. A malformed ceiling is left out here and
-/// refused by the start that loads (`DeviceBudget::detect`).
+/// Reads the machine: the physical memory, Metal's recommendation where this build has Metal,
+/// and the ceiling. Returns `None` for unknown memory. A malformed ceiling is left out here
+/// and refused by the start that loads (`DeviceBudget::detect`).
 pub(crate) fn mac_memory() -> Option<MacMemory> {
     Some(MacMemory {
         physical_bytes: physical_memory_bytes()?,
@@ -210,8 +211,8 @@ pub(crate) fn physical_memory_bytes() -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
-/// The bytes of this Mac that the OS can hand out without paging: the free, inactive and
-/// speculative pages of `vm_stat`, read now. `None` when the tool or its output cannot be read.
+/// The bytes of this Mac that the OS can hand out without paging. This is the free, inactive,
+/// and speculative pages of `vm_stat`, read now. Returns `None` for an unreadable tool or output.
 #[cfg(target_os = "macos")]
 pub(crate) fn available_memory_bytes() -> Option<u64> {
     use std::sync::Mutex;
@@ -228,9 +229,9 @@ pub(crate) fn available_memory_bytes() -> Option<u64> {
     })
 }
 
-/// A read kept for one second: a value read less than a second before `now` is returned without
-/// reading again. A failed read is remembered for ten seconds, so a host where the tool is missing
-/// or broken is not asked on every save, and then tried again.
+/// A read kept for one second. A value read less than a second before `now` returns without reading
+/// again. A failed read is remembered for ten seconds and then tried again. Thus a host with a
+/// missing or broken tool is not asked on every save.
 #[cfg(any(test, target_os = "macos"))]
 fn cached_read(
     last: &mut Option<(std::time::Instant, Option<u64>)>,
@@ -290,8 +291,8 @@ pub(crate) fn physical_memory_bytes() -> Option<u64> {
     None
 }
 
-/// Returns `true` when this host uses unified/integrated GPU memory sharing physical DRAM with
-/// host RAM (Apple Silicon on macOS; Jetson/Tegra device-tree or L4T markers on Linux).
+/// Returns `true` on a host with unified/integrated GPU memory sharing physical DRAM with host RAM.
+/// Checks Apple Silicon on macOS, or Jetson/Tegra device-tree or L4T markers on Linux.
 ///
 /// Uses zero-context platform probes so resource ledgers and residency planning never initialize
 /// a GPU context prematurely.
@@ -349,8 +350,8 @@ fn expert_layer(name: &str) -> Option<u32> {
         .ok()
 }
 
-/// Reads the routed expert bytes of every top-level shard under `model_dir` (`None` when no
-/// shard header is readable or the checkpoint has no expert stacks).
+/// Reads the routed expert bytes of every top-level shard under `model_dir`. Returns `None`
+/// where no shard header is readable or the checkpoint has no expert stacks.
 pub(crate) fn expert_bytes_in(model_dir: &std::path::Path) -> Option<ExpertBytes> {
     let mut per_layer: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
     let mut shards = 0u32;
@@ -453,8 +454,8 @@ const MAX_CACHE_LIMIT_BYTES: u64 = 8 * GIB;
 
 /// The least context a derived choice may land on: below it the start is refused.
 pub(crate) const MIN_DERIVED_CONTEXT: u32 = 4096;
-/// The step of a derived context. A multiple of the cache growth quantum (256 positions) and of
-/// the 8-bit cache group (64), and the step the context search of the capability report uses.
+/// The step of a derived context. It is a multiple of the cache growth quantum (256 positions)
+/// and of the 8-bit cache group (64). The context search of the capability report uses this step.
 const CONTEXT_STEP: u32 = 1024;
 
 /// What the host and the model directory say, read once at start.
@@ -479,9 +480,9 @@ pub(crate) struct HostDefaults {
 }
 
 impl MacHostFacts {
-    /// Reads the physical memory of this host and the shard bytes under `model_dir`. `None` when
-    /// either is unknown (no memory probe, no shard): the caller then keeps the settings as they
-    /// were before derivation existed, with their original refusals.
+    /// Reads the physical memory of this host and the shard bytes under `model_dir`. Returns `None`
+    /// where either value is unknown (no memory probe or no shard). In that case, the caller keeps
+    /// the settings as they were before derivation existed, with their original refusals.
     pub(crate) fn probe(model_dir: &Path) -> Option<Self> {
         let memory = mac_memory()?;
         let model_bytes = shard_bytes(model_dir)?;
@@ -515,10 +516,10 @@ impl MacHostFacts {
     }
 }
 
-/// The largest context whose session reserve still fits next to the model in `budget`, when the
-/// reserve is `per_position * context + fixed_bytes` (the shape of the derived reserve): a
-/// multiple of 1024 positions, at least 4,096. `None` when the model and the fixed part leave no
-/// room for that floor, or `per_position` is 0.
+/// The largest context whose session reserve still fits next to the model in `budget`. This assumes
+/// the reserve has the derived shape `per_position * context + fixed_bytes`. The result is a
+/// multiple of 1024 positions, at least 4,096. Returns `None` where the model and the fixed part
+/// leave no room for that floor, or where `per_position` is 0.
 pub(crate) fn largest_context(
     facts: MacHostFacts,
     budget: u64,

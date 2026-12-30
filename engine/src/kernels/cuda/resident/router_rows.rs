@@ -1,18 +1,18 @@
 //! Router launches of a K-row verify window: the 4-row chunking that keeps the decode kernel, and
 //! the logits launch with a row stride.
 //!
-//! The router logits kernel is one warp per dot product for `m < 8` and a tiled kernel (a warp
-//! tile of 4 rows of the matrix by 8 tokens) for `m >= 8`; the two give the same logit bits on the
-//! real routers (`router.cu`, with one documented sign-of-zero exception at `hidden / 4` not a
-//! multiple of 512), but the K-row window does not rely on that: a window of 8 rows runs two 4-row
-//! launches, so the decode kernel runs for every row at every `K`. [`CudaContext::router_rows`] is
-//! [`CudaContext::router`] with that chunking; [`CudaContext::router_logits_rows_strided`] is the
-//! plain F32 projection (the GDN beta and alpha gates) writing row `t`'s values at
-//! `logits[t * stride]` of a wider row, so beta and alpha land in the `[K][ld]` projection row
-//! with no copy, and chunks the same way.
+//! The router logits kernel uses one warp per dot product for `m < 8`. For `m >= 8`, it uses a
+//! tiled kernel with a warp tile of 4 rows of the matrix by 8 tokens. Both give the same logit bits
+//! on the real routers (`router.cu`). The one documented exception is a sign-of-zero difference at
+//! `hidden / 4` not a multiple of 512. Still, the K-row window does not rely on that. A window of
+//! 8 rows runs two 4-row launches, so the decode kernel runs for every row at every `K`.
+//! [`CudaContext::router_rows`] is [`CudaContext::router`] with that chunking.
+//! [`CudaContext::router_logits_rows_strided`] is the plain F32 projection (the GDN beta and alpha
+//! gates) and chunks the same way. It writes row `t`'s values at `logits[t * stride]` of a wider
+//! row. Thus beta and alpha land in the `[K][ld]` projection row with no copy.
 //!
-//! A window of at most 7 rows is one launch; 8 rows (`router.cu`, `kTiledMinRows`) are two
-//! launches of 4. Both forms give the same bytes; this file does not compare their cost.
+//! A window of at most 7 rows is one launch. A window of 8 rows (`router.cu`, `kTiledMinRows`) uses
+//! two launches of 4. Both forms give the same bytes. This file does not compare their cost.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
@@ -24,7 +24,7 @@ use crate::kernels::cuda::resident::router::RouterShape;
 use crate::kernels::cuda::resident::router::{RouterCall, RouterOut, RouterWeights};
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
-/// Rows of one launch when a window is chunked.
+/// Rows of one launch in a chunked window.
 pub(crate) const CHUNK_ROWS: usize = 4;
 /// The first row count that would run the tiled kernel in one launch.
 pub(crate) const TILED_MIN_ROWS: usize = 8;
@@ -67,7 +67,7 @@ fn rows_of<'b>(
 /// The plain F32 projection of a K-row window: `shape.m` rows of `x` against the `n_expert` rows
 /// of `w`, row `t`'s `n_expert` values stored at float `t * logit_stride` of `logits`.
 pub(crate) struct RouterLogitsStridedCall<'a> {
-    /// `top_k` is not used (only the logits kernel runs); give 1.
+    /// `top_k` is not used (only the logits kernel runs). Give 1.
     pub(crate) shape: RouterShape,
     /// f32 `[m][hidden]`, 16-byte aligned.
     pub(crate) x: DeviceRange<'a>,
@@ -134,11 +134,11 @@ impl CudaContext {
         Ok(())
     }
 
-    /// Queues the strided logits launches of `call`: one launch below 8 rows, chunks of 4 from 8
-    /// rows (the decode kernel at every row count). Refused as `BadRequest` before any native
-    /// call: a stream or range of another context, a shape outside the router's limits, a stride
-    /// below `n_expert`, a range that is short or misaligned, and a `logits` range that overlaps
-    /// `x` or `w`.
+    /// Queues the strided logits launches of `call`. It uses one launch below 8 rows, and chunks of
+    /// 4 from 8 rows (the decode kernel at every row count). Refused as `BadRequest` before any
+    /// native call are a stream or range of another context, and a shape outside the router's
+    /// limits. Also refused are a stride below `n_expert`, a short or misaligned range, and a
+    /// `logits` range that overlaps `x` or `w`.
     pub(crate) fn router_logits_rows_strided(
         &self,
         stream: &DeviceStream,

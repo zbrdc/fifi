@@ -3,13 +3,13 @@
 //! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants every wrapper here relies on:
-//! - The one extern is host only: it reads a device attribute and allocates, copies and
-//!   launches nothing.
+//! - The one extern is host only: it reads a device attribute and allocates, copies
+//!   and launches nothing.
 //! - The out pointer is a live, writable `c_int` for the whole call and the adapter keeps no
 //!   pointer after it returns.
 //! - No raw pointer and no unsafe function leaves this module.
-//! - The call runs under the process dispatch guard on the thread that owns the context;
-//!   the caller in `mod.rs` enters the guard.
+//! - The call runs under the process dispatch guard on the thread that owns the context. The
+//!   caller in `mod.rs` enters the guard.
 
 use std::ffi::c_int;
 
@@ -38,10 +38,10 @@ unsafe extern "C" {
 #[allow(dead_code)]
 pub(in crate::kernels::cuda) const BUS_ID_BYTES: usize = 16;
 
-/// Static device facts priced against by tuning and policy checks: multiprocessor count,
-/// compute capability, PCI bus id (for the sysfs link read), total L2 cache bytes, maximum
-/// persisting L2 carve-out bytes (`0` for unsupported devices), and maximum access-policy window
-/// bytes (`0` for unsupported devices).
+/// Static device facts priced against by tuning and policy checks. The fields are multiprocessor
+/// count, compute capability, PCI bus id (for the sysfs link read), and total L2 cache bytes. The
+/// struct also holds maximum persisting L2 carve-out bytes (`0` for unsupported devices)
+/// and maximum access-policy window bytes (`0` for unsupported devices).
 // The production caller is the tuner line in the next commit.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]

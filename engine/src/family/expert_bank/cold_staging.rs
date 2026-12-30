@@ -9,35 +9,33 @@ use crate::kernels::cuda::{
 };
 use std::ops::Range;
 
-/// The cold staging bank of the chunked tiered prefill: ONE zero-initialised
-/// [`ExpertBank`] of `cap` slots reused by every layer — the misses of the layer's
-/// hottest `cap` distinct cold experts are gathered from the checkpoint mapping into a
-/// pinned ring and DMA'd in stack-major, then served by the same grouped MMQ launches
-/// as the banks (numerically identical to a hit; strictly closer than the CPU partial).
-/// Zero-filled at attach, so an unstaged slot a bug could still address yields a finite
-/// zero row (the `0 * Inf` argument of the dummy slot).
+/// The cold staging bank of the chunked tiered prefill: ONE zero-initialised [`ExpertBank`] of
+/// `cap` slots reused by every layer. The misses of the layer's hottest `cap` distinct cold experts
+/// are gathered from the checkpoint mapping into a pinned ring. They are then DMA'd in stack-major
+/// and served by the same grouped MMQ launches as the banks. The result is numerically identical to
+/// a hit. It is strictly closer than the CPU partial. Zero-filled at attach, so an unstaged slot a
+/// bug could still address yields a finite zero row (the `0 * Inf` argument of the dummy slot).
 ///
-/// The chunk path reassigns the whole staging every layer (the channels travel in the
-/// plan's `cold_ids`); a decode-side reuse would add an expert→slot directory on top.
+/// The chunk path reassigns the whole staging every layer (the channels travel in the plan's
+/// `cold_ids`). A decode-side reuse would add an expert→slot directory on top.
 pub(crate) struct ColdStaging {
     bank: ExpertBank,
     cap: usize,
     ring: Vec<RingSlot>,
 }
 
-/// One slot of the pinned staging ring: a slice-sized page-locked buffer, the event
-/// recorded behind its last DMA and whether a transfer is still outstanding. The host
-/// gather (mmap → pinned) runs ahead of the device inside the ring, so the ~9 ms/layer
-/// of memcpy hides under the ~12 ms/layer of DMA.
+/// One slot of the pinned staging ring: a slice-sized page-locked buffer and the event recorded
+/// behind its last DMA. It also tracks whether a transfer is still outstanding. The host gather
+/// (mmap → pinned) runs ahead of the device inside the ring. Thus the ~9 ms/layer of memcpy hides
+/// under the ~12 ms/layer of DMA.
 struct RingSlot {
     buf: PinnedBuf,
     event: DeviceEvent,
     pending: bool,
 }
 
-/// Ring depth: eight batch-sized slots (~18.9 MiB at the Qwen slice of 589,824 B and
-/// batches of four) — enough ahead-runs to keep the DMA fed while one slot waits its
-/// event.
+/// Ring depth: eight batch-sized slots (~18.9 MiB at the Qwen slice of 589,824 B and batches of
+/// four). That gives enough ahead-runs to keep the DMA fed while one slot waits its event.
 const COLD_RING_DEPTH: usize = 8;
 
 impl ColdStaging {
@@ -78,18 +76,16 @@ impl ColdStaging {
         self.bank.total_bytes()
     }
 
-    /// Slices per ring batch: consecutive cold channels are contiguous in the staging
-    /// stacks (the list is channel-ordered), so one pinned slot carries a batch as one
-    /// wide DMA — a 590 KiB copy runs the link at a third of a 2.4 MiB one (measured
-    /// 3.4 GB/s per-slice early layers).
+    /// Slices per ring batch: consecutive cold channels are contiguous in the staging stacks (the
+    /// list is channel-ordered). Thus one pinned slot carries a batch as one wide DMA. A 590 KiB
+    /// copy runs the link at a third of a 2.4 MiB one (measured 3.4 GB/s per-slice early layers).
     const BATCH: usize = 4;
 
-    /// Stages one chunk layer's cold experts: for each stack (gate, up, down —
-    /// stack-major), batches of [`Self::BATCH`] consecutive channels' slices are
-    /// gathered mapping → ring slot on the host and queued ring slot → staging as one
-    /// DMA on `stream` (enqueue-only; the waits that recycle a ring slot synchronize
-    /// only that slot's event). The launches queued behind this on the same stream read
-    /// the staged bytes in order.
+    /// Stages one chunk layer's cold experts per stack (gate, up, down — stack-major). On the host,
+    /// it gathers batches of [`Self::BATCH`] consecutive channels' slices from mapping → ring slot.
+    /// It then queues ring slot → staging as one DMA on `stream`. That DMA is enqueue-only. The
+    /// waits that recycle a ring slot synchronize only that slot's event. Launches queued behind
+    /// this on the same stream read the staged bytes in order.
     pub(crate) fn stage(
         &mut self,
         ctx: &CudaContext,

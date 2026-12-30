@@ -1,8 +1,8 @@
-//! Tests of the router launches of a K-row verify window: the 4-row chunking and the strided
-//! logits launch against K single-row launches, bit
-//! for bit, at the shapes of the real Qwen3.6 routers (the MoE router, 2048 x 256 with a shared
-//! gate, and the GDN beta and alpha gates, 2048 x 32). The chunk table is a host test; the rest
-//! needs a device and is skipped without one.
+//! Tests of the router launches of a K-row verify window. They compare the 4-row chunking and the
+//! strided logits launch against K single-row launches, bit for bit. The tests use the shapes of
+//! the real Qwen3.6 routers. Those shapes are the MoE router (2048 x 256 with a shared gate)
+//! and the GDN beta and alpha gates (2048 x 32). The chunk table is a host test. The rest need a
+//! device and are skipped without one.
 
 use super::{CHUNK_ROWS, RouterLogitsStridedCall, TILED_MIN_ROWS, router_chunks};
 use crate::EngError;
@@ -138,8 +138,8 @@ fn run_router(
     }
 }
 
-/// The MoE router on m = 1 to 16 rows (chunked as 4-row launches from 8 up) writes the bytes
-/// of m single-row launches: logits, ids, weights, shared gate and status.
+/// The MoE router runs on m = 1 to 16 rows, chunked as 4-row launches from 8 up. It writes the
+/// bytes of m single-row launches: logits, ids, weights, shared gate and status.
 #[test]
 fn the_router_on_k_rows_equals_k_single_row_launches() {
     if !testkit::device_present("router_rows against single-row launches") {
@@ -157,10 +157,10 @@ fn the_router_on_k_rows_equals_k_single_row_launches() {
     }
 }
 
-/// The control: the single 8-row launch, which runs the tiled
-/// kernel, writes the same logit bits as the chunked decode kernel on these routers (hidden / 4 is
-/// a multiple of 512), so the choice of two 4-row launches is about identity by construction and
-/// speed, not about a known mismatch.
+/// This test is the control. The single 8-row launch runs the tiled kernel on these routers,
+/// where hidden / 4 is a multiple of 512. It writes the same logit bits as the chunked decode
+/// kernel. Thus the choice of two 4-row launches is about identity by construction and speed, not
+/// about a known mismatch.
 #[test]
 fn the_tiled_single_launch_equals_the_chunked_launches_on_these_shapes() {
     if !testkit::device_present("router tiled control") {
@@ -198,9 +198,9 @@ fn the_tiled_single_launch_equals_the_chunked_launches_on_these_shapes() {
     assert_eq!(tight(&[(0, 8)]), tight(&[(0, 4), (4, 4)]));
 }
 
-/// One strided launch of the GDN gate shape (2048 x 32) into a `[m][ld]` row at column `off`,
-/// next to sentinel columns; `chunked` is `router_logits_rows_strided`, otherwise m single-row
-/// launches of the tight entry copied by the host to the strided positions.
+/// One strided launch of the GDN gate shape (2048 x 32) into a `[m][ld]` row at column `off`, next
+/// to sentinel columns. For `chunked`, the call runs `router_logits_rows_strided`. Otherwise the
+/// host copies m single-row launches of the tight entry to the strided positions.
 fn run_strided(rig: &Rig, x: &[f32], w: &[f32], m: usize, (ld, off): (usize, usize)) -> Vec<u32> {
     let n_expert = 32usize;
     let x = rig.f32s(x);
@@ -238,10 +238,10 @@ fn run_strided(rig: &Rig, x: &[f32], w: &[f32], m: usize, (ld, off): (usize, usi
         .collect()
 }
 
-/// Beta and alpha written straight into the `[K][ld]` row. Row t's 32 values sit at
-/// `t * ld + off`, equal bit for bit to the single-row tight launch on that row, and no other
-/// column of the destination is written, for K = 1 to 16 (chunked as 4-row launches from 8 up)
-/// and the real column offsets (beta 12288, alpha 12320 of a 12352-wide row).
+/// Beta and alpha are written straight into the `[K][ld]` row. Row t's 32 values sit at
+/// `t * ld + off`, equal bit for bit to the single-row tight launch on that row. No other column of
+/// the destination is written. The test runs for K = 1 to 16 (chunked as 4-row launches from 8 up).
+/// It uses the real column offsets: beta 12288 and alpha 12320 of a 12352-wide row.
 #[test]
 fn the_strided_logits_land_in_the_row_and_equal_the_tight_launch() {
     if !testkit::device_present("router_logits_rows_strided") {

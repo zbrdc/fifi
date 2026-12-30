@@ -1,9 +1,10 @@
 //! Seam-1 device tests (3090) of the fused add, RMSNorm and fp16 pack wrapper against a float64
-//! host reference written from the contract (`norm = r * (1 / sqrt(sum(r^2) / n + eps)) * w`,
-//! `r` the stored f32 residual). `norm_out` is class E3 at 2^-17 per vector, `xf` class E2, the
-//! residual add bit equal; the E1 form is printed and never asserted. The suite runs with
-//! `--test-threads=1`; every statistic line names the build profile (the cargo debug profile
-//! compiles the kernels with `-G -O0`).
+//! host reference. The reference follows the contract
+//! (`norm = r * (1 / sqrt(sum(r^2) / n + eps)) * w`, with `r` as the stored f32 residual).
+//! `norm_out` is class E3 at 2^-17 per vector, `xf` is class E2, and the residual add is bit equal.
+//! The tests print the E1 form and never assert it. The suite runs with `--test-threads=1`. Every
+//! statistic line names the build profile (the cargo debug profile compiles the kernels with
+//! `-G -O0`).
 
 use std::collections::BTreeMap;
 
@@ -476,9 +477,9 @@ fn add_norm_pack_xf_equals_the_pack_wrapper_and_feeds_the_matmul() {
     pack_and_matmul(&rig, 1, 4096);
 }
 
-/// One pack of `inp` into a fresh `xf` buffer preloaded with `fill` bytes, keeping the buffer on
-/// the device for a following matmul (the fill stands in for the garbage an aliased arena slot
-/// can hold, `fill = 0` for the old way, a zeroed buffer).
+/// One pack of `inp` into a fresh `xf` buffer preloaded with `fill` bytes. It keeps the buffer on
+/// the device for a following matmul. The fill stands in for the garbage an aliased arena slot can
+/// hold (`fill = 0` represents the old way, a zeroed buffer).
 fn trim_pack(rig: &Rig, inp: &Inputs, fill: u8, run: (bool, bool)) -> (DeviceBuffer, Vec<u8>) {
     let ctx = &rig.ctx;
     let row = row_bytes(inp.m, inp.n).expect("row bytes");
@@ -504,11 +505,12 @@ fn trim_pack(rig: &Rig, inp: &Inputs, fill: u8, run: (bool, bool)) -> (DeviceBuf
     (xf, bytes)
 }
 
-/// With the whole `xf` buffer pre-filled with garbage (0xFF, the tail included) the pack itself
-/// must leave (a) the shared zero tail entry zero, (b) the data lanes of the tokens below `m` at
-/// the float64 reference, and (c) a following `matmul` bitwise equal to the same matmul over a
-/// buffer prepared the old way (zeroed, then packed). `m = 16` at `n = 32768` covers the top data
-/// entry `kXfEntries - 1` (token 15's last tile), which an off-by-one tail write would clobber.
+/// The test pre-fills the whole `xf` buffer with garbage (0xFF, the tail included). The pack itself
+/// must leave (a) the shared zero tail entry zero. It must leave (b) the data lanes of the tokens
+/// below `m` at the float64 reference. It must leave (c) a following `matmul` bitwise equal to the
+/// same matmul over a buffer prepared the old way (zeroed, then packed). `m = 16` at `n = 32768`
+/// covers the top data entry `kXfEntries - 1` (token 15's last tile). An off-by-one tail write
+/// would clobber that entry.
 #[test]
 fn add_norm_pack_writes_the_zero_tail_over_garbage() {
     if !testkit::device_present("add_norm_pack_writes_the_zero_tail_over_garbage") {
@@ -589,9 +591,9 @@ fn add_norm_pack_writes_the_zero_tail_over_garbage() {
     );
 }
 
-/// A pack of `m = 3` straight into a pack of `m = 1` on the same buffer, with no re-zeroing
-/// between the calls (an aliased arena slot reuses the bytes); the `m = 1` data lanes, the tail
-/// and the matmul must not depend on the stale lanes of tokens 1 and 2.
+/// A pack of `m = 3` straight into a pack of `m = 1` on the same buffer, with no re-zeroing between
+/// the calls. This models an aliased arena slot that reuses the bytes. The `m = 1` data lanes, the
+/// tail and the matmul must not depend on the stale lanes of tokens 1 and 2.
 #[test]
 fn add_norm_pack_ignores_stale_padding_between_launches() {
     if !testkit::device_present("add_norm_pack_ignores_stale_padding_between_launches") {
@@ -729,9 +731,9 @@ fn pin_fp16_helpers() {
     );
 }
 
-/// `unpack_xf` on a hand-built fragment-order buffer: token 2 of tile 0 sits in lane 6 (`r` = 2,
-/// `q` = 1) and `wi` = 3 gives `base` = 64 + 12 = 76, with the values at `base + j` and
-/// `base + 32 + j`.
+/// `unpack_xf` on a hand-built fragment-order buffer. Token 2 of tile 0 sits in lane 6 (`r` = 2,
+/// `q` = 1). `wi` = 3 gives `base` = 64 + 12 = 76, with the values at `base + j`
+/// and `base + 32 + j`.
 fn pin_unpack_order() {
     let vec = 3 * 32 + 6;
     let mut xf = vec![0u8; 65_537 * 16];
@@ -783,10 +785,10 @@ fn dump_rows(phase: &str, key: &str, idx: &[usize]) -> Vec<f32> {
         .collect()
 }
 
-/// One call against the dump: `h` must come back bit equal to `want_h` (when the call adds),
-/// `norm_out` must be finite; its E3 value and the E2 misses of `xf` against the dump, and the
-/// host reference against the dump, are printed, not asserted (no bound against the llama.cpp
-/// dump is defined).
+/// One call against the dump: for adding calls, `h` must come back bit equal to `want_h`.
+/// `norm_out` must be finite. The test prints, without asserting, its E3 value and the E2
+/// misses of `xf` against the dump, and the host reference against the dump. No bound
+/// against the llama.cpp dump is defined.
 fn against_dump(
     rig: &Rig,
     label: &str,
@@ -834,9 +836,9 @@ fn against_dump(
     );
 }
 
-/// The three calls the decode step makes for `layer`: the first norm of the embedding row
-/// (layer 0), the mid-layer call (to `attn_residual` and `attn_post_norm`) and the boundary call
-/// (to `l_out` and the next `attn_norm`).
+/// The three calls the decode step makes for `layer`. These are the first norm of the embedding row
+/// (layer 0) and the mid-layer call (to `attn_residual` and `attn_post_norm`). The third is the
+/// boundary call (to `l_out` and the next `attn_norm`).
 fn oracle_layer(rig: &Rig, phase: &str, rows: &[usize], fixture: &[f32], j: usize) {
     let layer = ORACLE_LAYERS[j];
     let weight = |block: usize| fixture[block * 2048..(block + 1) * 2048].to_vec();

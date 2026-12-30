@@ -1,14 +1,14 @@
-//! The owner of a card-resident engine: the step that runs on the card, the resources it reads
-//! and the handles of the card it runs on, held together without a reference from one to
-//! another.
+//! The owner of a card-resident engine holds three parts with no reference from one to another.
+//! They are the step that runs on the card, the resources that step reads, and the handles of
+//! that card.
 //!
-//! A step is built from clones of the shared handles ([`Handle::Shared`]) and the owner keeps
-//! the originals, so no field borrows another and the whole value can move. Dropping the owner
-//! is ordered: the stream is quiesced first, so no launch is in flight while anything is freed,
-//! then the step (with the buffers it allocated), the resources, the weights, the stream and
-//! last the context, which is released when its final holder goes. A family wires this by
-//! building its step from [`Handle`]s and handing the owner the same handles; the owner has no
-//! family names and no card types in its signature, so the order is tested on the host.
+//! Clones of the shared handles ([`Handle::Shared`]) build a step, and the owner keeps the
+//! originals. Thus no field borrows another, and the whole value can move. Dropping the owner
+//! follows a fixed order. First, the owner quiesces the stream so no launch is in flight during any
+//! free. Next, it drops the step (with the buffers the step allocated), the resources, the weights,
+//! and the stream. The context drops last and releases as its final holder goes. A family wires
+//! this by building its step from [`Handle`]s and handing the owner the same handles. The owner has
+//! no family names and no card types in its signature, so the host can test the order.
 
 use std::{ops::Deref, rc::Rc};
 
@@ -149,7 +149,7 @@ impl<S, R, W, T: Quiesce, C> Drop for EngineOwner<S, R, W, T, C> {
     }
 }
 
-/// Device bytes allocated by this process and not yet freed: zero once an engine has stopped.
+/// Device bytes allocated by this process and not yet freed: zero after an engine stops.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn live_device_bytes() -> usize {
     crate::kernels::cuda::live_device_bytes()

@@ -1,7 +1,8 @@
 //! Shared CUDA dispatch helpers for opt-in Walsh-Hadamard KV transforms (`KvTransformMeta`).
 //!
-//! Keeps family mixer/prefill wiring thin while guaranteeing exact gated-attention invariance
-//! (`O = (O_rot R^T) * sigmoid(gate)`) and zero extra launches when `KvTransformMeta::NONE` is active.
+//! Keeps family mixer/prefill wiring thin while guaranteeing exact gated-attention
+//! invariance (`O = (O_rot R^T) * sigmoid(gate)`). Also guarantees zero extra launches
+//! for active `KvTransformMeta::NONE`.
 
 use super::mixer_geometry::MixerGeometry;
 use super::state::{ResidentState, StepField};
@@ -24,7 +25,7 @@ use crate::kernels::cuda::resident::multi_row::{
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
-/// Applies forward `R = H_d D_l` in place to `q`, `k`, and `v` rows when `tx.uses_hadamard()`.
+/// Applies forward `R = H_d D_l` in place to `q`, `k`, and `v` rows for true `tx.uses_hadamard()`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rotate_qkv_rows(
     ctx: &CudaContext,
@@ -135,7 +136,7 @@ pub(crate) fn append_kv8_or_int4_chunk(
 }
 
 /// Applies forward `R` to `q` and in-place Hadamard + asymmetric `Int4G32` round-trip to Fp16 KV
-/// caches during decode when `tx.is_int4_asym()`.
+/// caches during decode for true `tx.is_int4_asym()`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_asym4_fp16_decode(
     ctx: &CudaContext,
@@ -186,7 +187,7 @@ pub(crate) fn apply_asym4_fp16_decode(
 }
 
 /// Applies forward `R` to `q` and in-place Hadamard + asymmetric `Int4G32` round-trip to Fp16 KV
-/// caches during chunk prefill when `tx.is_int4_asym()`.
+/// caches during chunk prefill for true `tx.is_int4_asym()`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_asym4_fp16_chunk(
     ctx: &CudaContext,
@@ -236,7 +237,7 @@ pub(crate) fn apply_asym4_fp16_chunk(
 }
 
 /// Applies inverse `R^T = D_l H_d` fused with the per-channel sigmoid output gate from `proj`
-/// after ungated attention when `tx.uses_hadamard()`.
+/// after ungated attention for true `tx.uses_hadamard()`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_attn_out(
     ctx: &CudaContext,
@@ -315,7 +316,7 @@ pub(crate) fn parse_specialist_env(
     Ok(tx)
 }
 
-/// Validates `FIFI_KV_HADAMARD` early before weight/tokenizer loading on Qwen3.6 starts.
+/// Validates `FIFI_KV_HADAMARD` early before weight/tokenizer loading on Qwen3.6.
 #[allow(
     dead_code,
     reason = "called from qwen36::cuda::start::check_start before tokenizer load"
@@ -474,8 +475,8 @@ pub(crate) const fn multi_row_attend_min_keys(q8_kv: bool) -> usize {
     }
 }
 
-/// Executes batched multi-sequence F16 or Q8 append + decode attention + Hadamard transform when
-/// armed, refusing non-native/non-fused carrier transforms or F16 transforms fail-closed.
+/// Executes batched multi-sequence F16 or Q8 append + decode attention + Hadamard transform
+/// while armed, refusing non-native/non-fused carrier transforms or F16 transforms fail-closed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn multi_row_attend(
     ctx: &CudaContext,

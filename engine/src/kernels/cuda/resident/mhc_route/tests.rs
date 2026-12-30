@@ -1,11 +1,11 @@
 //! Device tests of the mHC merge wrapper.
 //!
-//! The merge kernel writes `a` and `b` in place, one thread per element after one read of
-//! each, so no element may belong to both streams. One row is two ranges; a chunk's rows are
-//! the `[a || b]` halves of `ld_ab`-wide rows, with or without padding. Every admitted layout
-//! is checked against the f64 reference of the kernel's two lines, and every layout where a
-//! row of `a` shares an element with a row of `b` must be a `BadRequest` before any launch,
-//! after which the backend still runs a good call. The suite runs with `--test-threads=1`.
+//! The merge kernel writes `a` and `b` in place with one thread per element after one read of each.
+//! Thus no element may belong to both streams. One row holds two ranges. A chunk's rows are the
+//! `[a || b]` halves of `ld_ab`-wide rows, with or without padding. The suite checks every admitted
+//! layout against the f64 reference of the kernel's two lines. Every layout where a row of `a`
+//! shares an element with a row of `b` must return `BadRequest` before any launch.
+//! After that error, the backend still runs a good call. The suite runs with `--test-threads=1`.
 
 use super::MhcMergeCall;
 use crate::EngError;
@@ -17,9 +17,9 @@ const F32: usize = 4;
 /// `max|d| <= 2^-16 * max(max|ref|, 1)` over the written elements.
 const TOL: f64 = 1.0 / 65_536.0;
 
-/// One layout of the two streams: `rows` rows `ld` floats apart, each stream the `half`
-/// floats from its `(buffer, offset)`; `cells` are the two storage buffers (buffers 2 and 3
-/// hold the branch rows and the route cells).
+/// One layout of the two streams: `rows` rows sit `ld` floats apart, and each stream holds `half`
+/// floats from its `(buffer, offset)`. The field `cells` holds the two storage buffers. Buffers
+/// 2 and 3 hold the branch rows and the route cells.
 #[derive(Clone, Copy)]
 struct Layout {
     name: &'static str,
@@ -168,8 +168,8 @@ fn merge(rig: &Rig, bufs: &[DeviceBuffer], l: &Layout) -> Result<(), EngError> {
     )
 }
 
-/// Merges random streams in `l` and returns the worst error ratio over the written elements;
-/// every element outside both streams must come back bit-identical.
+/// Merges random streams in `l` and returns the worst error ratio over the written elements. Every
+/// element outside both streams must come back bit-identical.
 fn check(rig: &Rig, rng: &mut Rng, l: &Layout) -> f64 {
     let mut draw = |n: usize| (0..n).map(|_| rng.normal() as f32).collect::<Vec<f32>>();
     let storage = [draw(l.cells[0]), draw(l.cells[1])];

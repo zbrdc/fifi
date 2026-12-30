@@ -1,9 +1,9 @@
 //! Launch counters of the K-row verify window path in test builds, per kernel identity.
 //!
 //! A bitwise-equal output cannot tell the K-row path from K single-row launches, so a negative
-//! control needs a count of what ran. Counted where the dispatch decides, at enqueue or capture;
-//! a replay of a captured graph does not count again. Test builds only: the serving path counts
-//! nothing.
+//! control needs a count of what ran. Counted where the dispatch decides, at enqueue
+//! or capture. A replay of a captured graph does not count again. Test builds only: the serving
+//! path counts nothing.
 #![cfg_attr(not(all(test, feature = "native-cuda")), allow(dead_code))]
 
 /// The launches the K-row path adds, by identity.

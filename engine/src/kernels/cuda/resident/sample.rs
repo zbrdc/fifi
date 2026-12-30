@@ -1,15 +1,14 @@
-//! The device sampler of a resident decode step: one launch that reads
-//! the logits row on the device and writes the chosen token id, its log
-//! probability and a status word. The logits row never leaves the device.
+//! The device sampler of a resident decode step. One launch reads the logits row on the device
+//! and writes the chosen token id, its log probability, and a status word. The logits row never
+//! leaves the device.
 //!
-//! [CudaContext::sample] queues the kernel on a [DeviceStream] and returns
-//! when it is queued.
+//! [CudaContext::sample] queues the kernel on a [DeviceStream] and returns after queuing it.
 //!
-//! Every refusal is a BadRequest and happens before any native call: the backend is
-//! usable; n is in 1..=4194304 (the sampler width, which need not be a multiple of anything); the temperature is finite; top_k is
-//! 0 or up to n; top_p is in (0, 1]; min_p is in [0, 1); the logits and the scratch
-//! row hold n floats at 4-byte alignment and do not overlap; the three outputs hold
-//! four bytes each and overlap neither the logits nor the scratch row.
+//! Every refusal is a BadRequest and happens before any native call. The backend is usable. The
+//! sampler width n is in 1..=4194304 and need not be a multiple of anything. The temperature is
+//! finite, top_k is 0 or up to n, top_p is in (0, 1], and min_p is in [0, 1). The logits and the
+//! scratch row hold n floats at 4-byte alignment and do not overlap. The three outputs hold four
+//! bytes each and overlap neither the logits nor the scratch row.
 use crate::EngError;
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
@@ -73,7 +72,7 @@ impl CudaContext {
         self.launch_on(stream, |stream_raw| sample_launch(stream_raw, &raw))
     }
 
-    /// One draw from a ranked shortlist already on the device; see [`SampleShortlistCall`].
+    /// One draw from a ranked shortlist already on the device. See [`SampleShortlistCall`].
     pub(crate) fn sample_shortlist(
         &self,
         stream: &DeviceStream,

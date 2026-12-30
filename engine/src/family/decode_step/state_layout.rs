@@ -1,57 +1,62 @@
-//! Where the persistent state of the resident step lives: byte offsets of the DeltaNet pool, the KV
-//! pool and the persistent words, and the order of every element inside them.
+//! Where the persistent state of the resident step lives. Covers byte offsets of the DeltaNet pool,
+//! the KV pool, and the persistent words, plus the order of every element inside them.
 //!
-//! Pure host arithmetic; the device owner is `state.rs`. The orders below are the CONTRACT that the
-//! DeltaNet kernels, the attention kernels and `export_state` / `import_state` share. They follow
-//! the GGUF semantics of llama.cpp `acecd5603` (tiled key heads, `ssm_a` as stored, `silu(z)`), but
-//! two orders are the TRANSPOSE of the reference ones (the kernels' own documentation,
-//! `gdn_delta.h` and `gdn_conv.h`, says the same):
+//! Pure host arithmetic. The device owner is `state.rs`. The orders below are the CONTRACT that the
+//! DeltaNet kernels, the attention kernels, and `export_state` / `import_state` share. They follow
+//! the GGUF semantics of llama.cpp `acecd5603` (tiled key heads, `ssm_a` as stored, `silu(z)`).
+//! However, two orders are the TRANSPOSE of the reference ones. The kernels' own documentation
+//! (`gdn_delta.h` and `gdn_conv.h`) says the same:
 //!
-//! - DeltaNet recurrent state, per layer, f32, element `(h, i, j)` of value head `h`, key row `i`,
-//!   value column `j` at index `(h * key_dim + i) * value_dim + j` (the value column is the
-//!   fastest). llama.cpp stores `state[h][j][i]` (the key row fastest). A llama.cpp state dump
-//!   is the transpose of this layout: `llama[h][j][i] = state[h][i][j]`.
-//! - DeltaNet convolution state, per layer, f32 `[tap][channel]` with `conv_kernel - 1` taps,
-//!   oldest first, channel fastest. ggml and the host ring of the Q36 reference are
-//!   `[channel][tap]`.
-//! - KV, `Fp16`: per attention layer a K plane and a V plane, fp16 `[position][kv head][head_dim]`.
-//! - KV, `Int8G32` (lossy): codes `i8 [kv head][cell][head_dim]` and
-//!   scales fp16 `[kv head][cell][head_dim / 32]`, separate K and V planes, `cell = position`,
+//! - DeltaNet recurrent state, per layer, f32, element `(h, i, j)` of value head `h`,
+//!   key row `i`, value column `j` at index `(h * key_dim + i) * value_dim + j` (the
+//!   value column is the fastest). llama.cpp stores `state[h][j][i]` (the key row
+//!   fastest). A llama.cpp state dump is the transpose of this layout:
+//!   `llama[h][j][i] = state[h][i][j]`.
+//! - DeltaNet convolution state, per layer, f32 `[tap][channel]` with `conv_kernel - 1`
+//!   taps, oldest first, channel fastest. ggml and the host ring of the Q36 reference
+//!   are `[channel][tap]`.
+//! - KV, `Fp16`: per attention layer a K plane and a V plane, fp16
+//!   `[position][kv head][head_dim]`.
+//! - KV, `Int8G32` (lossy): codes `i8 [kv head][cell][head_dim]` with scales fp16
+//!   `[kv head][cell][head_dim / 32]`, separate K and V planes, `cell = position`,
 //!   `scale = amax / 127`.
 //!
-//! The kernel headers `gdn_delta.h` and `gdn_conv.h` say an import or export "transposes": that
-//! means a conversion TO the reference order transposes. The export in this contract copies the
-//! device order verbatim and never converts; no converter exists, so a llama.cpp or host-reference
-//! state cannot be imported, and a transposing export would break the layout tag.
+//! The kernel headers `gdn_delta.h` and `gdn_conv.h` say an import or export "transposes".
+//! That means a conversion TO the reference order transposes. The export in this contract
+//! copies the device order verbatim and never converts. No converter exists, so a llama.cpp
+//! or host-reference state cannot be imported. A transposing export would also break the
+//! layout tag.
 //!
 //! # Persistent words
 //!
-//! Three small regions live in their own block, not in a step arena, because their address must be
-//! the same for every captured graph of every row count and for the prefill path: `StepParams` (32
-//! bytes), the result pair `{token, status}` (8 bytes, 8-byte aligned; room for 32 pairs) and the
-//! prefill status word (4 bytes, mask 8). Each region is `STATE_ALIGN` bytes apart, so a later word
-//! is appended at the end and never moves another. `reset` zeroes the block, which is an invalid
-//! `StepParams` (`kv_len != pos + 1`): the host writes a valid block before the first step.
+//! Three small regions live in their own block, not in a step arena. The reason is that their
+//! address must match across every captured graph of every row count and across the prefill path.
+//! Those regions are
+//! `StepParams` (32 bytes), the result pair `{token, status}`, and the prefill status word (4
+//! bytes, mask 8). The result pair is 8 bytes, 8-byte aligned, with room for 32 pairs. Each region
+//! is `STATE_ALIGN` bytes apart, so a later word appends at the end and never moves another.
+//! `reset` zeroes the block, leaving an invalid `StepParams` (`kv_len != pos + 1`). The host writes
+//! a valid block before the first step.
 //!
 //! # Export contract
 //!
 //! The export carries the device orders above verbatim and the layout tag `LAYOUT_TAG`
 //! (`qwen36-gguf-xq-1`, in `state.rs`) with the KV mode and the geometry. `import_state` refuses a
-//! different tag, mode or geometry before the first device write. No code converts to the host
-//! order of llama.cpp or of the host reference implicitly; such a conversion is a separate,
+//! different tag, mode, or geometry before the first device write. No code converts to the host
+//! order of llama.cpp or of the host reference implicitly. Such a conversion is a separate,
 //! explicit step.
 //!
 //! # Prefill and verify windows
 //!
-//! Prefill has its own arena, sized by `family/qwen/qwen36/cuda/prefill_plan.rs`, with no overlay on the
-//! decode arena. It writes the KV rows `[p0, p0 + M)` and the DeltaNet state of slot 0 IN PLACE,
-//! through the offsets of this file, so nothing here changes when it lands. The handoff to decode
-//! is: the committed token count `ResidentState::tokens()` equals the `pos` of the first decode
-//! token, and the host writes `StepParams` with that `pos`; prefill reads and writes no
-//! `StepParams` field. A verify window of M rows (M up to 8) writes KV rows `pos .. pos + M` before
-//! it knows how many are accepted; a rollback is a lower committed count (the KV cache is never
-//! cleared) plus the DeltaNet slot the window needs. `KvPool::capacity` is the `rows` argument of
-//! `step_params::ensure_rows`.
+//! Prefill has its own arena, sized by `family/qwen/qwen36/cuda/prefill_plan.rs`, with no overlay
+//! on the decode arena. It writes the KV rows `[p0, p0 + M)` and the DeltaNet state of slot 0 IN
+//! PLACE through this file's offsets. Thus nothing here changes after prefill lands. For the
+//! handoff to decode, the committed token count `ResidentState::tokens()` equals the `pos` of the
+//! first decode token. The host writes `StepParams` with that `pos`. Prefill reads and writes no
+//! `StepParams` field. A verify window of M rows (M up to 8) writes KV rows `pos .. pos + M`
+//! before it knows how many are accepted. A rollback is a lower committed count (the KV cache is
+//! never cleared) plus the DeltaNet slot the window needs. `KvPool::capacity` is the `rows`
+//! argument of `step_params::ensure_rows`.
 //!
 //! Sizing is per component, and the DeltaNet pool is indexed by slot.
 
@@ -311,8 +316,8 @@ impl KvPool {
         Ok(layout)
     }
 
-    /// The aligned per-layer stride the pool reserves (K/V and scale planes, alignment
-    /// rounded); the golden pins this and `total` together.
+    /// The aligned per-layer stride the pool reserves (K/V and scale planes, alignment rounded).
+    /// The golden pins this stride and `total` together.
     pub(crate) fn layer_stride(&self) -> usize {
         self.layer_stride
     }
@@ -445,9 +450,9 @@ pub(crate) struct StateLayout {
 }
 
 impl StateLayout {
-    /// Whether `other` holds the same state, however many positions its cache has: the exported
-    /// prefix of one is the import of the other ([`KvPool::prefix_ranges`] keeps the runs in
-    /// the same order).
+    /// Whether `other` holds the same state, however many positions its cache has. The exported
+    /// prefix of one is the import of the other ([`KvPool::prefix_ranges`] keeps the runs in the
+    /// same order).
     pub(crate) fn same_form(&self, other: &Self) -> bool {
         self.delta == other.delta && self.words == other.words && self.kv.same_form(&other.kv)
     }
@@ -488,10 +493,11 @@ impl StateLayout {
     /// Persistence [`SlabLayout`] of `positions` committed rows in a pinned specialist slab
     /// (`[slot 0 of DeltaPool | KvPool]`).
     ///
-    /// Leading object(s) are [`ObjectRole::FixedState`] (`"deltanet"`), balanced-striped when
-    /// larger than `FIXED_STATE_STRIPE_BYTES` (8 MiB), followed by [`ObjectRole::Pages`] objects
-    /// derived from [`StepStateLayout::slab_layout_unstriped`] (prefix-striped at 8 MiB when spare
-    /// dependency slots allow) so object byte lengths are independent of the process KV capacity.
+    /// Leading object(s) are [`ObjectRole::FixedState`] (`"deltanet"`), balanced-striped above
+    /// `FIXED_STATE_STRIPE_BYTES` (8 MiB). Next come [`ObjectRole::Pages`] objects derived from
+    /// [`StepStateLayout::slab_layout_unstriped`]. Prefix striping at 8 MiB applies with spare
+    /// dependency slots available (for objects above that size). Thus object byte lengths stay
+    /// independent of the process KV capacity.
     pub(crate) fn entry_slab(&self, positions: usize) -> Result<SlabLayout, EngError> {
         let delta_bytes = self
             .delta

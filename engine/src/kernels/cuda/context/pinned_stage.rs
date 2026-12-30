@@ -1,13 +1,12 @@
 //! Arena stage 1: the pinned staging slot for dense-weight uploads.
 //!
-//! Scoped projections keep the private upload guard through the synchronous
-//! consumer. The retained allocation grows; the valid payload remains exact.
-//! WHY: the pageable path allocates, copies and synchronizes per call at a
-//! measured 0.6 GB/s; a reused page-locked slot lets the DMA engine read
-//! host memory directly and pays the allocation only on a grow.
-//! HOW: the native entry copies the payload into the pinned buffer, issues
-//! the async device copy on the ABI default stream and waits for that stream
-//! only, so the pinned bytes are never read by a DMA while being written.
+//! Scoped projections keep the private upload guard through the synchronous consumer. The retained
+//! allocation grows. The valid payload remains exact. WHY: the pageable path allocates, copies
+//! and synchronizes per call at a measured 0.6 GB/s. A reused page-locked slot lets the DMA engine
+//! read host memory directly. The slot pays the allocation only on a grow. HOW: the native entry
+//! copies the payload into the pinned buffer. It issues the async device copy on the ABI default
+//! stream and waits for that stream only. Thus a DMA never reads the pinned bytes while the native
+//! entry writes them.
 
 use std::{cell::Ref, sync::atomic::Ordering};
 
@@ -82,7 +81,7 @@ impl Drop for StageAdmission {
     }
 }
 
-/// Pure slot plan: Some of the new capacity when the payload forces a grow.
+/// Pure slot plan: Some of the new capacity for a payload that forces a grow.
 fn plan(capacity: Option<usize>, bytes: usize) -> Option<usize> {
     match capacity {
         Some(c) if bytes <= c => None,
@@ -204,8 +203,8 @@ impl CudaContext {
 
     /// Dense-weight upload through the pinned staging slot.
     ///
-    /// Empty input and payloads above PINNED_STAGE_LIMIT_BYTES are
-    /// BadRequest; those callers keep the pageable upload path.
+    /// Empty input and payloads above PINNED_STAGE_LIMIT_BYTES are BadRequest. Those callers keep
+    /// the pageable upload path.
     fn upload_pinned(&self, bytes: &[u8]) -> Result<Ref<'_, DeviceBuffer>, EngError> {
         self.ensure_usable()?;
         graph::ensure_closed("a pinned upload")?;

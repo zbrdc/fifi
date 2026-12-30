@@ -1,26 +1,26 @@
 //! Tests (3090) of `quantize_q8_1` (seam 1: the Rust wrapper against the C entry against the
 //! engine's kernel). Device tests assume `--test-threads=1`.
 //!
-//! The kernel is built with the compiler's default arithmetic, so it is the host model of the
-//! active Q8_1 block rule, operation for operation: `reference_block` restates both the default
+//! The kernel is built with the compiler's default arithmetic. Thus it is the host model of the
+//! active Q8_1 block rule, operation for operation. `reference_block` restates the default
 //! fp16-scale ties-to-even rule (`FIFI_CUDA_Q8_1_ROUNDED=1`) and the legacy IEEE-`d`
-//! half-away-from-zero rule (`FIFI_CUDA_Q8_1_ROUNDED=0`), both with zeroed unused `ds.y` (no
-//! reader consumes `ds.y`). The device test
-//! asserts the BYTES of every block against it:
-//! - the padded tail of every row is exactly zero (the kernel writes it: a value past the live
-//!   width is read as 0, which gives d = 0, q = 0, s = 0), all-zero blocks are exactly zero, and
-//!   nothing beyond `q8_1_bytes` is written (canaries);
-//! - a column of denormals is asserted too: its half scale rounds to zero (unused `ds.y` is 0), its
+//! half-away-from-zero rule (`FIFI_CUDA_Q8_1_ROUNDED=0`). Both use zeroed unused `ds.y` because no
+//! reader consumes `ds.y`. The device test asserts the BYTES of every block against it:
+//! - The padded tail of every row is exactly zero (the kernel writes it). A value past the live
+//!   width reads as 0, giving d = 0, q = 0, s = 0. All-zero blocks are exactly zero. The kernel
+//!   writes nothing beyond `q8_1_bytes` (canaries).
+//! - A column of denormals is asserted too. Its half scale rounds to zero (unused `ds.y` is 0). Its
 //!   codes are 0 under default rounded mode (127 under `FIFI_CUDA_Q8_1_ROUNDED=0`) as the model
-//!   gives them, and with a zero scale they dequantize to zero.
+//!   gives them. With a zero scale, they dequantize to zero.
 //!
-//! Not covered: a scale that overflows the half (a value above 8.3e6), NaN and Inf inputs, a
-//! block whose denormal amax mixes exponents, an all-negative-zero block, and k a multiple of 512.
+//! Not covered: a scale that overflows the half (a value above 8.3e6), and NaN and Inf inputs. Also
+//! not covered: a block whose denormal amax mixes exponents, an all-negative-zero block, and k a
+//! multiple of 512.
 //!
-//! Until 2026-11-28 the entry launched the vendored kernel, built with `-use_fast_math`: its f32
-//! scale was up to 3 ulp from the IEEE value and its codes could differ at rounding boundaries,
-//! and this test asserted invariants with a slack of 0.07 of the scale (the 0049 quantizer
-//! sub-check had measured 67 percent bit equal, at most 3 ulp).
+//! Until 2026-11-28, the entry launched the vendored kernel, built with `-use_fast_math`. Its f32
+//! scale was up to 3 ulp from the IEEE value, and its codes could differ at rounding boundaries.
+//! This test asserted invariants with a slack of 0.07 of the scale. The 0049 quantizer sub-check
+//! had measured 67 percent bit equal, at most 3 ulp.
 
 use super::{MAX_ROWS, QuantizeCall, q8_1_bytes, quantize_needs};
 use crate::EngError;
@@ -28,8 +28,8 @@ use crate::kernels::cuda::resident::matvec_q::tests::{Owner, assert_bad_request}
 use crate::kernels::cuda::testkit;
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
 
-/// Values per row of the device test; 2080 pads to 2560, so the tail blocks probe the padding
-/// rule with k % 512 != 0 and k % 32 == 0.
+/// Values per row of the device test. A value of 2080 pads to 2560. Thus the tail blocks probe the
+/// padding rule with k % 512 != 0 and k % 32 == 0.
 const K: usize = 2080;
 
 /// The IEEE host reference of one 32-value block: (d half bits, s half bits (always 0), qs).

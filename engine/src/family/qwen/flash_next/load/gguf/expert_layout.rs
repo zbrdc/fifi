@@ -1,5 +1,5 @@
-//! Stored-byte layouts for GGUF expert records and part-major stack planning.
-//! The stack plan describes kernel byte ranges; it does not allocate or dispatch.
+//! Stored-byte layouts for GGUF expert records and part-major stack planning. The stack plan
+//! describes kernel byte ranges. It does not allocate or dispatch.
 
 use std::ops::Range;
 
@@ -146,8 +146,8 @@ impl<'a> ExpertDeviceStacks<'a> {
         self.buffer.bytes()
     }
 
-    /// Execute a disk-mode pass; the shared policy advances during planning, so
-    /// any subsequent failure poisons it before this method returns.
+    /// Execute a disk-mode pass. The shared policy advances during planning, so any subsequent
+    /// failure poisons it before this method returns.
     pub(in super::super::super) fn step_disk<P: crate::family::expert_bank::SlotPolicy>(
         &mut self,
         stream: &crate::kernels::cuda::DeviceStream,
@@ -196,9 +196,9 @@ impl<'a> ExpertDeviceStacks<'a> {
         Ok(copies)
     }
 
-    /// Read the incoming expert before overwriting its slot. `begin_pass` advances
-    /// shared bank state before copies, so its caller must poison that state on any
-    /// replacement failure and must not expose the new slot row before success.
+    /// Read the incoming expert before overwriting its slot. `begin_pass` advances shared bank
+    /// state before copies. Thus its caller must poison that state on any replacement failure. The
+    /// caller must not expose the new slot row before success.
     pub(in super::super::super) fn replace_from_model(
         &mut self,
         stream: &crate::kernels::cuda::DeviceStream,
@@ -235,7 +235,7 @@ impl<'a> ExpertDeviceStacks<'a> {
         Ok(())
     }
 
-    /// An upload error invalidates that slot, including when the copy failed partway.
+    /// An upload error invalidates that slot, including after a partial copy failure.
     pub(in super::super::super) fn upload(
         &mut self,
         stream: &crate::kernels::cuda::DeviceStream,
@@ -257,7 +257,7 @@ impl<'a> ExpertDeviceStacks<'a> {
         Ok(())
     }
 
-    /// One reusable pinned record feeds all three ordered copies; CUDA stream order guarantees all
+    /// One reusable pinned record feeds all three ordered copies. CUDA stream order guarantees all
     /// three copies complete before any subsequent kernel on `stream` reads `slot`. The caller must
     /// fence `record` before mutating the source slice on the host.
     fn upload_pinned_async(
@@ -345,7 +345,7 @@ impl<'a> ExpertDeviceStacks<'a> {
         Ok(slots)
     }
 
-    /// Derive projection metadata only when the published policy agrees with the device slots.
+    /// Derive projection metadata only for a published policy that agrees with the device slots.
     pub(in super::super::super) fn projection<'b, P: crate::family::expert_bank::SlotPolicy>(
         &'b self,
         state: &'b crate::family::expert_bank::ExpertBankState<P>,
@@ -400,7 +400,8 @@ impl<'a> ExpertDeviceStacks<'a> {
     }
 }
 
-/// Per-layer GGUF refill metadata (precomputed output row counts; zero per-miss layout rescan).
+/// Per-layer GGUF refill metadata with precomputed output row counts and zero per-miss
+/// layout rescan.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in super::super::super) struct PinnedDiskRefill<'a> {
     ctx: &'a crate::kernels::cuda::CudaContext,
@@ -598,8 +599,8 @@ impl ExpertLayout {
         Ok(rows)
     }
 
-    /// Fill a packed host record. Validation precedes reads; an I/O error can still leave
-    /// an already-read prefix in `out`, so callers must discard the whole record on error.
+    /// Fill a packed host record. Validation precedes reads. An I/O error can still leave an
+    /// already-read prefix in `out`, so callers must discard the whole record on error.
     pub(in super::super::super) fn read(
         &self,
         model: &GgufModel,

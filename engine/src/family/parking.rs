@@ -1,13 +1,10 @@
-//! Conversation parking (CPU mechanics): a host byte-budgeted
-//! LRU store of parked conversation states, keyed by identity and
-//! token prefix. The identity is the pack fingerprint (model), the
-//! pinned chat-template digest, the cache-config hash (kv profile,
-//! prefill numeric path, row block, context limit, layer major), the
-//! format version, the profile and the image list; identities are
-//! assembled in `flint::park_identity`. This module is the store, its
-//! exact byte accounting and its tests; the device-side wiring (cut at
-//! the server `keep` position, upload through the pinned staging pair,
-//! adoption as the restored prefix) is not part of this module.
+//! Conversation parking (CPU mechanics): a host byte-budgeted LRU store of parked conversation
+//! states, keyed by identity and token prefix. The identity holds the pack fingerprint (model), the
+//! pinned chat-template digest, the format version, the profile, and the image list. It also holds
+//! the cache-config hash (kv profile, prefill numeric path, row block, context limit, layer major).
+//! `flint::park_identity` assembles identities. This module contains the store, its exact byte
+//! accounting, and its tests. The device-side wiring (cut at the server `keep` position, upload
+//! through the pinned staging pair, and adoption as the restored prefix) is outside this module.
 
 use crate::EngError;
 use crate::family::prefix_index::TokenPrefixIndex;
@@ -15,10 +12,10 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::Arc;
 
-/// The KV profile a park was taken under. A park restores only into the
-/// same profile: parked bytes are the profile's own encoding (q8 codes
-/// stay q8), so cross-profile adoption is refused rather than lossy.
-/// KV dtype stays a per-profile parameter; nothing here locks it.
+/// The KV profile under which a park was taken. A park restores only into the same profile.
+/// Parked bytes keep the profile's own encoding (q8 codes stay q8), so the store refuses
+/// cross-profile adoption instead of making it lossy. KV dtype stays a per-profile parameter.
+/// Nothing here locks it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum ParkProfile {
@@ -49,20 +46,17 @@ pub(crate) struct StagingChunk {
     pub(crate) len: usize,
 }
 
-/// The stable identity half of a park key: everything a restore must
-/// match exactly before token-prefix matching may even look at entries.
-/// `model` is the pack fingerprint (sha256 of the pack's SHA256SUMS
-/// manifest, or of all shards in name order when the pack ships none);
-/// `template` is the chat-template content hash (for `SessionParkStore`,
-/// `park_template_digest(tokenizer_digest, adapter_digest)` binding both
-/// tokenizer and chat-template/adapter identities so neither can alias);
-/// `cache_config` is a hash of everything the payload encoding depends on beside the
-/// profile (serialized row-block size and layout constants) — a
-/// requantized or relaid-out model can never restore another's park,
-/// the same rule as the upstream tier-3 fingerprint; `format` is the
-/// payload layout version. `images` reserves the per-image content
-/// hashes of image turns from the start, so a park that ever carries
-/// images never matches one that does not.
+/// The stable identity half of a park key: everything a restore must match exactly
+/// before token-prefix matching can look at entries. `model` is the pack fingerprint. It is the
+/// sha256 of the pack's SHA256SUMS manifest, or of all shards in name order for a pack without one.
+/// `template` is the chat-template content hash. For `SessionParkStore`,
+/// `park_template_digest(tokenizer_digest, adapter_digest)` binds both tokenizer
+/// and chat-template/adapter identities so neither can alias. `cache_config` is a hash of
+/// everything the payload encoding depends on beside the profile (serialized row-block size
+/// and layout constants). Thus a requantized or relaid-out model can never restore another model's
+/// park, following the upstream tier-3 fingerprint rule. `format` is the payload layout version.
+/// `images` reserves the per-image content hashes of image turns from the start. Thus a park with
+/// images never matches a park without images.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ParkIdentity {
     pub(crate) model: [u8; 32],
@@ -81,19 +75,16 @@ pub(crate) struct ParkKey {
     pub(crate) tokens: Vec<u32>,
 }
 
-/// The park payload layout version. Bump when `ParkedPayload`'s
-/// encoding changes: an old-format park then simply never matches a
-/// new-format identity, so no stale bytes can restore.
+/// The park payload layout version. Bump this value on any change to `ParkedPayload`'s encoding. An
+/// old-format park then never matches a new-format identity, so no stale bytes can restore.
 pub(crate) const PARK_FORMAT_VERSION: u32 = 1;
 
 impl ParkKey {
-    /// Logical byte size this key charges against the park budget: the
-    /// identity's fixed bytes (three 32-byte hashes, the format version
-    /// and the profile tag) plus the variable bytes (4 per token id, 32
-    /// per reserved image hash). Logical, not exact: container and
-    /// struct overhead is not charged. Charging the variable bytes
-    /// bounds key-only growth: no count of tiny parks can grow memory
-    /// outside the budget.
+    /// Logical byte size this key charges against the park budget. It sums the identity's fixed
+    /// bytes (three 32-byte hashes, the format version, and the profile tag) plus the variable
+    /// bytes. The variable bytes are 4 per token id and 32 per reserved image hash. This count is
+    /// logical, not exact: container and struct overhead is not charged. Charging the variable
+    /// bytes bounds key-only growth, so no count of tiny parks can grow memory outside the budget.
     pub(crate) fn byte_len(&self) -> u64 {
         let fixed = 3 * size_of::<[u8; 32]>() + size_of::<u32>() + size_of::<ParkProfile>();
         (fixed
@@ -108,10 +99,9 @@ pub(crate) type ParkedEntryPair = (ParkKey, ParkedPayload);
 /// Shared eviction entry `(key, payload, clean_shadow)` returned without copying payloads.
 pub(crate) type EvictedArcEntry = (Arc<ParkKey>, Arc<ParkedPayload>, bool);
 
-/// The serialized state of a parked conversation: the checkpoint payload
-/// (recurrent/conv/PLE and QSA-ring state) and the K/V rows, both in the
-/// profile's own encoding. `encode`/`decode` round-trip exactly; there is
-/// no lossy step anywhere in the park path.
+/// The serialized state of a parked conversation: the checkpoint payload (recurrent/conv/PLE
+/// and QSA-ring state) and the K/V rows. Both stay in the profile's own encoding. `encode`/`decode`
+/// round-trip exactly. The park path has no lossy step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParkedPayload {
     pub(crate) state: Vec<u8>,
@@ -205,8 +195,8 @@ impl ParkedPayload {
         Ok(chunks)
     }
 
-    /// Reassembles `ParkedPayload` from transferred chunks after D2H capture verification,
-    /// verifying exact coverage without gaps, overlaps, invalid buffer slots, or out-of-bounds writes.
+    /// Reassembles `ParkedPayload` from transferred chunks after a D2H capture check, checking
+    /// exact coverage without gaps, overlaps, invalid buffer slots, or out-of-bounds writes.
     #[cfg(test)]
     pub(crate) fn reassemble_from_chunks(
         state_len: usize,
@@ -380,7 +370,7 @@ enum ParkUndoOp {
     },
 }
 
-/// Delta-sized LIFO undo log for [`ParkStore`] transactions (`O(1)` begin, `O(delta)` rollback).
+/// Delta-sized LIFO undo log for [`ParkStore`] transactions (`O(1)` start, `O(delta)` rollback).
 ///
 /// Avoids cloning `nodes`, `by_key`, or bumping payload `Arc` counts on untouched entries.
 #[derive(Default)]
@@ -395,16 +385,15 @@ impl ParkUndoLog {
 }
 
 /// The host-tier park store: LRU entries under one absolute byte budget
-/// (`conversation_cache_bytes`; 0 = parking off). The store refuses the
-/// park, never the process: when the payload cannot fit even after
-/// evicting every evictable entry, `park` returns false and the store is
-/// unchanged. Accounting is logical bytes: `used_bytes` always
-/// equals the sum of each stored entry's key and payload charge
-/// bytes (container and struct overhead is not counted).
+/// (`conversation_cache_bytes`, where 0 turns parking off). The store refuses the park, never the
+/// process. For a payload that cannot fit even after evicting every evictable entry, `park`
+/// returns false and leaves the store unchanged. Accounting uses logical bytes. `used_bytes`
+/// always equals the sum of each stored entry's key and payload charge bytes (excluding container
+/// and struct overhead).
 pub(crate) struct ParkStore {
     /// Four tier-indexed intrusive LRU doubly-linked lists (`tier_head` = LRU, `tier_tail` = MRU)
     /// ordered `TIER_CLEAN`, `TIER_LIVE`, `TIER_SHARED`, `TIER_PINNED`, with an O(1) key index.
-    /// Cross-tier flag transitions append to the destination tier's MRU tail; undo replays exact
+    /// Cross-tier flag transitions append to the destination tier's MRU tail. Undo replays exact
     /// prior `(prev, next)` placement within the original tier.
     nodes: Vec<Option<ParkNode>>,
     free: Vec<usize>,
@@ -557,8 +546,8 @@ impl ParkStore {
         self.push_tail(idx, tier);
     }
 
-    /// Applies `update` to `(clean_shadow, shared_hot, pinned)` for `key`, moving it between tier
-    /// lists on tier change and recording the prior state in `undo` when supplied.
+    /// Applies `update` to `(clean_shadow, shared_hot, pinned)` for `key`. It moves the entry
+    /// between tier lists on a tier change. It records the prior state in a supplied `undo` log.
     pub(crate) fn set_flags_logged(
         &mut self,
         key: &ParkKey,
@@ -758,9 +747,9 @@ impl ParkStore {
     /// order (Tier 0 `clean_shadow` -> Tier 1 single-anchor -> Tier 2 `shared_hot`) without
     /// cloning the store or bumping payload `Arc` counts.
     ///
-    /// Returns `true` iff `key` with `charge` fits while every evicted victim satisfies `pred`.
-    /// Runs in `O(1)` when free space suffices and `O(victims)` otherwise, never scanning
-    /// pinned or higher-tier blocks.
+    /// Returns `true` iff `key` with `charge` fits while every evicted victim satisfies `pred`. It
+    /// runs in `O(1)` with sufficient free space and `O(victims)` otherwise. It never scans pinned
+    /// or higher-tier blocks.
     pub(crate) fn can_evict_to_fit_matching(
         &self,
         key: &ParkKey,
@@ -847,7 +836,7 @@ impl ParkStore {
         false
     }
 
-    /// Updates `clean_shadow` on the entry matching `key`; returns `false` if absent.
+    /// Updates `clean_shadow` on the entry matching `key`. Returns `false` for an absent key.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn set_clean_shadow(&mut self, key: &ParkKey, clean: bool) -> bool {
         self.set_clean_shadow_logged(key, clean, None)
@@ -886,7 +875,7 @@ impl ParkStore {
     }
 
     /// Free budget bytes plus the charge of the contiguous LRU victim prefix satisfying `pred`
-    /// across Tier 0, Tier 1 (and Tier 2 when `allow_shared_hot`), stopping at the first mismatch.
+    /// across Tier 0, Tier 1, and Tier 2 (for `allow_shared_hot`). Stops at the first mismatch.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn evictable_matching_prefix_bytes(
         &self,
@@ -968,7 +957,7 @@ impl ParkStore {
         self.shared_unpinned_bytes = snap.shared_unpinned_bytes;
     }
 
-    /// Returns `Some(clean_shadow)` if `key` is resident in the store.
+    /// Returns `Some(clean_shadow)` for a `key` resident in the store.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn is_clean_shadow(&self, key: &ParkKey) -> Option<bool> {
         let &idx = self.by_key.get(key)?;
@@ -1022,21 +1011,18 @@ impl ParkStore {
         (self.budget - self.used) + self.clean_unpinned_bytes
     }
 
-    /// Parks `payload` under `key`. The charge is the payload plus the
-    /// key's bytes, evicting LRU entries until it fits; refuses (returns
-    /// false, store otherwise unchanged) when the charge alone exceeds
-    /// the budget — for budget 0 that is every park, since any key
-    /// charges at least its fixed bytes (parking off). Replacing the same
-    /// key charges only once and a refused replacement keeps the old
-    /// entry.
+    /// Parks `payload` under `key`. The charge is the payload bytes plus the key bytes. The store
+    /// evicts LRU entries until the charge fits. For a charge exceeding the budget, the store
+    /// refuses (returns false, store otherwise unchanged). At budget 0, this refuses every park
+    /// because any key charges at least its fixed bytes (parking off). Replacing the same key
+    /// charges only once, and a refused replacement keeps the old entry.
     pub(crate) fn park(&mut self, key: ParkKey, payload: ParkedPayload) -> bool {
         self.park_with_evictions(key, payload).is_ok()
     }
 
-    /// Parks `payload` under `key`, returning any LRU entries evicted to stay
-    /// within the byte budget. Returns `Err((key, payload))` unchanged when the
-    /// single entry charge exceeds the store budget.
-    /// A `(ParkKey, ParkedPayload)` entry returned on eviction or refusal.
+    /// Parks `payload` under `key` and returns any LRU entries evicted to stay within the byte
+    /// budget. For a single entry charge exceeding the store budget, returns `Err((key, payload))`
+    /// unchanged. A `(ParkKey, ParkedPayload)` entry returned on eviction or refusal.
     pub(crate) fn park_with_evictions(
         &mut self,
         key: ParkKey,

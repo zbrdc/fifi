@@ -1,34 +1,33 @@
-//! Safe launch wrapper of the chunk attention preparation: per-head RMSNorm of the q and k
-//! rows with the learned weights, NEOX rope over the first `n_rot` dimensions at the position
-//! `p0 + t` of token `t`, the f32 `q` output, and the k rows (after the norm and the rope)
-//! plus the unchanged v rows written to the fp16 cache planes ([`PrepChunkMode::AppendFp16`])
-//! or to f32 rows ([`PrepChunkMode::RowsOut`], the input contract of `kv8_append`'s chunk
-//! entry).
+//! Safe launch wrapper of the chunk attention preparation. It applies per-head RMSNorm to the q
+//! and k rows with the learned weights. It applies NEOX rope over the first `n_rot` dimensions at
+//! the position `p0 + t` of token `t`. It produces the f32 `q` output. It writes the k rows (after
+//! the norm and the rope) plus the unchanged v rows. The target is the fp16 cache planes
+//! ([`PrepChunkMode::AppendFp16`]) or f32 rows ([`PrepChunkMode::RowsOut`], the input contract of
+//! `kv8_append`'s chunk entry).
 //!
-//! The math is a byte-for-byte re-expression of the vendored `attn_prep`, which stays
-//! decode-only: it reads the device `pos` word and ORs mask 4 of `StepParams.status`
-//! (`attn_prep.cu:23`). This chunk form takes `p0` and `m` as launch arguments (prefill reads
-//! and writes no `StepParams` field), and the row layout and byte helpers are `attn_prep`'s
-//! (shared, not duplicated). The optional `inv_freq` table replaces the derived rope frequency
-//! of every rotated pair with its `n_rot / 2` entries (SenseNova-Loop's YaRN rope); `None` keeps
-//! the `rope_base` form bit for bit.
+//! The math is a byte-for-byte re-expression of the vendored `attn_prep`, which stays decode-only.
+//! It reads the device `pos` word and ORs mask 4 of `StepParams.status` (`attn_prep.cu:23`). This
+//! chunk form takes `p0` and `m` as launch arguments (prefill reads and writes no `StepParams`
+//! field). The row layout and byte helpers are `attn_prep`'s (shared, not duplicated). The optional
+//! `inv_freq` table replaces the derived rope frequency of every rotated pair with its `n_rot / 2`
+//! entries (SenseNova-Loop's YaRN rope). `None` keeps the `rope_base` form bit for bit.
 //!
-//! [`CudaContext::attn_prep_chunk`] queues one kernel on a [`DeviceStream`] and returns. The
-//! call allocates nothing, copies nothing and never synchronizes; a fault in the queued work
-//! surfaces at the next synchronize of the stream and latches the backend there.
+//! [`CudaContext::attn_prep_chunk`] queues one kernel on a [`DeviceStream`] and returns. The call
+//! allocates nothing, copies nothing and never synchronizes. A fault in the queued work surfaces at
+//! the next synchronize of the stream and latches the backend there.
 //!
-//! The device re-check (the vendored form): a `p0` outside `0..=rows - m` makes the launch
-//! write no cache row and no k/v row, sets every `q` element to NaN and ORs mask 8 of the
-//! optional prefill status word (the word is NOT `StepParams.status`). The host cannot reach
-//! that path with bad bounds — this wrapper and the C entry each refuse them first — so the
+//! The device re-check uses the vendored form. A `p0` outside `0..=rows - m` makes the launch write
+//! no cache row and no k/v row. It also sets every `q` element to NaN and ORs mask 8 of the
+//! optional prefill status word. The word is NOT `StepParams.status`. The host cannot reach
+//! that path with bad bounds — this wrapper and the C entry each refuse them first. Thus the
 //! fault-qualification child of the native module exercises it in the tests.
 //!
-//! Every argument is checked here, before any native call, and refused as `BadRequest`:
-//! the rules below mirror `valid_attn_prep_chunk` of `attn_prep_chunk.cu`, so the native
-//! entry cannot return `INVALID_ARGUMENT` (which would latch the backend). Local rules carry
-//! the tag `attn_prep_chunk: <rule>`; size, alignment and overlap are refused by
-//! `require_fit` and `require_apart` with their own texts. The mode/NULL consistency rule is
-//! carried by [`PrepChunkMode`]: the unused pointer pair cannot be given from Rust.
+//! Every argument is checked here, before any native call, and refused as `BadRequest`. The rules
+//! below mirror `valid_attn_prep_chunk` of `attn_prep_chunk.cu`, so the native entry cannot return
+//! `INVALID_ARGUMENT` (which would latch the backend). Local rules carry the tag
+//! `attn_prep_chunk: <rule>`. Size, alignment and overlap are refused by `require_fit`
+//! and `require_apart` with their own texts. The mode/NULL consistency rule is carried by
+//! [`PrepChunkMode`]: the unused pointer pair cannot be given from Rust.
 
 use std::ffi::c_int;
 
@@ -51,10 +50,11 @@ pub(crate) const MAX_N_HEAD: usize = 256;
 pub(crate) const MAX_N_KV_HEAD: usize = 64;
 pub(crate) const MAX_ROWS: usize = (1 << 30) - 1;
 
-/// Geometry of one chunk preparation: `m` tokens at the positions `p0 .. p0 + m`, `n_head`
-/// query heads over `n_kv_head` kv heads, the head size (`128` or `256`), the rotated dimensions
-/// `n_rot` (`0` for NoPE or a power of two in `2..=head_dim`), whether `proj` carries a gate,
-/// the cache slot mode (`Position` or `Ring`), the cache length `rows`, and row stride `ld`.
+/// Geometry of one chunk preparation: `m` tokens at the positions `p0 .. p0 + m`, and `n_head`
+/// query heads over `n_kv_head` kv heads. It specifies the head size (`128` or `256`) and the
+/// rotated dimensions `n_rot` (`0` for NoPE or a power of two in `2..=head_dim`). It also specifies
+/// whether `proj` carries a gate, the cache slot mode (`Position` or `Ring`), the cache length
+/// `rows`, and row stride `ld`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttnPrepChunkShape {
     pub(crate) m: usize,
@@ -91,15 +91,15 @@ pub(crate) enum PrepChunkMode<'b> {
 
 /// One chunk preparation call. All ranges are device ranges of this context.
 ///
-/// - `proj`: f32 `[m][ld]` with `ld >= (n_head * 2 + n_kv_head * 2) * 256`, 4-byte aligned;
-///   per q head `[q 256 | gate 256]` (the gate half is not read here), then the k heads, then
-///   the v heads. The row layout is `attn_prep`'s.
+/// - `proj`: f32 `[m][ld]` with `ld >= (n_head * 2 + n_kv_head * 2) * 256`, 4-byte aligned. Per q
+///   head comes `[q 256 | gate 256]` (the gate half is not read here), then the k heads, then the v
+///   heads. The row layout is `attn_prep`'s.
 /// - `norms`: the per-head RMSNorm weights of the query and key heads, f32 256 each, 4-byte
-///   aligned; they may alias each other. `None` for a layer whose heads are not normalized:
-///   q and k go to the rope as they are.
-/// - `q`: f32 `[m][n_head][256]`, 16-byte aligned; NaN on a refused launch.
-/// - `status`: `None`, or one device `i32` — the prefill status word — that receives mask 8
-///   on a refused launch and is untouched by a valid one.
+///   aligned. They may alias each other. `None` for a layer whose heads are not normalized: q and k
+///   go to the rope as they are.
+/// - `q`: f32 `[m][n_head][256]`, 16-byte aligned. NaN on a refused launch.
+/// - `status`: `None`, or one device `i32` — the prefill status word — that receives mask 8 on a
+///   refused launch and is untouched by a valid one.
 pub(crate) struct AttnPrepChunkCall<'b> {
     pub(crate) shape: AttnPrepChunkShape,
     pub(crate) rope: RopeParams,
@@ -130,9 +130,9 @@ fn ranged(tag: &str, value: usize, low: usize, high: usize) -> Result<c_int, Eng
     to_int(tag, value)
 }
 
-/// Checks every shape rule and converts the integers once, so that no conversion can fail
-/// inside the launch closure. Each refusal carries the tag `attn_prep_chunk: <rule>`; the
-/// p0 bound is checked on the 64-bit sum `p0 + m`.
+/// Checks every shape rule and converts the integers once, so that no conversion can fail inside
+/// the launch closure. Each refusal carries the tag `attn_prep_chunk: <rule>`. The p0 bound is
+/// checked on the 64-bit sum `p0 + m`.
 pub(in crate::kernels::cuda) fn check_shape(
     shape: &AttnPrepChunkShape,
     mode: c_int,
@@ -313,18 +313,18 @@ fn check_apart(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
 }
 
 impl CudaContext {
-    /// Queues the chunk attention preparation of `call` on `stream`: RMSNorm and rope of
-    /// every q and k head at the positions `p0 .. p0 + m`, the `q` output, and the k/v rows
-    /// appended to the fp16 caches or written to f32 rows by the mode. Returns when the
-    /// kernel is queued; the outputs are valid after the stream drained.
+    /// Queues the chunk attention preparation of `call` on `stream`. This applies RMSNorm and rope
+    /// to every q and k head at the positions `p0 .. p0 + m`, and produces the `q` output. The k/v
+    /// rows are appended to the fp16 caches or written to f32 rows by the mode. Returns after the
+    /// kernel is queued. The outputs are valid after the stream drained.
     ///
-    /// A `p0` outside `0..=rows - m` is refused here (and by the C entry, and re-checked on
-    /// the device, where it writes no KV row, NaN `q` and mask 8 of the optional status word).
+    /// A `p0` outside `0..=rows - m` is refused here and by the C entry. It is also re-checked on
+    /// the device, where it writes no KV row, NaN `q` and mask 8 of the optional status word.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// buffer or stream of another context, a shape, rope scalar or mode the kernel refuses,
-    /// a `p0 + m` outside the cache, a range that is too short or misaligned, and a written
-    /// range that overlaps another range of the call.
+    /// Returns `BadRequest`, before any native call and with the backend unchanged, for invalid
+    /// calls. Those are a buffer or stream of another context, or a shape, rope scalar or mode the
+    /// kernel refuses. They also include a `p0 + m` outside the cache, or a range that is too short
+    /// or misaligned. A written range that overlaps another range of the call is also refused.
     pub(crate) fn attn_prep_chunk(
         &self,
         stream: &DeviceStream,

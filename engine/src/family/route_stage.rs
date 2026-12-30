@@ -1,15 +1,15 @@
-//! The per-step routing store of the capture-preserving telemetry stage
-//! (`Q36_ROUTE_STAGE=1`). The CUDA step
-//! D2D-copies each MoE layer's router picks (ids, weights, shared gate) into a staging buffer as
-//! part of its ordinary enqueued work — launch-only copies, legal inside a graph capture, so a
-//! captured step refreshes the stage on every replay — and reads the whole buffer back once per
-//! token, after the step's own read-back (the stream is drained by then; the copy rides that
-//! sync). The host side keeps the last [`RING_STEPS`] steps in a process-wide ring, newest last,
-//! for the server packet of a later slice and for the bench-side sanity log.
+//! The per-step routing store of the capture-preserving telemetry stage (`Q36_ROUTE_STAGE=1`). The
+//! CUDA step D2D-copies each MoE layer's router picks into a staging buffer as part of its ordinary
+//! enqueued work. The picks hold ids, weights, and the shared gate. These copies are launch-only,
+//! legal inside a graph capture, so a captured step refreshes the stage on every replay. The step
+//! reads the whole buffer back once per token, after the step's own read-back. The stream has
+//! drained by then, so the copy rides that sync. The host side keeps the last [`RING_STEPS`] steps
+//! in a process-wide ring, newest last. It keeps them for the server packet of a later slice
+//! and for the bench-side sanity log.
 //!
-//! The ring is process-wide like the layer-trace counters: every session and warm-up step
-//! advances [`NEXT`], and concurrent decode sessions interleave (one engine, one decode step in
-//! practice). When off, a step carries one env read at construction and `Option` checks.
+//! The ring is process-wide like the layer-trace counters. Every session and warm-up step advances
+//! [`NEXT`]. Concurrent decode sessions interleave (one engine, one decode step in practice). With
+//! the stage off, a step carries one env read at construction and `Option` checks.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -28,8 +28,8 @@ pub(crate) struct LayerPicks {
 /// The env opt-in: `1` arms the stage, any other value (including unset) leaves it off.
 pub(crate) const VAR: &str = "Q36_ROUTE_STAGE";
 
-/// How many steps the ring keeps; older steps fall off the front. One step of the 35B model is
-/// 40 layers x 68 bytes of picks, so the cap is a few KiB.
+/// How many steps the ring keeps. Older steps fall off the front. One step of the 35B model is 40
+/// layers x 68 bytes of picks, so the cap is a few KiB.
 pub(crate) const RING_STEPS: usize = 16;
 
 /// The parse of [`VAR`], separate from the env read so tests can cover it.
@@ -37,9 +37,9 @@ pub(crate) fn enabled(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-/// The stage's build-time facts (MoE layer count, top-k, expert count), set once when the stage
-/// is allocated: the server packet reports them so the view's color scale and summaries do not
-/// guess them from the ids. First engine wins; one process serves one shape through this ring.
+/// The stage's build-time facts (MoE layer count, top-k, expert count), set once at stage
+/// allocation. The server packet reports these facts so the view's color scale and summaries do not
+/// guess them from the ids. The first engine wins. One process serves one shape through this ring.
 static FACTS: OnceLock<(usize, usize, usize)> = OnceLock::new();
 
 /// Records the facts alongside stage allocation.
@@ -62,7 +62,7 @@ pub(crate) fn begin_step() -> u32 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Stores one step's picks; the ring drops the oldest beyond [`RING_STEPS`].
+/// Stores one step's picks. The ring drops the oldest beyond [`RING_STEPS`].
 pub(crate) fn store(step: u32, picks: Vec<LayerPicks>) {
     if let Ok(mut ring) = RING.lock() {
         ring.push_back((step, picks));

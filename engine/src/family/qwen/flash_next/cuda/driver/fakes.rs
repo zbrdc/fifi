@@ -1,8 +1,8 @@
 //! Fakes of the two collaborators of the driver, for host tests of the sequence.
 //!
-//! The device keeps a stream of four floats; layer `l` at position `p` adds `l + 1 + p` to every
-//! value; the logits row has [`LOGITS`] values and value `i` is `stream[0] * i`, so the greedy pick
-//! of a positive stream is the last id of the row, which lies above the sampler vocabulary.
+//! The device keeps a stream of four floats. Layer `l` at position `p` adds `l + 1 + p` to every
+//! value. The logits row has [`LOGITS`] values, and value `i` is `stream[0] * i`. Thus the greedy
+//! pick of a positive stream is the last id of the row, which lies above the sampler vocabulary.
 
 use std::ops::Range;
 
@@ -45,7 +45,7 @@ pub(in super::super) struct FakeDevice {
     /// Every call, in order.
     pub(in super::super) log: Vec<String>,
     pub(in super::super) stream: Vec<f32>,
-    /// The fixed-state image a resume reads and installs (one blob; the fake has no slots).
+    /// The fixed-state image a resume reads and installs as one blob. The fake has no slots.
     pub(in super::super) fixed: Vec<u8>,
     /// The call that fails (its log name), once.
     pub(in super::super) fail: Option<&'static str>,
@@ -207,9 +207,9 @@ impl super::StateIo for FakeDevice {
     }
 }
 
-/// The chunk fake: `m` rows of the stream; layer `l` at position `p` adds `l + 1 + p + row` to
-/// every value of row `row`, so a row carries its own index and the PLE roundtrip is checkable
-/// per row. The logits row follows the LAST row, as the head does.
+/// The chunk fake holds `m` rows of the stream. Layer `l` at position `p` adds `l + 1 + p + row` to
+/// every value of row `row`. Thus each row carries its own index, and the PLE roundtrip is
+/// checkable per row. The logits row follows the LAST row, as the head does.
 #[derive(Default)]
 pub(in super::super) struct FakeChunkDevice {
     /// Every call, in order.
@@ -386,8 +386,8 @@ impl ChunkDevice for FakeChunkDevice {
         self.step("health", String::new())
     }
 
-    /// Logs like every other call, so the boundary-order test can see the drain between the
-    /// phases; the `fail` mechanism covers a failing drain by name.
+    /// Logs like every other call, so the boundary-order test can see the drain between the phases.
+    /// The `fail` mechanism covers a failing drain by name.
     fn drain(&mut self) -> Result<(), EngError> {
         self.step("drain", String::new())
     }
@@ -410,7 +410,7 @@ pub(in super::super) struct FakeFeeds {
     pub(in super::super) fail_begin: Option<u32>,
     /// Fails the PLE update.
     pub(in super::super) fail_update: bool,
-    /// The width of the update (the stream's, unless a test breaks it).
+    /// The width of the update (the stream's width, except in a test that breaks it).
     pub(in super::super) update_width: Option<usize>,
     pub(in super::super) start_width: Option<usize>,
 }

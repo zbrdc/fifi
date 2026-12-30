@@ -1,28 +1,28 @@
 //! The tiled matmul against one expert of a stack, with the expert id read from device memory
-//! when the kernel runs (`kern::matmul_expert`).
+//! during kernel execution (`kern::matmul_expert`).
 //!
 //! [`CudaContext::matmul_expert`] queues the vendored kernel on a [`DeviceStream`] and returns
-//! when it is queued. It allocates nothing, copies nothing and never synchronizes; a fault in the
+//! after queuing it. It allocates nothing, copies nothing and never synchronizes. A fault in the
 //! queued work surfaces at the next synchronize of the stream. `ids[slot]` is read by the kernel,
-//! so a captured graph needs no host-known id and the ids buffer may be rewritten between two
-//! launches. The host never reads an id: one outside `0..count` makes the kernel write NaN to
-//! every output and read no weight.
+//! so a captured graph needs no host-known id. The ids buffer may be rewritten between two
+//! launches. The host never reads an id: one outside `0..count` makes the kernel write NaN to every
+//! output and read no weight.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from the
-//! native layer other than an allocation failure latches the backend terminal. In order: the
-//! backend is usable; `ids`, `xf`, `y` and the stack belong to this context; `experts` divides
-//! the weight into experts of whole 8-row groups; `1 <= count <= experts`; `ids` holds
-//! `slot + 1` ints at a 4-byte offset; `m` is in `1..=8` and the shape does not split along k
-//! (the vendored `split_k` decides, through the adapter); `xf` and `y` hold what the call uses;
+//! Every refusal is a `BadRequest` and happens before any native call. A status from the native
+//! layer other than an allocation failure latches the backend terminal. The checks run in order.
+//! The backend is usable. `ids`, `xf`, `y` and the stack belong to this context. `experts`
+//! divides the weight into experts of whole 8-row groups. `1 <= count <= experts`. `ids` holds
+//! `slot + 1` ints at a 4-byte offset. `m` is in `1..=8`, and the shape does not split along k
+//! (the vendored `split_k` decides, through the adapter). `xf` and `y` hold what the call uses.
 //! `y`, which the kernel writes, overlaps neither `xf`, the experts' tiles nor the ids. A refused
 //! call changes nothing.
 //!
-//! The weight type picks the kernel: a Q5_0 stack runs the own kernel of
-//! `native/resident/matmul_q5_0.cu`, every other type the vendored `matmul_expert`. Q5_0 is a
-//! weight format, not another operation, so the resident step calls this one method whatever the
-//! type. The checks above are shared; only the shape rule differs (`q5_0_shape_ok`: k a multiple
-//! of 128, no split along k) and `xf` holds a row of `native::activation_k` values (K = 896 gives
-//! a 1024-wide fragment-order buffer with a zero tail the kernel never reads).
+//! The weight type picks the kernel. A Q5_0 stack runs the own kernel of
+//! `native/resident/matmul_q5_0.cu`, and every other type runs the vendored `matmul_expert`. Q5_0
+//! is a weight format, not another operation, so the resident step calls this one method whatever
+//! the type. The checks above are shared. Only the shape rule differs (`q5_0_shape_ok`: k a
+//! multiple of 128, no split along k). `xf` holds a row of `native::activation_k` values.
+//! K = 896 gives a 1024-wide fragment-order buffer with a zero tail the kernel never reads.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
@@ -41,8 +41,8 @@ use crate::kernels::cuda::{
 /// The most tokens an expert launch takes (`kernels.h`).
 const MAX_EXPERT_TOKENS: usize = 8;
 
-/// Which expert of a stack: expert `ids[slot]`, read on the device when the kernel runs, valid in
-/// `0..count`.
+/// Which expert of a stack: expert `ids[slot]`, read on the device during kernel execution, valid
+/// in `0..count`.
 pub(crate) struct ExpertSelect<'b> {
     pub(crate) ids: DeviceRange<'b>,
     pub(crate) slot: usize,
@@ -170,10 +170,10 @@ fn check_shape(ty: TiledType, m: usize, rows: usize, k: usize) -> Result<(), Eng
     Ok(())
 }
 
-/// `BadRequest` unless every value the native layer converts to a C int fits one. A failed
-/// conversion there is an adapter failure and latches the backend, so a caller mistake such as
-/// a huge `slot` (which `require_fit` alone only bounds by the size of the ids range) must stop
-/// here. Checked: slot, count, rows, k and m (the five conversions of `call_args`).
+/// `BadRequest` for any value the native layer converts to a C int that does not fit one. A failed
+/// conversion there is an adapter failure and latches the backend. Thus a caller mistake such as a
+/// huge `slot` must stop here. `require_fit` alone only bounds slot by the size of the ids range.
+/// Checked: slot, count, rows, k and m (the five conversions of `call_args`).
 fn check_c_ints(values: &[(&str, usize)]) -> Result<(), EngError> {
     for &(name, value) in values {
         if i32::try_from(value).is_err() {

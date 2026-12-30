@@ -1,18 +1,18 @@
 //! Owned page-locked storage for stream-ordered device/host transfers.
 //!
-//! WHAT: [`PinnedBuf`] generalises [`super::pinned::PinnedWord`] from 8 bytes to any size and from
-//! one copy to several copies into disjoint ranges before one event. WHY: the tiered step
-//! reads the normed row, the router ids and the router weights of every layer back to the host
-//! (about 8 KB) and must do it without a caller convention that makes a safe API unsound.
+//! WHAT: [`PinnedBuf`] generalises [`super::pinned::PinnedWord`] from 8 bytes to any size. It also
+//! generalises from one copy to several copies into disjoint ranges before one event. WHY: the
+//! tiered step reads the normed row, router ids, and router weights of every layer back to the host
+//! (about 8 KB). It must do so without a caller convention that makes a safe API unsound.
 //!
-//! Soundness is enforced, not documented. Both pinned copy entries take `&mut PinnedBuf`
-//! and record the stream id and sequence of the LAST transfer. Host reads and writes refuse
-//! while a transfer is outstanding. [`PinnedBuf::wait`] clears the outstanding state only for an event
-//! recorded on that stream at or after the last copy, after synchronizing it. All copies in
-//! flight must share one stream (a copy on another stream is refused), so one event proves
-//! them all. Dropping the buffer goes through [`super::stream::release`]: the
-//! native free waits for the whole device first, and when that wait fails nothing is freed
-//! (the pages are leaked) and the backend latches terminal, exactly as for the pinned word.
+//! Soundness is enforced, not documented. Both pinned copy entries take `&mut PinnedBuf` and record
+//! the stream id and sequence of the LAST transfer. Host reads and writes refuse while a transfer
+//! is outstanding. [`PinnedBuf::wait`] clears the outstanding state only for an event recorded on
+//! that stream at or after the last copy, after synchronizing it. All copies in flight must share
+//! one stream (a copy on another stream is refused), so one event proves them all. Dropping the
+//! buffer goes through [`super::stream::release`]. The native free waits for the whole device
+//! first. On a failed wait, nothing is freed (the pages are leaked) and the backend latches
+//! terminal, exactly as for the pinned word.
 //!
 //! The memory is zeroed at allocation, so a read of an untouched range returns zeros
 //! rather than indeterminate bytes. Inside a capture window the buffer can neither be allocated
@@ -37,8 +37,8 @@ pub(crate) struct PinnedBuf {
     bytes: usize,
     /// Stream id and sequence of the last transfer that no waited event has covered yet.
     pending: Option<(u64, u64)>,
-    /// Whether a device-to-host copy ever targeted this buffer; a buffer the device only reads
-    /// can be viewed by the host while host-to-device copies are in flight.
+    /// Whether a device-to-host copy ever targeted this buffer. The host can view a buffer that the
+    /// device only reads while host-to-device copies are in flight.
     device_written: bool,
     _thread_confined: PhantomData<*const ()>,
 }
@@ -69,13 +69,13 @@ impl CudaContext {
         })
     }
 
-    /// Queues a copy of `src` into `dst` at byte `dst_offset` on `stream`, behind the work
-    /// queued earlier on it. The copy has not finished when the call returns.
+    /// Queues a copy of `src` into `dst` at byte `dst_offset` on `stream`, behind the work queued
+    /// earlier on it. The copy has not finished on return.
     ///
-    /// Returns `BadRequest` for an empty `src`, a range that ends past `dst`, a stream, buffer
-    /// or pinned buffer of another adapter, a call inside a capture window, and a copy while an
-    /// earlier copy into `dst` is outstanding on ANOTHER stream (one event could not cover
-    /// both).
+    /// Returns `BadRequest` for an empty `src`, a range that ends past `dst`, or a call inside a
+    /// capture window. It also returns that error for a stream, buffer, or pinned buffer of another
+    /// adapter. It also refuses a copy while an earlier copy into `dst` is outstanding on ANOTHER
+    /// stream (one event could not cover both).
     pub(crate) fn copy_to_pinned(
         &self,
         stream: &DeviceStream,
@@ -114,7 +114,7 @@ impl CudaContext {
         Ok(())
     }
 
-    /// Queues pinned-host bytes into a device range; a waited event must cover the transfer.
+    /// Queues pinned-host bytes into a device range. A waited event must cover the transfer.
     pub(crate) fn copy_from_pinned(
         &self,
         stream: &DeviceStream,
@@ -150,7 +150,7 @@ impl CudaContext {
 }
 
 impl PinnedBuf {
-    /// Writes host bytes only when no transfer can still access this storage.
+    /// Writes host bytes only while no transfer can still access this storage.
     pub(crate) fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), EngError> {
         ensure_usable(&TERMINAL)?;
         ensure_closed("a pinned write")?;
@@ -215,7 +215,7 @@ impl PinnedBuf {
         self.bytes
     }
 
-    /// The id of the stream holding this buffer's outstanding copy, if any. Read-only.
+    /// The id of the stream holding this buffer's outstanding copy, or none. Read-only.
     pub(crate) fn pending_stream(&self) -> Option<u64> {
         self.pending.map(|(id, _)| id)
     }
@@ -227,8 +227,8 @@ impl PinnedBuf {
         self.pending.is_some()
     }
 
-    /// Proves completion on the copy's owning stream, including when no copy is pending.
-    /// A failed synchronization leaves the obligation intact; this does not forge an event mark.
+    /// Proves completion on the copy's owning stream, including with no pending copy. A failed
+    /// synchronization leaves the obligation intact. This does not forge an event mark.
     pub(crate) fn synchronize(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
         ensure_usable(&TERMINAL)?;
         ensure_closed("a pinned synchronize")?;
@@ -241,7 +241,7 @@ impl PinnedBuf {
         Ok(())
     }
 
-    /// Marks any outstanding copy on `stream` complete, synchronizing `stream` only when it has
+    /// Marks any outstanding copy on `stream` complete. It synchronizes `stream` only for a stream
     /// not already synchronized at or after that copy's enqueue sequence.
     pub(crate) fn complete(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
         ensure_usable(&TERMINAL)?;
@@ -272,9 +272,10 @@ impl PinnedBuf {
 
     /// Waits for `event` and marks every transfer of the buffer as finished.
     ///
-    /// Returns `BadRequest` unless a copy is outstanding and `event` was last recorded on the
-    /// stream of that copy at or after the last copy was enqueued, and for an event of another
-    /// adapter. A refusal leaves the copy outstanding, so a correct event can still release it.
+    /// Returns `BadRequest` with no outstanding copy or for an event of another adapter. It also
+    /// returns that error for an `event` not last recorded on the copy's stream at or after the
+    /// last copy enqueue. A refusal leaves the copy outstanding, so a correct event can still
+    /// release it.
     pub(crate) fn wait(&mut self, event: &DeviceEvent) -> Result<(), EngError> {
         self.check_event(event)?;
         event.synchronize()?;
@@ -282,9 +283,9 @@ impl PinnedBuf {
         Ok(())
     }
 
-    /// Non-blocking completion check: releases the pinned buffer and returns `Ok(true)` once
-    /// `event` (covering the buffer's pending transfer) has completed; returns `Ok(false)` while
-    /// the transfer is still in flight.
+    /// Non-blocking completion check: releases the pinned buffer and returns `Ok(true)`
+    /// after `event` (covering the buffer's pending transfer) completes. Returns `Ok(false)`
+    /// while the transfer is still in flight.
     pub(crate) fn try_wait(&mut self, event: &DeviceEvent) -> Result<bool, EngError> {
         self.check_event(event)?;
         if event.query()? {
@@ -295,7 +296,7 @@ impl PinnedBuf {
         }
     }
 
-    /// Validates every outstanding transfer before one fence releases the whole group.
+    /// Checks every outstanding transfer before one fence releases the whole group.
     pub(crate) fn wait_all(buffers: &mut [&mut Self], event: &DeviceEvent) -> Result<(), EngError> {
         ensure_usable(&TERMINAL)?;
         for buffer in buffers.iter().filter(|buffer| buffer.pending.is_some()) {
@@ -486,7 +487,7 @@ impl PinnedPingPong {
         (&mut self.bufs[idx], &self.events[idx])
     }
 
-    /// Waits for `events[slot & 1]` if `bufs[slot & 1]` currently has an outstanding transfer.
+    /// Waits for `events[slot & 1]` for an outstanding transfer on `bufs[slot & 1]`.
     pub(crate) fn wait_if_pending(&mut self, slot: usize) -> Result<(), EngError> {
         let idx = slot & 1;
         if self.bufs[idx].pending_stream().is_some() {
@@ -495,7 +496,8 @@ impl PinnedPingPong {
         Ok(())
     }
 
-    /// Drains any pending transfers on both slots, returning the first fence error if any.
+    /// Drains any pending transfers on both slots and returns the first fence error, or succeeds
+    /// with none.
     pub(crate) fn drain_pending(&mut self) -> Result<(), EngError> {
         let mut first_err: Option<EngError> = None;
         for slot in 0..2 {
@@ -515,8 +517,8 @@ impl PinnedPingPong {
 /// Reusable double-buffered page-locked host-to-device bulk uploader (`2 × chunk_bytes` pinned
 /// host staging on a dedicated non-blocking [`DeviceStream`]).
 ///
-/// Overlaps host `memcpy` from pageable/mmap slices with asynchronous PCIe DMA so multi-gigabyte
-/// expert promotions and hot-expert pre-seeds transfer at full pinned PCIe bandwidth without
+/// Overlaps host `memcpy` from pageable/mmap slices with asynchronous PCIe DMA. Multi-gigabyte
+/// expert promotions and hot-expert pre-seeds thus transfer at full pinned PCIe bandwidth without
 /// permanently locking gigabytes of host RAM.
 pub(crate) struct PinnedUploader {
     stream: DeviceStream,
@@ -559,8 +561,8 @@ impl PinnedUploader {
     }
 
     /// Streams `bytes` into `dst` starting at byte `offset` through the double-buffered pinned
-    /// pipeline. Returns as soon as the final chunk is enqueued; call [`Self::finish`] before
-    /// reading `dst` from another stream or the default stream.
+    /// pipeline. Returns as soon as the final chunk is enqueued. Call [`Self::finish`]
+    /// before reading `dst` from another stream or the default stream.
     pub(crate) fn upload(
         &mut self,
         ctx: &CudaContext,

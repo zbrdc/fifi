@@ -1,20 +1,21 @@
-//! Seam-1 device tests (3090) of the SwiGLU + fp16 pack wrapper: the Rust wrapper against the C
-//! entry against the vendored kernel, compared with a float64 host reference.
+//! Seam-1 device tests (3090) of the SwiGLU + fp16 pack wrapper. The suite tests the Rust wrapper
+//! against the C entry and the vendored kernel, using a float64 host reference.
 //!
-//! The reference is `silu_f64(gate) * up` in f64 from the exact f32 inputs, and the bound is the
-//! class E2: the fp16 result equals the round to nearest even of the reference, or the adjacent
-//! value with the reference within 2^-20 (relative) of the rounding midpoint
-//! (`testkit::e2_holds`). It is a measured domain, not an analytic bound: any finite `up` for
-//! `|gate| <= 12`, and `up` of sd up to 100 for `12 < |gate| <= 219`. The 15 E2 misses at `up`
-//! sd 10^4 in `|gate|` [-30, -12] (expf probe) are recorded as the measured edge of the domain,
-//! not tuned away. The kernel assumption is any finite up for |gate| <= 12, and up sd <= 100 for
+//! The reference is `silu_f64(gate) * up` in f64 from the exact f32 inputs. The bound is class E2:
+//! the fp16 result equals the reference rounded to nearest even. Otherwise it equals the adjacent
+//! value with the reference within 2^-20 (relative) of the rounding midpoint (`testkit::e2_holds`).
+//! This is a measured domain, not an analytic bound. It covers any finite `up` for `|gate| <= 12`,
+//! and `up` of sd up to 100 for `12 < |gate| <= 219`. The 15 E2 misses at `up` sd 10^4 in `|gate|`
+//! [-30, -12] (expf probe) are recorded as the measured edge of the domain. They are not tuned
+//! away. The kernel assumption is any finite up for |gate| <= 12, and up sd <= 100 for
 //! 12 < |gate| <= 219.
 //!
-//! The device suite runs with `--test-threads=1`. A NaN is tested with `f32::is_nan`, never
-//! bitwise; everything else with `to_bits`; whole byte buffers through `testkit::fnv1a64`.
+//! The device suite runs with `--test-threads=1`. Tests inspect a NaN with `f32::is_nan`,
+//! never bitwise. They compare everything else with `to_bits`. They test whole byte buffers
+//! through `testkit::fnv1a64`.
 //!
-//! Every printed maximum is labelled with the build profile: the cargo debug profile gives nvcc
-//! `-G -O0`, so the release run is the one that speaks for the shipped kernel.
+//! A label on each printed maximum names the build profile. The cargo debug profile gives nvcc
+//! `-G -O0`. Thus only the release run speaks for the shipped kernel.
 
 use super::{MAX_TOKENS, MAX_WIDTH, SwigluPackCall, check_shape, gu_bytes};
 use crate::EngError;
@@ -471,9 +472,9 @@ fn swiglu_pack_pads_with_exact_zeros_for_mellum_shapes() {
     );
 }
 
-/// Packs `gu` of `shape` into the given `xf` buffer and returns its bytes: the buffer keeps its
-/// old bytes wherever the kernel writes none (the lanes of an earlier call stay stale, exactly as
-/// in an aliased arena slot).
+/// Packs `gu` of `shape` into the given `xf` buffer and returns its bytes. The buffer keeps its old
+/// bytes wherever the kernel writes none. So the lanes of an earlier call stay stale, exactly as in
+/// an aliased arena slot.
 fn pack_into(dev: &Dev, shape: Shape, gu: &[f32], xf: &DeviceBuffer) -> Vec<u8> {
     let gu_buffer = upload_f32(&dev.ctx, gu);
     let xf_len = xf_bytes(shape.m, shape.k_pad).expect("xf size");
@@ -493,12 +494,12 @@ fn pack_into(dev: &Dev, shape: Shape, gu: &[f32], xf: &DeviceBuffer) -> Vec<u8> 
     read_bytes(&dev.ctx, xf, xf_len)
 }
 
-/// With the whole `xf` buffer pre-filled with garbage (0xFF, the tail included) the pack itself
-/// must leave (a) the shared zero tail entry zero, (b) the live columns at the float64 reference,
-/// and (c) a following `matmul` bitwise equal to the same matmul over a buffer prepared the old
-/// way (zeroed, then packed). `m = 16` at `k_pad = 32768` covers the top data entry
-/// `kXfEntries - 1` (token 15's last tile), which an off-by-one tail write would clobber; the
-/// padded shape covers the 2-D tail memsets path.
+/// The test pre-fills the whole `xf` buffer with garbage (0xFF, the tail included). The pack itself
+/// must leave (a) the shared zero tail entry zero and (b) the live columns at the float64
+/// reference. It must also leave (c) a following `matmul` bitwise equal to the same matmul over a
+/// buffer prepared the old way (zeroed, then packed). `m = 16` at `k_pad = 32768` covers the top
+/// data entry `kXfEntries - 1` (token 15's last tile). An off-by-one tail write would clobber
+/// that entry. The padded shape covers the 2-D tail memsets path.
 #[test]
 fn swiglu_pack_writes_the_zero_tail_over_garbage() {
     if !testkit::device_present("swiglu_pack_writes_the_zero_tail_over_garbage") {
@@ -560,8 +561,8 @@ fn swiglu_pack_writes_the_zero_tail_over_garbage() {
     assert_eq!(report("memset-trim garbage", &stats), 0, "E2 misses");
 }
 
-/// A pack of `m = 3` straight into a pack of `m = 1` on the same buffer, with no re-zeroing
-/// between the calls; the `m = 1` live columns, the tail and the matmul must not depend on the
+/// A pack of `m = 3` runs straight into a pack of `m = 1` on the same buffer, with no re-zeroing
+/// between the calls. The `m = 1` live columns, the tail, and the matmul must not depend on the
 /// stale lanes of tokens 1 and 2.
 #[test]
 fn swiglu_pack_ignores_stale_padding_between_launches() {
@@ -614,8 +615,9 @@ struct Row {
     shared: bool,
 }
 
-/// The ranges that fit `m` rows of width `k_pad`; geometry too large to allocate falls back to the
-/// smallest valid one, since the shape check refuses it before any size is looked at.
+/// Returns the ranges that fit `m` rows of width `k_pad`. Geometry too large to allocate falls back
+/// to the smallest valid one. The reason is that the shape check refuses that geometry before
+/// inspecting any size.
 fn fitting(m: usize, k_pad: usize) -> (Geo, Geo) {
     let (m, k_pad) = if m > 40_000 || k_pad > 40_000 {
         (1, 256)
@@ -869,12 +871,12 @@ fn swiglu_pack_rejects_bad_arguments_before_any_launch() {
     }
 }
 
-/// A buffer of another context, as `gu` and as `xf`, is refused by the ownership check that
-/// converts the ranges. (A stream of another context is checked by `launch_on`, which the context
-/// tests cover: context/launch/tests.rs:690-717, :429 and :1236, and context/stream/tests.rs:166.
-/// The buffer case is also covered at context/launch/tests.rs:434. A zero-byte range is not
-/// representable from safe code, covered by context/stream/tests.rs:226; neither is a freed
-/// buffer: `DeviceBuffer::range` refuses it.)
+/// The ownership check that converts the ranges refuses a buffer of another context, as `gu`
+/// and as `xf`. (`launch_on` checks a stream of another context, which the context tests cover:
+/// context/launch/tests.rs:690-717, :429 and :1236, and context/stream/tests.rs:166. The test at
+/// context/launch/tests.rs:434 also covers the buffer case. Safe code cannot represent a zero-byte
+/// range, covered by context/stream/tests.rs:226. Nor can it represent a freed buffer:
+/// `DeviceBuffer::range` refuses it.)
 fn refuse_foreign_buffers(dev: &Dev) {
     let other = CudaContext::new().expect("second context");
     let (gu_len, xf_len) = (2048, XF_FRAGMENT);
@@ -910,8 +912,8 @@ struct Chain {
     y: Vec<f32>,
 }
 
-/// pack -> gate matmul and up matmul into the two halves of one `gu` -> `swiglu_pack` -> down
-/// matmul, all on one stream: the expert shape of the decode step's MoE block at seam 1.
+/// Pipeline on one stream: pack -> gate matmul and up matmul into the two halves of one `gu` ->
+/// `swiglu_pack` -> down matmul. This is the expert shape of the decode step's MoE block at seam 1.
 fn run_chain(dev: &Dev, weights: (&TiledWeight, &TiledWeight), x: &[f32]) -> Chain {
     let (ctx, stream) = (&dev.ctx, &dev.stream);
     let x_buffer = upload_f32(ctx, x);

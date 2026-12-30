@@ -1,7 +1,7 @@
-//! Shared F32 row math and gather operations. These calls allocate, copy and
-//! synchronize nothing; callers retain owners and check the flag after completion.
-//! Unfused, BF16 publication remains a separate shared row_scale operation; a
-//! multiply with `fused` set rounds each product to BF16 itself.
+//! Shared F32 row math and gather operations. These calls allocate, copy, and synchronize nothing.
+//! Callers retain owners and check the flag after completion. Without fusion, BF16 publication
+//! remains a separate shared row_scale operation. A multiply with `fused` set rounds each product
+//! to BF16 itself.
 
 // No serving start launches these since the Flint CUDA executor was removed; the staged Flint
 // GGUF frame and the kernel tests do.
@@ -42,8 +42,8 @@ pub(crate) struct RowMulCall<'a> {
     pub(crate) flag: DeviceRange<'a>,
     pub(crate) shape: RowShape,
     pub(crate) rhs_columns: usize,
-    /// Producer-fusion arm: the kernel stores the published bf16 roundtrip
-    /// of each product; the caller skips its separate publish kernel.
+    /// Producer-fusion arm: the kernel stores the published bf16 roundtrip of each product. The
+    /// caller skips its separate publish kernel.
     pub(crate) fused: bool,
 }
 
@@ -88,7 +88,7 @@ fn check_regions(
 }
 
 impl CudaContext {
-    /// F32 sigmoid; nonfinite raw inputs set flag bit0 even if sigmoid would hide them.
+    /// F32 sigmoid. Nonfinite raw inputs set flag bit0, whether or not sigmoid would hide them.
     pub(crate) fn row_sigmoid(
         &self,
         stream: &DeviceStream,
@@ -146,7 +146,7 @@ impl CudaContext {
         self.launch_on(stream, |stream| ffi::row_mul_launch(stream, &raw))
     }
 
-    /// Gathers contiguous rows by device i32 IDs; bad IDs set the shared bound mask.
+    /// Gathers contiguous rows by device i32 IDs. Bad IDs set the shared bound mask.
     pub(crate) fn row_gather(
         &self,
         stream: &DeviceStream,

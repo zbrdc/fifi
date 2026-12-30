@@ -4,12 +4,12 @@
 //! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The entries are called only through `CudaContext::launch_on`, on the owning thread and under
-//!   the dispatch guard. They only enqueue and return the launch status.
-//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. Sizes,
-//!   alignment and disjointness (`super::Span`) are proved again here on the extents the kernels
-//!   touch; the C entries repeat the checks on the addresses.
-//! - `inject` and `gate` are both given or both absent; an absent one is passed as null.
+//! - Only `CudaContext::launch_on` calls the entries, on the owning thread and under the dispatch
+//!   guard. They only enqueue and return the launch status.
+//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. This file
+//!   proves sizes, alignment, and disjointness (`super::Span`) again on the extents the kernels
+//!   touch. The C entries repeat the checks on the addresses.
+//! - `inject` and `gate` are both given or both absent. This file passes an absent one as null.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
 //! - The argument structs are live locals that the entries read only during the call. Their
@@ -23,7 +23,7 @@ use std::ptr;
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 /// Values of a Q8_0 block. A site of [`HyperDtype::Q80AndF16`] takes a width and a rank that are
-/// multiples of it: its rows start on a block.
+/// multiples of it, so its rows align to block boundaries.
 pub(in crate::kernels::cuda) const HYPER_Q80_BLOCK: usize = 32;
 
 /// Limits of `hyper.h`.
@@ -183,7 +183,7 @@ pub(in crate::kernels::cuda) struct HyperDims {
     pub(in crate::kernels::cuda) hidden: usize,
 }
 
-/// What one read launch touches; see `hyper.h` for the layouts.
+/// What one read launch touches. See `hyper.h` for the layouts.
 pub(in crate::kernels::cuda) struct HyperReadRaw<'a> {
     pub(in crate::kernels::cuda) dims: HyperDims,
     pub(in crate::kernels::cuda) rank: usize,
@@ -234,7 +234,7 @@ pub(crate) struct HyperReadBytes {
     pub(crate) gate: usize,
 }
 
-/// `None` outside the limits of `hyper.h` or when a size overflows.
+/// `None` outside the limits of `hyper.h` or on a size overflow.
 pub(in crate::kernels::cuda) fn read_need(
     dims: HyperDims,
     rank: usize,
@@ -271,7 +271,7 @@ pub(in crate::kernels::cuda) fn read_need(
     })
 }
 
-/// `branches * hidden` when every dimension is inside the limits of `hyper.h`.
+/// `branches * hidden` for dimensions all inside the limits of `hyper.h`.
 pub(in crate::kernels::cuda) fn dims_width(dims: HyperDims) -> Option<usize> {
     let inside = (1..=HYPER_MAX_M).contains(&dims.m)
         && (1..=HYPER_MAX_BRANCHES).contains(&dims.branches)
@@ -288,8 +288,7 @@ fn ints(dims: HyperDims) -> Option<(c_int, c_int, c_int)> {
     ))
 }
 
-/// Written ranges are apart from each other and from every read range; read ranges may share
-/// bytes.
+/// Written ranges are apart from each other and from every read range. Read ranges may share bytes.
 fn check_read(call: &HyperReadRaw<'_>) -> Result<HyperReadBytes, DeviceFailure> {
     let need = read_need(call.dims, call.rank, call.dtype).ok_or_else(invalid_argument)?;
     let paired = call.inject.is_some() == call.gate.is_some();

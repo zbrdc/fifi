@@ -1,22 +1,22 @@
 //! The tensors of a `qwen4exp` GGUF mapped to the weight structures the Flash-Next executor
 //! consumes.
 //!
-//! [`TensorMap::build`] derives every tensor the model needs from the configuration (layer
-//! kinds, widths, counts), looks each up by its GGUF name, and checks its dimensions. A missing
-//! tensor or a wrong shape refuses the load naming the tensor. A tensor of the file that no
-//! role claims is reported in [`TensorMap::unmapped`] and left unread. Every role has the form
-//! the device holds it in ([`Form`], the counterpart of the EXL3 trunk's forms) and the
-//! convention of the stored values ([`Convention`]) relative to what the EXL3 pack stores.
+//! [`TensorMap::build`] derives every tensor the model needs from the configuration (layer kinds,
+//! widths, counts). It finds each tensor by its GGUF name and checks its dimensions. A missing
+//! tensor or a wrong shape refuses the load naming the tensor. A tensor of the file that no role
+//! claims appears in [`TensorMap::unmapped`] and stays unread. Every role has its device form
+//! ([`Form`], the counterpart of the EXL3 trunk's forms). Every role also has the convention of its
+//! stored values ([`Convention`]) relative to what the EXL3 pack stores.
 //!
 //! The GGUF layout differs from the EXL3 pack in four places the executor must honour:
-//! - Zero-centred norm gammas are stored as `1 + w`: the hyper-connection norms, the indexer
-//!   norms, the PLE norms and the attention `q_norm` and `k_norm`. The EXL3 pack stores `w`.
-//!   The kernels that add the 1 themselves (hyper-connection, indexer, the host PLE step) take
-//!   `stored - 1`; the attention prep reads `1 + w` and takes the stored value as it is.
-//! - The DeltaNet value heads are in tiled order (key head `h % key_heads`), where the pack
-//!   keeps the grouped order. The scan kernel has both orders (`GdnKeyHeads`).
+//! - Zero-centred norm gammas are stored as `1 + w`. These are the hyper-connection norms, the
+//!   indexer norms, the PLE norms and the attention `q_norm` and `k_norm`. The EXL3 pack stores
+//!   `w`. Kernels that add the 1 themselves (hyper-connection, indexer, the host PLE step) take
+//!   `stored - 1`. The attention prep reads `1 + w` and takes the stored value as it is.
+//! - The DeltaNet value heads are in tiled order (key head `h % key_heads`), where the pack keeps
+//!   the grouped order. The scan kernel has both orders (`GdnKeyHeads`).
 //! - `A_log` is stored as `-exp(A_log)`, the decay form the scan reads.
-//! - The indexer projection is two tensors, queries then the key; the pack has one fused matrix.
+//! - The indexer projection is two tensors, queries then the key. The pack has one fused matrix.
 
 use std::collections::HashSet;
 
@@ -77,7 +77,7 @@ pub(in crate::family::qwen::flash_next) enum Place {
 /// How the device holds a tensor (the counterpart of the EXL3 trunk's `Form`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::family::qwen::flash_next) enum Form {
-    /// The GGUF blocks as stored; the matvec kernel of the tensor's type reads them.
+    /// The GGUF blocks as stored. The matvec kernel of the tensor's type reads them.
     Blocks,
     /// Widened to F16 at upload, for the kernels that read half-precision weights. The staged
     /// start keeps a Q8_0 hyper mixing matrix of this form as stored instead.
@@ -96,8 +96,8 @@ pub(in crate::family::qwen::flash_next) enum Form {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::family::qwen::flash_next) enum Convention {
     AsStored,
-    /// Stored as `1 + w`; the EXL3 pack stores `w`. A consumer that adds the 1 itself
-    /// subtracts it at load.
+    /// Stored as `1 + w`. The EXL3 pack stores `w`. A consumer that adds the 1 itself subtracts it
+    /// at load.
     GammaOnePlusW,
 }
 
@@ -110,8 +110,8 @@ pub(in crate::family::qwen::flash_next) struct Mapped {
     pub(in crate::family::qwen::flash_next) ty: GgufType,
     pub(in crate::family::qwen::flash_next) dims: Vec<u64>,
     pub(in crate::family::qwen::flash_next) bytes: u64,
-    /// The stored output row this entry starts at: zero for a whole tensor, the first row of
-    /// its range for a role the file stores fused with another (a fused layout).
+    /// The stored output row this entry starts at. It is zero for a whole tensor. For a role the
+    /// file stores fused with another (a fused layout), it is the first row of its range.
     pub(in crate::family::qwen::flash_next) first_row: u64,
     pub(in crate::family::qwen::flash_next) shard: usize,
     pub(in crate::family::qwen::flash_next) place: Place,
@@ -120,8 +120,8 @@ pub(in crate::family::qwen::flash_next) struct Mapped {
 }
 
 impl Mapped {
-    /// Tensor-relative stored bytes for contiguous output rows of a matrix or expert.
-    /// This plans file reads only; it does not upload or execute the resulting blocks.
+    /// Tensor-relative stored bytes for contiguous output rows of a matrix or expert. This plans
+    /// file reads only. It does not upload or execute the resulting blocks.
     pub(in super::super::super) fn row_span(
         &self,
         expert: Option<u64>,
@@ -218,8 +218,8 @@ impl Mapped {
         }
     }
 
-    /// The same in the form the staged start uploads it in: a Q8_0 mixing matrix of a hyper
-    /// site stays as stored, 34 bytes a block.
+    /// The same in the form the staged start uploads it in. A Q8_0 mixing matrix of a hyper site
+    /// stays as stored, 34 bytes a block.
     pub(in crate::family::qwen::flash_next) fn staged_device_bytes(&self) -> u64 {
         if self.form == Form::Half && self.q80_stays_stored() {
             self.bytes
@@ -280,9 +280,9 @@ struct Fused {
 }
 
 impl Fused {
-    /// The role's rows of the stored tensor when the header has it as `[k, outputs]` with the
-    /// role's `k` and at least the role's rows after `first`, and its rows are whole encoded
-    /// blocks. Returns the tensor, the first row and the role's stored bytes.
+    /// The role's rows of the stored tensor for a header with shape `[k, outputs]` and the role's
+    /// `k`. Requires at least the role's rows after `first` and whole encoded block rows. Returns
+    /// the tensor, the first row and the role's stored bytes.
     fn view<'a>(
         &self,
         header: &'a GgufHeader,
@@ -653,12 +653,12 @@ fn expected(dims: &Dims, rows_needed: u64) -> Vec<Expect> {
     out
 }
 
-/// The fused alternative of a role: the stored tensor of a fused layout and the first of the
-/// role's output rows in it. llama.cpp writes matrices that read one input side by side as one
-/// tensor, `[a | b]` (`conversion/qwen4exp.py`): `attn_qkv_gate` is the qkv projection and
-/// the gate, `ssm_beta_alpha` the beta and the alpha projections, and each layer's
-/// `hc_*_down_inject` its down and inject matrices; `src/models/qwen4exp.cpp` splits the
-/// matmul's output rows in that order.
+/// The fused alternative of a role: the stored tensor of a fused layout and the first of the role's
+/// output rows in it. llama.cpp writes matrices that read one input side by side as one tensor,
+/// `[a | b]` (`conversion/qwen4exp.py`). `attn_qkv_gate` holds the qkv projection and the gate.
+/// `ssm_beta_alpha` holds the beta and the alpha projections. Each layer's `hc_*_down_inject` holds
+/// its down and inject matrices. `src/models/qwen4exp.cpp` splits the matmul's output rows in
+/// that order.
 fn fused_of(role: Slot, layer: Option<usize>, dims: &Dims) -> Option<Fused> {
     let d = |v: u32| u64::from(v);
     let layer = layer?;
@@ -788,9 +788,9 @@ pub(in crate::family::qwen::flash_next) struct TensorMap {
 }
 
 impl TensorMap {
-    /// Maps every tensor of `header` that a role of the model claims. A role whose tensor is
-    /// missing, has other dimensions, or has a non-float type where floats are required
-    /// refuses the whole map; the error lists up to five such tensors and the total.
+    /// Maps every tensor of `header` that a role of the model claims. A role refuses the whole map
+    /// for a missing tensor of that role, other dimensions, or a non-float type where floats are
+    /// required. The error lists up to five such tensors and the total.
     pub(in crate::family::qwen::flash_next) fn build(
         header: &GgufHeader,
         config: &GgufConfig,
@@ -949,9 +949,9 @@ impl TensorMap {
         self.entries.iter().map(Mapped::staged_device_bytes).sum()
     }
 
-    /// Maximum input width of mapped quantized device matrices and routed expert stacks.
-    /// This bounds one serialized native activation row, not concurrent or prefill scratch.
-    /// Returns zero when no mapped quantized projection needs a native kernel.
+    /// Maximum input width of mapped quantized device matrices and routed expert stacks. This
+    /// bounds one serialized native activation row, not concurrent or prefill scratch. Returns zero
+    /// for a map with no quantized projection that needs a native kernel.
     pub(in super::super::super) fn max_quantized_input_width(&self) -> Result<usize, EngError> {
         self.entries
             .iter()
@@ -970,8 +970,8 @@ impl TensorMap {
             })
     }
 
-    /// The tensor types that matrices of the model have and `supported` does not accept,
-    /// each with its tensor count, bytes and first tensor, in order of first appearance.
+    /// The tensor types that matrices of the model have and `supported` does not accept. Each entry
+    /// holds its tensor count, bytes and first tensor, in order of first appearance.
     pub(in crate::family::qwen::flash_next) fn kernel_gaps(
         &self,
         supported: impl Fn(Place, GgufType) -> bool,
@@ -998,9 +998,9 @@ impl TensorMap {
     }
 }
 
-/// Whether the in-tree CUDA kernels read a matrix of `ty` served from `place` as stored blocks:
-/// the dense matvec kernels for the trunk, the expert kernels for the routed experts. Every type
-/// of the shared native list has both (`GgufType::has_native_kernel`).
+/// Whether the in-tree CUDA kernels read a matrix of `ty` served from `place` as stored blocks. The
+/// dense matvec kernels serve the trunk, and the expert kernels serve the routed experts. Every
+/// type of the shared native list has both (`GgufType::has_native_kernel`).
 pub(in crate::family::qwen::flash_next) fn has_decode_kernel(_place: Place, ty: GgufType) -> bool {
     ty.has_native_kernel()
 }

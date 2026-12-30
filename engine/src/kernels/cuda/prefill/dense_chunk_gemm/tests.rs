@@ -1,5 +1,6 @@
-//! The tensor-core gemm of a chunk gives the rows the column-invariant matvec gives on the same
-//! quantized activations, up to the f32 order of the sums, at the shapes of the Bolt projections.
+//! The tensor-core gemm of a chunk gives the same rows as the column-invariant matvec on the
+//! same quantized activations. They match up to the f32 order of the sums, at the shapes of the
+//! Bolt projections.
 
 use super::*;
 use crate::kernels::cuda::QuantTensor;
@@ -11,8 +12,8 @@ use crate::kernels::cuda::resident::quantize_q8_1::{
 };
 use crate::kernels::cuda::testkit;
 
-/// The dense chunk GEMM is an Ampere tensor-core kernel: a card below sm_80 (the Xavier's sm_72)
-/// is refused, so its tests skip by name there and say why.
+/// The dense chunk GEMM is an Ampere tensor-core kernel. It refuses a card below sm_80 (the
+/// Xavier's sm_72). Thus its tests skip by name there and say why.
 fn ampere_or_skip(name: &str) -> Option<CudaContext> {
     if !testkit::device_present(name) {
         return None;
@@ -126,8 +127,8 @@ fn the_gemm_matches_the_invariant_matvec_at_the_bolt_shapes() {
     }
 }
 
-/// The plane gemm over a weight in another owner's buffer gives the bits of the chunk gemm over
-/// the same native blocks, for a plane at an offset in packed rows and a strided output, and
+/// The plane gemm over a weight in another owner's buffer gives the bits of the chunk gemm over the
+/// same native blocks. That holds for a plane at an offset in packed rows and a strided output. It
 /// refuses a plane off the 16-byte grid.
 #[test]
 fn the_plane_gemm_matches_the_chunk_gemm_bit_for_bit() {
@@ -345,9 +346,10 @@ fn the_plane_gemm_serves_mixed_gemm_q_and_gemm_dq_types() {
     }
 }
 
-/// A mixed Q4_K / Q4_K / Q6_K projection group (matching Bolt E4B Q4_K_M's Q/K/V layers) shares
-/// one universal `DenseChunkGemm::input` call bit-for-bit with separate per-weight quantization
-/// and matches `matvec_q_invariant` across Bolt sliding and global attention geometries.
+/// This test uses a mixed Q4_K / Q4_K / Q6_K projection group that matches Bolt E4B Q4_K_M's Q/K/V
+/// layers. The group shares one universal `DenseChunkGemm::input` call bit-for-bit with separate
+/// per-weight quantization. The group also matches `matvec_q_invariant` across Bolt sliding
+/// and global attention geometries.
 #[test]
 fn mixed_q4k_q4k_q6k_group_shares_universal_input_and_matches_matvec() {
     if !testkit::device_present("mixed_q4k_q4k_q6k_group_shares_universal_input_and_matches_matvec")

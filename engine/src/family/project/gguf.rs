@@ -100,10 +100,10 @@ impl GgufMatrix {
 
 /// Bounded host-RAM cache of dequantized embedding rows (`0 B` VRAM).
 ///
-/// Bound to a single tensor name within its owning `GgufProjector` (which itself owns one
-/// `Arc<GgufWeights>`), clearing all cached and pinned rows if the tensor name ever changes so
-/// different models or tensors can never alias. Pinned rows (such as DFlash2's `mask_token_id`)
-/// survive FIFO eviction; unpinned rows stay strictly capped at `cap` entries (`cap * hidden * 4 B`).
+/// This cache binds to a single tensor name within its owning `GgufProjector` (which owns one
+/// `Arc<GgufWeights>`). Any tensor-name change clears all cached and pinned rows, so different
+/// models or tensors can never alias. Pinned rows (such as DFlash2's `mask_token_id`) survive FIFO
+/// eviction. Unpinned rows stay strictly capped at `cap` entries (`cap * hidden * 4 B`).
 struct EmbedRowCache {
     cap: usize,
     table_name: Option<String>,
@@ -206,7 +206,7 @@ impl GgufProjector {
         self
     }
 
-    /// Preloads and permanently pins `id` in the host row cache (no-op if caching is disabled).
+    /// Preloads and permanently pins `id` in the host row cache (a no-op with caching disabled).
     pub(crate) fn pin_row(&mut self, table: &GgufMatrix, id: u32) -> Result<(), EngError> {
         let Some(cache) = self.row_cache.as_mut() else {
             return Ok(());
@@ -259,10 +259,10 @@ impl GgufProjector {
 impl GgufProjector {
     /// Projects one expert slice of a stacked GGUF tensor against `x`.
     ///
-    /// `slice` carries the validated shard and byte range from the shared
-    /// [`crate::weights::GgufExpertIndex`]; `rows` and `cols` are the view's
-    /// projection shape (`y = x . W^T`). The bytes are read directly from the
-    /// slice and dequantized row by row through the shared GGUF dequantizer.
+    /// `slice` carries the checked shard and byte range from the shared
+    /// [`crate::weights::GgufExpertIndex`]. `rows` and `cols` are the view's projection shape
+    /// (`y = x . W^T`). This method reads the bytes directly from the slice and dequantizes them
+    /// row by row through the shared GGUF dequantizer.
     pub(crate) fn expert_slice_linear(
         &mut self,
         slice: &crate::weights::ExpertSlice<'_>,

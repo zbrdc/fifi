@@ -1,13 +1,13 @@
-//! Seam-1 device tests (3090) of the attention preparation wrapper: the Rust wrapper against the C
-//! entry against the patched vendored kernel, compared with a float64 host reference.
+//! Seam-1 device tests (3090) of the attention preparation wrapper. They compare the Rust wrapper,
+//! the C entry, and the patched vendored kernel against a float64 host reference.
 //!
-//! The reference is written from the contract (RMSNorm times weight, then NEOX rope over the first
-//! `n_rot` dimensions at position `*pos + t`, computed in f64 from the exact f32 inputs), not from
-//! the kernel. The tolerance is the class RP1. Every RP1 statement carries its limit label: f32
-//! RoPE angle; checked against an f64 reference only up to about position 1,150.
+//! The contract, not the kernel, defines the reference (RMSNorm times weight, then NEOX rope over
+//! the first `n_rot` dimensions at position `*pos + t`). The reference uses f64 arithmetic on the
+//! exact f32 inputs. The tolerance is the class RP1. Every RP1 statement carries its limit label:
+//! f32 RoPE angle, checked against an f64 reference only up to about position 1,150.
 //!
-//! The device suite runs with `--test-threads=1`. Each refusal is checked by the text of its
-//! error, so a test fails when another check refuses the call instead of the one under test.
+//! The device suite runs with `--test-threads=1`. Each refusal is checked by its error text. Thus a
+//! test fails on a refusal from a different check than the one under test.
 //!
 //! Argued, not tested: (1) a freed buffer: a `DeviceRange` borrows its buffer, so the compiler
 //! forbids freeing it early. (2) T11 (a latched context) belongs to the fault child of
@@ -28,8 +28,8 @@ use crate::kernels::cuda::resident::step_params::{
 use crate::kernels::cuda::testkit::{self, Rng, f16_bits, f16_to_f32};
 use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceBuffer, DeviceStream};
 
-/// RP1, provisional until the first GPU step; f32 RoPE angle; checked against an f64 reference
-/// only up to about position 1,150.
+/// RP1, provisional until the first GPU step. The limit is an f32 RoPE angle, checked against an
+/// f64 reference only up to about position 1,150.
 const RP1_ANGLE: f64 = 1.0 / 4_194_304.0;
 /// Rows of canary on each side of the cache range inside its buffer.
 const CANARY_ROWS: usize = 64;
@@ -588,9 +588,9 @@ fn attn_prep_handles_other_shapes() {
     rep.print("T2");
 }
 
-/// Head size 128 through the templated kernel, apart from the D256 regression so that each runs on
-/// its own: the MiniCPM5 geometry (32 q heads over 2 kv heads) is not on the device yet, so this
-/// uses 16 over 2 with every rotated width and one long position.
+/// Head size 128 runs through the templated kernel, separate from the D256 regression so each runs
+/// alone. The MiniCPM5 geometry (32 q heads over 2 kv heads) is not on the device yet. Thus this
+/// test uses 16 over 2 with every rotated width and one long position.
 #[test]
 fn attn_prep_runs_at_head_size_128() {
     if !testkit::device_present("attn_prep_runs_at_head_size_128") {
@@ -1027,7 +1027,8 @@ fn attn_prep_bounds_are_pinned() {
     pinned_rounding();
 }
 
-/// The f64 formula against recorded Python values (the pairing and the signs are pinned only through T1): ten recorded (pos, i, cos, sin) rows and (0, i).
+/// Compares the f64 formula against recorded Python values: ten recorded (pos, i, cos, sin) rows
+/// and (0, i). Only T1 pins the pairing and the signs.
 #[rustfmt::skip]
 fn golden_rope() {
     let golden = [
@@ -1123,8 +1124,9 @@ fn eager_prep_bytes(cfg: &Cfg, word: i32) -> [Vec<u8>; 4] {
     ]
 }
 
-/// T10: one `attn_prep` captured and replayed with the position word rewritten between replays
-/// equals the eager launch at that position byte for byte (q, both caches, the step block).
+/// T10: captures one `attn_prep` and replays it with the position word rewritten between
+/// replays. The replay matches the eager launch at that position byte for byte (q, both caches,
+/// the step block).
 #[test]
 fn attn_prep_inside_a_capture_equals_eager() {
     if !testkit::device_present("attn_prep_inside_a_capture_equals_eager") {
@@ -1196,9 +1198,9 @@ struct RowsFx {
     data: Data,
 }
 
-/// A rows fixture of the Qwen shape: `m` tokens, `cells` plane cells (also the fp16 cache rows of
-/// test A), the position word `word`, real-scale data (the model group's 1.7) and a canary tail of
-/// 32 words after each rows buffer.
+/// A rows fixture of the Qwen shape. It holds `m` tokens, `cells` plane cells (also the fp16 cache
+/// rows of test A), and the position word `word`. It uses real-scale data (the model group's 1.7)
+/// and adds a canary tail of 32 words after each rows buffer.
 impl RowsFx {
     #[rustfmt::skip]
     fn new(m: usize, cells: usize, word: i32, status: i32, slack: usize) -> Self {
@@ -1290,8 +1292,8 @@ impl RowsFx {
         Ok(())
     }
 
-    /// The whole bytes of buffer `index`, read on the fixture's stream: the Result-only read of
-    /// the device phases below (no panic path while an owner is alive).
+    /// Returns all bytes of buffer `index`, read on the fixture's stream. This is the Result-only
+    /// read for the device phases below, with no panic path while an owner is alive.
     fn pull(&self, index: usize) -> Result<Vec<u8>, EngError> {
         let buffer = &self.bufs[index];
         let mut bytes = vec![0u8; buffer.bytes()];
@@ -1308,9 +1310,9 @@ fn rows_status_word(params: &[u8]) -> i32 {
     )
 }
 
-/// Test A: for m in {1, 4, 16} and pos in {0, 1000, cells - m}, the f32 rows of the
-/// rows entry round to exactly the fp16 path's cache bytes, carry the full f32 values (the f64
-/// reference with the RP1 bound for k, a bit-exact pass-through for v) and share q with it.
+/// Test A covers m in {1, 4, 16} and pos in {0, 1000, cells - m}. The f32 rows of the rows entry
+/// round to the exact fp16 cache bytes and share q with that path. Those rows carry full f32
+/// values: the f64 reference within RP1 for k, and a bit-exact pass-through for v.
 #[test]
 #[rustfmt::skip]
 fn attn_prep_rows_round_to_the_fp16_cache_bits_and_carry_the_f32_values() {
@@ -1369,11 +1371,11 @@ struct RowsAOut {
     shape: AttnPrepShape,
 }
 
-/// Test A's device phase (the isolation split: only `?` inside, every owner drops at the
-/// return): the fp16 launch, then the q canary refill, then the rows launch, then every buffer
-/// the assertions read. The refill erases the fp16 output from q between the two launches, so
-/// the q equality above cannot pass vacuously, and leaves the q tail canary (the 1024 words the
-/// fixture allocates after q) at its fill byte, where the rows launch must not touch it.
+/// Test A's device phase uses the isolation split: only `?` inside, and every owner drops on
+/// return. It runs the fp16 launch, refills the q canary, runs the rows launch, and reads every
+/// buffer for the assertions. The refill erases the fp16 output from q between the two launches,
+/// so the q equality cannot pass vacuously. It also leaves the q tail canary (1024 words after q)
+/// at its fill byte. The rows launch must not touch that tail.
 fn rows_a_phase(fx: RowsFx) -> Result<RowsAOut, EngError> {
     fx.run_fp16()?;
     let (fp16_q, kc, vc) = (fx.pull(Q)?, fx.pull(KC_FP16)?, fx.pull(VC_FP16)?);
@@ -1393,8 +1395,8 @@ fn rows_a_phase(fx: RowsFx) -> Result<RowsAOut, EngError> {
     })
 }
 
-/// Test B: a bad pos word (-1, and cells - m + 1) writes no row, sets q to NaN and
-/// ORs mask 4 into the status word, and the earlier status bits and the other words survive.
+/// Test B tests bad pos words (-1 and cells - m + 1). The kernel writes no row, sets q to NaN,
+/// and ORs mask 4 into the status word. Earlier status bits and the other words survive.
 #[test]
 #[rustfmt::skip]
 fn a_poisoned_word_writes_no_rows_and_reports_mask_4() {
@@ -1599,8 +1601,8 @@ fn rows_c_phase(mut fx: RowsFx) -> Result<RowsCOut, EngError> {
 
 // ------------------------------------------------------------- T10 of the rows entry
 
-/// Restores every mutable buffer of the rows fixture to its pristine image with the position
-/// word set to `word` (the host writes are outside any capture window).
+/// Restores every mutable buffer of the rows fixture to its initial image with the position word
+/// set to `word`. The host writes happen outside any capture window.
 fn reset_rows_to(fx: &RowsFx, word: i32) -> Result<(), EngError> {
     let s = fx.shape;
     let rows = vec![SENT; fx.bufs[KR].bytes()];
@@ -1620,9 +1622,9 @@ struct RowsCaptureOut {
     replayed: Vec<[Vec<u8>; 4]>,
 }
 
-/// T10: the rows entry captured in a graph and replayed with the position word
-/// rewritten between replays equals the eager rows launch at that position byte for byte (q,
-/// both rows buffers, the step block), for the decode shape m = 1.
+/// T10 tests the decode shape m = 1 with the rows entry captured in a graph. Replays with a
+/// rewritten position word match the eager rows launch at that position byte for byte (q, both
+/// rows buffers, the step block).
 #[test]
 fn attn_prep_rows_inside_a_capture_equals_eager() {
     if !testkit::device_present("attn_prep_rows_inside_a_capture_equals_eager") {
@@ -1646,12 +1648,11 @@ fn attn_prep_rows_inside_a_capture_equals_eager() {
     }
 }
 
-/// The capture phase of the rows T10 (the isolation split): the eager rows launches of every
-/// word on fresh fixtures, then one fixture whose captured graph is replayed at each word after
-/// a reset. The eager fixtures share the captured fixture's data (RowsFx seeds its data by the
-/// word, so they keep the base word's seed and only their position word is rewritten, as the
-/// fp16 T10's eager_prep_bytes does). The warm launch loads the rows instance's module, which a
-/// capture forbids.
+/// Capture phase of rows T10 (the isolation split). It runs eager rows launches for each word on
+/// fresh fixtures, then replays one captured graph at each word after a reset. The eager fixtures
+/// share the captured fixture's data. RowsFx seeds data by the word, so these fixtures keep the
+/// base word's seed and rewrite only the position word. This matches fp16 T10's eager_prep_bytes.
+/// The warm launch loads the rows instance's module, which capture forbids.
 fn rows_capture_phase(words: &[i32; 3]) -> Result<RowsCaptureOut, EngError> {
     let (m, cells) = (1usize, 4200usize);
     let mut eager = Vec::new();
@@ -1694,9 +1695,9 @@ fn rows_capture_phase(words: &[i32; 3]) -> Result<RowsCaptureOut, EngError> {
     })
 }
 
-/// Verifies generalized `attn_prep_rows` for `head_dim = 128`, `has_gate = false`, and both
-/// `n_rot = 0` (Flint global NoPE) and `n_rot = 128` (RoPE), including the device-side bounds
-/// poison guard (`StepParams.status` mask 4).
+/// Checks generalized `attn_prep_rows` for `head_dim = 128`, `has_gate = false`, and both
+/// `n_rot = 0` (Flint global NoPE) and `n_rot = 128` (RoPE). Includes the device-side bounds poison
+/// guard (`StepParams.status` mask 4).
 #[test]
 fn attn_prep_rows_supports_d128_ungated_and_nope() {
     if !testkit::device_present("attn_prep_rows_supports_d128_ungated_and_nope") {
@@ -1913,10 +1914,11 @@ fn attn_prep_rows_supports_d128_ungated_and_nope() {
     testkit::record_gpu_passed("attn_prep_rows_supports_d128_ungated_and_nope");
 }
 
-/// Verifies `attn_prep_f32_cache` writes bit-identical f32 rows to `attn_prep_rows` at `*pos + t`
-/// across `has_gate` / `norms` / `n_rot` combinations while leaving untouched rows intact, replays
-/// cleanly inside CUDA Graph capture across positions, poisons `q` + status mask 4 on bad `*pos`,
-/// and refuses short/overlapping/unaligned cache ranges without latching `TERMINAL`.
+/// Checks that `attn_prep_f32_cache` writes bit-identical f32 rows to `attn_prep_rows` at
+/// `*pos + t` across `has_gate` / `norms` / `n_rot` combinations and leaves untouched rows
+/// intact. It also replays inside CUDA Graph capture across positions and poisons `q` plus status
+/// mask 4 on bad `*pos`. It refuses short, overlapping, or unaligned cache ranges without
+/// latching `TERMINAL`.
 #[test]
 fn attn_prep_f32_cache_writes_at_device_pos_captures_and_refuses_short_cache() {
     if !testkit::device_present(

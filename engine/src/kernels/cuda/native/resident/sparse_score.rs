@@ -3,11 +3,11 @@
 //! module of `native/resident.rs`, so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns
-//!   the context and under the dispatch guard. It only enqueues.
-//! - Every range is a `RawRange`, proved inside a live allocation. Sizes, alignment and
-//!   disjointness (`super::Span`) are proved again here, on the extents the kernel touches,
-//!   before the call; the C entry repeats the alignment and shape checks on the addresses.
+//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns the
+//!   context and under the dispatch guard. It only enqueues.
+//! - Every range is a `RawRange`, proved inside a live allocation. This file proves sizes,
+//!   alignment, and disjointness (`super::Span`) again on the extents the kernel touches before the
+//!   call. The C entry repeats the alignment and shape checks on the addresses.
 //! - The C argument struct is built in one `unsafe` block that cites those checks.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
@@ -82,8 +82,8 @@ pub(in crate::kernels::cuda) struct SparseScoreDataRaw<'a> {
     pub(in crate::kernels::cuda) ints: SparseScoreInts,
 }
 
-/// The entry's device words: the position of the appended token (read; kv_len = *pos + 1) and
-/// the status word (mask 4 is OR-ed in on a refused launch).
+/// The entry's device words are the position of the appended token and the status word. The kernel
+/// reads the position and sets kv_len = *pos + 1. A refused launch ORs mask 4 into the status word.
 pub(in crate::kernels::cuda) struct SparseScoreWordsRaw<'a> {
     pub(in crate::kernels::cuda) pos: RawRange<'a>,
     pub(in crate::kernels::cuda) status: RawRange<'a>,

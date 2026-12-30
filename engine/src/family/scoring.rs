@@ -1,20 +1,20 @@
 //! Token and sequence scoring shared by every executor.
 //!
-//! One logits row is reduced in f64 after it is narrowed to the tokenizer vocabulary: the
-//! true-token log-probability, the greedy argmax (ties to the lower id), the runner-up, the
-//! full-distribution entropy, and the `top_n` entries. Probabilities are always normalised over
-//! the full visible row, never over a truncated top-N set; the top-N entries are a report, not a
-//! second distribution. The reductions are host-side in this slice and are the reference for a
-//! later device reduction.
+//! One logits row is reduced in f64 after it is narrowed to the tokenizer vocabulary. The reduction
+//! computes the true-token log-probability, the greedy argmax (ties to the lower id), the
+//! runner-up, the full-distribution entropy, and the `top_n` entries. Probabilities are always
+//! normalised over the full visible row, never over a truncated top-N set. The top-N entries are a
+//! report, not a second distribution. The reductions are host-side in this slice and are the
+//! reference for a later device reduction.
 //!
 //! A sequence score separates the prompt from the continuation. The first prompt token has no
-//! preceding row and therefore no prompt log-probability; every later prompt token and every
+//! preceding row and therefore no prompt log-probability. Every later prompt token and every
 //! continuation token is judged in the exact history the model had. `nll`, `perplexity`, and the
 //! mean entropy cover the continuation only. A score never applies sampling transforms: these are
-//! raw model probabilities, not temperature-, top-p-, or grammar-shaped probabilities.
-//! A `-inf` entry is an intentional mask: it carries zero probability, is excluded from
-//! argmax, runner-up, top-N, and entropy, and a selected masked token is refused. NaN and `+inf`
-//! are unexpected model outputs and are refused before any reduction.
+//! raw model probabilities, not temperature-, top-p-, or grammar-shaped probabilities. A `-inf`
+//! entry is an intentional mask: it carries zero probability, is excluded from argmax, runner-up,
+//! top-N, and entropy, and a selected masked token is refused. NaN and `+inf` are unexpected model
+//! outputs and are refused before any reduction.
 
 use crate::EngError;
 
@@ -23,10 +23,10 @@ type Result<T> = std::result::Result<T, EngError>;
 /// The natural-logarithm base of the bit: `bits = nats / ln 2`.
 const LN2: f64 = std::f64::consts::LN_2;
 
-/// Whether a multi-device executor advertises token scoring, decided once at start from its
-/// device set. A set whose cards do not share one compute capability starts only under an
-/// unqualified opt-in, and a raw distribution read back from it has passed no numerical gate, so
-/// heterogeneous card sessions do not score. The value is kept apart from the device-bound
+/// Whether a multi-device executor advertises token scoring, decided once at start from its device
+/// set. A set whose cards do not share one compute capability starts only under an unqualified
+/// opt-in. A raw distribution read back from such a set has passed no numerical gate,
+/// so heterogeneous card sessions do not score. The value is kept apart from the device-bound
 /// sessions so the rule is tested on the host.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,9 +82,9 @@ pub(crate) struct TokenScore {
     pub(crate) entropy: f64,
     /// The `top_n` entries, in falling order, ties to the lower id.
     pub(crate) top_logprobs: Vec<TopLogprob>,
-    /// The UTF-8 bytes this token contributes when it is decoded in sequence. Zero until the
-    /// tokenizer pass attaches them; a token that completes a multi-byte character carries the
-    /// whole character, and a token that emits nothing carries zero.
+    /// The UTF-8 bytes this token contributes in sequential decoding. Zero until the tokenizer pass
+    /// attaches them. A token that completes a multi-byte character carries the whole character. A
+    /// token that emits nothing carries zero.
     pub(crate) bytes: usize,
 }
 
@@ -99,7 +99,7 @@ pub(crate) struct TopLogprob {
 pub(crate) struct ScoreRequest {
     pub(crate) prompt: Vec<u32>,
     pub(crate) continuation: Vec<u32>,
-    /// The number of entries in each `top_logprobs` report; zero reports none.
+    /// The number of entries in each `top_logprobs` report. Zero reports none.
     pub(crate) top_n: usize,
     /// Whether to report prompt-token log-probabilities. The first prompt token is `None`
     /// because no row precedes it.
@@ -111,28 +111,29 @@ pub(crate) struct ScoreRequest {
 pub(crate) struct ScoreOutput {
     pub(crate) prompt_tokens: usize,
     pub(crate) continuation_tokens: usize,
-    /// One entry per prompt token; the first is `None` because it has no preceding row.
+    /// One entry per prompt token. The first is `None` because it has no preceding row.
     pub(crate) prompt: Vec<Option<TokenScore>>,
     pub(crate) continuation: Vec<TokenScore>,
-    /// The negative log-likelihood of the continuation, or `None` when it is empty.
+    /// The negative log-likelihood of the continuation, or `None` for an empty continuation.
     pub(crate) nll: Option<f64>,
-    /// `nll / continuation_tokens`, or `None` when the continuation is empty.
+    /// `nll / continuation_tokens`, or `None` for an empty continuation.
     pub(crate) mean_logprob: Option<f64>,
-    /// `exp(mean_logprob)`, or `None` when the continuation is empty.
+    /// `exp(mean_logprob)`, or `None` for an empty continuation.
     pub(crate) perplexity: Option<f64>,
-    /// The mean full-distribution entropy over the continuation, or `None` when it is empty.
+    /// The mean full-distribution entropy over the continuation, or `None` for an
+    /// empty continuation.
     pub(crate) entropy: Option<f64>,
     /// The UTF-8 bytes of the scored continuation, or zero before the tokenizer pass attaches
     /// the per-token byte lengths.
     pub(crate) continuation_bytes: usize,
-    /// `nll / ln 2`, or `None` when the continuation is empty.
+    /// `nll / ln 2`, or `None` for an empty continuation.
     pub(crate) bits: Option<f64>,
-    /// `bits / continuation_bytes`, or `None` when no scored byte is known. This is the
-    /// tokenizer-independent quality measure: the same text has the same byte count under every
-    /// tokenizer.
+    /// `bits / continuation_bytes`, or `None` with no known scored byte. This is the
+    /// tokenizer-independent quality measure: the same text has the same byte count under
+    /// every tokenizer.
     pub(crate) bpb: Option<f64>,
-    /// Prompt tokens restored from the executor's prefix store before scoring (zero when
-    /// `prefix_reuse` is off, `include_prompt_logprobs` is set, or no cached prefix matched).
+    /// Prompt tokens restored from the executor's prefix store before scoring. The count is zero
+    /// with `prefix_reuse` off, `include_prompt_logprobs` set, or no matching cached prefix.
     pub(crate) reused_tokens: usize,
     /// Prefix-store report captured after prefix restore/save and before any post-score cleanup
     /// reset clears per-request lookup telemetry.
@@ -200,10 +201,10 @@ impl ScoreOutput {
         })
     }
 
-    /// Attaches the UTF-8 byte length of every continuation token, in sequence order. The
-    /// executor cannot see the tokenizer, so its records carry zero until this pass; the byte
-    /// summary is recomputed from the attached lengths. A length that does not match the
-    /// continuation is refused rather than silently mis-attributing bytes.
+    /// Attaches the UTF-8 byte length of every continuation token, in sequence order. The executor
+    /// cannot see the tokenizer, so its records carry zero until this pass. This pass recomputes
+    /// the byte summary from the attached lengths. A length that does not match the continuation is
+    /// refused rather than silently mis-attributing bytes.
     #[cfg(any(feature = "server", test))]
     pub(crate) fn attach_token_bytes(&mut self, bytes: Vec<usize>) -> Result<()> {
         if bytes.len() != self.continuation.len() {
@@ -232,9 +233,9 @@ impl ScoreOutput {
 }
 
 /// A model-specific calibration of the raw selected-token margin. The identity calibration keeps
-/// the raw gap; a fitted scale/offset is supplied by the evaluation that owns the model. A
-/// calibrated margin is still not a correctness probability and is not comparable across models
-/// without their own tokenizer-aware calibration.
+/// the raw gap. The evaluation that owns the model supplies a fitted scale/offset. A calibrated
+/// margin is still not a correctness probability and is not comparable across models without their
+/// own tokenizer-aware calibration.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MarginCalibration {
     pub(crate) scale: f64,
@@ -272,13 +273,13 @@ pub(crate) struct AnswerSignals {
     pub(crate) mean_logprob: f64,
     pub(crate) mean_calibrated_margin: f64,
     pub(crate) mean_entropy: f64,
-    /// The mean probability mass of the highest-ranked candidate, when top-N was requested.
+    /// The mean probability mass of the highest-ranked candidate, with top-N requested.
     pub(crate) mean_top1_mass: Option<f64>,
 }
 
 impl ScoreOutput {
-    /// Continuation-only signals: prompt rows are excluded exactly as they are from NLL and
-    /// perplexity. A continuation without a top-N report has no top-1 mass; it does not invent
+    /// Continuation-only signals: prompt rows are excluded exactly as they are from NLL
+    /// and perplexity. A continuation without a top-N report has no top-1 mass. It does not invent
     /// one from the selected token.
     #[cfg_attr(
         not(test),
@@ -315,15 +316,15 @@ impl ScoreOutput {
 }
 
 /// What ARC may do with a score signal. There is deliberately no `Finalize` or `Correct`:
-/// confidence never establishes answer correctness, so the strongest signal is a request to
-/// verify. Low confidence keeps reasoning/repair available.
+/// confidence never establishes answer correctness, so the strongest signal is a request to check.
+/// Low confidence keeps reasoning/revision available.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AnswerVerdict {
     ContinueReasoning,
     Verify,
 }
 
-/// Thresholds for the research policy. All must hold before `Verify`; a missing signal keeps
+/// Thresholds for the research policy. All must hold before `Verify`. A missing signal keeps
 /// reasoning rather than treating absence as confidence.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SignalPolicy {
@@ -355,8 +356,8 @@ pub(crate) fn answer_verdict(signals: &AnswerSignals, policy: SignalPolicy) -> A
     }
 }
 
-/// The first `vocab` entries of a row. `-inf` is an intentional mask (zero probability); NaN and
-/// `+inf` are unexpected model outputs and are refused. A vocabulary below two ids, or a row
+/// The first `vocab` entries of a row. `-inf` is an intentional mask (zero probability). NaN
+/// and `+inf` are unexpected model outputs and are refused. A vocabulary below two ids, or a row
 /// with fewer than two unmasked ids, has no runner-up. A row narrower than the vocabulary is a
 /// layout bug.
 pub(crate) fn visible_row(logits: &[f32], vocab: usize) -> std::result::Result<&[f32], String> {
@@ -407,7 +408,7 @@ pub(crate) fn max_and_log_normalizer(row: &[f32]) -> (f64, f64) {
     (max, log_normalizer)
 }
 
-/// Validates that `sampler_vocab` lies within `2..=vocab` for compact scoring.
+/// Checks that `sampler_vocab` lies within `2..=vocab` for compact scoring.
 #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
 pub(crate) fn check_compact_vocab(vocab: usize, sampler_vocab: usize) -> Result<()> {
     if !(2..=vocab).contains(&sampler_vocab) {
@@ -418,7 +419,7 @@ pub(crate) fn check_compact_vocab(vocab: usize, sampler_vocab: usize) -> Result<
     Ok(())
 }
 
-/// Validates `sampler_vocab` and a single `selected` token id before any device mutation.
+/// Checks `sampler_vocab` and a single `selected` token id before any device mutation.
 #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
 pub(crate) fn check_compact_row_token(
     vocab: usize,
@@ -434,9 +435,9 @@ pub(crate) fn check_compact_row_token(
     Ok(())
 }
 
-/// Validates upfront bounds for a batched compact-scoring chunk before any device KV/recurrent
-/// state is mutated. Returns `Ok(true)` when the chunk is eligible for batched scoring
-/// (`2..=max_batch`), `Ok(false)` when callers should fall back to single-row scoring.
+/// Checks upfront bounds for a batched compact-scoring chunk before any device KV/recurrent state
+/// is mutated. Returns `Ok(true)` for a chunk eligible for batched scoring (`2..=max_batch`).
+/// Returns `Ok(false)` for other chunks, where callers should fall back to single-row scoring.
 #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
 pub(crate) fn check_compact_batch_tokens(
     family: &str,
@@ -472,9 +473,9 @@ pub(crate) fn check_compact_batch_tokens(
 }
 
 /// `ln(sum(exp(row)))` in f64, stable at the maximum. A row with a NaN returns NaN and an
-/// all-`-inf` row returns `-inf`; callers that require finite values use [`visible_row`] first.
-/// Callers that subtract the result from a logit should prefer [`max_and_log_normalizer`], which
-/// keeps the small normalizer separate from a very large maximum.
+/// all-`-inf` row returns `-inf`. Callers that require finite values use [`visible_row`] first.
+/// Callers that subtract the result from a logit should prefer [`max_and_log_normalizer`],
+/// which keeps the small normalizer separate from a very large maximum.
 #[cfg(test)]
 pub(crate) fn log_sum_exp(row: &[f32]) -> f64 {
     let (max, log_normalizer) = max_and_log_normalizer(row);
@@ -516,8 +517,8 @@ pub(crate) fn argmax_low_id(row: &[f32]) -> std::result::Result<u32, String> {
         .ok_or_else(|| "no finite entry in the logits row".to_string())
 }
 
-/// The indices of the largest and second-largest values; ties go to the lower index. The row
-/// must hold at least two finite values.
+/// The indices of the largest and second-largest values. Ties go to the lower index. The row must
+/// hold at least two finite values.
 pub(crate) fn top_two(row: &[f32]) -> (usize, usize) {
     let mut best: Option<(usize, f32)> = None;
     let mut second: Option<(usize, f32)> = None;
@@ -548,7 +549,7 @@ pub(crate) fn top_two(row: &[f32]) -> (usize, usize) {
 }
 
 /// The `k` largest indices in falling order, ties to the lower index. `k` is clamped to the row
-/// length; zero returns an empty list.
+/// length. Zero returns an empty list.
 pub(crate) fn top_k(row: &[f32], k: usize) -> Vec<u32> {
     let k = k.min(row.len());
     if k == 0 {
@@ -693,9 +694,9 @@ fn score_error(message: String) -> EngError {
     EngError::BadRequest(format!("score: {message}"))
 }
 
-/// Per-thread accumulated timing of the compact scoring path. The phases are measured around
-/// the device calls that produce one row; a request logs them once, so the overhead is a few
-/// clock reads per row rather than a log record per row.
+/// Per-thread accumulated timing of the compact scoring path. The phases are measured around the
+/// device calls that produce one row. A request logs them once, so the overhead is a few clock
+/// reads per row rather than a log record per row.
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct ScoreProfile {
     pub rows: u64,
@@ -805,7 +806,7 @@ pub(crate) fn assert_token_scores_close(got: &[TokenScore], want: &[TokenScore])
     }
 }
 
-/// Validates context span and input vocabulary bounds for a batched compact-scoring request
+/// Checks context span and input vocabulary bounds for a batched compact-scoring request
 /// before advancing device state (shared by CUDA and Metal steppers).
 #[cfg_attr(
     not(any(
@@ -840,8 +841,8 @@ pub(crate) fn check_compact_batch_bounds(
     Ok(())
 }
 
-/// Validates that every selected continuation token sits inside `0..sampler_vocab` before
-/// mutating device KV/recurrent state.
+/// Checks that every selected continuation token sits inside `0..sampler_vocab` before mutating
+/// device KV/recurrent state.
 #[cfg_attr(
     not(any(
         all(feature = "native-cuda", target_os = "linux"),
@@ -858,10 +859,10 @@ pub(crate) fn check_compact_selected(selected: &[u32], sampler_vocab: usize) -> 
     Ok(())
 }
 
-/// Shared multi-chunk driver for `compact_rows_batch` implementations across model families and
-/// backends: validates batch invariants and selected-token bounds before mutating device state,
-/// splits `inputs`/`selected` into pieces of at most `piece` rows, dispatches 1-row tails through
-/// `single_row`, and multi-row chunks through `batch_chunk`.
+/// Shared multi-chunk driver for `compact_rows_batch` implementations across model families
+/// and backends. It checks batch invariants and selected-token bounds before mutating device state.
+/// It splits `inputs`/`selected` into pieces of at most `piece` rows. It dispatches 1-row tails
+/// through `single_row` and multi-row chunks through `batch_chunk`.
 #[cfg_attr(
     not(any(
         all(feature = "native-cuda", target_os = "linux"),

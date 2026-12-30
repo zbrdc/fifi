@@ -1,17 +1,18 @@
-//! Weights in the GGUF file's own block layout, resident on the device:
+//! Weights in the GGUF file's own block layout, resident on the device.
 //! [`CudaContext::upload_native`] reads a tensor of any type with a native kernel
-//! (`QuantType::from_gguf`) through a [`BlockReader`] in chunks of WHOLE ROWS and uploads each chunk at its byte offset into ONE
-//! device allocation made up front. No repack runs: the bytes land as the file holds them,
-//! row-major blocks, and the quantized matvec kernels (`matvec_q`, `matvec_expert`) and the
-//! native embedding gather read them there.
+//! (`QuantType::from_gguf`) through a [`BlockReader`] in chunks of WHOLE ROWS. It uploads each
+//! chunk at its byte offset into ONE device allocation made up front. No repack runs. The bytes
+//! land as row-major blocks as the file holds them. The quantized matvec kernels (`matvec_q`,
+//! `matvec_expert`) and the native embedding gather read them there.
 //!
-//! A chunk holds as many rows as fit `chunk_limit` bytes and at least one, so a row wider than
-//! the limit is its own chunk and the last chunk may be short; host memory stays at one chunk.
-//! Rows may be ANY count from one up: the 8-row group rule is a tile rule, not a property of
-//! the file. The fp16 scale scans of the tiled path do not apply (a native block keeps its
-//! exact scales; the scans exist for tile dequantisation), so `upload_native` runs
-//! none. A failed read or upload drops the device owner, as a failed tiled upload does.
-//! Cleanup is skipped after terminal failure. Admission behaviour is the tiled path's.
+//! A chunk holds as many rows as fit `chunk_limit` bytes and at least one row. Thus a row wider
+//! than the limit is its own chunk, and the last chunk may be short. Host memory stays at one
+//! chunk. Rows
+//! may be ANY count from one up. The 8-row group rule is a tile rule, not a property of the file.
+//! The fp16 scale scans of the tiled path do not apply because a native block keeps its exact
+//! scales. Those scans exist for tile dequantisation, so `upload_native` runs none. A failed read
+//! or upload drops the device owner, as a failed tiled upload does. Cleanup is skipped
+//! after terminal failure. Admission behaviour is the tiled path's.
 
 use crate::EngError;
 use crate::family::mem::resource_ledger::{ResourceLedgerVmmHooks, worker_set::WorkerBacking};
@@ -25,9 +26,9 @@ use super::{
     DeviceVmmBuffer, PinnedBuf, QuantTensor, host_source,
 };
 
-/// Two page-locked staging buffers, a stream and one event per buffer: the file read of the
-/// next chunk runs while the DMA copy of the previous one is in flight, and the copy reads
-/// page-locked memory (about twice the rate of a copy from pageable memory).
+/// Two page-locked staging buffers, a stream, and one event per buffer. The file read of the next
+/// chunk runs while the DMA copy of the previous chunk is in flight. The copy reads page-locked
+/// memory, at about twice the rate of a copy from pageable memory.
 pub(super) struct UploadRing {
     stream: DeviceStream,
     slots: [RingSlot; 2],
@@ -78,7 +79,7 @@ impl UploadRing {
         })
     }
 
-    /// Waits for every copy still in flight; the buffers are free for the host afterwards.
+    /// Waits for every copy still in flight. The buffers are free for the host afterwards.
     fn drain(&mut self) -> Result<(), EngError> {
         let mut result = Ok(());
         for slot in &mut self.slots {
@@ -93,10 +94,10 @@ impl UploadRing {
     }
 }
 
-/// A quantized weight in the GGUF file's own block layout, resident on the device: one
-/// allocation of `n_rows` rows of `k / block_size` blocks each, `experts` the stack depth of a
+/// A quantized weight in the GGUF file's own block layout, resident on the device. It is one
+/// allocation of `n_rows` rows of `k / block_size` blocks each. `experts` is the stack depth of a
 /// rank-3 tensor (`None` for a plain matrix). The `matvec_q`/`matvec_expert` kernels, the f32
-/// decode matvec and the native `embed` read it; the tiled readers refuse it with a typed error.
+/// decode matvec, and the native `embed` read it. The tiled readers refuse it with a typed error.
 pub(crate) struct NativeWeight {
     buffer: DeviceBuffer,
     quant: QuantType,
@@ -105,9 +106,8 @@ pub(crate) struct NativeWeight {
     experts: Option<usize>,
 }
 
-/// How a native upload splits into chunks of whole rows: `per_chunk` rows, at least one and as
-/// many as fit `chunk_limit` bytes of source. No chunk splits a row; the last chunk may be
-/// short.
+/// How a native upload splits into chunks of whole rows: `per_chunk` rows, at least one and as many
+/// as fit `chunk_limit` bytes of source. No chunk splits a row. The last chunk may be short.
 #[derive(Clone, Copy)]
 struct RowChunkPlan {
     rows: usize,
@@ -128,10 +128,10 @@ impl RowChunkPlan {
     }
 }
 
-/// Scopes a multi-tensor upload so `with_upload_ring` keeps copies pipelined across tensors and
-/// drains the upload ring once on [`Self::finish`] (or unconditionally on [`Drop`] if an error or
-/// unwind exits the scope early). Declare after the owning weight container so `Drop` drains
-/// before any uploaded [`DeviceBuffer`] is freed.
+/// Scopes a multi-tensor upload so `with_upload_ring` keeps copies pipelined across tensors. It
+/// drains the upload ring once on [`Self::finish`], or unconditionally on [`Drop`] after an early
+/// error or unwind exit. Declare after the owning weight container so `Drop` drains before any
+/// uploaded [`DeviceBuffer`] is freed.
 #[must_use = "call finish() to surface ring drain errors before reading uploaded weights"]
 pub(crate) struct UploadRingBatch<'a> {
     ctx: &'a CudaContext,
@@ -163,8 +163,8 @@ impl Drop for UploadRingBatch<'_> {
 }
 
 impl CudaContext {
-    /// Begins a batched upload scope that defers per-tensor upload-ring drains until
-    /// [`UploadRingBatch::finish`] (or drop).
+    /// Opens a batched upload scope that defers per-tensor upload-ring drains
+    /// until [`UploadRingBatch::finish`] (or drop).
     pub(crate) fn begin_upload_ring_batch(&self) -> UploadRingBatch<'_> {
         let prev = self.upload_ring_batched.replace(true);
         UploadRingBatch {
@@ -174,7 +174,7 @@ impl CudaContext {
         }
     }
 
-    /// Waits for every in-flight copy currently queued on the upload ring, if one exists.
+    /// Waits for every in-flight copy currently queued on the upload ring.
     pub(crate) fn drain_upload_ring(&self) -> Result<(), EngError> {
         let profile = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
         let mut held = self.upload_ring.borrow_mut();
@@ -319,10 +319,9 @@ impl CudaContext {
         Ok(buffer)
     }
 
-    /// Runs `run` on the page-locked ring (made, or widened, to hold `capacity` bytes) and
-    /// drains it afterwards, so that no copy still reads a staging buffer or writes the device
-    /// allocation when this returns. `Ok(None)` when page-locked memory is not available, with
-    /// `run` not called.
+    /// Runs `run` on the page-locked ring, created or widened to hold `capacity` bytes, and drains
+    /// the ring afterwards. At return, no copy still reads a staging buffer or writes the device
+    /// allocation. Returns `Ok(None)` without calling `run` on hosts lacking page-locked memory.
     pub(super) fn with_upload_ring<R>(
         &self,
         capacity: usize,
@@ -385,8 +384,8 @@ impl CudaContext {
     }
 
     /// Uploads the chunks of `plan` into `buffer` through the page-locked ring, reading chunk
-    /// n + 1 from the file while chunk n is copied. `Ok(false)` when the ring cannot be had
-    /// (page-locked memory is not available), with nothing written.
+    /// n + 1 from the file while chunk n is copied. Returns `Ok(false)` with nothing written on
+    /// hosts where page-locked memory is not available.
     fn upload_through_ring(
         &self,
         buffer: &DeviceBuffer,
@@ -438,7 +437,7 @@ impl CudaContext {
         Ok(uploaded.is_some())
     }
 
-    /// Fills the next staging buffer of `ring` through `fill` (once its previous copy is done)
+    /// Fills the next staging buffer of `ring` through `fill` after its previous copy finishes
     /// and queues its copy to `buffer` at `offset`.
     pub(super) fn stage_chunk(
         &self,
@@ -501,16 +500,17 @@ impl CudaContext {
         Ok(())
     }
 
-    /// Reads a tensor of any type with a native kernel (`QuantType::from_gguf`) through `read` in
-    /// chunks of whole rows and
-    /// uploads the file's own blocks into one device allocation made up front.
+    /// Reads a tensor of any type with a native kernel (`QuantType::from_gguf`) through `read`
+    /// in chunks of whole rows. Uploads the file's own blocks into one device allocation made
+    /// up front.
     ///
-    /// A chunk holds as many whole rows as fit `chunk_limit` bytes and at least one, however
-    /// wide the row; the last chunk may be short. Returns `Checkpoint` naming the tensor for
-    /// another type, a `k` off the type's block grid or above the matvec limit, a row count of
-    /// zero, or a wrong source length; `MemoryPlan` when the device cannot hold the blocks or
-    /// the host the chunk. An error from `read` is returned unchanged. A failed read or
-    /// upload drops the device owner. Cleanup is skipped after terminal failure.
+    /// A chunk holds as many whole rows as fit `chunk_limit` bytes and at least one, however wide
+    /// the row. The last chunk may be short. Returns `Checkpoint` naming the tensor for another
+    /// type, or for a `k` off the type's block grid or above the matvec limit. Returns the same
+    /// error for a zero row count or a wrong source length. Returns `MemoryPlan` on insufficient
+    /// device space for the blocks or insufficient host space for the chunk. An error from `read`
+    /// is returned unchanged. A failed read or upload drops the device owner. Cleanup is skipped
+    /// after terminal failure.
     pub(crate) fn upload_native(
         &self,
         tensor: QuantTensor<'_>,
@@ -565,8 +565,8 @@ impl CudaContext {
 
     /// Uploads a native quantized weight tensor into an elastic stock-driver CUDA VMM buffer bound
     /// to authoritative [`ResourceLedgerVmmHooks`]. Reserves stable virtual address space for the
-    /// full tensor, maps physical granules at runtime-queried granularity, uploads rows through
-    /// the shared pinned ring (or pageable fallback), and records exact per-chunk occupancy.
+    /// full tensor and maps physical granules at runtime-queried granularity. Uploads rows through
+    /// the shared pinned ring (or pageable fallback) and records exact per-chunk occupancy.
     ///
     /// Shared by routed expert stacks and elastic dense weights.
     pub(crate) fn upload_native_vmm(
@@ -661,8 +661,8 @@ impl Drop for MappedStaging {
 }
 
 impl NativeWeight {
-    /// A weight over a device buffer the caller fills with the file's native blocks, for a
-    /// stack that is staged into the buffer after the weight exists. The buffer must hold
+    /// A weight over a device buffer that the caller fills with the file's native blocks. This
+    /// supports a stack staged into the buffer after the weight exists. The buffer must hold
     /// exactly the bytes of `n_rows` rows of `k` values.
     pub(crate) fn from_buffer(
         buffer: DeviceBuffer,
@@ -687,9 +687,9 @@ impl NativeWeight {
         })
     }
 
-    /// Rows (output values per token) of the weight: the TOTAL row count, which for a
-    /// rank-3 stack is `experts` consecutive matrices of `n_rows / experts` rows each
-    /// (the depth rides `experts()`).
+    /// Rows (output values per token) of the weight, as the TOTAL row count. For a rank-3 stack,
+    /// the weight holds `experts` consecutive matrices of `n_rows / experts` rows each (the depth
+    /// rides `experts()`).
     pub(crate) fn n_rows(&self) -> usize {
         self.n_rows
     }
@@ -708,7 +708,7 @@ impl NativeWeight {
         self.quant
     }
 
-    /// The device blocks, for launches and parity checks.
+    /// The device blocks, for kernel invocations and parity checks.
     pub(crate) fn buffer(&self) -> &DeviceBuffer {
         &self.buffer
     }
@@ -726,24 +726,23 @@ impl NativeWeight {
             .unwrap_or_else(|| self.buffer.bytes())
     }
 
-    /// Returns `true` when this weight is backed by an elastic [`DeviceVmmBuffer`].
+    /// Returns `true` for a weight backed by an elastic [`DeviceVmmBuffer`].
     pub(crate) fn is_vmm(&self) -> bool {
         self.buffer.vmm().is_some()
     }
 
-    /// Borrows the underlying [`DeviceVmmBuffer`] when VMM-backed.
+    /// Borrows the underlying [`DeviceVmmBuffer`] for a VMM-backed weight.
     pub(crate) fn vmm(&self) -> Option<&DeviceVmmBuffer> {
         self.buffer.vmm()
     }
 
-    /// Mutably borrows the underlying [`DeviceVmmBuffer`] when VMM-backed.
+    /// Mutably borrows the underlying [`DeviceVmmBuffer`] for a VMM-backed weight.
     pub(crate) fn vmm_mut(&mut self) -> Option<&mut DeviceVmmBuffer> {
         self.buffer.vmm_mut()
     }
 
-    /// Updates the active expert count and row span of a VMM-backed expert stack after an
-    /// in-place shrink or restore, verifying mapped physical coverage and refreshing per-chunk
-    /// occupancy.
+    /// Updates the active expert count and row span of a VMM-backed expert stack after an in-place
+    /// shrink or restore. Checks mapped physical coverage and refreshes per-chunk occupancy.
     pub(crate) fn set_active_experts(
         &mut self,
         experts: usize,
@@ -788,8 +787,8 @@ impl NativeWeight {
         Ok(())
     }
 
-    /// Acquires an authoritative VMM backing lease covering `0..self.active_bytes()` when this
-    /// weight is VMM-backed (`Ok(None)` for conventional or host-mapped weights).
+    /// Acquires an authoritative VMM backing lease covering `0..self.active_bytes()` for a
+    /// VMM-backed weight. Returns `Ok(None)` for conventional or host-mapped weights.
     pub(crate) fn acquire_active_vmm_lease(&self) -> Result<Option<VmmBackingLease>, EngError> {
         let Some(vmm) = self.buffer.vmm() else {
             return Ok(None);
@@ -799,7 +798,8 @@ impl NativeWeight {
             .map(Some)
     }
 
-    /// Returns the active [`DeviceRange`] (`0..self.active_bytes()`), attaching `lease` when VMM.
+    /// Returns the active [`DeviceRange`] (`0..self.active_bytes()`), attaching `lease` for a
+    /// VMM weight.
     pub(crate) fn active_range<'a>(
         &'a self,
         lease: Option<&'a VmmBackingLease>,
@@ -964,9 +964,10 @@ impl NativeBlocks for BorrowedNativeWeight<'_> {
     }
 }
 
-/// Checks the tensor of a native upload: the type must be one with a native kernel
-/// (`QuantType::from_gguf`), `k` a positive multiple of the type's block size up to `native::MAX_DIM`, `n_rows` at
-/// least one (any count: no 8-row rule), and the source length exactly the native byte count.
+/// Checks the tensor of a native upload. The type must have a native kernel
+/// (`QuantType::from_gguf`). `k` must be a positive multiple of the type's block size up to
+/// `native::MAX_DIM`. `n_rows` must be at least one, with any count (no 8-row rule). The source
+/// length must equal the native byte count.
 fn checked_native(tensor: QuantTensor<'_>) -> Result<QuantType, EngError> {
     let Some(quant) = QuantType::from_gguf(tensor.ty) else {
         return Err(EngError::Checkpoint(format!(

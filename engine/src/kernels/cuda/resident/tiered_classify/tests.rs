@@ -3,10 +3,10 @@
 //! variable, no `#[ignore]`. The mailbox is plain device memory here (the mapped memory and the
 //! server are not part of these tests). Run with `--test-threads=1`.
 //!
-//! Every device phase is a function that creates its own context, stream and buffers, has only `?` inside,
-//! drops every owner when it returns and hands back plain host records; the tests assert on those records
-//! afterwards (an assertion that panics while a context is alive would latch the backend for the rest of a
-//! one-process run).
+//! Every device phase is a function that creates its own context, stream and buffers. It has only
+//! `?` inside, drops every owner on return and hands back plain host records. The tests assert on
+//! those records afterwards. An assertion that panics while a context is alive would latch the
+//! backend for the rest of a one-process run.
 
 use super::{
     CTRL_BYTES, ClassifyCall, ClassifyShape, LOG_BYTES_PER_PICK, REQUEST_BYTES, check_shape,
@@ -66,8 +66,8 @@ struct Layer {
     norm_row: Vec<f32>,
 }
 
-/// One launch of a script: the inputs, a word the host sets first (a bit another kernel would have set), and
-/// what the oracle expects of the layer and of the token's word after it.
+/// One launch of a script: the inputs and a word the host sets first (a bit another kernel would
+/// have set). It also holds what the oracle expects of the layer and of the token's word after it.
 struct Planned {
     input: Layer,
     set_word: Option<i32>,
@@ -252,7 +252,7 @@ fn random_slot_row(rng: &mut Rng, n_expert: usize, slots: usize) -> Vec<i32> {
     row
 }
 
-/// `count` distinct experts drawn from `pool` (from every expert when `pool` is empty).
+/// `count` distinct experts drawn from `pool` (from every expert for an empty `pool`).
 fn distinct(rng: &mut Rng, n_expert: usize, count: usize, pool: &[usize]) -> Vec<i32> {
     let mut ids: Vec<i32> = Vec::new();
     while ids.len() < count {
@@ -270,9 +270,10 @@ fn distinct(rng: &mut Rng, n_expert: usize, count: usize, pool: &[usize]) -> Vec
 
 const CATEGORIES: usize = 12;
 
-/// Random picks of one layer, by `route % 12`: 0 valid, 1 whole fault, 2 a fault among valid picks, 3 a pick
-/// twice, 4 an id past the layer, 5 an id below -1, 6 a NaN weight, 7 a +Inf weight, 8 a -Inf weight, 9 a
-/// corrupt table entry (at or past the bank, or below -1), 10 resident experts only, 11 missing experts only.
+/// Random picks of one layer, by `route % 12`: 0 valid, 1 whole fault, 2 a fault among valid picks,
+/// 3 a pick twice. Case 4 is an id past the layer, 5 an id below -1, 6 a NaN weight, 7 a +Inf
+/// weight. Case 8 is a -Inf weight, and 9 is a corrupt table entry (at or past the bank, or below
+/// -1). Case 10 is resident experts only, and 11 is missing experts only.
 fn random_layer(rng: &mut Rng, shape: &ClassifyShape, route: usize) -> Layer {
     let (n, top) = (shape.n_expert, shape.top_k);
     let mut slot_row = random_slot_row(rng, n, shape.slots.min(n / 2));
@@ -322,8 +323,8 @@ fn random_layer(rng: &mut Rng, shape: &ClassifyShape, route: usize) -> Layer {
     }
 }
 
-/// The ids and weights of the request line's pick entries: the first eight, and for a launch of more than eight picks
-/// the four of the tail (bytes 80 and 96).
+/// The ids and weights of the request line's pick entries: the first eight. For a launch of more
+/// than eight picks, this also includes the four of the tail (bytes 80 and 96).
 fn pick_lines(request: &[u8], top_k: usize) -> (Vec<i32>, Vec<f32>) {
     let mut ids = i32s(&request[16..48]);
     let mut weights = testkit::floats(&request[48..80]);
@@ -347,7 +348,7 @@ fn seeded_script(shape: &ClassifyShape, seed: u64, routes: usize) -> Vec<Planned
         .collect()
 }
 
-/// Refused routes included, and the kernel publishes exactly when the layer has a miss.
+/// Refused routes included. The kernel publishes for a layer with a miss, and not otherwise.
 #[test]
 fn tiered_classify_matches_the_reference_bit_for_bit() {
     if !testkit::device_present("tiered_classify_matches_the_reference_bit_for_bit") {
@@ -763,8 +764,8 @@ fn refusal_phase(shape: ClassifyShape) -> Result<Vec<Option<String>>, EngError> 
     Ok(out)
 }
 
-/// The wrapper refuses a short range, a misaligned range and a written range over another range before any
-/// launch, each with its own text, and accepts the exact call.
+/// The wrapper refuses a short range, a misaligned range and a written range over another range
+/// before any launch. Each refusal carries its own text. The wrapper accepts the exact call.
 #[test]
 fn the_wrapper_refuses_bad_ranges_with_their_own_text() {
     if !testkit::device_present("the_wrapper_refuses_bad_ranges_with_their_own_text") {
