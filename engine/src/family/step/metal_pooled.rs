@@ -511,6 +511,20 @@ impl TokenStepper for MetalPartHost {
         self.serial.step_mut().feed_rows(tokens)
     }
 
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>, EngError> {
+        self.serial.step().resolve_forward_steer_effort(effort)
+    }
+
+    fn set_forward_steer_effort(
+        &mut self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<(), EngError> {
+        self.serial.step_mut().set_forward_steer_effort(effort)
+    }
+
     fn supports_embed_rows(&self) -> bool {
         self.serial.step().supports_embed_rows()
     }
@@ -715,8 +729,11 @@ impl PartHost for MetalPartHost {
         self.batched_window && self.runner().supports_batched_window()
     }
 
-    fn parts_can_batch_together(&self, _parts: &[&Self::Part], _includes_active: bool) -> bool {
-        !self.runner().has_forward_steer()
+    fn parts_can_batch_together(&self, parts: &[&Self::Part], includes_active: bool) -> bool {
+        self.runner().parts_share_forward_steer(
+            parts.iter().map(|part| part.forward_steer_scale),
+            includes_active,
+        )
     }
 
     fn draws_on_device(&self) -> bool {
@@ -879,11 +896,13 @@ impl PartHost for MetalPartHost {
         let has_ngram = self.runner().has_ngram();
         let mut states: Vec<&State<MetalBuffer>> = Vec::with_capacity(parts.len());
         let mut positions: Vec<usize> = Vec::with_capacity(parts.len());
+        let mut part_scales: Vec<Option<f32>> = Vec::with_capacity(parts.len());
         let mut ngrams: Option<Vec<&mut MetalNgramState>> =
             has_ngram.then(|| Vec::with_capacity(parts.len()));
         for (slot, part) in parts.iter_mut().enumerate() {
             states.push(&part.state);
             positions.push(part.fed);
+            part_scales.push(part.forward_steer_scale);
             if let Some(ref mut list) = ngrams {
                 let ng = part.ngram.as_mut().ok_or_else(|| {
                     EngError::BadRequest(format!(
@@ -897,12 +916,21 @@ impl PartHost for MetalPartHost {
                 )));
             }
         }
+        let prev_steer = self
+            .serial
+            .step_mut()
+            .runner_mut()
+            .begin_window_forward_steer(&part_scales)?;
         let result = self.serial.step_mut().runner_mut().step_window_logits(
             &states,
             &positions,
             tokens,
             ngrams.as_deref_mut(),
         );
+        self.serial
+            .step_mut()
+            .runner_mut()
+            .restore_forward_steer_scale(prev_steer);
         match result {
             Ok(rows) => {
                 for part in parts.iter_mut() {
@@ -1228,6 +1256,20 @@ impl<S: SerialPartStepper> TokenStepper for SerialPartHost<S> {
         self.serial.step_mut().feed_rows(tokens)
     }
 
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>, EngError> {
+        self.serial.step().resolve_forward_steer_effort(effort)
+    }
+
+    fn set_forward_steer_effort(
+        &mut self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<(), EngError> {
+        self.serial.step_mut().set_forward_steer_effort(effort)
+    }
+
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
         self.serial.step_mut().logits(token)
     }
@@ -1432,9 +1474,10 @@ mod tests {
     use crate::family::step::layout::KV_INT8_G32;
     use crate::family::step::metal_runner::tests::{
         open_synthetic_gated_sparse_runner, open_synthetic_gated_sparse_runner_with_ngram_layer,
-        open_synthetic_mixed_latent_runner, write_synthetic_flint_gguf_with_ctx,
-        write_synthetic_mellum_gguf_with_arch_and_ctx, write_synthetic_mixed_latent_gguf,
-        write_synthetic_muse_gguf_with_ctx, write_synthetic_qwen35moe_gguf_with_ctx,
+        open_synthetic_mixed_latent_runner, open_synthetic_mixed_latent_runner_with_steer,
+        write_synthetic_flint_gguf_with_ctx, write_synthetic_mellum_gguf_with_arch_and_ctx,
+        write_synthetic_mixed_latent_gguf, write_synthetic_muse_gguf_with_ctx,
+        write_synthetic_qwen35moe_gguf_with_ctx,
     };
     use crate::family::step::metal_serve::resolve_metal_pooled_max_seqs;
     use crate::tokenizer::{IncrementalDecoder, Tokenizer};
@@ -5569,5 +5612,208 @@ mod tests {
             0,
             "post-swap restore must miss cleared anchors"
         );
+    }
+
+    #[test]
+    fn metal_batched_window_mixed_latent_forward_steer_parity_and_mixed_effort_fallback() {
+        use crate::family::step::recipe::ForwardSteerConfig;
+        use crate::tokenizer::ReasoningEffort;
+
+        let ctx = 3 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("mixed-latent-steer.gguf");
+        write_synthetic_mixed_latent_gguf(&model);
+        let tok = test_tokenizer(32);
+        let steer = || {
+            ForwardSteerConfig::with_presets(
+                vec![Some("blk.0.ffn_norm.weight".into()), None],
+                0.5,
+                vec![
+                    ("low".into(), 0.0),
+                    ("medium".into(), 0.5),
+                    ("high".into(), 2.0),
+                ],
+            )
+        };
+        let prompts: [Vec<u32>; 3] = [vec![3, 11], vec![5, 9, 17, 2], vec![1, 14, 7, 23, 6, 19]];
+
+        let solo_run = |prompt: &[u32], effort: ReasoningEffort| {
+            let mut r =
+                open_synthetic_mixed_latent_runner_with_steer(&model, ctx, 4, Some(steer()))
+                    .expect("open steer solo");
+            r.set_forward_steer_effort(Some(effort))
+                .expect("set effort");
+            r.feed_tokens(&prompt[..prompt.len() - 1], 0)
+                .expect("solo feed");
+            let mut next = *prompt.last().unwrap();
+            let mut logits_steps = Vec::with_capacity(3);
+            let mut tokens_steps = Vec::with_capacity(3);
+            for step_i in 0..3 {
+                let logits = r
+                    .decode_logits(next, prompt.len() - 1 + step_i)
+                    .expect("solo logits");
+                next = argmax(&logits);
+                logits_steps.push(logits);
+                tokens_steps.push(next);
+            }
+            (logits_steps, tokens_steps)
+        };
+        let high_solo: Vec<_> = prompts
+            .iter()
+            .map(|p| solo_run(p, ReasoningEffort::High))
+            .collect();
+        let low_solo_1 = solo_run(&prompts[1], ReasoningEffort::Low);
+        let steer_sens = high_solo[1].0[0]
+            .iter()
+            .zip(&low_solo_1.0[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("METAL_MIXED_LATENT_STEER_SENSITIVITY max_abs={steer_sens:.6e}");
+        assert!(
+            steer_sens > 1e-3,
+            "forward_steer must change logits: max_abs={steer_sens:.6e}"
+        );
+
+        // Direct equal-effort (high=2.0) parity + mismatched-scale fail-closed refusal.
+        let r = open_synthetic_mixed_latent_runner_with_steer(&model, ctx, 4, Some(steer()))
+            .expect("open steer direct");
+        assert!(r.supports_batched_window());
+        let mut host = wrap_runner(r, ctx).with_batched_window(true);
+        let mut p0 = host.new_part(INITIAL_CELLS).expect("p0");
+        let mut p1 = host.new_part(INITIAL_CELLS).expect("p1");
+        let mut p2 = host.new_part(INITIAL_CELLS).expect("p2");
+        for (p, prompt) in [
+            (&mut p0, &prompts[0]),
+            (&mut p1, &prompts[1]),
+            (&mut p2, &prompts[2]),
+        ] {
+            p.forward_steer_scale = Some(2.0);
+            host.swap_part(p);
+            host.feed_rows(&prompt[..prompt.len() - 1])
+                .expect("steer prefill");
+            host.swap_part(p);
+        }
+        assert!(host.parts_can_batch_together(&[&p0, &p1, &p2], false));
+        p1.forward_steer_scale = Some(0.0);
+        assert!(!host.parts_can_batch_together(&[&p0, &p1, &p2], false));
+        let fed_before = (p0.fed, p1.fed, p2.fed);
+        let mismatch_err = host
+            .step_parts_logits(
+                &mut [&mut p0, &mut p1, &mut p2],
+                &[
+                    *prompts[0].last().unwrap(),
+                    *prompts[1].last().unwrap(),
+                    *prompts[2].last().unwrap(),
+                ],
+            )
+            .expect_err("mismatched forward_steer scales must fail closed");
+        assert!(matches!(mismatch_err, EngError::BadRequest(_)));
+        assert_eq!((p0.fed, p1.fed, p2.fed), fed_before);
+        assert!(!p0.failed && !p1.failed && !p2.failed);
+        assert_eq!(host.runner().active_forward_steer_scale(), Some(0.5));
+        p1.forward_steer_scale = Some(2.0);
+
+        let mut next_toks = [
+            *prompts[0].last().unwrap(),
+            *prompts[1].last().unwrap(),
+            *prompts[2].last().unwrap(),
+        ];
+        for step_i in 0..3 {
+            let got = host
+                .step_parts_logits(&mut [&mut p0, &mut p1, &mut p2], &next_toks)
+                .expect("equal-steer step_parts_logits");
+            assert_eq!(host.runner().active_forward_steer_scale(), Some(0.5));
+            assert_eq!(got.len(), 3);
+            for (row_idx, logits) in got.iter().enumerate() {
+                let max_abs = logits
+                    .iter()
+                    .zip(&high_solo[row_idx].0[step_i])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_abs <= 1e-4,
+                    "steer step={step_i} row={row_idx} max_abs={max_abs:.6e}"
+                );
+                let pred = argmax(logits);
+                assert_eq!(pred, high_solo[row_idx].1[step_i]);
+                next_toks[row_idx] = pred;
+            }
+        }
+        host.sync_for_reclaim().expect("direct sync");
+        drop((p0, p1, p2, host));
+
+        // Pooled equal-effort (all high) and mixed-effort (high, low, high) decode_window parity.
+        for (label, efforts, expected) in [
+            (
+                "equal_high",
+                [
+                    ReasoningEffort::High,
+                    ReasoningEffort::High,
+                    ReasoningEffort::High,
+                ],
+                [&high_solo[0].1, &high_solo[1].1, &high_solo[2].1],
+            ),
+            (
+                "mixed_high_low_high",
+                [
+                    ReasoningEffort::High,
+                    ReasoningEffort::Low,
+                    ReasoningEffort::High,
+                ],
+                [&high_solo[0].1, &low_solo_1.1, &high_solo[2].1],
+            ),
+        ] {
+            let mode_runner =
+                open_synthetic_mixed_latent_runner_with_steer(&model, ctx, 4, Some(steer()))
+                    .expect("open steer pooled");
+            let mode_host = wrap_runner(mode_runner, ctx).with_batched_window(true);
+            let (mut pooled, mut s0) =
+                open_metal_pooled_sessions(mode_host, 3, false).expect("open pooled");
+            assert_eq!(
+                pooled
+                    .resolve_forward_steer_effort(Some(ReasoningEffort::High))
+                    .expect("resolve high"),
+                Some((2.0, false))
+            );
+            assert_eq!(
+                pooled
+                    .resolve_forward_steer_effort(Some(ReasoningEffort::Low))
+                    .expect("resolve low"),
+                Some((0.0, false))
+            );
+            let mut s1 = pooled.new_session().expect("s1");
+            let mut s2 = pooled.new_session().expect("s2");
+            let mut sessions = [&mut s0, &mut s1, &mut s2];
+            for ((s, prompt), effort) in sessions.iter_mut().zip(&prompts).zip(efforts) {
+                pooled.reset(s).expect("reset");
+                pooled
+                    .set_reasoning_effort(s, Some(effort))
+                    .expect("set_reasoning_effort");
+                pooled.prefill(s, prompt).expect("prefill");
+            }
+            let mut g0 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g1 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g2 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let expected_steps: Vec<[u32; 3]> = (0..3)
+                .map(|s| [expected[0][s], expected[1][s], expected[2][s]])
+                .collect();
+            for (step_i, expected_step) in expected_steps.into_iter().enumerate() {
+                let mut gens = [&mut g0, &mut g1, &mut g2];
+                let out = pooled
+                    .decode_window(&mut sessions, &mut gens)
+                    .expect("steer decode_window");
+                assert_eq!(out.len(), 3);
+                for (row_idx, (row, exp_tok)) in out.into_iter().zip(expected_step).enumerate() {
+                    assert_eq!(
+                        row.expect("window row ok").tokens,
+                        vec![exp_tok],
+                        "{label} step={step_i} row={row_idx}"
+                    );
+                }
+            }
+        }
     }
 }

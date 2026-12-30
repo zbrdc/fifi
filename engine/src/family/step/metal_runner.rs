@@ -2423,8 +2423,38 @@ impl MetalStepRunner {
         Ok(())
     }
 
-    pub(crate) fn has_forward_steer(&self) -> bool {
-        self.forward_steer.is_some()
+    pub(crate) fn parts_share_forward_steer(
+        &self,
+        part_scales: impl IntoIterator<Item = Option<f32>>,
+        includes_active: bool,
+    ) -> bool {
+        self.forward_steer
+            .as_ref()
+            .is_none_or(|fs| fs.parts_share_scale(part_scales, includes_active))
+    }
+
+    pub(crate) fn begin_window_forward_steer(
+        &mut self,
+        part_scales: &[Option<f32>],
+    ) -> Result<Option<f32>, EngError> {
+        let Some(fs) = self.forward_steer.as_mut() else {
+            return Ok(None);
+        };
+        let common = fs.common_batch_scale(self.family, part_scales.iter().copied())?;
+        let prev = fs.scale;
+        fs.scale = common;
+        Ok(Some(prev))
+    }
+
+    pub(crate) fn restore_forward_steer_scale(&mut self, prev: Option<f32>) {
+        if let (Some(fs), Some(prev)) = (self.forward_steer.as_mut(), prev) {
+            fs.scale = prev;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_forward_steer_scale(&self) -> Option<f32> {
+        self.forward_steer.as_ref().map(|fs| fs.scale)
     }
 
     pub(crate) fn default_forward_steer_scale(&self) -> Option<f32> {
@@ -3138,11 +3168,9 @@ impl MetalStepRunner {
         super::metal_window::supports_batched_window(
             self.max_chunk,
             self.is_derived_enabled(),
-            self.forward_steer.is_none()
-                && self
-                    .ngram
-                    .as_ref()
-                    .is_none_or(|ng| ng.spec.layer <= self.layers.len())
+            self.ngram
+                .as_ref()
+                .is_none_or(|ng| ng.spec.layer <= self.layers.len())
                 && (!has_gated || self.gated.is_some())
                 && (!has_sparse || self.indexer_scratch.is_some())
                 && (!has_mixed || self.mixed_site.is_some())
@@ -8831,6 +8859,15 @@ pub(super) mod tests {
         cache_rows: usize,
         max_chunk: usize,
     ) -> Result<MetalStepRunner, EngError> {
+        open_synthetic_mixed_latent_runner_with_steer(path, cache_rows, max_chunk, None)
+    }
+
+    pub(crate) fn open_synthetic_mixed_latent_runner_with_steer(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        forward_steer: Option<crate::family::step::recipe::ForwardSteerConfig>,
+    ) -> Result<MetalStepRunner, EngError> {
         let context = cache_rows.max(32);
         let build = move |_p: &Path,
                           ctx: &MetalContext,
@@ -8928,7 +8965,7 @@ pub(super) mod tests {
                     beta: 4.0,
                     linear_beta: 25.0,
                 },
-                forward_steer: None,
+                forward_steer,
                 layers,
                 delta_dims: delta::Dims {
                     key_heads: 1,

@@ -194,6 +194,52 @@ impl ForwardSteerConfig {
     }
 }
 
+#[cfg(any(
+    test,
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+impl ForwardSteerConfig {
+    /// Reports whether `part_scales` share one normalized steering scale.
+    /// When `includes_active` is true, every part must also match `self.scale`.
+    pub(crate) fn parts_share_scale(
+        &self,
+        part_scales: impl IntoIterator<Item = Option<f32>>,
+        includes_active: bool,
+    ) -> bool {
+        let mut iter = part_scales.into_iter();
+        let target_bits = if includes_active {
+            Self::normalized_scale_bits(self.scale)
+        } else {
+            let Some(first) = iter.next() else {
+                return true;
+            };
+            Self::normalized_scale_bits(first.unwrap_or(self.default_scale))
+        };
+        iter.all(|scale| {
+            Self::normalized_scale_bits(scale.unwrap_or(self.default_scale)) == target_bits
+        })
+    }
+
+    /// Returns the shared steering scale for a batched decode window, or fails closed.
+    pub(crate) fn common_batch_scale(
+        &self,
+        family: &str,
+        part_scales: impl IntoIterator<Item = Option<f32>>,
+    ) -> Result<f32, EngError> {
+        let mut iter = part_scales.into_iter();
+        let common = iter.next().flatten().unwrap_or(self.default_scale);
+        let common_bits = Self::normalized_scale_bits(common);
+        if iter.any(|scale| {
+            Self::normalized_scale_bits(scale.unwrap_or(self.default_scale)) != common_bits
+        }) {
+            return Err(EngError::BadRequest(format!(
+                "{family}: batched window decode requires matching forward_steer scales across parts"
+            )));
+        }
+        Ok(common)
+    }
+}
+
 /// Validates byte size and 4-byte alignment for every steering tensor referenced by `forward_steer`.
 #[cfg(any(
     test,
@@ -3338,5 +3384,41 @@ mod begin_width_tests {
             fused_down_inject_span("qwen4", "hc_down_inject", 256, 192, 64, true),
             Err(EngError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn forward_steer_parts_share_scale_and_common_batch_scale() {
+        let cfg = ForwardSteerConfig::with_presets(
+            vec![Some("blk.0.ffn_norm.weight".into())],
+            0.5,
+            vec![("low".into(), 0.0), ("high".into(), 2.0)],
+        );
+        assert!(cfg.parts_share_scale([], false));
+        assert!(cfg.parts_share_scale([], true));
+        assert!(cfg.parts_share_scale([None, Some(0.5)], false));
+        assert!(cfg.parts_share_scale([None, Some(0.5)], true));
+        assert!(!cfg.parts_share_scale([Some(2.0), Some(2.0)], true));
+        assert!(cfg.parts_share_scale([Some(2.0), Some(2.0)], false));
+        assert!(!cfg.parts_share_scale([Some(0.5), Some(2.0)], false));
+        assert_eq!(cfg.common_batch_scale("test", []).unwrap(), 0.5);
+        assert_eq!(
+            cfg.common_batch_scale("test", [None, Some(0.5)]).unwrap(),
+            0.5
+        );
+        assert_eq!(
+            cfg.common_batch_scale("test", [Some(0.0), Some(-0.0)])
+                .unwrap(),
+            0.0
+        );
+        assert!(matches!(
+            cfg.common_batch_scale("test", [Some(2.0), Some(0.0)]),
+            Err(EngError::BadRequest(_))
+        ));
+        let zero_cfg = ForwardSteerConfig::with_presets(
+            vec![Some("blk.0.ffn_norm.weight".into())],
+            0.0,
+            vec![("low".into(), 0.0)],
+        );
+        assert!(zero_cfg.parts_share_scale([Some(-0.0), None], true));
     }
 }
