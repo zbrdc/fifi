@@ -72,14 +72,19 @@ fn first_non_empty_os(
         .or_else(|| legacy.filter(|value| !value.is_empty()))
 }
 
-fn first_non_empty_env(
-    primary: Result<String, std::env::VarError>,
-    legacy: Result<String, std::env::VarError>,
-) -> Option<String> {
+/// A DFlash2 draft setting. A value that is not UTF-8 is refused through
+/// [`crate::env_switch::read_env_opt`].
+fn draft_setting(
+    name: &str,
+    value: Result<String, std::env::VarError>,
+) -> Result<Option<String>, EngError> {
+    crate::env_switch::read_env_opt(name, value).map_err(EngError::BadRequest)
+}
+
+fn first_non_empty_env(primary: Option<String>, legacy: Option<String>) -> Option<String> {
     primary
-        .ok()
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| legacy.ok().filter(|value| !value.trim().is_empty()))
+        .or_else(|| legacy.filter(|value| !value.trim().is_empty()))
 }
 
 fn parse_dflash2_options(
@@ -159,16 +164,34 @@ impl Dflash2ServeOptions {
             return Ok(None);
         }
         let max_drafts = first_non_empty_env(
-            std::env::var("FIFI_DFLASH2_MAX_DRAFTS"),
-            std::env::var("FIFI_SENSENOVA_DFLASH2_MAX_DRAFTS"),
+            draft_setting(
+                "FIFI_DFLASH2_MAX_DRAFTS",
+                std::env::var("FIFI_DFLASH2_MAX_DRAFTS"),
+            )?,
+            draft_setting(
+                "FIFI_SENSENOVA_DFLASH2_MAX_DRAFTS",
+                std::env::var("FIFI_SENSENOVA_DFLASH2_MAX_DRAFTS"),
+            )?,
         );
         let adaptive = first_non_empty_env(
-            std::env::var("FIFI_DFLASH2_ADAPTIVE"),
-            std::env::var("FIFI_SENSENOVA_DFLASH2_ADAPTIVE"),
+            draft_setting(
+                "FIFI_DFLASH2_ADAPTIVE",
+                std::env::var("FIFI_DFLASH2_ADAPTIVE"),
+            )?,
+            draft_setting(
+                "FIFI_SENSENOVA_DFLASH2_ADAPTIVE",
+                std::env::var("FIFI_SENSENOVA_DFLASH2_ADAPTIVE"),
+            )?,
         );
         let tap_mode = first_non_empty_env(
-            std::env::var("FIFI_DFLASH2_TAP_MODE"),
-            std::env::var("FIFI_SENSENOVA_DFLASH2_TAP_MODE"),
+            draft_setting(
+                "FIFI_DFLASH2_TAP_MODE",
+                std::env::var("FIFI_DFLASH2_TAP_MODE"),
+            )?,
+            draft_setting(
+                "FIFI_SENSENOVA_DFLASH2_TAP_MODE",
+                std::env::var("FIFI_SENSENOVA_DFLASH2_TAP_MODE"),
+            )?,
         );
         let verify_graph = std::env::var("FIFI_VERIFY_GRAPH").ok();
         parse_dflash2_options(gguf, max_drafts, adaptive, tap_mode, verify_graph)
@@ -837,8 +860,8 @@ mod tests {
 
     use super::{
         Dflash2TapMode, SwaRingSpec, TappedSpecBackend, TappedStep,
-        device_exact_verification_enabled_from, first_non_empty_env, first_non_empty_os,
-        parse_dflash2_options, resolve_tap_spec,
+        device_exact_verification_enabled_from, draft_setting, first_non_empty_env,
+        first_non_empty_os, parse_dflash2_options, resolve_tap_spec,
     };
     use crate::EngError;
     use crate::family::session::Kept;
@@ -906,16 +929,38 @@ mod tests {
             Some(OsString::from("/legacy.gguf"))
         );
         assert_eq!(
-            first_non_empty_env(Ok("5".to_owned()), Ok("3".to_owned())),
+            first_non_empty_env(Some("5".to_owned()), Some("3".to_owned())),
             Some("5".to_owned())
         );
         assert_eq!(
-            first_non_empty_env(Ok("   ".to_owned()), Ok("post".to_owned())),
+            first_non_empty_env(Some("   ".to_owned()), Some("post".to_owned())),
             Some("post".to_owned())
         );
         assert_eq!(
-            first_non_empty_env(Err(VarError::NotPresent), Ok("1".to_owned())),
+            first_non_empty_env(None, Some("1".to_owned())),
             Some("1".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_draft_setting_that_is_not_utf8_is_refused_by_name() {
+        assert_eq!(
+            draft_setting("FIFI_DFLASH2_MAX_DRAFTS", Ok("5".to_owned())).unwrap(),
+            Some("5".to_owned())
+        );
+        assert_eq!(
+            draft_setting("FIFI_DFLASH2_MAX_DRAFTS", Err(VarError::NotPresent)).unwrap(),
+            None
+        );
+        let error = draft_setting(
+            "FIFI_DFLASH2_MAX_DRAFTS",
+            Err(VarError::NotUnicode("\u{1}".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(error, EngError::BadRequest(_)), "got {error:?}");
+        assert!(
+            format!("{error:?}").contains("FIFI_DFLASH2_MAX_DRAFTS"),
+            "got {error:?}"
         );
     }
 
