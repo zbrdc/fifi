@@ -430,6 +430,10 @@ pub(crate) struct OverlapCommit<M> {
 /// Runs round enqueue closures inside [`sync_guard::run_no_sync`].
 /// Defers release of round metadata `M` by one completion step.
 /// Falls back to depth `1` on disabled switch or unsupported backend.
+///
+/// Slice 2b note (`LoopStep::decode_token` with `[MappedBuf; 2]` and `step_advance`):
+/// on EOS or stop overshoot, a queued `NoOp` round still mutates GPU KV and recurrent state
+/// at `pos + 1`. Slice 2b must roll back one step or restrict overlap to reset-safe sessions.
 #[derive(Debug)]
 pub(crate) struct TwoRoundOverlapDriver<M> {
     pipeline: InFlightPipeline<DriverSlot<M>>,
@@ -647,11 +651,29 @@ impl<M> TwoRoundOverlapDriver<M> {
         drained
     }
 
-    fn abort_and_release(&mut self, on_release: &mut impl FnMut(M, Option<usize>)) {
+    fn abort_and_release(
+        &mut self,
+        sync_device: Option<&mut dyn FnMut() -> Result<(), EngError>>,
+        on_release: &mut impl FnMut(M, Option<usize>),
+        orig_err: EngError,
+    ) -> EngError {
         self.abort_active();
+        if let Some(sync) = sync_device
+            && let Err(sync_err) = sync()
+        {
+            return EngError::Backend {
+                operation: "async_overlap.abort_sync",
+                message: format!(
+                    "device sync failed ({}) during abort after error ({})",
+                    sync_err.describe(),
+                    orig_err.describe()
+                ),
+            };
+        }
         for slot in self.flush_slots() {
             on_release(slot.metadata, slot.timing_bank);
         }
+        orig_err
     }
 
     fn refill_rounds<P, E>(
@@ -683,9 +705,62 @@ impl<M> TwoRoundOverlapDriver<M> {
     /// Calls `on_commit` for round `r` while round `r + 1` stays in flight.
     /// Calls `abort_active` and `flush_all` on stop or error.
     /// On an error path, `on_release` can receive still-in-flight resources.
-    /// GPU callers must synchronize the device before freeing handles from an error path.
+    /// GPU callers must use [`Self::drive_rounds_synced`] or synchronize the device before freeing
+    /// handles from an error path.
     pub(crate) fn drive_rounds<P, E, C, H, R>(
         &mut self,
+        next_plan: P,
+        enqueue: E,
+        complete: C,
+        on_commit: H,
+        on_release: R,
+    ) -> Result<usize, EngError>
+    where
+        P: FnMut() -> Option<(usize, M)>,
+        E: FnMut(RoundLaunch, Option<usize>) -> Result<(), EngError>,
+        C: FnMut(RoundKey, Option<usize>) -> Result<(usize, bool), EngError>,
+        H: FnMut(&OverlapCommit<M>) -> Result<(), EngError>,
+        R: FnMut(M, Option<usize>),
+    {
+        self.drive_rounds_inner(None, next_plan, enqueue, complete, on_commit, on_release)
+    }
+
+    /// Drives rounds and synchronizes the device once before freeing handles on error abort.
+    ///
+    /// Normal completions and deferred releases do not invoke `sync_device`.
+    /// On error after the stopped-state entry guard, calls `sync_device` once before `on_release`.
+    /// On `sync_device` failure, skips `on_release`, keeps the driver stopped, and returns
+    /// [`EngError::Backend`].
+    pub(crate) fn drive_rounds_synced<S, P, E, C, H, R>(
+        &mut self,
+        mut sync_device: S,
+        next_plan: P,
+        enqueue: E,
+        complete: C,
+        on_commit: H,
+        on_release: R,
+    ) -> Result<usize, EngError>
+    where
+        S: FnMut() -> Result<(), EngError>,
+        P: FnMut() -> Option<(usize, M)>,
+        E: FnMut(RoundLaunch, Option<usize>) -> Result<(), EngError>,
+        C: FnMut(RoundKey, Option<usize>) -> Result<(usize, bool), EngError>,
+        H: FnMut(&OverlapCommit<M>) -> Result<(), EngError>,
+        R: FnMut(M, Option<usize>),
+    {
+        self.drive_rounds_inner(
+            Some(&mut sync_device),
+            next_plan,
+            enqueue,
+            complete,
+            on_commit,
+            on_release,
+        )
+    }
+
+    fn drive_rounds_inner<P, E, C, H, R>(
+        &mut self,
+        sync_device: Option<&mut dyn FnMut() -> Result<(), EngError>>,
         mut next_plan: P,
         mut enqueue: E,
         mut complete: C,
@@ -715,31 +790,27 @@ impl<M> TwoRoundOverlapDriver<M> {
             &mut next_plan,
             &mut enqueue,
         ) {
-            self.abort_and_release(&mut on_release);
-            return Err(err);
+            return Err(self.abort_and_release(sync_device, &mut on_release, err));
         }
 
         while let Some((oldest_key, oldest_bank)) = pending.pop_front() {
             let (accepted, hit_stop) = match complete(oldest_key, oldest_bank) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    self.abort_and_release(&mut on_release);
-                    return Err(err);
+                    return Err(self.abort_and_release(sync_device, &mut on_release, err));
                 }
             };
             let mut completed = match self.complete_oldest(accepted, hit_stop) {
                 Ok(record) => record,
                 Err(err) => {
-                    self.abort_and_release(&mut on_release);
-                    return Err(err);
+                    return Err(self.abort_and_release(sync_device, &mut on_release, err));
                 }
             };
             if let Some(meta) = completed.commit.ready_to_release.take() {
                 on_release(meta, completed.released_bank);
             }
             if let Err(err) = on_commit(&completed) {
-                self.abort_and_release(&mut on_release);
-                return Err(err);
+                return Err(self.abort_and_release(sync_device, &mut on_release, err));
             }
             if let Some(bank) = completed.completed_bank {
                 self.mark_timing_read(bank);
@@ -760,8 +831,7 @@ impl<M> TwoRoundOverlapDriver<M> {
                     &mut next_plan,
                     &mut enqueue,
                 ) {
-                    self.abort_and_release(&mut on_release);
-                    return Err(err);
+                    return Err(self.abort_and_release(sync_device, &mut on_release, err));
                 }
             }
         }
@@ -1062,10 +1132,17 @@ mod tests {
                 "bad={bad:?}"
             );
         }
-        assert_eq!(
-            async_overlap_enabled().unwrap(),
-            parse_async_overlap(std::env::var(ASYNC_OVERLAP_ENV).ok().as_deref()).unwrap()
-        );
+        match std::env::var(ASYNC_OVERLAP_ENV) {
+            Ok(val) => assert_eq!(
+                async_overlap_enabled().ok(),
+                parse_async_overlap(Some(val.as_str())).ok()
+            ),
+            Err(std::env::VarError::NotPresent) => assert!(!async_overlap_enabled().unwrap()),
+            Err(std::env::VarError::NotUnicode(_)) => assert!(matches!(
+                async_overlap_enabled(),
+                Err(EngError::BadRequest(_))
+            )),
+        }
     }
 
     #[test]
@@ -1358,5 +1435,365 @@ mod tests {
             .unwrap();
         assert_eq!(final_pos, 5);
         assert_eq!(sync_driver.max_concurrent_in_flight(), 1);
+    }
+
+    #[test]
+    fn overlap_driver_external_bank_coupling_wraps_without_drift() {
+        let supported = AsyncOverlapSupport::Supported {
+            max_in_flight_rounds: MAX_IN_FLIGHT_ROUNDS,
+            double_buffered_io: true,
+            event_ping_pong: true,
+        };
+        let mut driver: TwoRoundOverlapDriver<usize> =
+            TwoRoundOverlapDriver::new(0, true, supported, true);
+        let standalone_state = PingPongBank::new();
+        let rounds = 10usize;
+        let mut plan_idx = 0usize;
+        let mut launched_banks = Vec::new();
+        let mut completed_banks = Vec::new();
+
+        let final_pos = driver
+            .drive_rounds(
+                || {
+                    if plan_idx >= rounds {
+                        return None;
+                    }
+                    let id = plan_idx;
+                    plan_idx += 1;
+                    Some((2, id))
+                },
+                |launch, bank| {
+                    let bank = bank.expect("timing bank assigned");
+                    assert_eq!(bank, launch.round_id as usize % PING_PONG_BANKS);
+                    assert!(!standalone_state.has_active_or_unread());
+                    launched_banks.push(bank);
+                    Ok(())
+                },
+                |_key, _bank| Ok((2, false)),
+                |record| {
+                    completed_banks.push(record.completed_bank.expect("completed bank"));
+                    Ok(())
+                },
+                |_meta, _bank| {},
+            )
+            .unwrap();
+
+        assert_eq!(final_pos, rounds * 2);
+        assert_eq!(driver.max_concurrent_in_flight(), 2);
+        assert_eq!(launched_banks.len(), rounds);
+        assert_eq!(completed_banks, launched_banks);
+        let owner = driver.timing_bank().expect("driver owns PingPongBank");
+        // Single owner: exactly one unswapped launch followed by (rounds - 1) swaps.
+        assert_eq!(owner.swaps(), (rounds - 1) as u64);
+        assert_eq!(owner.tokens_timed(), rounds as u64);
+        assert!(!owner.has_active_or_unread());
+        assert!(!standalone_state.has_active_or_unread());
+
+        // Negative control: mismatched and out-of-range banks fail closed without drift.
+        assert!(matches!(
+            owner.validate_prepare_bank(1),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            owner.validate_prepare_bank(PING_PONG_BANKS),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(owner.swaps(), (rounds - 1) as u64);
+        assert_eq!(owner.tokens_timed(), rounds as u64);
+    }
+
+    #[test]
+    fn overlap_driver_synced_invokes_sync_once_before_error_release() {
+        let supported = AsyncOverlapSupport::Supported {
+            max_in_flight_rounds: MAX_IN_FLIGHT_ROUNDS,
+            double_buffered_io: true,
+            event_ping_pong: true,
+        };
+
+        // 1. Clean 5-round overlapped run triggers zero abort syncs.
+        {
+            let mut driver = TwoRoundOverlapDriver::new(0, true, supported, true);
+            let sync_count = std::cell::Cell::new(0usize);
+            let mut idx = 0usize;
+            let mut released = Vec::new();
+            let final_pos = driver
+                .drive_rounds_synced(
+                    || {
+                        sync_count.set(sync_count.get() + 1);
+                        Ok(())
+                    },
+                    || {
+                        if idx >= 5 {
+                            return None;
+                        }
+                        let id = idx as u64;
+                        idx += 1;
+                        Some((2, id))
+                    },
+                    |_, _| Ok(()),
+                    |_, _| Ok((2, false)),
+                    |_| Ok(()),
+                    |meta, _| released.push(meta),
+                )
+                .unwrap();
+            assert_eq!(final_pos, 10);
+            assert_eq!(sync_count.get(), 0);
+            assert_eq!(driver.max_concurrent_in_flight(), 2);
+            assert_eq!(released, vec![0, 1, 2, 3, 4]);
+        }
+
+        // 2. Error in enqueue (round 1 while round 0 is in flight).
+        {
+            let mut driver = TwoRoundOverlapDriver::new(0, true, supported, true);
+            let sync_count = std::cell::Cell::new(0usize);
+            let synced = std::cell::Cell::new(false);
+            let mut idx = 0usize;
+            let mut releases = Vec::new();
+            let err = driver
+                .drive_rounds_synced(
+                    || {
+                        sync_count.set(sync_count.get() + 1);
+                        synced.set(true);
+                        Ok(())
+                    },
+                    || {
+                        let id = idx as u64;
+                        idx += 1;
+                        Some((2, id))
+                    },
+                    |launch, _| {
+                        if launch.round_id == 1 {
+                            return Err(EngError::Backend {
+                                operation: "test.enqueue",
+                                message: "boom".to_owned(),
+                            });
+                        }
+                        Ok(())
+                    },
+                    |_, _| Ok((2, false)),
+                    |_| Ok(()),
+                    |meta, _| releases.push((meta, synced.get())),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                EngError::Backend {
+                    operation: "test.enqueue",
+                    ..
+                }
+            ));
+            assert_eq!(sync_count.get(), 1);
+            assert_eq!(releases, vec![(0, true)]);
+            assert!(!driver.is_stopped());
+        }
+
+        // 3. Error in complete while rounds 0 and 1 are in flight.
+        {
+            let mut driver = TwoRoundOverlapDriver::new(0, true, supported, true);
+            let sync_count = std::cell::Cell::new(0usize);
+            let synced = std::cell::Cell::new(false);
+            let mut idx = 0usize;
+            let mut releases = Vec::new();
+            let err = driver
+                .drive_rounds_synced(
+                    || {
+                        sync_count.set(sync_count.get() + 1);
+                        synced.set(true);
+                        Ok(())
+                    },
+                    || {
+                        let id = idx as u64;
+                        idx += 1;
+                        Some((2, id))
+                    },
+                    |_, _| Ok(()),
+                    |_, _| {
+                        Err(EngError::Backend {
+                            operation: "test.complete",
+                            message: "boom".to_owned(),
+                        })
+                    },
+                    |_| Ok(()),
+                    |meta, _| releases.push((meta, synced.get())),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                EngError::Backend {
+                    operation: "test.complete",
+                    ..
+                }
+            ));
+            assert_eq!(sync_count.get(), 1);
+            assert_eq!(releases, vec![(0, true), (1, true)]);
+            assert!(!driver.is_stopped());
+        }
+
+        // 4. Error in on_commit while round 0 is deferred and round 1 is in flight.
+        {
+            let mut driver = TwoRoundOverlapDriver::new(0, true, supported, true);
+            let sync_count = std::cell::Cell::new(0usize);
+            let synced = std::cell::Cell::new(false);
+            let mut idx = 0usize;
+            let mut releases = Vec::new();
+            let err = driver
+                .drive_rounds_synced(
+                    || {
+                        sync_count.set(sync_count.get() + 1);
+                        synced.set(true);
+                        Ok(())
+                    },
+                    || {
+                        let id = idx as u64;
+                        idx += 1;
+                        Some((2, id))
+                    },
+                    |_, _| Ok(()),
+                    |_, _| Ok((2, false)),
+                    |_| {
+                        Err(EngError::Backend {
+                            operation: "test.on_commit",
+                            message: "boom".to_owned(),
+                        })
+                    },
+                    |meta, _| releases.push((meta, synced.get())),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                EngError::Backend {
+                    operation: "test.on_commit",
+                    ..
+                }
+            ));
+            assert_eq!(sync_count.get(), 1);
+            assert_eq!(releases, vec![(0, true), (1, true)]);
+            assert!(!driver.is_stopped());
+        }
+
+        // 5. Device sync failure skips on_release and leaves driver stopped (fail-closed).
+        {
+            let mut driver = TwoRoundOverlapDriver::new(0, true, supported, true);
+            let sync_count = std::cell::Cell::new(0usize);
+            let mut idx = 0usize;
+            let mut releases = Vec::new();
+            let err = driver
+                .drive_rounds_synced(
+                    || {
+                        sync_count.set(sync_count.get() + 1);
+                        Err(EngError::Backend {
+                            operation: "test.sync",
+                            message: "device lost".to_owned(),
+                        })
+                    },
+                    || {
+                        let id = idx as u64;
+                        idx += 1;
+                        Some((2, id))
+                    },
+                    |_, _| Ok(()),
+                    |_, _| {
+                        Err(EngError::Backend {
+                            operation: "test.complete",
+                            message: "boom".to_owned(),
+                        })
+                    },
+                    |_| Ok(()),
+                    |meta, _| releases.push(meta),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                EngError::Backend {
+                    operation: "async_overlap.abort_sync",
+                    ..
+                }
+            ));
+            assert_eq!(sync_count.get(), 1);
+            assert!(releases.is_empty());
+            assert!(driver.is_stopped());
+
+            // Stopped-entry guard rejects retry without calling sync_device again.
+            let retry = driver.drive_rounds_synced(
+                || {
+                    sync_count.set(sync_count.get() + 1);
+                    Ok(())
+                },
+                || None,
+                |_, _| Ok(()),
+                |_, _| Ok((0, false)),
+                |_| Ok(()),
+                |_, _| {},
+            );
+            assert!(matches!(retry, Err(EngError::BadRequest(_))));
+            assert_eq!(sync_count.get(), 1);
+        }
+    }
+
+    #[test]
+    fn overlap_driver_eos_overshoot_noop_requires_flush_before_resume() {
+        let supported = AsyncOverlapSupport::Supported {
+            max_in_flight_rounds: MAX_IN_FLIGHT_ROUNDS,
+            double_buffered_io: true,
+            event_ping_pong: true,
+        };
+        let mut driver = TwoRoundOverlapDriver::new(10, true, supported, true);
+        let (r0, b0) = driver
+            .begin_round_with(10, 4, "res-0", |_, _| Ok(()))
+            .unwrap();
+        let (r1, b1) = driver
+            .begin_round_with(14, 4, "res-1", |_, _| Ok(()))
+            .unwrap();
+        assert_eq!((r0.round_id, b0), (0, Some(0)));
+        assert_eq!((r1.round_id, b1), (1, Some(1)));
+
+        // Round 0 accepts 2 of 4 and hits EOS, creating an overshoot of 2 on queued round 1.
+        let c0 = driver.complete_oldest(2, true).unwrap();
+        assert_eq!(c0.commit.committed_pos, 12);
+        assert_eq!(c0.commit.overshoot, 2);
+        assert_eq!(c0.commit.next_corrected_pos, None);
+        assert_eq!(c0.commit.ready_to_release, None);
+        assert!(driver.is_stopped());
+        driver.mark_timing_read(c0.completed_bank.unwrap());
+
+        // Stopped driver rejects new rounds and drive loops before and after NoOp drain.
+        assert!(matches!(
+            driver.begin_round_with(12, 2, "res-2", |_, _| Ok(())),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            driver.drive_rounds_synced(
+                || Ok(()),
+                || None,
+                |_, _| Ok(()),
+                |_, _| Ok((0, false)),
+                |_| Ok(()),
+                |_, _| {},
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+
+        let c1 = driver.complete_oldest(4, false).unwrap();
+        assert_eq!(c1.commit.outcome, RoundOutcome::NoOp);
+        assert_eq!(c1.commit.emitted_tokens, 0);
+        assert_eq!(c1.commit.overshoot, 0);
+        assert_eq!(c1.commit.committed_pos, 12);
+        assert_eq!(c1.commit.ready_to_release, Some("res-0"));
+        driver.mark_timing_read(c1.completed_bank.unwrap());
+
+        assert!(driver.is_stopped());
+        assert!(matches!(
+            driver.begin_round_with(12, 2, "res-2", |_, _| Ok(())),
+            Err(EngError::BadRequest(_))
+        ));
+
+        assert_eq!(driver.flush_all(), vec!["res-1"]);
+        assert!(!driver.is_stopped());
+
+        let (r2, b2) = driver
+            .begin_round_with(12, 2, "res-2", |_, _| Ok(()))
+            .unwrap();
+        assert_eq!((r2.round_id, b2), (2, Some(0)));
+        assert_eq!(driver.flush_all(), vec!["res-2"]);
     }
 }

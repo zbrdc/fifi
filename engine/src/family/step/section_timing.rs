@@ -178,6 +178,30 @@ impl BankFifo {
     }
 }
 
+/// Validates that `bank` is within `0..PING_PONG_BANKS`.
+pub(crate) fn validate_bank_index(bank: usize) -> Result<usize, EngError> {
+    if bank >= PING_PONG_BANKS {
+        return Err(EngError::BadRequest(format!(
+            "section timing: invalid bank {bank} (expected < {PING_PONG_BANKS})"
+        )));
+    }
+    Ok(bank)
+}
+
+/// Validates that a measured whole-step duration in milliseconds is finite and non-negative.
+#[cfg_attr(
+    not(any(feature = "native-cuda", test)),
+    allow(dead_code, reason = "called by CUDA StepSectionMarks and host tests")
+)]
+pub(crate) fn validate_whole_ms(whole_ms: f32) -> Result<f32, EngError> {
+    if !whole_ms.is_finite() || whole_ms < 0.0 {
+        return Err(EngError::BadRequest(format!(
+            "section timing: whole-step reading {whole_ms} ms is invalid"
+        )));
+    }
+    Ok(whole_ms)
+}
+
 /// Pure host state machine rotating between two timing-event banks so consecutive overlapped graph
 /// launches never overwrite an in-flight or unread bank.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,15 +252,58 @@ impl PingPongBank {
         self.in_flight.iter().any(|&busy| busy) || self.readable.iter().any(|&ready| ready)
     }
 
-    /// Validates the next bank is neither in flight nor unread before mutating a graph.
-    pub(crate) fn ensure_next_bank_free(&self) -> Result<usize, EngError> {
-        let bank = self.next_bank;
+    /// Validates that `bank` is in range, not in flight, and not unread.
+    pub(crate) fn ensure_bank_free(&self, bank: usize) -> Result<usize, EngError> {
+        let bank = validate_bank_index(bank)?;
         if self.in_flight[bank] || self.readable[bank] {
             return Err(EngError::BadRequest(format!(
                 "section timing: bank {bank} is still in flight or unread"
             )));
         }
         Ok(bank)
+    }
+
+    /// Validates that `bank` is in range, matches `next_bank`, and is not in flight or unread.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "used by StepSectionMarks::prepare_bank_replay and Slice 2b overlap wiring"
+        )
+    )]
+    pub(crate) fn validate_prepare_bank(&self, bank: usize) -> Result<usize, EngError> {
+        let bank = validate_bank_index(bank)?;
+        if bank != self.next_bank {
+            return Err(EngError::BadRequest(format!(
+                "section timing: bank mismatch on launch (got {bank}, expected {})",
+                self.next_bank
+            )));
+        }
+        self.ensure_bank_free(bank)
+    }
+
+    /// Validates that `bank` is in range and equals the oldest unread FIFO bank.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "used by StepSectionMarks::complete_bank_and_read and Slice 2b overlap wiring"
+        )
+    )]
+    pub(crate) fn ensure_bank_readable(&self, bank: usize) -> Result<usize, EngError> {
+        let bank = validate_bank_index(bank)?;
+        let front = self.readable_bank()?;
+        if front != bank {
+            return Err(EngError::BadRequest(format!(
+                "section timing: bank mismatch on read (got {bank}, expected {front})"
+            )));
+        }
+        Ok(bank)
+    }
+
+    /// Validates the next bank is neither in flight nor unread before mutating a graph.
+    pub(crate) fn ensure_next_bank_free(&self) -> Result<usize, EngError> {
+        self.ensure_bank_free(self.next_bank)
     }
 
     /// Reserves and returns the next bank for an upcoming launch, advancing to the alternate bank.
@@ -276,11 +343,7 @@ impl PingPongBank {
 
     /// Records that `bank` (0 or 1) completed on the device and is safe to query.
     pub(crate) fn complete_bank(&mut self, bank: usize) -> Result<(), EngError> {
-        if bank >= PING_PONG_BANKS {
-            return Err(EngError::BadRequest(format!(
-                "section timing: invalid bank {bank} (expected < {PING_PONG_BANKS})"
-            )));
-        }
+        let bank = validate_bank_index(bank)?;
         if self.in_flight[bank] {
             self.in_flight[bank] = false;
             self.in_flight_fifo.remove(bank);
@@ -470,28 +533,21 @@ impl StepSectionMarks {
         self.state.begin_launch(true)
     }
 
-    /// Completes the in-flight bank after the caller synchronizes the stream, validates the
-    /// elapsed whole-step reading, stores it, and emits a bounded stderr summary.
-    pub(crate) fn complete_and_read(&mut self) -> Result<Option<StepTimingReading>, EngError> {
-        let Some(bank) = self.state.complete_in_flight()? else {
-            return Ok(None);
-        };
-        let ready = self.state.readable_bank()?;
-        debug_assert_eq!(ready, bank);
-        let (start, end) = &self.banks[bank];
-        let whole_ms = start.elapsed_ms_since(end)?;
-        self.state.mark_read(bank);
-        if !whole_ms.is_finite() || whole_ms < 0.0 {
-            return Err(EngError::BadRequest(format!(
-                "section timing: whole-step reading {whole_ms} ms is invalid"
-            )));
+    #[allow(
+        dead_code,
+        reason = "staged Slice 2a single-owner bank helper; Slice 2b wires LoopStep"
+    )]
+    fn ensure_standalone_idle(&self) -> Result<(), EngError> {
+        if self.state.has_active_or_unread() {
+            return Err(EngError::BadRequest(
+                "section timing: standalone bank state is active; reset before external bank control"
+                    .to_owned(),
+            ));
         }
-        let reading = StepTimingReading {
-            whole_ms,
-            bank,
-            swaps: self.state.swaps(),
-            tokens_timed: self.state.tokens_timed(),
-        };
+        Ok(())
+    }
+
+    fn record_reading(&mut self, reading: StepTimingReading) {
         if reading.tokens_timed <= 4 || reading.tokens_timed.is_multiple_of(32) {
             eprintln!(
                 "section_timing family={} groups={} bank={} whole_ms={:.4} swaps={} tokens={}",
@@ -504,6 +560,76 @@ impl StepSectionMarks {
             );
         }
         self.last_reading = Some(reading);
+    }
+
+    /// Rebinds `graph`'s event-record nodes to `bank` under external [`PingPongBank`] ownership.
+    ///
+    /// Rejects invalid, busy, or mismatched banks without modifying `self.state`.
+    #[allow(
+        dead_code,
+        reason = "staged Slice 2a single-owner bank helper; Slice 2b wires LoopStep"
+    )]
+    pub(crate) fn prepare_bank_replay(
+        &mut self,
+        graph: &GraphExec<'_>,
+        bank: usize,
+        owner: &PingPongBank,
+    ) -> Result<(), EngError> {
+        let target_bank = owner.validate_prepare_bank(bank)?;
+        self.ensure_standalone_idle()?;
+        let pairs = [
+            (&self.banks[0].0, &self.banks[target_bank].0),
+            (&self.banks[0].1, &self.banks[target_bank].1),
+        ];
+        graph.swap_timing_events(&pairs)
+    }
+
+    /// Reads and validates `bank`'s elapsed duration under external [`PingPongBank`] ownership.
+    ///
+    /// Call before `owner.mark_read(bank)` so `tokens_timed` counts the completed token.
+    /// Rejects invalid, unread-mismatched, or mixed standalone state without mutating `self.state`.
+    #[allow(
+        dead_code,
+        reason = "staged Slice 2a single-owner bank helper; Slice 2b wires LoopStep"
+    )]
+    pub(crate) fn complete_bank_and_read(
+        &mut self,
+        bank: usize,
+        owner: &PingPongBank,
+    ) -> Result<StepTimingReading, EngError> {
+        let bank = owner.ensure_bank_readable(bank)?;
+        self.ensure_standalone_idle()?;
+        let (start, end) = &self.banks[bank];
+        let whole_ms = validate_whole_ms(start.elapsed_ms_since(end)?)?;
+        let reading = StepTimingReading {
+            whole_ms,
+            bank,
+            swaps: owner.swaps(),
+            tokens_timed: owner.tokens_timed().saturating_add(1),
+        };
+        self.record_reading(reading);
+        Ok(reading)
+    }
+
+    /// Completes the in-flight bank after the caller synchronizes the stream, validates the
+    /// elapsed whole-step reading, stores it, and emits a bounded stderr summary.
+    pub(crate) fn complete_and_read(&mut self) -> Result<Option<StepTimingReading>, EngError> {
+        let Some(bank) = self.state.complete_in_flight()? else {
+            return Ok(None);
+        };
+        let ready = self.state.readable_bank()?;
+        debug_assert_eq!(ready, bank);
+        let (start, end) = &self.banks[bank];
+        let whole_ms = start.elapsed_ms_since(end)?;
+        self.state.mark_read(bank);
+        let whole_ms = validate_whole_ms(whole_ms)?;
+        let reading = StepTimingReading {
+            whole_ms,
+            bank,
+            swaps: self.state.swaps(),
+            tokens_timed: self.state.tokens_timed(),
+        };
+        self.record_reading(reading);
         Ok(Some(reading))
     }
 
@@ -943,6 +1069,75 @@ mod tests {
         assert_eq!(bank.complete_in_flight().unwrap(), Some(0));
         bank.mark_read(0);
         assert!(!bank.has_active_or_unread());
+    }
+
+    #[test]
+    fn validate_bank_helpers_reject_mismatch_and_invalid_readings_without_mutation() {
+        assert_eq!(validate_bank_index(0).unwrap(), 0);
+        assert_eq!(validate_bank_index(1).unwrap(), 1);
+        assert!(matches!(
+            validate_bank_index(PING_PONG_BANKS),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(validate_whole_ms(0.0).unwrap(), 0.0);
+        assert_eq!(validate_whole_ms(1.5).unwrap(), 1.5);
+        for bad in [-0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                validate_whole_ms(bad),
+                Err(EngError::BadRequest(_))
+            ));
+        }
+
+        let mut owner = PingPongBank::new();
+        assert_eq!(owner.validate_prepare_bank(0).unwrap(), 0);
+        assert!(matches!(
+            owner.validate_prepare_bank(1),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            owner.validate_prepare_bank(PING_PONG_BANKS),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            owner.ensure_bank_readable(0),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(!owner.has_active_or_unread());
+        assert_eq!(owner.swaps(), 0);
+
+        // Run 10 overlapped wrap-around steps validating single-owner invariants on each step.
+        assert_eq!(owner.begin_launch(false).unwrap(), 0);
+        for step in 1..10usize {
+            let launch_bank = step % PING_PONG_BANKS;
+            let wrong_bank = (launch_bank + 1) % PING_PONG_BANKS;
+            assert!(matches!(
+                owner.validate_prepare_bank(wrong_bank),
+                Err(EngError::BadRequest(_))
+            ));
+            assert_eq!(
+                owner.validate_prepare_bank(launch_bank).unwrap(),
+                launch_bank
+            );
+            assert_eq!(owner.begin_launch(true).unwrap(), launch_bank);
+
+            let expected_done = (step - 1) % PING_PONG_BANKS;
+            assert_eq!(owner.complete_in_flight().unwrap(), Some(expected_done));
+            assert!(matches!(
+                owner.ensure_bank_readable(launch_bank),
+                Err(EngError::BadRequest(_))
+            ));
+            assert_eq!(
+                owner.ensure_bank_readable(expected_done).unwrap(),
+                expected_done
+            );
+            owner.mark_read(expected_done);
+        }
+        assert_eq!(owner.complete_in_flight().unwrap(), Some(1));
+        assert_eq!(owner.ensure_bank_readable(1).unwrap(), 1);
+        owner.mark_read(1);
+        assert_eq!(owner.swaps(), 9);
+        assert_eq!(owner.tokens_timed(), 10);
+        assert!(!owner.has_active_or_unread());
     }
 
     #[test]
