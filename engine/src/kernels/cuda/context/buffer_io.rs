@@ -349,9 +349,8 @@ impl CudaContext {
         Ok(buf)
     }
 
-    /// Allocates and zeroes a fixed-count batch on one temporary stream without host zero vectors,
-    /// synchronizing even on partial error so no buffer drops or recycles while memset is in
-    /// flight.
+    /// Allocates and zeroes a fixed-count batch on one temporary stream without host zero vectors.
+    /// Synchronizes on partial error so no buffer drops or recycles while memset is in flight.
     pub(crate) fn allocate_zeroed_array<const N: usize>(
         &self,
         sizes: [usize; N],

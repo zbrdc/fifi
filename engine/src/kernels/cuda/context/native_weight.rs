@@ -548,7 +548,7 @@ impl CudaContext {
         Ok(buffer)
     }
 
-    /// Streams a raw weight when the caller already holds destination credit.
+    /// Streams a raw weight for a caller that already holds destination credit.
     /// Refuses zero or misaligned lengths before reading or allocating.
     pub(crate) fn upload_raw_blocks(
         &self,
@@ -1026,8 +1026,9 @@ impl NativeWeight {
         self.buffer.vmm()
     }
 
-    /// Returns `true` when this weight has full resident backing (always `true`
-    /// for conventional or host-mapped weights; all chunks `Published` for VMM).
+    /// Returns `true` for a weight with full resident backing. Conventional and
+    /// host-mapped weights always return `true`. VMM weights require every
+    /// chunk in state `Published`.
     #[cfg_attr(
         not(test),
         allow(
@@ -1042,9 +1043,10 @@ impl NativeWeight {
         classify_whole_weight_chunks(&chunk_states(vmm)) == VmmResidentPlan::Resident
     }
 
-    /// Releases all physical granules of a standalone VMM-backed dense weight
-    /// while preserving its virtual address reservation and bumping generation
-    /// to invalidate stale graphs. Idempotent when already surrendered.
+    /// Releases all physical granules of a standalone VMM-backed dense weight.
+    /// Preserves its virtual address reservation and bumps generation to
+    /// invalidate stale graphs. Returns released physical bytes, or `0` for an
+    /// already surrendered weight.
     #[cfg_attr(
         not(test),
         allow(
@@ -1071,9 +1073,13 @@ impl NativeWeight {
         };
         vmm.check_unmap_ready()?;
         let states = chunk_states(vmm);
+        let before_bytes = vmm.accounting().published_physical_bytes;
         match classify_whole_weight_chunks(&states) {
             VmmResidentPlan::Evicted => Ok(0),
-            VmmResidentPlan::Resident => vmm.unmap_chunks(0..states.len(), cancelled),
+            VmmResidentPlan::Resident => {
+                vmm.unmap_chunks(0..states.len(), cancelled)?;
+                Ok(before_bytes.saturating_sub(vmm.accounting().published_physical_bytes))
+            }
             VmmResidentPlan::Invalid(state) => Err(EngError::MemoryPlan(format!(
                 "dense_vmm_chunk_state: cannot surrender chunk in state {state:?}"
             ))),
@@ -1081,8 +1087,10 @@ impl NativeWeight {
     }
 
     /// Remaps physical backing into the preserved VA range of a surrendered
-    /// standalone dense weight and repopulates it via `read`. On any failure
-    /// after mapping, unmaps the chunks to return credit while keeping the VA.
+    /// standalone dense weight and repopulates it via `read`. Returns newly
+    /// mapped physical bytes, or `0` for an already resident weight. On any
+    /// failure after mapping, unmaps the chunks to return credit while keeping
+    /// the VA.
     #[cfg_attr(
         not(test),
         allow(
@@ -1128,7 +1136,12 @@ impl NativeWeight {
                 )));
             }
         }
-        let mapped = vmm.map_chunks(0..chunk_count, 0, cancelled)?;
+        let before_bytes = vmm.accounting().published_physical_bytes;
+        let _gen = vmm.map_chunks(0..chunk_count, 0, cancelled)?;
+        let mapped_bytes = vmm
+            .accounting()
+            .published_physical_bytes
+            .saturating_sub(before_bytes);
         let sync_res = sync_vmm_occupied_bytes(vmm, active);
         let res = sync_res
             .and_then(|()| ctx.populate_vmm_buffer(&self.buffer, plan, "vmm weight restore", read));
@@ -1138,7 +1151,7 @@ impl NativeWeight {
             }
             return Err(err);
         }
-        Ok(mapped)
+        Ok(mapped_bytes)
     }
 
     /// Mutably borrows the underlying [`DeviceVmmBuffer`] for a VMM-backed weight.

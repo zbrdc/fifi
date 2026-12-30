@@ -15287,6 +15287,7 @@ mod tests {
             .surrender_vmm_backing(&ctx, &|| false)
             .expect("surrender dense VMM");
         assert!(freed > 0 && !vmm_w.vmm_resident());
+        assert_eq!(freed, dense_cat.backed_bytes);
         assert_eq!(vmm_w.surrender_vmm_backing(&ctx, &|| false).unwrap(), 0);
         assert!(vmm_w.vmm().unwrap().backing_generation() > gen_before);
         assert!(vmm_w.acquire_active_vmm_lease().is_err());

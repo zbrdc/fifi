@@ -685,8 +685,8 @@ pub(crate) fn open_bolt_weights(path: &Path) -> Result<(GgufWeights, BoltSpellin
 }
 
 /// Extracts one layer's PLE rows from the canonical merged per_layer_token_embd payload of type
-/// `ty`. The reference layout is token-major: each of the `vocab` rows carries every layer's PLE
-/// block contiguous, so a layer's slice is `ple` values' blocks at a per-row `stride` offset.
+/// `ty`. The reference layout is token-major. Each of the `vocab` rows carries every layer's PLE
+/// block contiguous, so a layer's slice holds `ple` values at a per-row `stride` offset.
 #[cfg(test)]
 pub(crate) fn ple_rows_from_merged(
     merged: &[u8],
@@ -773,7 +773,7 @@ pub(crate) fn upload_merged_ple_tables(
 }
 
 /// Resolves which tensor spelling the file carries. A file with both
-/// spellings is ambiguous and refused; a file with neither is missing its
+/// spellings is ambiguous and refused. A file with neither is missing its
 /// per-layer machinery entirely.
 fn bolt_spelling(header: &crate::weights::GgufHeader) -> Result<BoltSpelling, EngError> {
     let canonical = header.tensor("per_layer_model_proj.weight").is_some();
