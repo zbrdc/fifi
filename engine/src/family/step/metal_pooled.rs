@@ -3715,15 +3715,13 @@ mod tests {
 
         let mut host = host.with_batched_window(true);
         assert!(!host.batched());
-        let mut p0 = host.new_part(4096).expect("p0");
-        let mut p0b = host.new_part(4096).expect("p0b");
-        assert!(
-            host.step_parts_logits(&mut [&mut p0, &mut p0b], &[1, 2])
-                .is_err()
-        );
 
         let mut p1 = host.new_part(4096).expect("p1");
         let mut p2 = host.new_part(4096).expect("p2");
+        assert!(
+            host.step_parts_logits(&mut [&mut p1, &mut p2], &[1, 2])
+                .is_err()
+        );
         host.swap_part(&mut p1);
         TokenStepper::feed(&mut host, 1).expect("feed p1a");
         TokenStepper::feed(&mut host, 2).expect("feed p1b");
