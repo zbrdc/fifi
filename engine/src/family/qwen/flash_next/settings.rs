@@ -225,6 +225,9 @@ pub struct FlashEnv {
     /// A non-UTF-8 value stays as a placeholder, so the parser refuses it and never reads it
     /// as unset.
     pub(crate) gguf_serve: Option<String>,
+    /// `FIFI_QWEN4_LOOP_STEP`, the raw OS value for shared CUDA `LoopStep` opt-in.
+    /// `cuda_loop_step::parse_loop_step_env` checks UTF-8 once at startup.
+    pub(crate) loop_step_env: Option<std::ffi::OsString>,
 }
 
 /// The opt-in switch of the Flash-Next GGUF serving path (`load/gguf/start.rs`).
@@ -241,6 +244,7 @@ impl FlashEnv {
                 Err(std::env::VarError::NotPresent) => None,
                 Err(std::env::VarError::NotUnicode(_)) => Some("a non-unicode value".into()),
             },
+            loop_step_env: std::env::var_os(super::cuda_loop_step::LOOP_STEP_ENV),
         }
     }
 

@@ -96,21 +96,16 @@ pub(crate) fn start_engine_resolved(
         }
         let _ = selection;
     }
-    let loop_step_env = super::cuda_loop_step::read_loop_step_env()?;
-    if loop_step_env
-        .as_deref()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        let wants_on = loop_step_env.as_deref().map(str::trim) == Some("1");
+    let loop_step_env = super::cuda_loop_step::parse_loop_step_env(env.loop_step_env.as_deref())?;
+    if loop_step_env.is_some_and(|v| !v.trim().is_empty()) {
+        let wants_on = loop_step_env.map(str::trim) == Some("1");
         let model = if wants_on && cfg!(all(feature = "native-cuda", target_os = "linux")) {
             super::load::gguf::GgufModel::open(model_dir)?
         } else {
             None
         };
-        let enabled = super::cuda_loop_step::resolve_loop_step_selection(
-            loop_step_env.as_deref(),
-            model.is_some(),
-        )?;
+        let enabled =
+            super::cuda_loop_step::resolve_loop_step_selection(loop_step_env, model.is_some())?;
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if enabled {
             let model = model.ok_or_else(|| {
@@ -360,5 +355,215 @@ mod tests {
         };
         let text = message(start(Some(&options), &FlashEnv::default()));
         assert!(text.contains("cuda_decode"), "{text}");
+    }
+
+    fn assert_loop_step_opt_in_outcome(result: Result<(), EngError>, has_gguf: bool) {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if has_gguf {
+            match result {
+                Err(EngError::Checkpoint(text)) => {
+                    assert!(text.contains("matches no model of the family"), "{text}");
+                }
+                other => panic!("expected LoopStep qwen4_step_plan Checkpoint, got {other:?}"),
+            }
+        } else {
+            let text = message(result);
+            assert!(
+                text.contains("FIFI_QWEN4_LOOP_STEP=1") && text.contains("GGUF"),
+                "{text}"
+            );
+        }
+
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        {
+            let _ = has_gguf;
+            let text = message(result);
+            assert!(
+                text.contains("FIFI_QWEN4_LOOP_STEP=1") && text.contains("native-cuda"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn loop_step_selector_states_through_start_engine_resolved() {
+        let small = super::super::load::gguf::smallmodel::write_small(7);
+        let cuda_off = FlashOptions {
+            cuda_decode: Some(false),
+            ..FlashOptions::default()
+        };
+
+        // Unset, empty, whitespace, and explicit rollback stay off and reach the pack check.
+        for off in [None, Some(""), Some("   "), Some("0"), Some(" 0 ")] {
+            let env = FlashEnv {
+                loop_step_env: off.map(Into::into),
+                ..FlashEnv::default()
+            };
+            let text = message(start(None, &env));
+            assert!(
+                text.starts_with("engine config: manifest is missing"),
+                "value {off:?}: {text}"
+            );
+        }
+
+        // Malformed values fail closed before opening any model or pack manifest.
+        for bad in ["yes", "true", "2", "off"] {
+            let env = FlashEnv {
+                loop_step_env: Some(bad.into()),
+                ..FlashEnv::default()
+            };
+            let text = message(start(None, &env));
+            assert!(
+                text.contains(super::super::cuda_loop_step::LOOP_STEP_ENV)
+                    && text.contains(&format!("{bad:?}")),
+                "value {bad:?}: {text}"
+            );
+        }
+
+        // Explicit opt-in ("1" and whitespace-padded " 1 ") routes to LoopStep.
+        for on in ["1", " 1 "] {
+            let env = FlashEnv {
+                loop_step_env: Some(on.into()),
+                ..FlashEnv::default()
+            };
+            assert_loop_step_opt_in_outcome(start(None, &env), false);
+            let res = start_engine_resolved(
+                small.dir.path(),
+                small.dir.path(),
+                Some(&cuda_off),
+                &env,
+                false,
+                None,
+                None,
+            )
+            .map(|_| ());
+            assert_loop_step_opt_in_outcome(res, true);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loop_step_selector_rejects_non_utf8_through_start_engine_resolved() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let env = FlashEnv {
+            loop_step_env: Some(OsString::from_vec(vec![0xff])),
+            ..FlashEnv::default()
+        };
+        let text = message(start(None, &env));
+        assert!(
+            text.contains(super::super::cuda_loop_step::LOOP_STEP_ENV)
+                && text.contains("not valid UTF-8"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn loop_step_and_gguf_selectors_interact_through_start_engine_resolved() {
+        let small = super::super::load::gguf::smallmodel::write_small(7);
+        let dir = small.dir.path();
+        let cuda_off = FlashOptions {
+            cuda_decode: Some(false),
+            ..FlashOptions::default()
+        };
+        let run = |env: &FlashEnv| {
+            start_engine_resolved(dir, dir, Some(&cuda_off), env, false, None, None).map(|_| ())
+        };
+
+        // LoopStep=1 takes precedence before gguf_serve or gguf_opt_in are checked.
+        let loop_first = FlashEnv {
+            loop_step_env: Some("1".into()),
+            gguf_serve: Some("yes".into()),
+            gguf_start: Some("yes".into()),
+            ..FlashEnv::default()
+        };
+        assert_loop_step_opt_in_outcome(run(&loop_first), true);
+
+        // Malformed LoopStep fails closed before gguf_serve or gguf_opt_in run.
+        let bad_loop = FlashEnv {
+            loop_step_env: Some("yes".into()),
+            gguf_serve: Some("1".into()),
+            gguf_start: Some("1".into()),
+            ..FlashEnv::default()
+        };
+        let text = message(run(&bad_loop));
+        assert!(
+            text.contains(super::super::cuda_loop_step::LOOP_STEP_ENV) && text.contains("\"yes\""),
+            "{text}"
+        );
+
+        // LoopStep=0 falls through to the GGUF routes.
+        let staged = FlashEnv {
+            loop_step_env: Some("0".into()),
+            gguf_serve: Some("1".into()),
+            ..FlashEnv::default()
+        };
+        let malformed_opt_in = FlashEnv {
+            loop_step_env: Some("0".into()),
+            gguf_start: Some("yes".into()),
+            ..FlashEnv::default()
+        };
+        let serve_zero = FlashEnv {
+            loop_step_env: Some("0".into()),
+            gguf_serve: Some("0".into()),
+            ..FlashEnv::default()
+        };
+
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            // start_staged::plan emits the shorter cuda_decode refusal.
+            assert_eq!(
+                message(run(&staged)),
+                "engine config: the Flash-Next CUDA decoder is off; set flash_next.cuda_decode to true to serve on a card"
+            );
+            // Live behavior: gguf_opt_in() treats any value other than "1" as false.
+            let opt_in_text = message(run(&malformed_opt_in));
+            assert!(
+                opt_in_text.contains("cuda_decode") && opt_in_text.contains("MLX"),
+                "{opt_in_text}"
+            );
+            // Live behavior: gguf_serve_text() refuses "0" instead of treating it as disabled.
+            let serve_zero_text = message(run(&serve_zero));
+            assert!(
+                serve_zero_text.contains(super::super::settings::GGUF_SERVE)
+                    && serve_zero_text.contains("\"0\""),
+                "{serve_zero_text}"
+            );
+            // Live behavior: pack_start still evaluates gguf_serve() eagerly on a manifest dir.
+            let pack = tempfile::tempdir().expect("tempdir");
+            std::fs::write(pack.path().join("download-manifest.json"), "{}").expect("manifest");
+            let bad_serve = FlashEnv {
+                loop_step_env: Some("0".into()),
+                gguf_serve: Some("yes".into()),
+                ..FlashEnv::default()
+            };
+            let pack_text = message(
+                start_engine_resolved(
+                    pack.path(),
+                    pack.path(),
+                    None,
+                    &bad_serve,
+                    false,
+                    None,
+                    None,
+                )
+                .map(|_| ()),
+            );
+            assert!(
+                pack_text.contains(super::super::settings::GGUF_SERVE)
+                    && pack_text.contains("\"yes\""),
+                "{pack_text}"
+            );
+        }
+
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        for env in [&staged, &malformed_opt_in, &serve_zero] {
+            let text = message(run(env));
+            assert!(
+                text.starts_with("engine config: manifest is missing"),
+                "{text}"
+            );
+        }
     }
 }

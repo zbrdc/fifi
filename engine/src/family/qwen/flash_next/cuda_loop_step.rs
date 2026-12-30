@@ -14,14 +14,18 @@ use crate::{EngError, family::step::gated_cuda_load::resolve_gated_loop_step_sel
 /// Environment switch opting into shared CUDA `LoopStep` serving for `qwen4exp`.
 pub(crate) const LOOP_STEP_ENV: &str = "FIFI_QWEN4_LOOP_STEP";
 
-/// Reads the live value of `FIFI_QWEN4_LOOP_STEP`, failing closed on non-UTF-8 bytes.
-pub(crate) fn read_loop_step_env() -> Result<Option<String>, EngError> {
-    let Some(raw) = std::env::var_os(LOOP_STEP_ENV) else {
-        return Ok(None);
-    };
-    raw.into_string().map(Some).map_err(|_| {
+/// Validates a captured `FIFI_QWEN4_LOOP_STEP` value, failing closed on non-UTF-8 bytes.
+pub(crate) fn parse_loop_step_env(raw: Option<&std::ffi::OsStr>) -> Result<Option<&str>, EngError> {
+    let Some(raw) = raw else { return Ok(None) };
+    raw.to_str().map(Some).ok_or_else(|| {
         EngError::BadRequest(format!("engine config: {LOOP_STEP_ENV} is not valid UTF-8"))
     })
+}
+
+/// Reads the live value of `FIFI_QWEN4_LOOP_STEP`, failing closed on non-UTF-8 bytes.
+pub(crate) fn read_loop_step_env() -> Result<Option<String>, EngError> {
+    let raw = std::env::var_os(LOOP_STEP_ENV);
+    Ok(parse_loop_step_env(raw.as_deref())?.map(str::to_owned))
 }
 
 /// Validates `flash_next.max_seqs` for the serial single-session `FIFI_QWEN4_LOOP_STEP` path.
