@@ -3329,16 +3329,30 @@ fn g16_nope_row_bytes(rng: &mut Rng, pos: i32) -> RowBytes {
     }
 }
 
+struct G16NopeMultiOut<'a> {
+    q: &'a [u8],
+    k: &'a [u8],
+    v: &'a [u8],
+    out: &'a [u8],
+    q8: &'a [u8],
+}
+
 fn check_g16_nope_single_row(
     fx: &G16NopeFixture<'_>,
     r: usize,
     many_row: &RowBuffers,
     row: &RowBuffers,
-    multi_out: (&[u8], &[u8], &[u8], &[u8], &[u8]),
+    multi_out: G16NopeMultiOut<'_>,
 ) -> (f32, i32) {
     use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
 
-    let (q_many, k_many, v_many, out_many, q8_many) = multi_out;
+    let G16NopeMultiOut {
+        q: q_many,
+        k: k_many,
+        v: v_many,
+        out: out_many,
+        q8: q8_many,
+    } = multi_out;
     let rig = fx.rig;
     let short_split = AttnSplit {
         max_splits: 1,
@@ -3671,7 +3685,13 @@ fn g16_d128_nope_multi_rows_match_single_row_and_measure_short_k_drift() {
             r,
             &many[r],
             row,
-            (&q_many, &k_many, &v_many, &out_many, &q8_many),
+            G16NopeMultiOut {
+                q: &q_many,
+                k: &k_many,
+                v: &v_many,
+                out: &out_many,
+                q8: &q8_many,
+            },
         );
         worst_short_f32 = worst_short_f32.max(err);
         worst_short_q8_diff = worst_short_q8_diff.max(qdiff);
