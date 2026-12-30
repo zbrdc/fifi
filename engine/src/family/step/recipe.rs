@@ -163,7 +163,11 @@ impl ForwardSteerConfig {
     }
 
     /// Rejects any steering tensor attached to a visit whose feed-forward branch is [`Forward::None`].
-    pub(crate) fn validate_for_layers(&self, family: &str, layers: &[Layer]) -> Result<(), EngError> {
+    pub(crate) fn validate_for_layers(
+        &self,
+        family: &str,
+        layers: &[Layer],
+    ) -> Result<(), EngError> {
         for (visit, name) in self.tensors.iter().enumerate() {
             if name.is_some()
                 && layers

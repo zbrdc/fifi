@@ -2807,6 +2807,46 @@ fn metal_walk_forward_steer_shifts_and_zero_matches_unsteered() {
     );
 }
 
+#[test]
+fn metal_walk_dynamic_effort_presets_validate_and_match_unsteered() {
+    use super::recipe::{ForwardSteerConfig, validate_forward_steer_bytes};
+    use crate::tokenizer::ReasoningEffort;
+
+    let cfg = ForwardSteerConfig::with_presets(
+        vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
+        0.05,
+        vec![
+            ("low".to_owned(), 0.3),
+            ("high".to_owned(), 0.05),
+            ("max".to_owned(), 0.0),
+        ],
+    );
+    cfg.validate("metal-test", 2).expect("valid presets");
+    assert!(validate_forward_steer_bytes("metal-test", 64, Some(&cfg), |_| Ok(256)).is_ok());
+    assert!(matches!(
+        validate_forward_steer_bytes("metal-test", 64, Some(&cfg), |_| Ok(254)),
+        Err(EngError::Checkpoint(_))
+    ));
+    let low_s = cfg.resolve_effort(Some(ReasoningEffort::Low)).unwrap();
+    let high_s = cfg.resolve_effort(Some(ReasoningEffort::High)).unwrap();
+    let max_s = cfg.resolve_effort(Some(ReasoningEffort::Max)).unwrap();
+    let none_s = cfg.resolve_effort(Some(ReasoningEffort::None)).unwrap();
+    assert_eq!(none_s, 0.0);
+    assert_eq!(none_s, max_s);
+    assert!(matches!(
+        cfg.resolve_effort(Some(ReasoningEffort::Minimal)),
+        Err(EngError::BadRequest(_))
+    ));
+
+    let low = run_metal_walk_mixed_site_channel_delta_and_latent(true, Some(low_s));
+    let high = run_metal_walk_mixed_site_channel_delta_and_latent(true, Some(high_s));
+    let max = run_metal_walk_mixed_site_channel_delta_and_latent(true, Some(max_s));
+    let none = run_metal_walk_mixed_site_channel_delta_and_latent(true, Some(none_s));
+    assert_eq!(none, max);
+    assert_ne!(low, high);
+    assert_ne!(high, max);
+}
+
 fn run_metal_walk_mixed_site_channel_delta_and_latent(
     use_bf16: bool,
     steer_scale: Option<f32>,

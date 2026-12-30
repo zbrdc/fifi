@@ -1246,6 +1246,29 @@ pub(crate) fn ffn_half(
     emit: &mut dyn FnMut(&str, &[f32]),
     forced: Option<&[u8]>,
 ) -> Result<Vec<f32>, EngError> {
+    ffn_half_with_alpha(
+        model,
+        spec,
+        hy,
+        inp,
+        layer,
+        emit,
+        forced,
+        model.default_effort_alpha(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ffn_half_with_alpha(
+    model: &Raon1Model,
+    spec: Raon1Spec,
+    hy: &Hyper,
+    inp: &[f32],
+    layer: usize,
+    emit: &mut dyn FnMut(&str, &[f32]),
+    forced: Option<&[u8]>,
+    effort_alpha: f32,
+) -> Result<Vec<f32>, EngError> {
     let h = spec.hidden as usize;
     let ffn = hc_site(model, spec, hy, inp, layer, "ffn", emit)?;
     let norm_w = model.read_f32(&format!("blk.{layer}.ffn_norm.weight"))?;
@@ -1255,15 +1278,12 @@ pub(crate) fn ffn_half(
         dense_ffn(model, &cur, layer, spec, hy, emit)?
     } else {
         let mut moe = moe_layer(model, spec, hy, &cur, layer, emit, forced)?;
-        if model.effort().is_some_and(|e| e.contains_layer(layer)) {
-            let alpha = model.default_effort_alpha();
-            if alpha != 0.0 {
-                let steer = model.read_f32(&format!("blk.{layer}.ffn_effort_steer.weight"))?;
-                let nt = moe.len() / h;
-                for t in 0..nt {
-                    for k in 0..h {
-                        moe[k + t * h] += alpha * steer[k];
-                    }
+        if model.effort().is_some_and(|e| e.contains_layer(layer)) && effort_alpha != 0.0 {
+            let steer = model.read_f32(&format!("blk.{layer}.ffn_effort_steer.weight"))?;
+            let nt = moe.len() / h;
+            for t in 0..nt {
+                for k in 0..h {
+                    moe[k + t * h] += effort_alpha * steer[k];
                 }
             }
         }
@@ -1341,7 +1361,32 @@ pub(crate) fn forward_with_state(
     tokens: &[u32],
     emit: &mut dyn FnMut(&str, &[f32]),
 ) -> Result<Vec<f32>, EngError> {
-    forward_inner(model, Some(state), tokens, emit)
+    forward_inner(model, Some(state), tokens, None, emit)
+}
+
+/// CPU forward pass using an explicit [`crate::tokenizer::ReasoningEffort`] override.
+#[cfg(test)]
+pub(crate) fn forward_with_effort(
+    model: &Raon1Model,
+    tokens: &[u32],
+    effort: Option<crate::tokenizer::ReasoningEffort>,
+    emit: &mut dyn FnMut(&str, &[f32]),
+) -> Result<Vec<f32>, EngError> {
+    let alpha = match (model.effort(), effort) {
+        (Some(cfg), Some(level)) if level == crate::tokenizer::ReasoningEffort::None => {
+            cfg.alpha_for("none").unwrap_or(0.0)
+        }
+        (Some(cfg), Some(level)) => cfg.alpha_for(level.as_str())?,
+        (Some(cfg), None) => cfg.default_alpha(),
+        (None, Some(crate::tokenizer::ReasoningEffort::None)) | (None, None) => 0.0,
+        (None, Some(level)) => {
+            return Err(EngError::BadRequest(format!(
+                "raon1 model: reasoning_effort {:?} requires ffn_effort_steer metadata",
+                level.as_str()
+            )));
+        }
+    };
+    forward_inner(model, None, tokens, Some(alpha), emit)
 }
 
 /// The full forward pass, emitting every named graph stage in fork graph
@@ -1351,7 +1396,7 @@ pub fn forward(
     tokens: &[u32],
     emit: &mut dyn FnMut(&str, &[f32]),
 ) -> Result<(), EngError> {
-    let _ = forward_inner(model, None, tokens, emit)?;
+    let _ = forward_inner(model, None, tokens, None, emit)?;
     Ok(())
 }
 
@@ -1359,6 +1404,7 @@ fn forward_inner(
     model: &Raon1Model,
     state: Option<&mut crate::family::step::host_state::HostStepState>,
     tokens: &[u32],
+    effort_alpha_override: Option<f32>,
     emit: &mut dyn FnMut(&str, &[f32]),
 ) -> Result<Vec<f32>, EngError> {
     let spec = model.spec();
@@ -1417,8 +1463,9 @@ fn forward_inner(
             rda_idx += 1;
             idx
         };
+        let effort_alpha = effort_alpha_override.unwrap_or_else(|| model.default_effort_alpha());
         inp = attn_half_state(model, spec, &hy, &inp, layer, staged.as_mut(), slot, emit)?;
-        inp = ffn_half(model, spec, &hy, &inp, layer, emit, None)?;
+        inp = ffn_half_with_alpha(model, spec, &hy, &inp, layer, emit, None, effort_alpha)?;
     }
     let logits = head(model, spec, &hy, &inp, nt, emit)?;
     if let (Some(dst), Some(mut next)) = (state, staged) {

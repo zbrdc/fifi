@@ -2093,7 +2093,8 @@ fn start_raon1(
         );
     }
     let file = &files[0].path;
-    let bundle = crate::tokenizer::gguf::bundle_from_gguf_for(file, crate::family::RAON1_PROTOCOL)?;
+    let protocol = raon1::protocol_for_gguf(file)?;
+    let bundle = crate::tokenizer::gguf::bundle_from_gguf_for(file, protocol)?;
     let kv_cache = config
         .kv_cache
         .as_ref()

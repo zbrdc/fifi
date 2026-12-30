@@ -642,10 +642,12 @@ fn latent_mixed_forward_steer_shifts_logits_and_zero_is_bit_exact() {
             (dec, pre)
         };
     let (base_dec, base_pre) = run(None);
-    let (zero_dec, zero_pre) = run(Some(crate::family::step::recipe::ForwardSteerConfig::fixed(
-        vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
-        0.0,
-    )));
+    let (zero_dec, zero_pre) = run(Some(
+        crate::family::step::recipe::ForwardSteerConfig::fixed(
+            vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
+            0.0,
+        ),
+    ));
     for i in 0..VOCAB {
         assert_eq!(zero_dec[i].to_bits(), base_dec[i].to_bits());
         assert_eq!(zero_pre[i].to_bits(), base_pre[i].to_bits());
@@ -659,4 +661,146 @@ fn latent_mixed_forward_steer_shifts_logits_and_zero_is_bit_exact() {
     assert!(steered_dec.iter().all(|v| v.is_finite()));
     assert!(max_abs_diff(&steered_dec, &base_dec) > 1e-4);
     assert!(max_abs_diff(&steered_pre, &steered_dec) < 2e-3);
+}
+
+#[test]
+fn latent_mixed_dynamic_effort_swaps_parts_and_validates() {
+    use crate::family::step::recipe::{ForwardSteerConfig, validate_forward_steer_bytes};
+    use crate::tokenizer::ReasoningEffort;
+
+    let steer_bytes_ok = HIDDEN * 4;
+    let cfg = ForwardSteerConfig::with_presets(
+        vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
+        0.05,
+        vec![
+            ("low".to_owned(), 0.3),
+            ("high".to_owned(), 0.05),
+            ("max".to_owned(), 0.0),
+        ],
+    );
+    assert!(
+        validate_forward_steer_bytes("test", HIDDEN, Some(&cfg), |_| Ok(steer_bytes_ok)).is_ok()
+    );
+    assert!(matches!(
+        validate_forward_steer_bytes("test", HIDDEN, Some(&cfg), |_| Ok(steer_bytes_ok - 4)),
+        Err(crate::EngError::Checkpoint(_))
+    ));
+    assert!(matches!(
+        validate_forward_steer_bytes("test", HIDDEN, Some(&cfg), |_| Ok(steer_bytes_ok + 2)),
+        Err(crate::EngError::Checkpoint(_))
+    ));
+
+    if !device_present("latent_mixed_dynamic_effort_swaps_parts_and_validates") {
+        return;
+    }
+    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+    let embed = vec_f32(HIDDEN, 911, 0.25);
+    let steer_vec = vec_f32(HIDDEN, 912, 0.5);
+    let (mut spec, mut weights) = build_fixture_with_half(Rc::clone(&ctx), true);
+    let bytes: Vec<u8> = steer_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+    weights
+        .merge_raw(vec![crate::family::project::cuda::CudaWeight::Raw {
+            name: "blk.0.ffn_effort_steer.weight".to_owned(),
+            ty: crate::weights::GgufType::F32,
+            buffer: ctx.upload(&bytes).expect("upload steer"),
+        }])
+        .expect("merge steer raw");
+
+    let mut bad_layer_spec = build_fixture_with_half(Rc::clone(&ctx), true).0;
+    bad_layer_spec.layers[0].forward = crate::family::step::recipe::Forward::None;
+    assert!(matches!(
+        cfg.validate_for_layers("test", &bad_layer_spec.layers),
+        Err(crate::EngError::BadRequest(_))
+    ));
+
+    spec.inv_freq.clear();
+    spec.extensions.forward_steer = Some(cfg);
+    let mut store = None;
+    let mut step = LoopStep::open_spec_with(
+        Rc::clone(&ctx),
+        &weights,
+        spec,
+        CACHE_ROWS,
+        false,
+        None,
+        &mut store,
+        false,
+        CACHE_ROWS,
+        PREFILL_ROWS,
+        None,
+        (0, 0),
+    )
+    .expect("open dynamic steered LoopStep");
+    step.dq = true;
+    step.exact_chunks = true;
+
+    let run_eff = |step: &mut LoopStep<'_>, eff: Option<ReasoningEffort>| -> Vec<f32> {
+        step.set_forward_steer_effort(eff).expect("set effort");
+        step.reset().expect("reset");
+        step.decode(&embed, 0).expect("decode");
+        read_logits(step)
+    };
+    assert_eq!(
+        step.resolve_forward_steer_effort(None)
+            .expect("resolve default"),
+        Some((0.05, true))
+    );
+    assert_eq!(
+        step.resolve_forward_steer_effort(Some(ReasoningEffort::High))
+            .expect("resolve high"),
+        Some((0.05, true))
+    );
+    assert_eq!(
+        step.resolve_forward_steer_effort(Some(ReasoningEffort::Low))
+            .expect("resolve low"),
+        Some((0.3, false))
+    );
+    assert_eq!(
+        step.resolve_forward_steer_effort(Some(ReasoningEffort::None))
+            .expect("resolve none"),
+        Some((0.0, false))
+    );
+    assert!(matches!(
+        step.set_forward_steer_effort(Some(ReasoningEffort::Minimal)),
+        Err(crate::EngError::BadRequest(_))
+    ));
+    let low = run_eff(&mut step, Some(ReasoningEffort::Low));
+    let high = run_eff(&mut step, Some(ReasoningEffort::High));
+    let max = run_eff(&mut step, Some(ReasoningEffort::Max));
+    let none = run_eff(&mut step, Some(ReasoningEffort::None));
+    assert!(max_abs_diff(&low, &high) > 1e-4);
+    assert!(max_abs_diff(&high, &max) > 1e-4);
+    for i in 0..VOCAB {
+        assert_eq!(none[i].to_bits(), max[i].to_bits());
+    }
+
+    // Per-part scale preservation across swap_part and heterogeneous window refusal.
+    let mut p1 = step.new_part(CACHE_ROWS).expect("p1");
+    let mut p2 = step.new_part(CACHE_ROWS).expect("p2");
+    step.swap_part(&mut p1);
+    let p1_low = run_eff(&mut step, Some(ReasoningEffort::Low));
+    step.swap_part(&mut p1);
+    step.swap_part(&mut p2);
+    let _p2_max = run_eff(&mut step, Some(ReasoningEffort::Max));
+    step.swap_part(&mut p2);
+    assert!(!step.parts_share_forward_steer(&[&p1, &p2], false));
+    assert!(step.parts_share_forward_steer(&[&p1, &p1], false));
+    let sampler =
+        crate::family::sampler::Sampler::new(crate::family::sampler::SamplingParams::greedy(), 0);
+    let res = step.step_parts_drawn(
+        &mut [&mut p1, &mut p2],
+        &[0, 1],
+        &[&sampler, &sampler],
+        VOCAB,
+        |_| Ok(vec![0.0; 2 * HIDDEN]),
+    );
+    assert!(matches!(res, Err(crate::EngError::BadRequest(_))));
+    step.swap_part(&mut p1);
+    step.reset().expect("reset p1");
+    step.decode(&embed, 0).expect("decode p1 low");
+    let p1_again = read_logits(&step);
+    for i in 0..VOCAB {
+        assert_eq!(p1_again[i].to_bits(), p1_low[i].to_bits());
+    }
+    step.swap_part(&mut p1);
 }

@@ -1754,7 +1754,136 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
     dup_l.push(u32_arr("raon1.reasoning_effort.layers", &[1, 1]));
     assert!(rejection(open(&dup_l, &with_steer, spec)).contains("duplicate"));
 
+    let mut inf_a = base_kvs.clone();
+    inf_a.push(f32_arr("raon1.reasoning_effort.alpha", &[f32::INFINITY]));
+    inf_a.push(str_arr("raon1.reasoning_effort.names", &["low"]));
+    inf_a.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    assert!(rejection(open(&inf_a, &with_steer, spec)).contains("finite"));
+
+    let mut dup_n = base_kvs.clone();
+    dup_n.push(f32_arr("raon1.reasoning_effort.alpha", &[0.2, 0.0]));
+    dup_n.push(str_arr("raon1.reasoning_effort.names", &["low", "low"]));
+    dup_n.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    assert!(rejection(open(&dup_n, &with_steer, spec)).contains("duplicate"));
+
+    let mut bad_def = base_kvs.clone();
+    bad_def.push(f32_arr("raon1.reasoning_effort.alpha", &[0.2, 0.0]));
+    bad_def.push(str_arr("raon1.reasoning_effort.names", &["low", "max"]));
+    bad_def.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    bad_def.push(kv_s("raon1.reasoning_effort.default", "high"));
+    assert!(rejection(open(&bad_def, &with_steer, spec)).contains("not in"));
+
+    let mut empty_l = base_kvs.clone();
+    empty_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
+    empty_l.push(str_arr("raon1.reasoning_effort.names", &["low"]));
+    empty_l.push(u32_arr("raon1.reasoning_effort.layers", &[]));
+    assert!(rejection(open(&empty_l, &with_steer, spec)).contains("non-empty"));
+
+    let mut empty_n = base_kvs.clone();
+    empty_n.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
+    empty_n.push(str_arr("raon1.reasoning_effort.names", &[""]));
+    empty_n.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    assert!(rejection(open(&empty_n, &with_steer, spec)).contains("1..=63"));
+
+    let mut oob_l = base_kvs.clone();
+    oob_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
+    oob_l.push(str_arr("raon1.reasoning_effort.names", &["low"]));
+    oob_l.push(u32_arr(
+        "raon1.reasoning_effort.layers",
+        &[spec.layers as u32],
+    ));
+    assert!(rejection(open(&oob_l, &with_steer, spec)).contains("not a MoE layer"));
+
     assert!(rejection(open(&pos_kvs, &base_tensors, spec)).contains("ffn_effort_steer.weight"));
+
+    // Per-request CPU reference effort selection: Low != High != Max, None == Max (alpha=0.0).
+    let mut multi_kvs = base_kvs.clone();
+    multi_kvs.push(f32_arr("raon1.reasoning_effort.alpha", &[0.4, 0.1, 0.0]));
+    multi_kvs.push(str_arr(
+        "raon1.reasoning_effort.names",
+        &["low", "high", "max"],
+    ));
+    multi_kvs.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    multi_kvs.push(kv_s("raon1.reasoning_effort.default", "high"));
+    let mut raw_multi = gguf_file(&multi_kvs, &with_steer);
+    let p_multi = temp_path("effort-multi");
+    std::fs::write(&p_multi, &raw_multi).unwrap();
+    let header_multi = open_with_spec(&p_multi, None, spec).expect("open multi");
+    let t_multi = header_multi
+        .header()
+        .tensor("blk.1.ffn_effort_steer.weight")
+        .unwrap();
+    let off_m = (header_multi.header().data_start() + t_multi.data_offset()) as usize;
+    let len_m = t_multi.byte_len() as usize;
+    for chunk in raw_multi[off_m..off_m + len_m].as_chunks_mut::<4>().0 {
+        *chunk = 1.5f32.to_le_bytes();
+    }
+    std::fs::write(&p_multi, &raw_multi).unwrap();
+    let multi_proto = protocol_for_gguf(&p_multi).expect("protocol multi");
+    assert_eq!(
+        multi_proto.thinking,
+        crate::family::RAON1_EFFORT_PROTOCOL.thinking
+    );
+    let mut lmh_kvs = base_kvs.clone();
+    lmh_kvs.push(f32_arr("raon1.reasoning_effort.alpha", &[0.3, 0.1, 0.0]));
+    lmh_kvs.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    let p_lmh = temp_path("proto-lmh");
+    std::fs::write(&p_lmh, gguf_file(&lmh_kvs, &with_steer)).unwrap();
+    let lmh_proto = protocol_for_gguf(&p_lmh).expect("protocol lmh");
+    let _ = std::fs::remove_file(&p_lmh);
+    assert_eq!(
+        lmh_proto.thinking,
+        crate::family::RAON1_EFFORT_LMH_PROTOCOL.thinking
+    );
+    let m_multi = open_with_spec(&p_multi, None, spec).expect("reopen multi");
+    let _ = std::fs::remove_file(&p_multi);
+    let run_eff = |eff| {
+        reference::forward_with_effort(&m_multi, &[0, 1], eff, &mut |_, _| {}).expect("eff forward")
+    };
+    let low_l = run_eff(Some(crate::tokenizer::ReasoningEffort::Low));
+    let high_l = run_eff(Some(crate::tokenizer::ReasoningEffort::High));
+    let max_l = run_eff(Some(crate::tokenizer::ReasoningEffort::Max));
+    let none_l = run_eff(Some(crate::tokenizer::ReasoningEffort::None));
+    let def_l = run_eff(None);
+    assert_eq!(none_l, max_l);
+    assert_eq!(def_l, high_l);
+    assert_ne!(low_l, high_l);
+    assert_ne!(high_l, max_l);
+    assert!(matches!(
+        reference::forward_with_effort(
+            &m_multi,
+            &[0, 1],
+            Some(crate::tokenizer::ReasoningEffort::Minimal),
+            &mut |_, _| {}
+        ),
+        Err(EngError::BadRequest(_))
+    ));
+
+    // protocol_for_gguf picks RAON1_PROTOCOL without effort metadata, and RAON1_EFFORT_PROTOCOL with xhigh/max.
+    let p_base = temp_path("proto-base");
+    std::fs::write(&p_base, gguf_file(&base_kvs, &base_tensors)).unwrap();
+    let base_proto = protocol_for_gguf(&p_base).expect("protocol base");
+    let _ = std::fs::remove_file(&p_base);
+    assert_eq!(base_proto.thinking, crate::family::RAON1_PROTOCOL.thinking);
+
+    let mut five_kvs = base_kvs.clone();
+    five_kvs.push(f32_arr(
+        "raon1.reasoning_effort.alpha",
+        &[0.3, 0.1, 0.05, 0.02, 0.0],
+    ));
+    five_kvs.push(str_arr(
+        "raon1.reasoning_effort.names",
+        &["low", "medium", "high", "xhigh", "max"],
+    ));
+    five_kvs.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    let p_five = temp_path("proto-five");
+    std::fs::write(&p_five, gguf_file(&five_kvs, &with_steer)).unwrap();
+    let five_proto = protocol_for_gguf(&p_five).expect("protocol five");
+    let _ = std::fs::remove_file(&p_five);
+    assert_eq!(
+        five_proto.thinking,
+        crate::family::RAON1_EFFORT_PROTOCOL.thinking
+    );
 }
 
 #[test]
@@ -1780,6 +1909,11 @@ fn the_full_release_q4_k_m_file_opens_strictly() {
     assert_eq!(effort.names, vec!["low", "medium", "high", "xhigh", "max"]);
     assert_eq!(effort.default_index, 2);
     assert!((effort.default_alpha() - 0.05).abs() < 1e-6);
+    let proto = protocol_for_gguf(&path).expect("protocol for full release");
+    assert_eq!(
+        proto.thinking,
+        crate::family::RAON1_EFFORT_PROTOCOL.thinking
+    );
     for layer in &effort.layers {
         let (vals, ty) = model
             .read_f32_typed(&format!("blk.{layer}.ffn_effort_steer.weight"))

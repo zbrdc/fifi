@@ -2925,4 +2925,151 @@ mod tests {
         assert_eq!(s3, StatusCode::OK, "{r3}");
         assert_eq!(r3["usage"]["reused_tokens"], 10);
     }
+
+    #[tokio::test]
+    async fn chat_submit_propagates_reasoning_effort_onto_job() {
+        use crate::exec_fake::FakeExecutor;
+        use crate::family::chat_protocols::RAON1_EFFORT_PROTOCOL;
+        use crate::family::executor::ExecutorOps;
+        use crate::sched::worker::spawn_engine;
+        use crate::tokenizer::{DecodeBatch, ReasoningEffort};
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        struct EffortSpyExec {
+            inner: FakeExecutor,
+            seen: Arc<Mutex<Vec<Option<ReasoningEffort>>>>,
+        }
+
+        impl ExecutorOps for EffortSpyExec {
+            type Session = <FakeExecutor as ExecutorOps>::Session;
+
+            fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+                self.inner.history(st)
+            }
+
+            fn reset(&mut self, st: &mut Self::Session) -> Result<(), EngError> {
+                self.inner.reset(st)
+            }
+
+            fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
+                self.inner.prefill(st, toks)
+            }
+
+            fn decode(
+                &mut self,
+                st: &mut Self::Session,
+                generation: &mut GenerationState,
+            ) -> Result<DecodeBatch, EngError> {
+                self.inner.decode(st, generation)
+            }
+
+            fn set_tenant_scope(&mut self, scope: Option<&str>) {
+                self.inner.set_tenant_scope(scope);
+            }
+
+            fn set_reasoning_effort(
+                &mut self,
+                _st: &mut Self::Session,
+                effort: Option<ReasoningEffort>,
+            ) -> Result<(), EngError> {
+                self.seen.lock().expect("seen lock").push(effort);
+                Ok(())
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_exec = Arc::clone(&seen);
+        let engine = spawn_engine(512, move |_| {
+            let inner = FakeExecutor::new(
+                vec![
+                    testkit::script("ok"),
+                    testkit::script("ok"),
+                    testkit::script("ok"),
+                ],
+                &[testkit::EOS],
+                100_000,
+            );
+            Ok((
+                EffortSpyExec {
+                    inner,
+                    seen: seen_exec,
+                },
+                Default::default(),
+            ))
+        })
+        .expect("spawn engine");
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server/testdata/tokenizer");
+        let mut bundle = TokenizerBundle::load_observed_for(&dir, RAON1_EFFORT_PROTOCOL)
+            .expect("load raon effort test bundle");
+        bundle.force_flags_off();
+        let mut entry = testkit::entry("e1", "raon", &engine, 4_096);
+        entry.bundle = Arc::new(bundle);
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
+        let app = router(state);
+
+        let post = |uri: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", testkit::API_KEY),
+                    )
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .expect("request");
+                testkit::send(&app, req).await
+            }
+        };
+
+        let (s_low, _, b_low) = post(
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "raon",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 8,
+                "reasoning_effort": "low"
+            }),
+        )
+        .await;
+        assert_eq!(s_low, StatusCode::OK, "{}", String::from_utf8_lossy(&b_low));
+
+        let (s_off, _, b_off) = post(
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "raon",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 8,
+                "x-thinking": "off"
+            }),
+        )
+        .await;
+        assert_eq!(s_off, StatusCode::OK, "{}", String::from_utf8_lossy(&b_off));
+
+        let (s_max, _, b_max) = post(
+            "/v1/responses",
+            serde_json::json!({
+                "model": "raon",
+                "input": "hi",
+                "max_output_tokens": 8,
+                "reasoning": {"effort": "max"}
+            }),
+        )
+        .await;
+        assert_eq!(s_max, StatusCode::OK, "{}", String::from_utf8_lossy(&b_max));
+
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            vec![
+                Some(ReasoningEffort::Low),
+                Some(ReasoningEffort::None),
+                Some(ReasoningEffort::Max),
+            ]
+        );
+    }
 }

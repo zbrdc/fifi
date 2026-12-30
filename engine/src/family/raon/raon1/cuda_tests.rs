@@ -4442,3 +4442,64 @@ fn raon1_windows_from_a_solo_start() {
         std::fs::write(format!("{prefix}.k{k}"), bytes).expect("the rows");
     }
 }
+
+/// Real full-release checkpoint check: per-request effort switching updates logits and replays cleanly.
+#[test]
+#[ignore = "needs RAON_FULL_Q4_KM (or RAON_Q4_KM) and a device; run with --ignored"]
+fn the_full_release_effort_steering_changes_logits_and_replays_cleanly() {
+    use crate::family::step::stepper::DeviceStep;
+    use crate::tokenizer::ReasoningEffort;
+
+    let path = PathBuf::from(
+        std::env::var("RAON_FULL_Q4_KM")
+            .or_else(|_| std::env::var("RAON_Q4_KM"))
+            .expect("RAON_FULL_Q4_KM or RAON_Q4_KM must name a Raon-1 GGUF"),
+    );
+    require_device("the_full_release_effort_steering_changes_logits_and_replays_cleanly");
+    let mut device = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("device load");
+    let (def_alpha, is_def) = device
+        .resolve_forward_steer_effort(None)
+        .expect("resolve default")
+        .expect("steering configured");
+    assert!(is_def);
+    assert!((def_alpha - 0.05).abs() < 1e-6);
+    assert!(matches!(
+        device.set_forward_steer_effort(Some(ReasoningEffort::Minimal)),
+        Err(EngError::BadRequest(_))
+    ));
+    let prompt: [u32; 8] = [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000];
+    let mut run = |effort: Option<ReasoningEffort>| -> Vec<f32> {
+        device.set_forward_steer_effort(effort).expect("set effort");
+        device.reset().expect("reset");
+        let rows = device.feed(&prompt, 0, HeadRows::Last).expect("prefill");
+        assert!(!rows.is_empty());
+        let dec = device
+            .feed(&[1234], prompt.len(), HeadRows::Last)
+            .expect("decode");
+        dec.into_iter().next().expect("decode row")
+    };
+    let low = run(Some(ReasoningEffort::Low));
+    let high = run(Some(ReasoningEffort::High));
+    let max = run(Some(ReasoningEffort::Max));
+    let none = run(Some(ReasoningEffort::None));
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    assert!(max_diff(&low, &max) > 1e-3, "low vs max diff too small");
+    assert!(max_diff(&high, &max) > 1e-4, "high vs max diff too small");
+    for (i, (&n, &m)) in none.iter().zip(&max).enumerate() {
+        assert_eq!(n.to_bits(), m.to_bits(), "none vs max mismatch at {i}");
+    }
+    // Verify graph replay works cleanly after switching back to Low.
+    let low_replay = run(Some(ReasoningEffort::Low));
+    let _ = device
+        .feed(&[1235], prompt.len() + 1, HeadRows::Last)
+        .expect("decode 2");
+    assert!(
+        max_diff(&low, &low_replay) < 1e-4,
+        "low repeat drifted after dynamic switch"
+    );
+}

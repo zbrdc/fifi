@@ -9372,4 +9372,74 @@ mod tests {
         let terminal = event_rx.try_recv().expect("terminal event");
         assert!(matches!(terminal, JobEvent::Error(_)), "{terminal:?}");
     }
+
+    #[test]
+    fn effective_cache_scope_isolates_non_default_steering_scales() {
+        use crate::tokenizer::ReasoningEffort;
+        struct SteeredExec {
+            steered: bool,
+        }
+        impl ExecutorOps for SteeredExec {
+            type Session = ();
+            fn history<'s>(&self, _: &'s Self::Session) -> &'s [u32] {
+                &[]
+            }
+            fn reset(&mut self, _: &mut Self::Session) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn prefill(&mut self, _: &mut Self::Session, _: &[u32]) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn decode(
+                &mut self,
+                _: &mut Self::Session,
+                _: &mut GenerationState,
+            ) -> Result<DecodeBatch, EngError> {
+                unreachable!()
+            }
+            fn resolve_forward_steer_effort(
+                &self,
+                effort: Option<ReasoningEffort>,
+            ) -> Result<Option<(f32, bool)>, EngError> {
+                if !self.steered {
+                    return Ok(None);
+                }
+                match effort {
+                    None | Some(ReasoningEffort::High) => Ok(Some((0.05, true))),
+                    Some(ReasoningEffort::Low) => Ok(Some((0.3, false))),
+                    Some(ReasoningEffort::Max) | Some(ReasoningEffort::None) => {
+                        Ok(Some((0.0, false)))
+                    }
+                    Some(other) => Err(EngError::BadRequest(format!("unsupported {other:?}"))),
+                }
+            }
+        }
+        let plain = SteeredExec { steered: false };
+        assert_eq!(
+            effective_cache_scope(&plain, Some("team"), Some(ReasoningEffort::Low))
+                .unwrap()
+                .as_deref(),
+            Some("team")
+        );
+        let steered = SteeredExec { steered: true };
+        let def_s = effective_cache_scope(&steered, Some("team"), None).unwrap();
+        let high_s =
+            effective_cache_scope(&steered, Some("team"), Some(ReasoningEffort::High)).unwrap();
+        let low_s =
+            effective_cache_scope(&steered, Some("team"), Some(ReasoningEffort::Low)).unwrap();
+        let max_s =
+            effective_cache_scope(&steered, Some("team"), Some(ReasoningEffort::Max)).unwrap();
+        let unscoped_low =
+            effective_cache_scope(&steered, None, Some(ReasoningEffort::Low)).unwrap();
+        assert_eq!(def_s.as_deref(), Some("team"));
+        assert_eq!(high_s.as_deref(), Some("team"));
+        assert_ne!(low_s.as_deref(), high_s.as_deref());
+        assert_ne!(low_s.as_deref(), max_s.as_deref());
+        assert!(unscoped_low.is_some());
+        assert_ne!(unscoped_low.as_deref(), low_s.as_deref());
+        assert!(matches!(
+            effective_cache_scope(&steered, Some("team"), Some(ReasoningEffort::Minimal)),
+            Err(EngError::BadRequest(_))
+        ));
+    }
 }

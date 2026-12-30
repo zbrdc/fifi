@@ -367,7 +367,10 @@ mod tests {
         assert_ne!(base, WindowGraphKey::new(4, 8, 1024, 0, true, 0));
         assert_ne!(base, WindowGraphKey::new(4, 8, 512, 256, true, 0));
         assert_ne!(base, WindowGraphKey::new(4, 8, 512, 0, false, 0));
-        assert_ne!(base, WindowGraphKey::new(4, 8, 512, 0, true, 0.3f32.to_bits()));
+        assert_ne!(
+            base,
+            WindowGraphKey::new(4, 8, 512, 0, true, 0.3f32.to_bits())
+        );
         assert_eq!(base, WindowGraphKey::new(4, 8, 512, 0, true, 0));
     }
 

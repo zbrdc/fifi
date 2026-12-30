@@ -952,6 +952,18 @@ mod test_harness {
         fn prefill_rows(&self) -> Option<usize> {
             self.card().prefill_rows()
         }
+        fn resolve_forward_steer_effort(
+            &self,
+            effort: Option<crate::tokenizer::ReasoningEffort>,
+        ) -> Result<Option<(f32, bool)>, EngError> {
+            <CardDevice as DeviceStep>::resolve_forward_steer_effort(self.card(), effort)
+        }
+        fn set_forward_steer_effort(
+            &mut self,
+            effort: Option<crate::tokenizer::ReasoningEffort>,
+        ) -> Result<(), EngError> {
+            <CardDevice as DeviceStep>::set_forward_steer_effort(self.card_mut(), effort)
+        }
         fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
             self.card().layer_visit_report()
         }

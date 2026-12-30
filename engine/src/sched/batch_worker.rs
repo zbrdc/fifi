@@ -3984,11 +3984,9 @@ fn try_stage_prefix_work<E: ExecutorOps>(
         ticket = t;
         reserve = r;
     }
-    let Ok(eff_scope) = super::effective_cache_scope(
-        executor,
-        job.tenant_scope.as_deref(),
-        job.reasoning_effort,
-    ) else {
+    let Ok(eff_scope) =
+        super::effective_cache_scope(executor, job.tenant_scope.as_deref(), job.reasoning_effort)
+    else {
         return Some((job, ticket, reserve));
     };
     executor.set_tenant_scope(eff_scope.as_deref());

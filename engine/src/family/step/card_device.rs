@@ -469,8 +469,7 @@ impl PooledDeviceStep for CardDevice {
     }
 
     fn parts_can_batch_together(&self, parts: &[&LoopPart], includes_active: bool) -> bool {
-        self.step
-            .parts_share_forward_steer(parts, includes_active)
+        self.step.parts_share_forward_steer(parts, includes_active)
     }
 
     fn direct_window_rows(&self) -> usize {

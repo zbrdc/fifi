@@ -532,6 +532,27 @@ impl Raon1Model {
     }
 }
 
+/// Selects the chat protocol matching the checkpoint's `raon1.reasoning_effort.*` metadata.
+pub fn protocol_for_gguf(path: &Path) -> Result<crate::tokenizer::ChatProtocol, EngError> {
+    let weights = GgufWeights::open_any_type(path, LIMITS, None)?;
+    if weights
+        .read_meta_f32_array("raon1.reasoning_effort.alpha", 16)?
+        .is_none()
+    {
+        return Ok(crate::family::RAON1_PROTOCOL);
+    }
+    let names = weights.read_meta_string_array("raon1.reasoning_effort.names", 16, 2048)?;
+    let lmh_only = names.as_deref().is_none_or(|list| {
+        list.iter()
+            .all(|n| matches!(n.as_str(), "low" | "medium" | "high"))
+    });
+    Ok(if lmh_only {
+        crate::family::RAON1_EFFORT_LMH_PROTOCOL
+    } else {
+        crate::family::RAON1_EFFORT_PROTOCOL
+    })
+}
+
 /// Opens the published Raon-1-mini-preview Q4_K_M GGUF strictly: architecture,
 /// pinned geometry keys, then the full tensor set, types and dims.
 pub fn open_raon_1_mini_preview(

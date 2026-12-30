@@ -157,6 +157,26 @@ pub const RAON1_PROTOCOL: ChatProtocol = ChatProtocol {
     verification: QWEN_PROTOCOL.verification,
 };
 
+/// Raon-1 release with 5-level `ffn_effort_steer` presets (`low`, `medium`, `high`, `xhigh`, `max`).
+pub const RAON1_EFFORT_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "raon1",
+    thinking: ThinkingSchema::FlagAndNamedEfforts {
+        default_on: true,
+        efforts: &["none", "low", "medium", "high", "xhigh", "max"],
+    },
+    ..RAON1_PROTOCOL
+};
+
+/// Raon-1 release with default 3-level `ffn_effort_steer` presets (`low`, `medium`, `high`).
+pub const RAON1_EFFORT_LMH_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "raon1",
+    thinking: ThinkingSchema::FlagAndNamedEfforts {
+        default_on: true,
+        efforts: &["none", "low", "medium", "high"],
+    },
+    ..RAON1_PROTOCOL
+};
+
 /// MiniCPM5-15B-A2.5B: ChatML turns with `<think>` reasoning behind an `enable_thinking`
 /// flag that the template answers with `<think>\n` or `<think>\n\n</think>\n\n`. The template
 /// writes tool calls as `<function name="N"><param name="k">v</param></function>`, a
@@ -454,7 +474,11 @@ pub fn protocols_for_family(family: &str) -> &'static [ChatProtocol] {
         | "nemotron_h_moe" => &[QWEN_PROTOCOL],
         "qwen3_8_flash_next" => &[FLASH_NEXT_PROTOCOL, QWEN4_PROTOCOL],
         "nemotron35" => &[NEMOTRON_35_PROTOCOL],
-        "raon1" => &[RAON1_PROTOCOL],
+        "raon1" => &[
+            RAON1_PROTOCOL,
+            RAON1_EFFORT_PROTOCOL,
+            RAON1_EFFORT_LMH_PROTOCOL,
+        ],
         "minicpm5" => &[MINICPM5_PROTOCOL],
         "flint" => &[FLINT_PROTOCOL],
         "gemma4" => &[GEMMA4_PROTOCOL],
