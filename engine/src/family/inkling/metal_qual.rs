@@ -1875,8 +1875,6 @@ mod batched_decode_parity {
         }
 
         fn push(&mut self, name: String, dtype: &str, shape: Vec<usize>, bytes: &[u8]) {
-            let aligned = self.data.len().next_multiple_of(16);
-            self.data.resize(aligned, 0);
             let start = self.data.len();
             self.data.extend_from_slice(bytes);
             let end = self.data.len();
@@ -1930,8 +1928,6 @@ mod batched_decode_parity {
                         vec![N_EXPERTS, rows, cols / 16],
                         &scales,
                     );
-                    self.push_f32(format!("{name}_outer_scale_denominator"), &[16.0]);
-                    self.push_f32(format!("{name}_amax"), &[4.0, 5.0, 6.0, 7.0]);
                 } else {
                     let codes: Vec<u8> = (0..(N_EXPERTS * rows * cols))
                         .map(|i| {
@@ -1970,12 +1966,10 @@ mod batched_decode_parity {
                 .expect("serialize synthetic header");
             let pad = (16 - ((8 + header.len()) % 16)) % 16;
             header.resize(header.len() + pad, b' ');
-            let mut file = Vec::with_capacity(8 + header.len() + self.data.len() + 16384);
+            let mut file = Vec::with_capacity(8 + header.len() + self.data.len());
             file.extend_from_slice(&(header.len() as u64).to_le_bytes());
             file.extend_from_slice(&header);
             file.extend_from_slice(&self.data);
-            let total_aligned = file.len().next_multiple_of(16384);
-            file.resize(total_aligned, 0);
             file
         }
     }
@@ -2027,6 +2021,11 @@ mod batched_decode_parity {
                 b.push_moe_layer(p, p == 0);
             }
             b.push_bf16("model.llm.unembed.weight".to_owned(), VOCAB, HIDDEN);
+            for suf in ["w13_weight", "w2_weight"] {
+                let name = format!("model.llm.layers.0.mlp.experts.{suf}");
+                b.push_f32(format!("{name}_outer_scale_denominator"), &[16.0]);
+                b.push_f32(format!("{name}_amax"), &[4.0, 5.0, 6.0, 7.0]);
+            }
             let bytes = b.finish_file();
 
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
