@@ -1247,6 +1247,19 @@ impl MetalStepRunner {
 
         let frame = MetalFrame::new(ctx.frame());
         let tail = TailScratch::new(&ctx)?;
+        let moe_heat = moe
+            .as_ref()
+            .map(|(dims, _)| {
+                super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
+                    &ctx,
+                    &layers,
+                    dims.experts,
+                    dims.used,
+                    max_chunk,
+                )
+            })
+            .transpose()?
+            .flatten();
         let runner = Self {
             ctx,
             frame,
@@ -1261,19 +1274,7 @@ impl MetalStepRunner {
             attn_slot_window: Vec::new(),
             attn_slot_swa: Vec::new(),
             moe,
-            moe_heat: moe
-                .as_ref()
-                .map(|(dims, _)| {
-                    super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
-                        &ctx,
-                        &layers,
-                        dims.experts,
-                        dims.used,
-                        max_chunk,
-                    )
-                })
-                .transpose()?
-                .flatten(),
+            moe_heat,
             dense_ff: None,
             shared_ff,
             ffn_scratch,
@@ -1470,6 +1471,19 @@ impl MetalStepRunner {
         }
         let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, spec.family)?;
 
+        let moe_heat = moe
+            .as_ref()
+            .map(|(dims, _)| {
+                super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
+                    &ctx,
+                    &spec.layers,
+                    dims.experts,
+                    dims.used,
+                    max_chunk,
+                )
+            })
+            .transpose()?
+            .flatten();
         let runner = Self {
             ctx,
             frame,
@@ -1484,19 +1498,7 @@ impl MetalStepRunner {
             attn_slot_window: Vec::new(),
             attn_slot_swa: Vec::new(),
             moe,
-            moe_heat: moe
-                .as_ref()
-                .map(|(dims, _)| {
-                    super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
-                        &ctx,
-                        &spec.layers,
-                        dims.experts,
-                        dims.used,
-                        max_chunk,
-                    )
-                })
-                .transpose()?
-                .flatten(),
+            moe_heat,
             dense_ff: None,
             shared_ff,
             ffn_scratch,
@@ -1695,6 +1697,19 @@ impl MetalStepRunner {
 
         let frame = MetalFrame::new(ctx.frame());
         let tail = TailScratch::new(&ctx)?;
+        let moe_heat = moe
+            .as_ref()
+            .map(|(dims, _)| {
+                super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
+                    &ctx,
+                    &spec.layers,
+                    dims.experts,
+                    dims.used,
+                    max_chunk,
+                )
+            })
+            .transpose()?
+            .flatten();
         let runner = Self {
             ctx,
             frame,
@@ -1709,19 +1724,7 @@ impl MetalStepRunner {
             attn_slot_window: spec.attn_slot_window,
             attn_slot_swa: spec.attn_slot_swa,
             moe,
-            moe_heat: moe
-                .as_ref()
-                .map(|(dims, _)| {
-                    super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
-                        &ctx,
-                        &spec.layers,
-                        dims.experts,
-                        dims.used,
-                        max_chunk,
-                    )
-                })
-                .transpose()?
-                .flatten(),
+            moe_heat,
             dense_ff: spec.dense_ff,
             shared_ff: spec.shared_ff,
             ffn_scratch,
@@ -1940,6 +1943,19 @@ impl MetalStepRunner {
         let state = open_metal_state(&alloc, &state_layout, None, spec.family)?;
         let frame = MetalFrame::new(ctx.frame());
         let tail = TailScratch::new(&ctx)?;
+        let moe_heat = moe
+            .as_ref()
+            .map(|(dims, _)| {
+                super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
+                    &ctx,
+                    &spec.layers,
+                    dims.experts,
+                    dims.used,
+                    max_chunk,
+                )
+            })
+            .transpose()?
+            .flatten();
         let runner = Self {
             ctx,
             frame,
@@ -1954,19 +1970,7 @@ impl MetalStepRunner {
             attn_slot_window: Vec::new(),
             attn_slot_swa: Vec::new(),
             moe,
-            moe_heat: moe
-                .as_ref()
-                .map(|(dims, _)| {
-                    super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
-                        &ctx,
-                        &spec.layers,
-                        dims.experts,
-                        dims.used,
-                        max_chunk,
-                    )
-                })
-                .transpose()?
-                .flatten(),
+            moe_heat,
             dense_ff: spec.dense_ff,
             shared_ff: spec.shared_ff,
             ffn_scratch,
@@ -2311,6 +2315,13 @@ impl MetalStepRunner {
 
         let frame = MetalFrame::new(ctx.frame());
         let tail = TailScratch::new(&ctx)?;
+        let moe_heat = super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
+            &ctx,
+            &layers,
+            moe_dims.experts,
+            moe_dims.used,
+            max_chunk,
+        )?;
         let runner = Self {
             ctx,
             frame,
@@ -2325,13 +2336,7 @@ impl MetalStepRunner {
             attn_slot_window,
             attn_slot_swa: is_swa,
             moe: Some((moe_dims, moe_scratch)),
-            moe_heat: super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
-                &ctx,
-                &layers,
-                moe_dims.experts,
-                moe_dims.used,
-                max_chunk,
-            )?,
+            moe_heat,
             dense_ff: None,
             shared_ff: None,
             ffn_scratch: None,
