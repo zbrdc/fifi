@@ -160,7 +160,9 @@ impl VitGgufMeta {
                 | MmprojProjector::Qwen2Vl
                 | MmprojProjector::Qwen25Vl
                 | MmprojProjector::Pixtral
-                | MmprojProjector::Gemma3 => (SIGLIP_MEAN, SIGLIP_STD),
+                | MmprojProjector::Gemma3
+                | MmprojProjector::MuseGlimmer
+                | MmprojProjector::MuseGlimmer15 => (SIGLIP_MEAN, SIGLIP_STD),
                 MmprojProjector::Unknown(ref name) => {
                     return Err(EngError::Checkpoint(format!(
                         "mmproj: unknown projector '{name}' requires explicit clip.vision.image_mean and clip.vision.image_std"
@@ -621,6 +623,16 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn plan_patch_embed(&mut self, meta: &VitGgufMeta) -> Result<LinearPlan, EngError> {
+        for tensor in self.header.tensors() {
+            let name = tensor.name();
+            if name.starts_with("v.patch_embd.")
+                && !matches!(name, "v.patch_embd.weight" | "v.patch_embd.bias")
+            {
+                return Err(EngError::Checkpoint(format!(
+                    "vit gguf: unsupported patch embedding tensor {name}"
+                )));
+            }
+        }
         let patch_dim = meta.patch_dim()?;
         let weight_name = "v.patch_embd.weight";
         let bias_name = "v.patch_embd.bias";
@@ -772,6 +784,24 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn plan_merger(&mut self, meta: &VitGgufMeta) -> Result<MergerPlan, EngError> {
+        for tensor in self.header.tensors() {
+            let name = tensor.name();
+            if name.starts_with("mm.")
+                && !matches!(
+                    name,
+                    "mm.ln.weight"
+                        | "mm.ln.bias"
+                        | "mm.0.weight"
+                        | "mm.0.bias"
+                        | "mm.2.weight"
+                        | "mm.2.bias"
+                )
+            {
+                return Err(EngError::Checkpoint(format!(
+                    "vit gguf: unsupported projector tensor {name}"
+                )));
+            }
+        }
         let post_ln = self.plan_opt_norm("v.post_ln", meta.vision_hidden(), meta.use_rms_norm)?;
         let mm_ln = self.plan_opt_norm("mm.ln", meta.vision_hidden(), meta.use_rms_norm)?;
         if post_ln.is_some() && mm_ln.is_some() {
@@ -2369,5 +2399,79 @@ mod tests {
             );
             assert_zero(&l, o);
         }
+    }
+
+    #[test]
+    fn muse_glimmer_15_fallback_preprocess_uses_siglip_stats() {
+        let (mut kvs, tensors) = siglip_fixture();
+        kvs[2] = ("clip.vision.projector_type", KvVal::Str("muse-glimmer-1.5"));
+        let file = write_gguf(&kvs, &tensors);
+        let (ledger, owner) = make_ledger(64 * 1024 * 1024);
+        let enc = GgufMmprojEncoder::open_path(
+            file.path(),
+            4,
+            None,
+            MediaLimits::default(),
+            None,
+            Some(VitLedgerBudget {
+                ledger: &ledger,
+                owner,
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+            }),
+        )
+        .expect("muse-glimmer-1.5 fallback preprocess");
+        assert_eq!(enc.weights().meta.projector_type(), "muse-glimmer-1.5");
+        assert_eq!(enc.preprocess.mean, SIGLIP_MEAN);
+        assert_eq!(enc.preprocess.std, SIGLIP_STD);
+    }
+
+    #[test]
+    fn load_vit_gguf_rejects_extra_mm_projector_tensor_mm1() {
+        let (mut kvs, mut tensors) = siglip_fixture();
+        kvs[2] = ("clip.vision.projector_type", KvVal::Str("muse-glimmer-1.5"));
+        tensors.push(TensorSpec::f32("mm.1.weight", &[12, 12], &[0.1; 144]));
+        let file = write_gguf(&kvs, &tensors);
+        let (ledger, owner) = make_ledger(64 * 1024 * 1024);
+        let err = load_vit_gguf(
+            file.path(),
+            None,
+            Some(VitLedgerBudget {
+                ledger: &ledger,
+                owner,
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+            }),
+        )
+        .expect_err("mm.1.weight must fail closed");
+        assert!(err.describe().contains("mm.1.weight"));
+        let snap = ledger.owner_snapshot(owner).expect("owner snap");
+        assert_eq!(snap.reserved_credits_bytes, 0);
+        assert_eq!(snap.backed_bytes, 0);
+    }
+
+    #[test]
+    fn load_vit_gguf_rejects_split_temporal_patch_embed_weight_1() {
+        let (mut kvs, mut tensors) = siglip_fixture();
+        kvs[2] = ("clip.vision.projector_type", KvVal::Str("muse-glimmer-1.5"));
+        tensors.push(TensorSpec::f32(
+            "v.patch_embd.weight.1",
+            &[2, 2, 3, 8],
+            &vec![0.25; 12 * 8],
+        ));
+        let file = write_gguf(&kvs, &tensors);
+        let (ledger, owner) = make_ledger(64 * 1024 * 1024);
+        let err = load_vit_gguf(
+            file.path(),
+            None,
+            Some(VitLedgerBudget {
+                ledger: &ledger,
+                owner,
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+            }),
+        )
+        .expect_err("v.patch_embd.weight.1 must fail closed");
+        assert!(err.describe().contains("v.patch_embd.weight.1"));
+        let snap = ledger.owner_snapshot(owner).expect("owner snap");
+        assert_eq!(snap.reserved_credits_bytes, 0);
+        assert_eq!(snap.backed_bytes, 0);
     }
 }

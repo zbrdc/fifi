@@ -26,7 +26,7 @@ const VISION_ATTN_PREFIX: &str = "clip.vision.attention";
 const PROMPT_SPAN_DOMAIN_TAG: &[u8] = b"fifi.mmproj.prompt_span.v1\0";
 const PROMPT_SPAN_MMPROJ_DOMAIN_TAG: &[u8] = b"fifi.mmproj.prompt_span_with_mmproj.v1\0";
 
-/// Projector family declared by `clip.projector_type` in a GGUF `mmproj` file.
+/// Projector family declared by `clip.projector_type` or `clip.vision.projector_type`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MmprojProjector {
     Clip,
@@ -35,16 +35,18 @@ pub(crate) enum MmprojProjector {
     Siglip,
     Pixtral,
     Gemma3,
+    MuseGlimmer,
+    MuseGlimmer15,
     Unknown(String),
 }
 
 impl MmprojProjector {
-    /// Parses a `clip.projector_type` string into a typed projector tag.
+    /// Parses a projector type string into a typed projector tag.
     pub(crate) fn parse(raw: &str) -> Result<Self, EngError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(EngError::Checkpoint(
-                "clip: clip.projector_type is empty".to_owned(),
+                "clip: projector type is empty".to_owned(),
             ));
         }
         let parsed = match trimmed {
@@ -54,6 +56,8 @@ impl MmprojProjector {
             "siglip" => Self::Siglip,
             "pixtral" => Self::Pixtral,
             "gemma3" => Self::Gemma3,
+            "muse-glimmer" => Self::MuseGlimmer,
+            "muse-glimmer-1.5" => Self::MuseGlimmer15,
             other => Self::Unknown(other.to_owned()),
         };
         Ok(parsed)
@@ -68,6 +72,8 @@ impl MmprojProjector {
             Self::Siglip => "siglip",
             Self::Pixtral => "pixtral",
             Self::Gemma3 => "gemma3",
+            Self::MuseGlimmer => "muse-glimmer",
+            Self::MuseGlimmer15 => "muse-glimmer-1.5",
             Self::Unknown(name) => name.as_str(),
         }
     }
@@ -280,6 +286,37 @@ fn inventory_mmproj_tensors(
     })
 }
 
+fn read_projector_type(header: &GgufHeader) -> Result<&str, EngError> {
+    let primary = match header.meta("clip.projector_type") {
+        None => None,
+        Some(MetaValue::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(EngError::Checkpoint(
+                "clip: clip.projector_type is not a string".to_owned(),
+            ));
+        }
+    };
+    let vision = match header.meta("clip.vision.projector_type") {
+        None => None,
+        Some(MetaValue::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(EngError::Checkpoint(
+                "clip: clip.vision.projector_type is not a string".to_owned(),
+            ));
+        }
+    };
+    match (primary, vision) {
+        (Some(p), Some(v)) if p.trim() != v.trim() => Err(EngError::Checkpoint(format!(
+            "clip: conflicting clip.projector_type '{p}' and clip.vision.projector_type '{v}'"
+        ))),
+        (Some(p), _) => Ok(p),
+        (None, Some(v)) => Ok(v),
+        (None, None) => Err(EngError::Checkpoint(
+            "clip: missing clip.projector_type or clip.vision.projector_type".to_owned(),
+        )),
+    }
+}
+
 impl MmprojSpec {
     /// Parses and verifies a GGUF `clip` vision projector header fail-closed.
     pub(crate) fn from_header(header: &GgufHeader) -> Result<Self, EngError> {
@@ -292,14 +329,7 @@ impl MmprojSpec {
                 "clip: clip.has_vision_encoder must be true".to_owned(),
             ));
         }
-        let projector_raw = match header.meta("clip.projector_type") {
-            Some(MetaValue::String(s)) => s.as_str(),
-            _ => {
-                return Err(EngError::Checkpoint(
-                    "clip: clip.projector_type is missing or not a string".to_owned(),
-                ));
-            }
-        };
+        let projector_raw = read_projector_type(header)?;
         let projector = MmprojProjector::parse(projector_raw)?;
         let geometry = parse_vision_geometry(header)?;
         let inventory = inventory_mmproj_tensors(header, geometry.block_count)?;
@@ -327,7 +357,10 @@ impl MmprojSpec {
         let accepts_video = self.geometry.temporal_patch_size.is_some_and(|t| t > 1)
             || matches!(
                 self.projector,
-                MmprojProjector::Qwen2Vl | MmprojProjector::Qwen25Vl
+                MmprojProjector::Qwen2Vl
+                    | MmprojProjector::Qwen25Vl
+                    | MmprojProjector::MuseGlimmer
+                    | MmprojProjector::MuseGlimmer15
             );
         MediaCapability {
             accepts_images: true,
@@ -1780,6 +1813,65 @@ mod tests {
             base_header("qwen2.5vl_merger", None).media_capability(),
             MediaCapability::IMAGE_AND_VIDEO
         );
+        assert_eq!(
+            base_header("muse-glimmer", None).media_capability(),
+            MediaCapability::IMAGE_AND_VIDEO
+        );
+        assert_eq!(
+            base_header("muse-glimmer-1.5", None).media_capability(),
+            MediaCapability::IMAGE_AND_VIDEO
+        );
+    }
+
+    #[test]
+    fn mmproj_projector_type_supports_vision_fallback_and_rejects_conflicts() {
+        let mut fallback_kvs = valid_clip_kvs();
+        fallback_kvs[2] = ("clip.vision.projector_type", KvVal::Str("muse-glimmer-1.5"));
+        let fallback_spec =
+            MmprojSpec::from_header(&build_gguf_header(&fallback_kvs, &valid_clip_tensors()))
+                .expect("vision projector_type fallback");
+        assert_eq!(fallback_spec.projector, MmprojProjector::MuseGlimmer15);
+        assert_eq!(fallback_spec.projector.label(), "muse-glimmer-1.5");
+        assert_eq!(
+            fallback_spec.media_capability(),
+            MediaCapability::IMAGE_AND_VIDEO
+        );
+
+        let mut matching_kvs = valid_clip_kvs();
+        matching_kvs[2] = ("clip.projector_type", KvVal::Str("muse-glimmer"));
+        matching_kvs.push(("clip.vision.projector_type", KvVal::Str("muse-glimmer")));
+        let matching_spec =
+            MmprojSpec::from_header(&build_gguf_header(&matching_kvs, &valid_clip_tensors()))
+                .expect("matching projector keys");
+        assert_eq!(matching_spec.projector, MmprojProjector::MuseGlimmer);
+        assert_eq!(matching_spec.projector.label(), "muse-glimmer");
+
+        let mut conflict_kvs = valid_clip_kvs();
+        conflict_kvs[2] = ("clip.projector_type", KvVal::Str("muse-glimmer"));
+        conflict_kvs.push(("clip.vision.projector_type", KvVal::Str("muse-glimmer-1.5")));
+        let conflict_err =
+            MmprojSpec::from_header(&build_gguf_header(&conflict_kvs, &valid_clip_tensors()))
+                .expect_err("conflicting projector keys must fail");
+        assert!(conflict_err.describe().contains("conflicting"));
+
+        let mut bad_type_kvs = valid_clip_kvs();
+        bad_type_kvs.remove(2);
+        bad_type_kvs.push(("clip.vision.projector_type", KvVal::U32(7)));
+        let bad_type_err =
+            MmprojSpec::from_header(&build_gguf_header(&bad_type_kvs, &valid_clip_tensors()))
+                .expect_err("non-string vision projector_type must fail");
+        assert!(
+            bad_type_err
+                .describe()
+                .contains("clip.vision.projector_type is not a string")
+        );
+
+        let mut missing_kvs = valid_clip_kvs();
+        missing_kvs.remove(2);
+        let missing_err =
+            MmprojSpec::from_header(&build_gguf_header(&missing_kvs, &valid_clip_tensors()))
+                .expect_err("missing projector keys must fail");
+        assert!(missing_err.describe().contains("missing"));
     }
 
     #[test]
