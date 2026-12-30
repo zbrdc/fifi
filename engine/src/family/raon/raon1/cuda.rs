@@ -765,7 +765,9 @@ mod test_harness {
     use super::*;
     use crate::family::mem::moe_evict::{MoeEvictReport, ReclaimDisposition};
     use crate::family::mem::moe_heat::MoeHeatReport;
-    use crate::family::mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger};
+    use crate::family::mem::resource_ledger::{
+        PooledKvBackingSummary, ResourceLedger, VmmAdmission,
+    };
     use crate::family::sampler::Sampler;
     use crate::family::session::Kept;
     use crate::family::session_park::{OpenedSessionPark, SessionParkMode};
@@ -1062,7 +1064,7 @@ mod test_harness {
         fn whole_stack_host_mapped_experts(&self) -> Option<WholeStackExpertResidency> {
             self.card().whole_stack_host_mapped_experts()
         }
-        fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
+        fn existing_resource_ledger(&self) -> Option<VmmAdmission> {
             self.card().existing_resource_ledger()
         }
         fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) {

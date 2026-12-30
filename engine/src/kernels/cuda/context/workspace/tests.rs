@@ -201,6 +201,7 @@ fn pending_context(bus: &str, slots: &'static std::sync::atomic::AtomicUsize) ->
             compute_capability: (8, 6),
             l2_cache_bytes: 0,
             max_persisting_l2_bytes: 0,
+            max_access_policy_window_bytes: 0,
         })
         .unwrap();
     ctx
