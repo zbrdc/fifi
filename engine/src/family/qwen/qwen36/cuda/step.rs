@@ -76,6 +76,7 @@ use super::{
 };
 use crate::family::decode_step::{
     hadamard::set_specialist_kv_transform, state_layout::StateLayout,
+    window::check_window_kv_transform_unarmed,
 };
 use crate::family::kv_format::KvTransformMeta;
 use crate::family::state_words::Word;
@@ -2715,7 +2716,7 @@ impl<'a> QwenResidentStep<'a> {
             && !self.tiered_mode
             && self.res.paged.is_none()
             && self.res.sparse.is_none()
-            && self.state.kv_transform().is_none()
+            && check_window_kv_transform_unarmed(self.state.kv_transform(), []).is_ok()
             && !self.head_is_tiled()
             && !self.moe_is_tiled()
             && self.shortlist_on
@@ -2758,10 +2759,10 @@ impl<'a> QwenResidentStep<'a> {
                 "window decode requires an admitted prefill arena".to_owned(),
             ));
         }
-        let tx = !self.state.kv_transform().is_none();
-        if tx || parts.iter().any(|p| !p.state.kv_transform().is_none()) {
-            return Err(EngError::BadRequest("window decode: transformed KV".into()));
-        }
+        check_window_kv_transform_unarmed(
+            self.state.kv_transform(),
+            parts.iter().map(|p| p.state.kv_transform()),
+        )?;
         // Pre-validate every part and ensure WindowScratch once across the whole window before
         // launching chunk 0, so a late-chunk validation or OOM failure never leaves an earlier
         // chunk committed.

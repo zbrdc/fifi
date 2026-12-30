@@ -178,6 +178,24 @@ pub(crate) fn packed_kv_table_needed_bytes(
     Ok(Some(need))
 }
 
+/// Rejects a multi-sequence decode window with any armed step or part KV transform.
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(
+        dead_code,
+        reason = "consumed by CUDA batched decode windows and cross-platform unit tests"
+    )
+)]
+pub(crate) fn check_window_kv_transform_unarmed(
+    step_tx: crate::family::kv_format::KvTransformMeta,
+    part_txs: impl IntoIterator<Item = crate::family::kv_format::KvTransformMeta>,
+) -> Result<(), EngError> {
+    if !step_tx.is_none() || part_txs.into_iter().any(|tx| !tx.is_none()) {
+        return Err(EngError::BadRequest("window decode: transformed KV".into()));
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 /// Reusable device buffers for batched multi-sequence decode windows of up to `cap` rows.
 pub(crate) struct WindowScratch {
@@ -448,5 +466,40 @@ mod tests {
         assert!(step_batched_window_unnormed_from_raw(Some("true")).unwrap());
         assert!(step_batched_window_unnormed_from_raw(Some("on")).unwrap());
         assert!(step_batched_window_unnormed_from_raw(Some("maybe")).is_err());
+    }
+
+    #[test]
+    fn window_kv_transform_guard_refuses_armed_step_or_part() {
+        use crate::family::kv_format::KvTransformMeta;
+        let none = KvTransformMeta::NONE;
+        check_window_kv_transform_unarmed(none, std::iter::empty()).expect("empty parts unarmed");
+        check_window_kv_transform_unarmed(none, [none; 2]).expect("all unarmed");
+        let assert_refused = |err: EngError| match err {
+            EngError::BadRequest(msg) => assert_eq!(msg, "window decode: transformed KV"),
+            other => panic!("expected BadRequest, got {other:?}"),
+        };
+        for armed in [
+            KvTransformMeta::FWHT_Q8_D256,
+            KvTransformMeta::FWHT_Q8_D128,
+            KvTransformMeta::FWHT_Q8_D128_SINK4_F16,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        ] {
+            assert_refused(
+                check_window_kv_transform_unarmed(armed, std::iter::empty())
+                    .expect_err("armed step with empty parts"),
+            );
+            assert_refused(
+                check_window_kv_transform_unarmed(armed, [none, none])
+                    .expect_err("armed step with unarmed parts"),
+            );
+            assert_refused(
+                check_window_kv_transform_unarmed(none, [none, armed])
+                    .expect_err("unarmed step with armed part"),
+            );
+            assert_refused(
+                check_window_kv_transform_unarmed(armed, [armed, armed])
+                    .expect_err("armed step and parts"),
+            );
+        }
     }
 }
