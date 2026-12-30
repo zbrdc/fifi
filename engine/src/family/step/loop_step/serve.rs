@@ -669,7 +669,6 @@ pub(crate) fn start_loop_card(
             let batched_window = step.can_batch_window();
             let card =
                 CardDevice::new_for_shape(step, &gguf, desc.vocab, desc.hidden, session_reserve)?;
-            announce(u32::try_from(rows).unwrap_or(u32::MAX));
             let (pooled, session) = pooled_reuse_gguf_disk(
                 card,
                 eos,
@@ -687,6 +686,9 @@ pub(crate) fn start_loop_card(
                 &desc.pos_enc,
                 numeric_path,
             )?;
+            // Announce after the pooled store exists: under progressive KV it advertises the
+            // logical capacity, which is above the physical rows.
+            announce(u32::try_from(pooled.advertised_cells().max(rows)).unwrap_or(u32::MAX));
             eprintln!(
                 "{arch} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}{}; pooled card step (up to {funded} sessions, batched_window={batched_window}, prefix_reuse={prefix_reuse}) serves {rows} positions",
                 began.elapsed().as_secs_f64(),
