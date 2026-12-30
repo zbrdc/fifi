@@ -24,6 +24,23 @@ pub(crate) fn read_loop_step_env() -> Result<Option<String>, EngError> {
     })
 }
 
+/// Validates `flash_next.max_seqs` for the serial single-session `FIFI_QWEN4_LOOP_STEP` path.
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(dead_code)
+)]
+pub(crate) fn check_max_seqs(max_seqs: Option<u32>) -> Result<(), EngError> {
+    match max_seqs {
+        None | Some(1) => Ok(()),
+        Some(0) => Err(EngError::BadRequest(
+            "engine config: flash_next.max_seqs must be at least 1, found 0".to_owned(),
+        )),
+        Some(n) => Err(EngError::BadRequest(format!(
+            "engine config: flash_next.max_seqs={n} is not supported under {LOOP_STEP_ENV}=1 (serial single-session scope only; see #604)"
+        ))),
+    }
+}
+
 /// Pure tri-state opt-in resolver for `FIFI_QWEN4_LOOP_STEP`.
 pub(crate) fn resolve_loop_step_selection(
     env_flag: Option<&str>,
@@ -301,6 +318,7 @@ mod launch {
         kv_cache: Option<&KvCacheSettings>,
         ready_note: ReadyNote,
     ) -> Result<StartedEngine, EngError> {
+        super::check_max_seqs(options.and_then(|o| o.max_seqs))?;
         let mut plan = qwen4_step_plan(&model)?;
         let cfg = model.config();
         let d = &cfg.dims;
@@ -320,18 +338,6 @@ mod launch {
         )?;
         let mut all_names = recipe_tensors(&plan.layers);
         all_names.extend(head_names.iter().cloned());
-        if let Some(ir) = &plan.input_rows {
-            all_names.extend([
-                ir.key.clone(),
-                ir.value.clone(),
-                ir.norm_key.clone(),
-                ir.norm_query.clone(),
-                ir.norm_conv.clone(),
-                ir.conv.clone(),
-            ]);
-        }
-        let (loader_names, deduped_overrides) =
-            partition_raw_overrides(&all_names, &raw_plan.raw_entries)?;
         let ngram_meta = match (plan.input_rows, raw_plan.ple_dtypes) {
             (Some(ir), Some((key_ty, value_ty))) => {
                 let table = model.weights.header().tensor(&ir.table).ok_or_else(|| {
@@ -349,24 +355,28 @@ mod launch {
                 };
                 let key_dtype = ple_dense_dtype(&ir.key, key_ty)?;
                 let value_dtype = ple_dense_dtype(&ir.value, value_ty)?;
+                let names = [
+                    ir.key,
+                    ir.value,
+                    ir.norm_key,
+                    ir.norm_query,
+                    ir.norm_conv,
+                    ir.conv,
+                ];
+                all_names.extend(names.iter().cloned());
                 Some((
                     ir.layer as usize,
                     table.dims()[0] as usize,
                     key_dtype,
                     value_dtype,
-                    [
-                        ir.key,
-                        ir.value,
-                        ir.norm_key,
-                        ir.norm_query,
-                        ir.norm_conv,
-                        ir.conv,
-                    ],
+                    names,
                     ple_dims,
                 ))
             }
             _ => None,
         };
+        let (loader_names, deduped_overrides) =
+            partition_raw_overrides(&all_names, &raw_plan.raw_entries)?;
         let gguf_path = model.first_path().to_path_buf();
         let bundle = load_tokenizer(&gguf_path, tokenizer_dir, &model)?;
         let eos = bundle.eos_token_ids().to_vec();
@@ -401,18 +411,13 @@ mod launch {
             ],
             None,
         );
-        let head_dim = d.head_dim as usize;
-        let moe_inter = d.moe_inter as usize;
-        let experts = d.experts as usize;
-        let used = d.top_k as usize;
-        let ple_embed = d.ple_embed as usize;
-        let ple_heads = d.ple_heads as usize;
         let kv_cache = kv_cache.cloned();
         let (engine, context_limit) =
             spawn_planned_engine(piece_rows, ready_note, "the card", move |_, announce| {
                 let began = Instant::now();
                 let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
                 let gguf = Arc::clone(&model.weights);
+                let d = &model.config().dims;
                 let ngram_spec = match ngram_meta {
                     Some((layer, row_dim, key_dtype, value_dtype, names, ple_dims)) => {
                         let rows = model.ngram()?;
@@ -421,8 +426,8 @@ mod launch {
                             layer,
                             branches: ple_dims.branches as usize,
                             hidden: ple_dims.hidden as usize,
-                            embed: ple_embed,
-                            rows_per_token: ple_heads,
+                            embed: d.ple_embed as usize,
+                            rows_per_token: d.ple_heads as usize,
                             row_dim,
                             row_bytes,
                             conv_kernel: ple_dims.conv_kernel as usize,
@@ -437,19 +442,22 @@ mod launch {
                     None => None,
                 };
                 let (keep_free, _) = embed_table_keep_free(&gguf, false);
-                let fuses = gate_fuses(&plan.layers, head_dim);
-                let init_spec = build_step_spec(
-                    &model,
-                    rewrite_planned_layers(&model, &head_names)?,
-                    HyperSpec {
-                        head_names: &head_names,
-                        head_dtype: raw_plan.head_dtype,
-                        layer_dtypes: &raw_plan.layer_dtypes,
-                    },
-                    ngram_spec.clone(),
-                    requested.unwrap_or(trained),
-                    false,
-                )?;
+                let fuses = gate_fuses(&plan.layers, d.head_dim as usize);
+                let make_spec = |q8| {
+                    build_step_spec(
+                        &model,
+                        rewrite_planned_layers(&model, &head_names)?,
+                        HyperSpec {
+                            head_names: &head_names,
+                            head_dtype: raw_plan.head_dtype,
+                            layer_dtypes: &raw_plan.layer_dtypes,
+                        },
+                        ngram_spec.clone(),
+                        requested.unwrap_or(trained),
+                        q8,
+                    )
+                };
+                let init_spec = make_spec(false)?;
                 let kv_per_pos = step_bytes_per_position(&init_spec.plan_spec)?;
                 let q8_kv = init_spec.plan_spec.q8_kv()?;
                 let fixed_state = step_session_fixed_bytes(&init_spec.plan_spec, q8_kv)?;
@@ -478,9 +486,9 @@ mod launch {
                     fuses: &fuses,
                     dims: moe::Dims {
                         hidden,
-                        inner: moe_inter,
-                        experts,
-                        used,
+                        inner: d.moe_inter as usize,
+                        experts: d.experts as usize,
+                        used: d.top_k as usize,
                         gated_shared: true,
                     },
                     join: ffn::Join::Swiglu,
@@ -518,20 +526,7 @@ mod launch {
                     true,
                     &mut expert_store,
                     piece_rows,
-                    |q8| {
-                        build_step_spec(
-                            &model,
-                            rewrite_planned_layers(&model, &head_names)?,
-                            HyperSpec {
-                                head_names: &head_names,
-                                head_dtype: raw_plan.head_dtype,
-                                layer_dtypes: &raw_plan.layer_dtypes,
-                            },
-                            ngram_spec.clone(),
-                            requested.unwrap_or(trained),
-                            q8,
-                        )
-                    },
+                    make_spec,
                 )?;
                 step.configure_dormant_identity(gguf.header(), true)?;
                 let numeric_path = step.numeric_path();
@@ -575,6 +570,30 @@ pub(crate) use launch::start_qwen4_loop_step;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fifi_qwen4_loop_step_max_seqs_allows_only_one() {
+        check_max_seqs(None).expect("None defaults to single session");
+        check_max_seqs(Some(1)).expect("Some(1) fits serial single-session scope");
+
+        let zero = check_max_seqs(Some(0)).expect_err("Some(0) must fail closed");
+        assert!(matches!(
+            zero,
+            EngError::BadRequest(msg)
+                if msg.contains("flash_next.max_seqs") && msg.contains("at least 1")
+        ));
+
+        for n in [2, 8] {
+            let err = check_max_seqs(Some(n)).expect_err("max_seqs > 1 must fail closed");
+            assert!(matches!(
+                err,
+                EngError::BadRequest(msg)
+                    if msg.contains(&format!("flash_next.max_seqs={n}"))
+                        && msg.contains(LOOP_STEP_ENV)
+                        && msg.contains("#604")
+            ));
+        }
+    }
 
     #[test]
     fn fifi_qwen4_loop_step_selection_is_default_off_and_fails_closed() {
