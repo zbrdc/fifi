@@ -968,8 +968,7 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                 || src_spec.k_format != dst_spec.k_format
                 || src_spec.v_format != dst_spec.v_format
                 || src_spec.sliding != dst_spec.sliding
-                || src_spec.indexer.is_some()
-                || dst_spec.indexer.is_some()
+                || src_spec.indexer != dst_spec.indexer
                 || src_spec.transform != KvTransformMeta::NONE
                 || dst_spec.transform != KvTransformMeta::NONE
                 || !Self::metal_visit_formats_supported(src_spec.k_format, src_spec.v_format)
@@ -1015,10 +1014,18 @@ impl State<crate::kernels::metal::DeviceBuffer> {
             copy_all(f, src, dst)?;
         }
         for (slot, src_spec) in self.visit_meta.iter().enumerate() {
+            if self.index_keys[slot].is_some() != grown.index_keys[slot].is_some() {
+                return Err(EngError::BadRequest(format!(
+                    "metal step state grow: visit {slot} indexer plane presence mismatch"
+                )));
+            }
             if src_spec.sliding.is_some() {
                 copy_all(f, &self.keys[slot], &grown.keys[slot])?;
                 if let (Some(sv), Some(dv)) = (&self.values[slot], &grown.values[slot]) {
                     copy_all(f, sv, dv)?;
+                }
+                if let (Some(si), Some(di)) = (&self.index_keys[slot], &grown.index_keys[slot]) {
+                    copy_all(f, si, di)?;
                 }
                 continue;
             }
@@ -1046,15 +1053,25 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                     f.copy(&sv.range(0, v_len)?, &dv.range(0, v_len)?)?;
                 }
             }
+            if let (Some(si), Some(di), Some(indexer)) = (
+                &self.index_keys[slot],
+                &grown.index_keys[slot],
+                src_spec.indexer,
+            ) {
+                let bytes = indexer.index_key_bytes(fed)?;
+                if bytes > 0 {
+                    f.copy(&si.range(0, bytes)?, &di.range(0, bytes)?)?;
+                }
+            }
         }
         Ok(())
     }
 
     /// Reallocates carried state on Metal unified memory to `layout`. Keeps recurrent slots, full
     /// sliding-window rings, and the first `fed` rows of each linear attention plane (`F16` or
-    /// `Int8G32` row-major K+V planes, or `F16` single-plane states, with no transform or indexer).
-    /// Leaves slack above `fed` zeroed. Keeps the lifecycle epoch and advances the backing
-    /// generation.
+    /// `Int8G32` K+V planes, or `F16` single-plane states, with no KV transform). Also carries
+    /// matching QSA indexer key planes and open-block raw rings. Leaves slack above `fed` zeroed.
+    /// Keeps the lifecycle epoch and advances the backing generation.
     pub(crate) fn grow_metal(
         &self,
         ctx: &crate::kernels::metal::MetalContext,
@@ -1072,6 +1089,7 @@ impl State<crate::kernels::metal::DeviceBuffer> {
             || self.raw_rings.as_ref().map(|b| b.bytes())
                 != grown.raw_rings.as_ref().map(|b| b.bytes())
             || self.visit_meta.len() != grown.visit_meta.len()
+            || self.index_keys.len() != grown.index_keys.len()
         {
             return Err(EngError::BadRequest(
                 "metal step state grow: target layout does not match source state structure"

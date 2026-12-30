@@ -48,13 +48,20 @@ pub(super) fn supports_batched_window(
     layers.iter().all(|layer| {
         matches!(
             layer.site,
-            Site::Plain | Site::PostNorm { scale: None, .. } | Site::Mixed { .. }
+            Site::Plain
+                | Site::PostNorm { scale: None, .. }
+                | Site::Mixed { .. }
+                | Site::Gated { .. }
         ) && match &layer.mixer {
             Mixer::Attend {
                 scoring: attend::Scoring::Rotary { .. } | attend::Scoring::Latent(_),
                 ..
             }
             | Mixer::None => true,
+            Mixer::Attend {
+                scoring: attend::Scoring::Sparse { attend, .. },
+                ..
+            } => matches!(attend.as_ref(), attend::Scoring::Rotary { .. }),
             Mixer::Delta { names, .. } => matches!(
                 names.rule,
                 delta::RuleNames::Heads { .. } | delta::RuleNames::Channels { .. }
@@ -249,6 +256,60 @@ impl Visits for MetalWindowWalk<'_> {
                     caches.push(attend::latent::LatentCache { cache, cells });
                 }
                 attend::latent::mix_multi_cache(&io, names, dims, &rows, &caches, self.positions)
+            }
+            Mixer::Attend {
+                scoring: attend::Scoring::Sparse { attend, indexer },
+                slot,
+            } => {
+                let attend::Scoring::Rotary {
+                    stem,
+                    gate,
+                    norms,
+                    sinks,
+                } = attend.as_ref()
+                else {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: Metal batched window requires rotary sparse attention at visit {visit}",
+                        self.runner.family()
+                    )));
+                };
+                let (dims, rows, _at) = self.runner.attend_slot(*slot, n, 0)?;
+                let resolved = attend::resolve_on(
+                    &io.map(),
+                    stem,
+                    dims,
+                    gate.is_some(),
+                    *norms,
+                    sinks.as_deref(),
+                )?;
+                let indexer_dims = super::indexer::IndexerDims::of(&indexer.geometry, dims)?;
+                let resolved_indexer =
+                    attend::resolve_indexer_on(&io.map(), indexer, indexer_dims)?;
+                let win = self.runner.attend_window(*slot);
+                let mut parts = Vec::with_capacity(self.states.len());
+                for (&state, &pos) in self.states.iter().zip(self.positions.iter()) {
+                    let mut cache = state.cache_for::<Metal>(*slot)?;
+                    if let Some(window) = win {
+                        cache.window = Some(window);
+                    }
+                    let keys = state.indexer_cache_for::<Metal>(*slot)?;
+                    parts.push((
+                        cache,
+                        keys,
+                        attend::At::Chunk {
+                            p0: pos,
+                            sm_count: 1,
+                        },
+                    ));
+                }
+                attend::mix_sparse_parts(
+                    &io,
+                    &resolved,
+                    &resolved_indexer,
+                    indexer_dims,
+                    &rows,
+                    parts,
+                )
             }
             Mixer::Delta { names, slot } => {
                 let (dims, channel) = self.runner.delta()?;

@@ -2460,6 +2460,12 @@ impl MetalStepRunner {
     }
 
     pub(crate) fn layout_for_cells(&self, cells: usize) -> Result<StepStateLayout, EngError> {
+        if self.ngram.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: pooled Metal sessions do not support n-gram PLE state",
+                self.family
+            )));
+        }
         let mut builder = StepStateLayout::builder(cells);
         if let Some(pe) = self.state_layout.position_encoding() {
             builder = builder.position_encoding(pe.clone());
@@ -2474,24 +2480,26 @@ impl MetalStepRunner {
             );
         }
         for (slot, visit) in self.state_layout.attention().iter().enumerate() {
-            if visit.indexer.is_some()
-                || visit.transform != KvTransformMeta::NONE
+            if visit.transform != KvTransformMeta::NONE
                 || !State::<MetalBuffer>::metal_visit_formats_supported(
                     visit.k_format,
                     visit.v_format,
                 )
             {
                 return Err(EngError::BadRequest(format!(
-                    "{}: pooled Metal state visit {slot} uses unsupported format, transform, or indexer",
+                    "{}: pooled Metal state visit {slot} uses unsupported format or transform",
                     self.family
                 )));
             }
-            let spec = match visit.v_format {
+            let mut spec = match visit.v_format {
                 Some(vf) => {
                     AttentionSpec::asymmetric(visit.k_format, vf, visit.row_shape, visit.sliding)
                 }
                 None => AttentionSpec::single_plane(visit.k_format, visit.row_shape, visit.sliding),
             };
+            if let Some(indexer) = visit.indexer {
+                spec = spec.with_indexer(indexer);
+            }
             builder = builder.push_attention(spec);
         }
         builder.finalize()
@@ -2503,6 +2511,7 @@ impl MetalStepRunner {
         };
         let kv = metal_kv_admit_bytes(&layout, self.derived_ring_rows) as u64;
         kv.saturating_add(layout.recurrent_exact_bytes() as u64)
+            .saturating_add(layout.qsa_raw_rings_bytes() as u64)
     }
 
     pub(crate) fn allocate_state_for_cells(
@@ -2518,7 +2527,8 @@ impl MetalStepRunner {
         let layout = self.layout_for_cells(cells)?;
         let add_bytes = layout
             .kv_slab_bytes()
-            .saturating_add(layout.recurrent_exact_bytes());
+            .saturating_add(layout.recurrent_exact_bytes())
+            .saturating_add(layout.qsa_raw_rings_bytes());
         super::metal_serve::check_metal_working_set_admission(
             self.family,
             self.ctx.live_bytes(),
@@ -2546,7 +2556,8 @@ impl MetalStepRunner {
         let layout = self.layout_for_cells(cells)?;
         let new_bytes = layout
             .kv_slab_bytes()
-            .saturating_add(layout.recurrent_exact_bytes());
+            .saturating_add(layout.recurrent_exact_bytes())
+            .saturating_add(layout.qsa_raw_rings_bytes());
         super::metal_serve::check_metal_working_set_admission(
             self.family,
             self.ctx.live_bytes(),
@@ -2583,11 +2594,24 @@ impl MetalStepRunner {
             .layers
             .iter()
             .any(|layer| matches!(layer.site, Site::Mixed { .. }));
+        let has_gated = self
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.site, Site::Gated { .. }));
         let has_latent = self.layers.iter().any(|layer| {
             matches!(
                 layer.mixer,
                 Mixer::Attend {
                     scoring: attend::Scoring::Latent(_),
+                    ..
+                }
+            )
+        });
+        let has_sparse = self.layers.iter().any(|layer| {
+            matches!(
+                layer.mixer,
+                Mixer::Attend {
+                    scoring: attend::Scoring::Sparse { .. },
                     ..
                 }
             )
@@ -2603,8 +2627,8 @@ impl MetalStepRunner {
             self.max_chunk,
             self.is_derived_enabled(),
             self.ngram.is_none()
-                && self.gated.is_none()
-                && self.indexer_scratch.is_none()
+                && (!has_gated || self.gated.is_some())
+                && (!has_sparse || self.indexer_scratch.is_some())
                 && (!has_mixed || self.mixed_site.is_some())
                 && (!has_latent || self.latent.is_some())
                 && (!has_channel_delta || self.channel_delta.is_some()),
@@ -2677,56 +2701,7 @@ impl MetalStepRunner {
         let mut out = Vec::with_capacity(n);
         for offset in (0..n).step_by(tile_cap) {
             let tile_n = (n - offset).min(tile_cap);
-            let step = (|| -> Result<(), EngError> {
-                let logits_buf = self
-                    .tail
-                    .batch_logits()
-                    .expect("allocated batch logits scratch");
-                let x = if let Some(ms) = &self.mixed_site {
-                    let row_stride = site::MIXED * self.hidden * 4;
-                    let copy_bytes = tile_n * self.hidden * 4;
-                    self.frame.borrow_mut().hc_mean_rows(HcMeanRowsCall {
-                        rows: tile_n,
-                        streams: site::MIXED,
-                        dim: self.hidden,
-                        resid: self.core.resid[cur]
-                            .range(offset * row_stride, tile_n * row_stride)?,
-                        out: ms.branch.range(0, copy_bytes)?,
-                    })?;
-                    ms.branch.range(0, copy_bytes)?
-                } else {
-                    self.core.resid[cur]
-                        .range(offset * self.hidden * 4, tile_n * self.hidden * 4)?
-                };
-                let normed_f32 = self.core.normed.range(0, tile_n * self.hidden * 4)?;
-                let normed_q8 = self.core.normed_q8.range(0, q8(self.hidden, tile_n))?;
-                let io = self.io(false);
-                let norm_weight = io.raw("output_norm.weight")?;
-                let head_weight = io.native("output.weight")?;
-                io.norm(
-                    tile_n,
-                    crate::family::step::rows::Norm {
-                        d: self.hidden,
-                        eps: self.eps,
-                        x,
-                        delta: None,
-                        weight: <Metal as crate::family::step::rows::Device>::range_slice(
-                            norm_weight,
-                            0,
-                            self.hidden * 4,
-                        )?,
-                    },
-                    normed_f32,
-                    normed_q8,
-                )?;
-                io.project(head_weight, self.core.normed_rows(), logits_buf, tile_n)?;
-                if let Some(cap) = self.final_softcap {
-                    let logits = logits_buf.range(0, tile_n * self.vocab * 4)?;
-                    Metal::softcap_in_place(&io, logits, tile_n * self.vocab, cap)?;
-                }
-                Ok(())
-            })();
-            if let Err(err) = step {
+            if let Err(err) = self.encode_window_head_tile(cur, offset, tile_n) {
                 let _ = self.frame.drain();
                 return Err(err);
             }
@@ -2739,6 +2714,82 @@ impl MetalStepRunner {
             super::metal_window::push_checked_logit_rows(self.family, &flat, self.vocab, &mut out)?;
         }
         Ok(out)
+    }
+
+    fn encode_window_head_tile(
+        &self,
+        cur: usize,
+        offset: usize,
+        tile_n: usize,
+    ) -> Result<(), EngError> {
+        let logits_buf = self
+            .tail
+            .batch_logits()
+            .expect("allocated batch logits scratch");
+        if let Some(g) = &self.gated {
+            let io = self.io(false);
+            let gated = self.gated_site()?;
+            let weights = GatedWeights {
+                dtype: g.head_dtype,
+                norm: io.raw(&g.head_tensors[0])?,
+                down: io.raw(&g.head_tensors[1])?,
+                up: io.raw(&g.head_tensors[2])?,
+                inject: None,
+            };
+            gated.read_at(&io, weights, &self.core.resid[cur], offset, tile_n)?;
+            io.project(
+                io.native("output.weight")?,
+                self.core.normed_rows(),
+                logits_buf,
+                tile_n,
+            )?;
+            if let Some(cap) = self.final_softcap {
+                let logits = logits_buf.range(0, tile_n * self.vocab * 4)?;
+                Metal::softcap_in_place(&io, logits, tile_n * self.vocab, cap)?;
+            }
+            return Ok(());
+        }
+        let x = if let Some(ms) = &self.mixed_site {
+            let row_stride = site::MIXED * self.hidden * 4;
+            let copy_bytes = tile_n * self.hidden * 4;
+            self.frame.borrow_mut().hc_mean_rows(HcMeanRowsCall {
+                rows: tile_n,
+                streams: site::MIXED,
+                dim: self.hidden,
+                resid: self.core.resid[cur].range(offset * row_stride, tile_n * row_stride)?,
+                out: ms.branch.range(0, copy_bytes)?,
+            })?;
+            ms.branch.range(0, copy_bytes)?
+        } else {
+            self.core.resid[cur].range(offset * self.hidden * 4, tile_n * self.hidden * 4)?
+        };
+        let normed_f32 = self.core.normed.range(0, tile_n * self.hidden * 4)?;
+        let normed_q8 = self.core.normed_q8.range(0, q8(self.hidden, tile_n))?;
+        let io = self.io(false);
+        let norm_weight = io.raw("output_norm.weight")?;
+        let head_weight = io.native("output.weight")?;
+        io.norm(
+            tile_n,
+            crate::family::step::rows::Norm {
+                d: self.hidden,
+                eps: self.eps,
+                x,
+                delta: None,
+                weight: <Metal as crate::family::step::rows::Device>::range_slice(
+                    norm_weight,
+                    0,
+                    self.hidden * 4,
+                )?,
+            },
+            normed_f32,
+            normed_q8,
+        )?;
+        io.project(head_weight, self.core.normed_rows(), logits_buf, tile_n)?;
+        if let Some(cap) = self.final_softcap {
+            let logits = logits_buf.range(0, tile_n * self.vocab * 4)?;
+            Metal::softcap_in_place(&io, logits, tile_n * self.vocab, cap)?;
+        }
+        Ok(())
     }
 
     /// Reads `row_count` logical KV rows starting at `first_pos` from `buf` in logical order,
@@ -9494,12 +9545,37 @@ pub(super) mod tests {
         }
     }
 
+    pub(super) fn open_synthetic_gated_sparse_runner(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        use_bf16: bool,
+        with_ngram: bool,
+    ) -> (MetalStepRunner, usize) {
+        let r = write_synthetic_qwen4_gguf_with_hyper(path, use_bf16);
+        let vocab = r.vocab;
+        let runner =
+            open_synthetic_qwen4_runner_opt(path, &r, cache_rows, max_chunk, use_bf16, with_ngram);
+        (runner, vocab)
+    }
+
     fn open_synthetic_qwen4_runner(
         path: &Path,
         r: &SyntheticQwen4Ref,
         cache_rows: usize,
         max_chunk: usize,
         use_bf16: bool,
+    ) -> MetalStepRunner {
+        open_synthetic_qwen4_runner_opt(path, r, cache_rows, max_chunk, use_bf16, true)
+    }
+
+    fn open_synthetic_qwen4_runner_opt(
+        path: &Path,
+        r: &SyntheticQwen4Ref,
+        cache_rows: usize,
+        max_chunk: usize,
+        use_bf16: bool,
+        with_ngram: bool,
     ) -> MetalStepRunner {
         let ple_table = r.ple_table.clone();
         let hyper_dtype = if use_bf16 {
@@ -9665,7 +9741,7 @@ pub(super) mod tests {
                     )?,
                     format: QsaIndexFormat::Int8G32,
                 },
-                ngram: Some(NgramSpec {
+                ngram: with_ngram.then(|| NgramSpec {
                     layer: 1,
                     branches: r.branches,
                     hidden: r.hidden,

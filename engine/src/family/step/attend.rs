@@ -1773,8 +1773,14 @@ pub(crate) fn mix_sparse<'a, D: Device>(
 /// all five input projections and the output projection across all rows while dispatching
 /// [`Device::sparse_attend`] once per sequence row with reused single-row indexer scratch.
 #[cfg_attr(
-    not(feature = "native-cuda"),
-    allow(dead_code, reason = "called by CUDA LoopStep WindowWalk")
+    not(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "called by CUDA LoopStep and Metal batched WindowWalk"
+    )
 )]
 pub(crate) fn mix_sparse_parts<'a, D: Device>(
     io: &StepIo<'_, D>,
@@ -1790,7 +1796,10 @@ pub(crate) fn mix_sparse_parts<'a, D: Device>(
     let queries = floats::<D>(prep.scratch.queries, heads * idx_dim)?;
     let layer_dims = layer.dims();
     for (r, (cache, keys, at)) in parts.into_iter().enumerate() {
-        #[cfg(feature = "native-cuda")]
+        #[cfg(any(
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        ))]
         sparse_geometry_ok(layer_dims, dims, Some(cache.rows))?;
         let cap_blocks = keys.spec.cap_blocks(cache.rows);
         let budget_blocks = (dims.budget as usize / keys.spec.ratio as usize).min(cap_blocks);
