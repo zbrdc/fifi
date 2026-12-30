@@ -23,10 +23,10 @@ pub(crate) use super::metal_serve::parse_metal_batched_window;
 pub(super) fn supports_batched_window(
     max_chunk: usize,
     derived_enabled: bool,
-    plain_sites_only: bool,
+    scratch_ready: bool,
     layers: &[Layer],
 ) -> bool {
-    if max_chunk < 2 || derived_enabled || !plain_sites_only || layers.is_empty() {
+    if max_chunk < 2 || derived_enabled || !scratch_ready || layers.is_empty() {
         return false;
     }
     layers.iter().all(|layer| {

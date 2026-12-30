@@ -525,6 +525,12 @@ impl TokenStepper for MetalPartHost {
         self.serial.step_mut().set_forward_steer_effort(effort)
     }
 
+    fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
+        self.serial
+            .step_mut()
+            .set_request_budget(prompt_tokens, completion_limit);
+    }
+
     fn supports_embed_rows(&self) -> bool {
         self.serial.step().supports_embed_rows()
     }
@@ -620,6 +626,10 @@ impl TokenStepper for MetalPartHost {
     ) -> super::cassette::CassetteApplyOutcome {
         let outcome = self.serial.step_mut().apply_cassette_op(op);
         self.finish_cassette_swap(outcome)
+    }
+
+    fn on_turn_end(&mut self, aborted: bool) {
+        self.serial.step_mut().on_turn_end(aborted);
     }
 }
 
@@ -1099,6 +1109,13 @@ impl<S: SerialPartStepper> ExecutorOps for SerialPartHost<S> {
         self.serial.set_tenant_scope(scope);
     }
 
+    fn apply_cassette(
+        &mut self,
+        op: &super::cassette::CassetteSelectOp,
+    ) -> super::cassette::CassetteApplyOutcome {
+        ExecutorOps::apply_cassette(&mut self.serial, op)
+    }
+
     fn resolve_forward_steer_effort(
         &self,
         effort: Option<crate::tokenizer::ReasoningEffort>,
@@ -1116,6 +1133,21 @@ impl<S: SerialPartStepper> ExecutorOps for SerialPartHost<S> {
 
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
         self.serial.prefill(st, toks)
+    }
+
+    fn prefill_for_decode(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
+        self.serial.prefill_for_decode(st, toks)
+    }
+
+    fn try_prefill_pair(
+        &mut self,
+        st: &mut Self::Session,
+        tokens: &[u32],
+        first_piece: usize,
+        cancel: &AtomicBool,
+    ) -> Result<PrefillPairOutcome> {
+        self.serial
+            .try_prefill_pair(st, tokens, first_piece, cancel)
     }
 
     fn decode(
@@ -1149,6 +1181,10 @@ impl<S: SerialPartStepper> ExecutorOps for SerialPartHost<S> {
 
     fn prefill_piece(&self) -> Option<usize> {
         self.serial.prefill_piece()
+    }
+
+    fn request_prefill_piece(&self, st: &Self::Session) -> Option<std::num::NonZeroUsize> {
+        self.serial.request_prefill_piece(st)
     }
 
     fn aligned_tip_checkpoint_piece(&self) -> Option<usize> {
@@ -1239,6 +1275,10 @@ impl<S: SerialPartStepper> ExecutorOps for SerialPartHost<S> {
     fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {
         self.serial.shared_disk_budget()
     }
+
+    fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
+        self.serial.session_capacity_bounds()
+    }
 }
 
 impl<S: SerialPartStepper> TokenStepper for SerialPartHost<S> {
@@ -1268,6 +1308,20 @@ impl<S: SerialPartStepper> TokenStepper for SerialPartHost<S> {
         effort: Option<crate::tokenizer::ReasoningEffort>,
     ) -> Result<(), EngError> {
         self.serial.step_mut().set_forward_steer_effort(effort)
+    }
+
+    fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
+        self.serial
+            .step_mut()
+            .set_request_budget(prompt_tokens, completion_limit);
+    }
+
+    fn supports_embed_rows(&self) -> bool {
+        self.serial.step().supports_embed_rows()
+    }
+
+    fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<(), EngError> {
+        self.serial.step_mut().feed_embed_rows(rows, row_width)
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
@@ -1349,6 +1403,17 @@ impl<S: SerialPartStepper> TokenStepper for SerialPartHost<S> {
 
     fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
         self.serial.step().moe_heat_counts()
+    }
+
+    fn apply_cassette_op(
+        &mut self,
+        op: &super::cassette::CassetteSelectOp,
+    ) -> super::cassette::CassetteApplyOutcome {
+        self.serial.step_mut().apply_cassette_op(op)
+    }
+
+    fn on_turn_end(&mut self, aborted: bool) {
+        self.serial.step_mut().on_turn_end(aborted);
     }
 }
 
@@ -4035,6 +4100,174 @@ mod tests {
         let _s1 = pooled.new_session().expect("second session");
     }
 
+    #[test]
+    fn serial_part_host_forwards_cassette_budget_turn_end_and_embed_rows() {
+        use crate::family::step::cassette::{
+            CassetteApplyOutcome, CassetteRegistry, CassetteSelectOp, CassetteSelectReply,
+        };
+        use std::sync::Mutex;
+
+        struct RecordingStepper {
+            fed: usize,
+            budget: Option<(usize, Option<u32>)>,
+            turn_ends: Vec<bool>,
+            embed_calls: usize,
+            cassette_calls: usize,
+        }
+
+        impl TokenStepper for RecordingStepper {
+            const OPERATION: &'static str = "recording serial step";
+
+            fn feed(&mut self, _token: u32) -> Result<()> {
+                self.fed += 1;
+                Ok(())
+            }
+
+            fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
+                self.budget = Some((prompt_tokens, completion_limit));
+            }
+
+            fn supports_embed_rows(&self) -> bool {
+                true
+            }
+
+            fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<()> {
+                assert_eq!(row_width, 2);
+                self.embed_calls += 1;
+                self.fed += rows.len() / row_width;
+                Ok(())
+            }
+
+            fn logits(&mut self, _token: u32) -> Result<Vec<f32>> {
+                self.fed += 1;
+                Ok(vec![0.0; 8])
+            }
+
+            fn fed(&self) -> usize {
+                self.fed
+            }
+
+            fn reset(&mut self) -> Result<()> {
+                self.fed = 0;
+                Ok(())
+            }
+
+            fn on_turn_end(&mut self, aborted: bool) {
+                self.turn_ends.push(aborted);
+            }
+
+            fn apply_cassette_op(&mut self, _op: &CassetteSelectOp) -> CassetteApplyOutcome {
+                self.cassette_calls += 1;
+                CassetteApplyOutcome {
+                    result: Ok(CassetteSelectReply {
+                        active_id: Some("c1".to_owned()),
+                        generation: self.cassette_calls as u64,
+                        snapshot_bytes: 0,
+                    }),
+                    invalidated: true,
+                    active_after: true,
+                    generation_after: self.cassette_calls as u64,
+                }
+            }
+        }
+
+        impl SerialPartStepper for RecordingStepper {
+            type Part = usize;
+            const LABEL: &'static str = "recording_serial";
+
+            fn context_cells(&self) -> usize {
+                4096
+            }
+
+            fn new_part(&mut self, _cells: usize) -> Result<Self::Part> {
+                Ok(0)
+            }
+
+            fn swap_part(&mut self, part: &mut Self::Part) {
+                std::mem::swap(&mut self.fed, part);
+            }
+
+            fn grow_part(&mut self, _part: &mut Self::Part, _cells: usize) -> Result<()> {
+                Ok(())
+            }
+
+            fn part_cells(_part: &Self::Part) -> usize {
+                4096
+            }
+
+            fn part_fed(part: &Self::Part) -> usize {
+                *part
+            }
+
+            fn part_bytes_at(&self, _cells: usize) -> u64 {
+                1024
+            }
+
+            fn live_device_bytes(&self) -> u64 {
+                0
+            }
+
+            fn vocab_rows(&self) -> usize {
+                8
+            }
+        }
+
+        let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0);
+        let serial = SerialDecode::new(
+            RecordingStepper {
+                fed: 0,
+                budget: None,
+                turn_ends: Vec::new(),
+                embed_calls: 0,
+                cassette_calls: 0,
+            },
+            vec![0],
+            8,
+            4096,
+        )
+        .with_resource_ledger(Arc::clone(&ledger));
+        let mut host = SerialPartHost::new(serial, vec![0], 8, 1 << 30, ledger);
+
+        TokenStepper::set_request_budget(&mut host, 12, Some(34));
+        assert_eq!(host.serial.step().budget, Some((12, Some(34))));
+        assert!(TokenStepper::supports_embed_rows(&host));
+        TokenStepper::feed_embed_rows(&mut host, &[1.0, 2.0, 3.0, 4.0], 2)
+            .expect("feed_embed_rows");
+        assert_eq!(host.serial.step().embed_calls, 1);
+        assert_eq!(TokenStepper::fed(&host), 2);
+        TokenStepper::on_turn_end(&mut host, true);
+        assert_eq!(host.serial.step().turn_ends, vec![true]);
+
+        let op = CassetteSelectOp {
+            registry: Arc::new(Mutex::new(CassetteRegistry::new())),
+            target_id: None,
+        };
+        let mut st = DecodeSession::default();
+        <SerialPartHost<RecordingStepper> as ExecutorOps>::reset(&mut host, &mut st)
+            .expect("reset");
+        assert!(
+            ExecutorOps::request_prefill_piece(&host, &st).is_none(),
+            "default request_prefill_piece forwarded"
+        );
+        assert!(
+            ExecutorOps::session_capacity_bounds(&host).is_none(),
+            "default session_capacity_bounds forwarded"
+        );
+        ExecutorOps::prefill_for_decode(&mut host, &mut st, &[1, 2]).expect("prefill_for_decode");
+        let direct_token_op = TokenStepper::apply_cassette_op(&mut host, &op);
+        assert!(direct_token_op.invalidated);
+        assert_eq!(direct_token_op.generation_after, 1);
+        let direct_exec_op = ExecutorOps::apply_cassette(&mut host, &op);
+        assert!(direct_exec_op.invalidated);
+        assert_eq!(direct_exec_op.generation_after, 2);
+
+        let (mut pooled, _s0) = open_serial_pooled_sessions(host, 2, true).expect("open pooled");
+        let pooled_op = ExecutorOps::apply_cassette(&mut pooled, &op);
+        assert!(pooled_op.invalidated);
+        assert!(pooled_op.active_after);
+        assert_eq!(pooled_op.generation_after, 3);
+    }
+
     struct FakeBatchedPart {
         seed: u32,
         fed: usize,
@@ -5546,16 +5779,43 @@ mod tests {
         let (store, block_tokens) = runner
             .open_session_park_store(cfg)
             .expect("open park store");
-        let mut host = wrap_runner(runner, ctx).with_session_park(MetalSessionPark {
-            store,
-            block_tokens,
-        });
+        let shape = runner.snapshot_shape().clone();
+        let reuse = HostSnapshotReuse::new(
+            StoreLimits {
+                roots: 4,
+                entries: 8,
+            },
+            None,
+            shape,
+            ctx,
+        );
+        let mut host = wrap_runner(runner, ctx)
+            .with_snapshot_reuse(reuse)
+            .with_session_park(MetalSessionPark {
+                store,
+                block_tokens,
+            });
         let mut st = DecodeSession::default();
         let prompt: Vec<u32> = (0..24).map(|i| ((i * 5 + 1) % 30) as u32).collect();
         let mut full_prompt = prompt.clone();
         full_prompt.push(9);
         <MetalPartHost as ExecutorOps>::reset(&mut host, &mut st).expect("reset");
         host.prefill(&mut st, &prompt).expect("prefill");
+        assert!(
+            <MetalPartHost as ExecutorOps>::save_prefix(
+                &mut host,
+                &st,
+                &prompt,
+                SaveKind::Periodic
+            )
+            .expect("save prefix"),
+            "expected prefix snapshot save"
+        );
+        assert_eq!(
+            host.prefix_report().expect("prefix report").entries,
+            1,
+            "prefix entry must be saved before cassette swap"
+        );
         let cancel = AtomicBool::new(false);
         assert!(
             <MetalPartHost as PartHost>::save_semantic_anchor(
@@ -5584,6 +5844,13 @@ mod tests {
             generation_after: 0,
         });
         assert!(!unchanged.invalidated);
+        assert_eq!(
+            host.prefix_report()
+                .expect("prefix report unchanged")
+                .entries,
+            1,
+            "non-invalidating cassette op must keep prefix reuse"
+        );
         assert!(
             host.peek_semantic_anchor_len(&full_prompt, prompt.len()) > 0,
             "non-invalidating cassette op must keep anchors"
@@ -5601,11 +5868,22 @@ mod tests {
         });
         assert!(swapped.invalidated);
         assert_eq!(
+            host.prefix_report().expect("prefix report swapped").entries,
+            0,
+            "invalidating cassette swap must clear prefix reuse"
+        );
+        assert_eq!(
             host.peek_semantic_anchor_len(&full_prompt, prompt.len()),
             0,
             "invalidating cassette swap must clear parked anchors"
         );
         <MetalPartHost as ExecutorOps>::reset(&mut host, &mut st).expect("reset post-swap");
+        assert_eq!(
+            host.restore_prefix(&mut st, &full_prompt)
+                .expect("restore prefix post-swap"),
+            0,
+            "post-swap prefix restore must miss cleared reuse"
+        );
         assert_eq!(
             host.restore_semantic_anchor(&mut st, &full_prompt, prompt.len())
                 .expect("restore post-swap"),
