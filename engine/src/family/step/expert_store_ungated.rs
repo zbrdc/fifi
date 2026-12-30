@@ -927,20 +927,26 @@ impl UngatedExpertStore {
     }
 
     #[cfg(target_os = "linux")]
-    fn validate_cassette_entry(&self, entry: &CassetteEntry) -> Result<bool, EngError> {
-        let Some((layer_idx, stack_idx)) = self.resolve_cassette_layer(&entry.tensor) else {
-            return Ok(false);
-        };
+    fn validate_cassette_entry_at(
+        &self,
+        layer_idx: usize,
+        stack_idx: usize,
+        entry: &CassetteEntry,
+    ) -> Result<usize, EngError> {
         let layer = &self.layers[layer_idx];
+        let slice_bytes = layer.slice_bytes[stack_idx];
         let offset = check_cassette_slice_bounds(
             &entry.tensor,
             entry.slot,
             entry.byte_len,
             &entry.tensor_type,
-            layer.slice_bytes[stack_idx],
+            slice_bytes,
             layer.quant[stack_idx],
             self.cfg.experts,
         )?;
+        let expected_bytes = slice_bytes.checked_mul(self.cfg.experts).ok_or_else(|| {
+            EngError::BadRequest("cassette expected tensor byte length overflow".into())
+        })?;
         let end = offset
             .checked_add(entry.byte_len)
             .ok_or_else(|| EngError::BadRequest("cassette slice end overflow".into()))?;
@@ -957,21 +963,19 @@ impl UngatedExpertStore {
                         entry.tensor
                     )));
                 }
-                if end > buf.bytes() {
+                if buf.bytes() != expected_bytes || end > buf.bytes() {
                     return Err(EngError::BadRequest(format!(
-                        "cassette slice {}[{}] ({offset}..{end}) exceeds buffer length {}",
+                        "cassette tensor {} size mismatch: engine holds {} bytes, expected {expected_bytes}",
                         entry.tensor,
-                        entry.slot,
                         buf.bytes()
                     )));
                 }
             }
             LayerBacking::HostPinned(pair) => {
-                if end > pair[stack_idx].len() {
+                if pair[stack_idx].len() != expected_bytes || end > pair[stack_idx].len() {
                     return Err(EngError::BadRequest(format!(
-                        "cassette slice {}[{}] ({offset}..{end}) exceeds pinned buffer length {}",
+                        "cassette tensor {} pinned size mismatch: engine holds {} bytes, expected {expected_bytes}",
                         entry.tensor,
-                        entry.slot,
                         pair[stack_idx].len()
                     )));
                 }
@@ -983,7 +987,47 @@ impl UngatedExpertStore {
                 )));
             }
         }
+        Ok(offset)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn validate_cassette_entry(&self, entry: &CassetteEntry) -> Result<bool, EngError> {
+        let Some((layer_idx, stack_idx)) = self.resolve_cassette_layer(&entry.tensor) else {
+            return Ok(false);
+        };
+        self.validate_cassette_entry_at(layer_idx, stack_idx, entry)?;
         Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_cassette_io(
+        &mut self,
+        stream: &DeviceStream,
+        synced: &mut bool,
+        entry: &CassetteEntry,
+        payload_len: usize,
+        op_label: &str,
+    ) -> Result<Option<(usize, usize, usize)>, EngError> {
+        let Some((layer_idx, stack_idx)) = self.resolve_cassette_layer(&entry.tensor) else {
+            return Ok(None);
+        };
+        let offset = self.validate_cassette_entry_at(layer_idx, stack_idx, entry)?;
+        if payload_len != entry.byte_len {
+            return Err(EngError::BadRequest(format!(
+                "cassette {op_label} buffer length {payload_len} does not match entry byte_len {}",
+                entry.byte_len
+            )));
+        }
+        if !*synced {
+            stream.synchronize()?;
+            *synced = true;
+        }
+        let is_pinned = matches!(self.layers[layer_idx].backing, LayerBacking::HostPinned(_));
+        if is_pinned && let Some(stages) = self.stages.as_mut() {
+            // `drain()` ignores copy-stream errors; `pair[stack_idx].complete(cs)?` propagates them.
+            stages.drain();
+        }
+        Ok(Some((layer_idx, stack_idx, offset)))
     }
 
     #[cfg(target_os = "linux")]
@@ -995,29 +1039,11 @@ impl UngatedExpertStore {
         entry: &CassetteEntry,
         out: &mut [u8],
     ) -> Result<bool, EngError> {
-        let Some((layer_idx, stack_idx)) = self.resolve_cassette_layer(&entry.tensor) else {
+        let Some((layer_idx, stack_idx, offset)) =
+            self.prepare_cassette_io(stream, synced, entry, out.len(), "read")?
+        else {
             return Ok(false);
         };
-        self.validate_cassette_entry(entry)?;
-        if out.len() != entry.byte_len {
-            return Err(EngError::BadRequest(format!(
-                "cassette read buffer length {} does not match entry byte_len {}",
-                out.len(),
-                entry.byte_len
-            )));
-        }
-        let offset = entry
-            .slot
-            .checked_mul(entry.byte_len)
-            .ok_or_else(|| EngError::BadRequest("cassette slot offset overflow".into()))?;
-        if !*synced {
-            stream.synchronize()?;
-            *synced = true;
-        }
-        let is_pinned = matches!(self.layers[layer_idx].backing, LayerBacking::HostPinned(_));
-        if is_pinned && let Some(stages) = self.stages.as_mut() {
-            stages.drain();
-        }
         let copy_stream = self.stages.as_ref().map(|s| &s.copy_stream);
         match &mut self.layers[layer_idx].backing {
             LayerBacking::Resident(pair) | LayerBacking::HostMapped(pair) => {
@@ -1048,29 +1074,11 @@ impl UngatedExpertStore {
         entry: &CassetteEntry,
         data: &[u8],
     ) -> Result<bool, EngError> {
-        let Some((layer_idx, stack_idx)) = self.resolve_cassette_layer(&entry.tensor) else {
+        let Some((layer_idx, stack_idx, offset)) =
+            self.prepare_cassette_io(stream, synced, entry, data.len(), "write")?
+        else {
             return Ok(false);
         };
-        self.validate_cassette_entry(entry)?;
-        if data.len() != entry.byte_len {
-            return Err(EngError::BadRequest(format!(
-                "cassette write buffer length {} does not match entry byte_len {}",
-                data.len(),
-                entry.byte_len
-            )));
-        }
-        let offset = entry
-            .slot
-            .checked_mul(entry.byte_len)
-            .ok_or_else(|| EngError::BadRequest("cassette slot offset overflow".into()))?;
-        if !*synced {
-            stream.synchronize()?;
-            *synced = true;
-        }
-        let is_pinned = matches!(self.layers[layer_idx].backing, LayerBacking::HostPinned(_));
-        if is_pinned && let Some(stages) = self.stages.as_mut() {
-            stages.drain();
-        }
         let copy_stream = self.stages.as_ref().map(|s| &s.copy_stream);
         match &mut self.layers[layer_idx].backing {
             LayerBacking::Resident(pair) | LayerBacking::HostMapped(pair) => {
@@ -2568,31 +2576,6 @@ mod tests {
             guard.register("disk", disk_bundle).expect("register disk");
         }
 
-        // 1. Refuse Disk-backed target before touching Resident layer 0.
-        let disk_op = CassetteSelectOp {
-            registry: Arc::clone(&reg),
-            target_id: Some("disk".into()),
-        };
-        let refused =
-            execute_ungated_cuda_cassette_op(&ctx, &stream, &weights, &mut store, &disk_op);
-        assert!(refused.result.is_err());
-        assert!(!refused.invalidated);
-        assert!(!refused.active_after);
-        assert!(!reg.lock().unwrap().is_dirty());
-
-        // 2. Apply Resident + HostPinned bundle and verify exact patched bytes.
-        let apply_op = CassetteSelectOp {
-            registry: Arc::clone(&reg),
-            target_id: Some("good".into()),
-        };
-        let applied =
-            execute_ungated_cuda_cassette_op(&ctx, &stream, &weights, &mut store, &apply_op);
-        assert!(applied.result.is_ok());
-        assert!(applied.invalidated);
-        assert!(applied.active_after);
-        let mut synced = false;
-        let mut check0 = vec![0u8; slice_bytes];
-        let mut check1 = vec![0u8; slice_bytes];
         let e0 = CassetteEntry {
             layer: 0,
             slot: 1,
@@ -2605,6 +2588,38 @@ mod tests {
             orig_payload_offset: 0,
             new_payload_offset: 0,
         };
+        let mut synced = false;
+        let mut check0 = vec![0u8; slice_bytes];
+        let mut check1 = vec![0u8; slice_bytes];
+
+        // 1. Refuse Disk-backed target before touching Resident layer 0.
+        let disk_op = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("disk".into()),
+        };
+        let refused =
+            execute_ungated_cuda_cassette_op(&ctx, &stream, &weights, &mut store, &disk_op);
+        assert!(refused.result.is_err());
+        assert!(!refused.invalidated);
+        assert!(!refused.active_after);
+        assert!(!reg.lock().unwrap().is_dirty());
+        assert!(
+            store
+                .read_cassette_slice(&ctx, &stream, &mut synced, &e0, &mut check0)
+                .unwrap()
+        );
+        assert_eq!(check0, orig0);
+
+        // 2. Apply Resident + HostPinned bundle and verify exact patched bytes.
+        let apply_op = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("good".into()),
+        };
+        let applied =
+            execute_ungated_cuda_cassette_op(&ctx, &stream, &weights, &mut store, &apply_op);
+        assert!(applied.result.is_ok());
+        assert!(applied.invalidated);
+        assert!(applied.active_after);
         let e1 = CassetteEntry {
             layer: 1,
             slot: 3,
