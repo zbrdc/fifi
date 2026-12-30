@@ -523,7 +523,7 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
             }
             Some(ticket) => {
                 let completion = backend.wait_ready(slot, ticket);
-                let result = (|| {
+                let result: Result<PrefetchCompletion, EngError> = (|| {
                     let completion = completion?;
                     validate_completion_blocks_into(
                         layer,
@@ -698,7 +698,7 @@ impl NvmeSpillPrefetchBackend {
             .name("fifi-kv-prefetch".to_owned())
             .spawn(move || {
                 while let Ok(req) = req_rx.recv() {
-                    let result = req.handle.execute_plan(&req.plan, req.budget.as_deref());
+                    let result = req.handle.execute_plan(&req.plan, req.budget.as_ref());
                     let _ = req.reply_tx.send(PrefetchWorkerResp {
                         target_layer: req.target_layer,
                         handle: req.handle,
@@ -1378,7 +1378,7 @@ mod tests {
         }
         assert_eq!(prefetcher.in_flight_count(), 2);
         let err = prefetcher.drain_all(&mut backend).unwrap_err();
-        assert!(err.to_string().contains("drain failure slot 0"));
+        assert!(format!("{err:?}").contains("drain failure slot 0"));
         assert_eq!(prefetcher.in_flight_count(), 0);
         assert_eq!(backend.waited_slots, vec![0, 2]);
     }
@@ -1608,10 +1608,11 @@ mod tests {
         let err = prefetcher
             .complete_and_bind_into(&mut backend, 1, &[(3, cid(3))], &mut scratch)
             .expect_err("corrupt block must fail");
+        let err_msg = format!("{err:?}");
         assert!(
-            err.to_string().contains("sha256")
-                || err.to_string().contains("digest")
-                || err.to_string().contains("verification")
+            err_msg.contains("sha256")
+                || err_msg.contains("digest")
+                || err_msg.contains("verification")
         );
         let failures = backend.take_pending_failures();
         assert_eq!(failures.len(), 1);
@@ -1619,6 +1620,111 @@ mod tests {
         assert_eq!(failures[0].bad_cids, vec![cid(3)]);
         spill.purge_failed_batch(&failures[0].plan, failures[0].bad_cids.clone());
         assert!(!spill.contains(3, cid(3)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_prefetch_backend_propagates_shared_io_uring_and_recovers() {
+        use crate::family::expert_bank::host_tier::DirectIoRequest;
+        use crate::family::step::dormant_stage::NvmeSpillFile;
+
+        let dir = TempSpillDir::new("backend-uring");
+        let stride = 4096usize;
+        let budget = SharedDiskBudget::partition(16 * 1024 * 1024, None, false);
+        let mut spill = NvmeSpillFile::open_with_budget(
+            &dir.0,
+            1,
+            stride,
+            Some(8 * 1024 * 1024),
+            Some(Arc::clone(&budget)),
+            DirectIoRequest::OptIn,
+        )
+        .expect("open temp spill");
+        let p0: Vec<u8> = (0..stride).map(|i| (i * 11 + 3) as u8).collect();
+        let p1: Vec<u8> = (0..stride).map(|i| (i * 13 + 5) as u8).collect();
+        write_test_spill_block(&mut spill, 0, cid(10), &p0);
+        write_test_spill_block(&mut spill, 1, cid(11), &p1);
+
+        let disabled_handle = spill.try_clone_read_handle().expect("disabled handle");
+        assert!(!disabled_handle.has_io_uring());
+
+        let uring_active = spill.enable_io_uring_for_test();
+        let handle = spill.try_clone_read_handle().expect("uring handle");
+        assert_eq!(handle.has_io_uring(), uring_active);
+        assert_eq!(handle.has_io_uring(), spill.io_uring_report().active);
+
+        let mut tracker = seeded_tracker(4);
+        tracker.mark_capped(0, cid(10));
+        tracker.mark_capped(1, cid(11));
+
+        let cfg = PrefetchRingConfig {
+            ring_slots: 2,
+            max_blocks_per_layer: 4,
+            producer: PrefetchProducerMode::PredictiveLeadOne,
+        };
+        let mut prefetcher = LayerAheadPrefetcher::new(cfg).expect("prefetcher");
+        let mut backend = NvmeSpillPrefetchBackend::new(2).expect("backend");
+        let mut scratch = PrefetchScratch::with_capacity(cfg.max_blocks_per_layer);
+        backend.cache_handle(1, handle.clone());
+
+        assert!(
+            prefetcher
+                .select_ahead_into(0, 2, &tracker, &[0, 1], |_, _| false, &mut scratch)
+                .expect("select_ahead")
+        );
+        let plan = spill.prepare_blocks_batch(&scratch.plan.nvme_misses);
+        backend
+            .stage_layer_plan(1, handle.clone(), spill.shared_budget_arc(), plan)
+            .expect("stage plan");
+        prefetcher
+            .submit_missing_from_scratch(&mut backend, &scratch)
+            .expect("submit");
+        prefetcher
+            .complete_and_bind_into(&mut backend, 1, &[(0, cid(10)), (1, cid(11))], &mut scratch)
+            .expect("complete");
+        let completed = backend.take_completed_blocks(1);
+        assert_eq!(completed.len(), 2);
+        assert_eq!(completed.get(&(0, cid(10))).unwrap().0, 16);
+        assert_eq!(
+            completed.get(&(0, cid(10))).unwrap().1.as_slice(),
+            p0.as_slice()
+        );
+        assert_eq!(
+            completed.get(&(1, cid(11))).unwrap().1.as_slice(),
+            p1.as_slice()
+        );
+        drop(completed);
+        let stats = backend.take_pending_stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].1[0].logical_read_bytes, (2 * stride) as u64);
+        if uring_active {
+            assert!(stats[0].1[0].direct_nvme_read_bytes >= (2 * stride) as u64);
+            assert_eq!(stats[0].1[0].page_cache_read_bytes, 0);
+
+            // Poisoning the shared ring mutex must fall back cleanly to synchronous pread.
+            spill.poison_io_uring_for_test();
+            assert!(
+                prefetcher
+                    .select_ahead_into(0, 2, &tracker, &[0], |_, _| false, &mut scratch)
+                    .expect("select fallback")
+            );
+            let plan_fb = spill.prepare_blocks_batch(&scratch.plan.nvme_misses);
+            backend
+                .stage_layer_plan(1, handle, spill.shared_budget_arc(), plan_fb)
+                .expect("stage fallback");
+            prefetcher
+                .submit_missing_from_scratch(&mut backend, &scratch)
+                .expect("submit fallback");
+            prefetcher
+                .complete_and_bind_into(&mut backend, 1, &[(0, cid(10))], &mut scratch)
+                .expect("complete fallback");
+            let fb_done = backend.take_completed_blocks(1);
+            assert_eq!(fb_done.len(), 1);
+            assert_eq!(
+                fb_done.get(&(0, cid(10))).unwrap().1.as_slice(),
+                p0.as_slice()
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1632,106 +1738,121 @@ mod tests {
         const LAYERS: usize = 8;
         const BLOCKS_PER_LAYER: usize = 8;
         const STRIDE: usize = 64 * 1024;
-        let dir = TempSpillDir::new("bench");
-        let budget = SharedDiskBudget::partition(128 * 1024 * 1024, None, false);
-        let mut spills: Vec<NvmeSpillFile> = (0..LAYERS)
-            .map(|l| {
-                let mut s = NvmeSpillFile::open_with_budget(
-                    &dir.0,
-                    (l as u64) + 1,
-                    STRIDE,
-                    Some(16 * 1024 * 1024),
-                    Some(Arc::clone(&budget)),
-                    DirectIoRequest::DefaultOff,
-                )
-                .expect("open bench spill");
-                for b in 0..BLOCKS_PER_LAYER {
-                    let payload = vec![(l * 17 + b) as u8; STRIDE];
-                    write_test_spill_block(&mut s, b, cid((l * 16 + b) as u8), &payload);
-                }
-                s
-            })
-            .collect();
-        let trackers: Vec<DormantBlockTracker> = (0..LAYERS)
-            .map(|l| {
-                let mut t = seeded_tracker(BLOCKS_PER_LAYER);
-                for b in 0..BLOCKS_PER_LAYER {
-                    t.mark_capped(b, cid((l * 16 + b) as u8));
-                }
-                t
-            })
-            .collect();
-        let picked: Vec<usize> = (0..BLOCKS_PER_LAYER).collect();
-        let compute_delay = Duration::from_millis(2);
-
-        let t_reactive = Instant::now();
-        for (l, spill) in spills.iter_mut().enumerate() {
-            std::thread::sleep(compute_delay);
-            let reqs: Vec<(usize, ChunkId)> = (0..BLOCKS_PER_LAYER)
-                .map(|b| (b, cid((l * 16 + b) as u8)))
-                .collect();
-            let got = spill.read_blocks_batch(&reqs).expect("reactive read");
-            assert_eq!(got.len(), BLOCKS_PER_LAYER);
-        }
-        let reactive_ms = t_reactive.elapsed().as_secs_f64() * 1000.0;
-
-        let cfg = PrefetchRingConfig {
-            ring_slots: 2,
-            max_blocks_per_layer: BLOCKS_PER_LAYER,
-            producer: PrefetchProducerMode::PredictiveLeadOne,
-        };
-        let mut prefetcher = LayerAheadPrefetcher::new(cfg).expect("prefetcher");
-        let mut backend = NvmeSpillPrefetchBackend::new(LAYERS).expect("backend");
-        let mut scratch = PrefetchScratch::with_capacity(BLOCKS_PER_LAYER);
-        let t_ahead = Instant::now();
-        for l in 0..LAYERS {
-            let reqs: Vec<(usize, ChunkId)> = (0..BLOCKS_PER_LAYER)
-                .map(|b| (b, cid((l * 16 + b) as u8)))
-                .collect();
-            prefetcher
-                .complete_and_bind_into(&mut backend, l, &reqs, &mut scratch)
-                .expect("complete");
-            if !scratch.bound.exact_fallback_misses.is_empty() {
-                let got = spills[l]
-                    .read_blocks_batch(&scratch.bound.exact_fallback_misses)
-                    .expect("fallback read");
-                assert_eq!(got.len(), scratch.bound.exact_fallback_misses.len());
-            }
-            if l + 1 < LAYERS
-                && prefetcher
-                    .select_ahead_into(
-                        l,
-                        LAYERS,
-                        &trackers[l + 1],
-                        &picked,
-                        |_, _| false,
-                        &mut scratch,
+        let run_pass = |tag: &str, direct_req: DirectIoRequest, enable_uring: bool| {
+            let dir = TempSpillDir::new(tag);
+            let budget = SharedDiskBudget::partition(128 * 1024 * 1024, None, false);
+            let mut spills: Vec<NvmeSpillFile> = (0..LAYERS)
+                .map(|l| {
+                    let mut s = NvmeSpillFile::open_with_budget(
+                        &dir.0,
+                        (l as u64) + 1,
+                        STRIDE,
+                        Some(16 * 1024 * 1024),
+                        Some(Arc::clone(&budget)),
+                        direct_req,
                     )
-                    .expect("select ahead")
-            {
-                let plan = spills[l + 1].prepare_blocks_batch(&scratch.plan.nvme_misses);
-                let handle = backend.cached_handle(l + 1).unwrap_or_else(|| {
-                    let h = spills[l + 1].try_clone_read_handle().expect("clone handle");
-                    backend.cache_handle(l + 1, h.clone());
-                    h
-                });
-                backend
-                    .stage_layer_plan(l + 1, handle, spills[l + 1].shared_budget_arc(), plan)
-                    .expect("stage");
-                prefetcher
-                    .submit_missing_from_scratch(&mut backend, &scratch)
-                    .expect("submit");
+                    .expect("open bench spill");
+                    for b in 0..BLOCKS_PER_LAYER {
+                        let payload = vec![(l * 17 + b) as u8; STRIDE];
+                        write_test_spill_block(&mut s, b, cid((l * 16 + b) as u8), &payload);
+                    }
+                    s
+                })
+                .collect();
+            let uring_active = if enable_uring && spills[0].enable_io_uring_for_test() {
+                let shared = spills[0]
+                    .shared_uring_reader()
+                    .expect("shared uring reader");
+                spills[1..]
+                    .iter_mut()
+                    .all(|s| s.attach_shared_io_uring_for_test(&shared))
+            } else {
+                false
+            };
+            let direct_active = spills[0].direct_io_report().active;
+            let trackers: Vec<DormantBlockTracker> = (0..LAYERS)
+                .map(|l| {
+                    let mut t = seeded_tracker(BLOCKS_PER_LAYER);
+                    for b in 0..BLOCKS_PER_LAYER {
+                        t.mark_capped(b, cid((l * 16 + b) as u8));
+                    }
+                    t
+                })
+                .collect();
+            let picked: Vec<usize> = (0..BLOCKS_PER_LAYER).collect();
+            let compute_delay = Duration::from_millis(2);
+
+            let t_reactive = Instant::now();
+            for (l, spill) in spills.iter_mut().enumerate() {
+                std::thread::sleep(compute_delay);
+                let reqs: Vec<(usize, ChunkId)> = (0..BLOCKS_PER_LAYER)
+                    .map(|b| (b, cid((l * 16 + b) as u8)))
+                    .collect();
+                let got = spill.read_blocks_batch(&reqs).expect("reactive read");
+                assert_eq!(got.len(), BLOCKS_PER_LAYER);
             }
-            std::thread::sleep(compute_delay);
-            let _ = backend.take_completed_blocks(l);
-        }
-        let ahead_ms = t_ahead.elapsed().as_secs_f64() * 1000.0;
-        let m = prefetcher.metrics();
-        eprintln!(
-            "nvme_prefetch_bench: reactive_ms={reactive_ms:.3} ahead_ms={ahead_ms:.3} plan_hit_rate={:.3} overlap_fraction={:.3} late_waits={}",
-            m.plan_hit_rate(),
-            m.overlap_fraction(),
-            m.late_waits
-        );
+            let reactive_ms = t_reactive.elapsed().as_secs_f64() * 1000.0;
+
+            let cfg = PrefetchRingConfig {
+                ring_slots: 2,
+                max_blocks_per_layer: BLOCKS_PER_LAYER,
+                producer: PrefetchProducerMode::PredictiveLeadOne,
+            };
+            let mut prefetcher = LayerAheadPrefetcher::new(cfg).expect("prefetcher");
+            let mut backend = NvmeSpillPrefetchBackend::new(LAYERS).expect("backend");
+            let mut scratch = PrefetchScratch::with_capacity(BLOCKS_PER_LAYER);
+            let t_ahead = Instant::now();
+            for l in 0..LAYERS {
+                let reqs: Vec<(usize, ChunkId)> = (0..BLOCKS_PER_LAYER)
+                    .map(|b| (b, cid((l * 16 + b) as u8)))
+                    .collect();
+                prefetcher
+                    .complete_and_bind_into(&mut backend, l, &reqs, &mut scratch)
+                    .expect("complete");
+                if !scratch.bound.exact_fallback_misses.is_empty() {
+                    let got = spills[l]
+                        .read_blocks_batch(&scratch.bound.exact_fallback_misses)
+                        .expect("fallback read");
+                    assert_eq!(got.len(), scratch.bound.exact_fallback_misses.len());
+                }
+                if l + 1 < LAYERS
+                    && prefetcher
+                        .select_ahead_into(
+                            l,
+                            LAYERS,
+                            &trackers[l + 1],
+                            &picked,
+                            |_, _| false,
+                            &mut scratch,
+                        )
+                        .expect("select ahead")
+                {
+                    let plan = spills[l + 1].prepare_blocks_batch(&scratch.plan.nvme_misses);
+                    let handle = backend.cached_handle(l + 1).unwrap_or_else(|| {
+                        let h = spills[l + 1].try_clone_read_handle().expect("clone handle");
+                        backend.cache_handle(l + 1, h.clone());
+                        h
+                    });
+                    backend
+                        .stage_layer_plan(l + 1, handle, spills[l + 1].shared_budget_arc(), plan)
+                        .expect("stage");
+                    prefetcher
+                        .submit_missing_from_scratch(&mut backend, &scratch)
+                        .expect("submit");
+                }
+                std::thread::sleep(compute_delay);
+                let _ = backend.take_completed_blocks(l);
+            }
+            let ahead_ms = t_ahead.elapsed().as_secs_f64() * 1000.0;
+            let m = prefetcher.metrics();
+            eprintln!(
+                "nvme_prefetch_bench[{tag}]: direct_io_active={direct_active} io_uring_active={uring_active} reactive_ms={reactive_ms:.3} ahead_ms={ahead_ms:.3} plan_hit_rate={:.3} overlap_fraction={:.3} late_waits={}",
+                m.plan_hit_rate(),
+                m.overlap_fraction(),
+                m.late_waits
+            );
+        };
+        run_pass("buffered-pread", DirectIoRequest::DefaultOff, false);
+        run_pass("odirect-uring", DirectIoRequest::OptIn, true);
     }
 }
