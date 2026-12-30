@@ -26,6 +26,8 @@ use crate::family::mem::host_ledger::HostLedger;
 use crate::family::step::vulkan_runner::{VulkanStepRunner, VulkanTokenStepper};
 #[cfg(feature = "native-vulkan")]
 use crate::kernels::vulkan::VulkanContext;
+#[cfg(feature = "native-vulkan")]
+use crate::tokenizer::protocol::ChatProtocol;
 
 /// Canonical family name for opt-in dense GGUF serving on Vulkan.
 pub const FAMILY: &str = "vulkan_dense";
@@ -344,6 +346,52 @@ pub fn check_vulkan_dense_backend(context_limit: Option<u32>) -> Result<(), EngE
     Ok(())
 }
 
+#[cfg(feature = "native-vulkan")]
+fn load_bundle_with_protocol(
+    gguf_path: &Path,
+    tokenizer_dir: &Path,
+    protocol: ChatProtocol,
+) -> Result<TokenizerBundle, EngError> {
+    if tokenizer_dir.as_os_str().is_empty() {
+        crate::tokenizer::gguf::bundle_from_lone_gguf_for(gguf_path, protocol)
+    } else if crate::family::gguf_select::is_gguf_file(tokenizer_dir) {
+        crate::tokenizer::gguf::bundle_from_lone_gguf_for(tokenizer_dir, protocol)
+    } else {
+        TokenizerBundle::load_observed_for(tokenizer_dir, protocol)
+    }
+}
+
+#[cfg(any(test, feature = "native-vulkan"))]
+fn is_non_thinking_qwen_template_error(err: &EngError) -> bool {
+    matches!(
+        err,
+        EngError::Checkpoint(msg)
+            if msg.starts_with("qwen protocol ")
+                && (msg.contains("produced identical output for thinking on and off")
+                    || msg.contains("does not honor open suffix")
+                    || msg.contains("does not emit")
+                    || msg.contains("requires token"))
+    )
+}
+
+#[cfg(feature = "native-vulkan")]
+fn load_vulkan_bundle(
+    gguf_path: &Path,
+    tokenizer_dir: &Path,
+    arch: &str,
+) -> Result<TokenizerBundle, EngError> {
+    if matches!(arch, "qwen2" | "qwen3" | "qwen3vl") {
+        match load_bundle_with_protocol(gguf_path, tokenizer_dir, crate::family::QWEN_PROTOCOL) {
+            Ok(bundle) => return Ok(bundle),
+            Err(err) if is_non_thinking_qwen_template_error(&err) => {
+                return load_bundle_with_protocol(gguf_path, tokenizer_dir, ChatProtocol::GENERIC);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    load_bundle_with_protocol(gguf_path, tokenizer_dir, ChatProtocol::GENERIC)
+}
+
 /// Starts an opt-in dense GGUF Vulkan engine over [`open_vulkan_serial_decode`] and
 /// [`crate::family::engine_announce::spawn_planned_engine`].
 ///
@@ -364,7 +412,6 @@ pub fn start_vulkan_dense_entry(
     use crate::family::gguf_model::read_architecture;
     use crate::family::gguf_select;
     use crate::family::session::DecodeSession;
-    use crate::tokenizer::protocol::ChatProtocol;
 
     check_vulkan_dense_backend(context_limit)?;
     let gguf_path = if gguf_select::is_gguf_file(model_dir) {
@@ -384,17 +431,7 @@ pub fn start_vulkan_dense_entry(
     };
     let header = crate::weights::shared_header(&gguf_path, GGUF_HEADER_LIMIT_BYTES)?;
     let arch = read_architecture(&header, EngError::Checkpoint)?;
-    let protocol = match arch {
-        "qwen2" | "qwen3" | "qwen3vl" => crate::family::QWEN_PROTOCOL,
-        _ => ChatProtocol::GENERIC,
-    };
-    let bundle = if tokenizer_dir.as_os_str().is_empty() {
-        crate::tokenizer::gguf::bundle_from_lone_gguf_for(&gguf_path, protocol)?
-    } else if gguf_select::is_gguf_file(tokenizer_dir) {
-        crate::tokenizer::gguf::bundle_from_lone_gguf_for(tokenizer_dir, protocol)?
-    } else {
-        TokenizerBundle::load_observed_for(tokenizer_dir, protocol)?
-    };
+    let bundle = load_vulkan_bundle(&gguf_path, tokenizer_dir, arch)?;
     let resolved_ctx = context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT);
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
@@ -689,5 +726,26 @@ mod tests {
             let err = check_vulkan_dense_backend(Some(128)).expect_err("feature required");
             assert!(matches!(err, EngError::BadRequest(msg) if msg.contains("native-vulkan")));
         }
+    }
+
+    #[test]
+    fn non_thinking_qwen_template_fallback_stays_fail_closed() {
+        assert!(is_non_thinking_qwen_template_error(&EngError::Checkpoint(
+            "qwen protocol chat template produced identical output for thinking on and off"
+                .to_owned()
+        )));
+        assert!(is_non_thinking_qwen_template_error(&EngError::Checkpoint(
+            "qwen protocol requires token \"<think>\" in the tokenizer vocabulary".to_owned()
+        )));
+        assert!(!is_non_thinking_qwen_template_error(&EngError::Checkpoint(
+            "qwen protocol chat template failed thinking-on load probe: syntax".to_owned()
+        )));
+        assert!(!is_non_thinking_qwen_template_error(&EngError::Checkpoint(
+            "corrupt gguf header".to_owned()
+        )));
+        assert!(!is_non_thinking_qwen_template_error(&EngError::BadRequest(
+            "qwen protocol chat template produced identical output for thinking on and off"
+                .to_owned()
+        )));
     }
 }
