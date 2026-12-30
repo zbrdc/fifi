@@ -5501,3 +5501,115 @@ fn merge_raw_funded_commits_and_releases_ledger_on_drop() {
         0
     );
 }
+
+#[test]
+fn merge_raw_step_funded_commits_releases_and_keeps_merge_raw_refusing_funded() {
+    const NAME: &str = "merge_raw_step_funded_commits_releases_and_keeps_merge_raw_refusing_funded";
+    if !device_present(NAME) {
+        return;
+    }
+    use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, VmmAdmission};
+    let ctx = std::rc::Rc::new(CudaContext::new().expect("create the CUDA context"));
+    let raw_f32 = |name: &str| -> CudaWeight {
+        let buf = ctx.upload(&[0u8; 64]).expect("upload raw");
+        CudaWeight::Raw {
+            name: name.to_owned(),
+            ty: GgufType::F32,
+            buffer: buf,
+        }
+    };
+    let (_dir, weights) = open_fixture(&[weight_entry("nat", GgufType::Q80, (1, 32), vec![0; 34])]);
+    let native_weight = || -> CudaWeight {
+        let mut loaded =
+            BorrowedLoader::load_native_dense(&ctx, &weights, &["nat".to_owned()], &[], &[])
+                .expect("load native");
+        loaded.weights.pop().expect("one weight")
+    };
+    let ledger = std::sync::Arc::new(ResourceLedger::discrete(1 << 20, 1 << 20));
+    let admission = VmmAdmission {
+        ledger: std::sync::Arc::clone(&ledger),
+        snapshot_covers_experts: false,
+    };
+
+    let mut set = CudaWeights::from_weights(vec![raw_f32("existing")]).expect("from_weights");
+    // Invalid and duplicate batches fail before charging ResourceLedger or mutating self.
+    assert!(
+        set.merge_raw_step_funded(
+            vec![native_weight()],
+            &admission,
+            ResourceCategory::DenseWeights
+        )
+        .is_err()
+    );
+    assert!(
+        set.merge_raw_step_funded(
+            vec![raw_f32("fresh"), raw_f32("existing")],
+            &admission,
+            ResourceCategory::DenseWeights,
+        )
+        .is_err()
+    );
+    assert!(
+        set.merge_raw_step_funded(
+            vec![raw_f32("dup"), raw_f32("dup")],
+            &admission,
+            ResourceCategory::DenseWeights,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        ledger
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights
+            )
+            .backed_bytes,
+        0
+    );
+    assert!(set.get("fresh").is_none());
+    assert_eq!(set.weights.len(), 1);
+
+    // Empty batch is a no-op without mutating ledger or self.
+    set.merge_raw_step_funded(Vec::new(), &admission, ResourceCategory::DenseWeights)
+        .expect("empty merge_raw_step_funded");
+    let step_raw = raw_f32("step_raw");
+    let bytes = step_raw.physical_device_bytes() as u64;
+    assert_eq!(bytes, 64);
+    set.merge_raw_step_funded(vec![step_raw], &admission, ResourceCategory::DenseWeights)
+        .expect("merge_raw_step_funded");
+    assert!(set.get("step_raw").is_some());
+    assert!(set.step_admission(None).is_some());
+    assert_eq!(
+        ledger
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights
+            )
+            .backed_bytes,
+        bytes
+    );
+
+    // Unfunded merge_raw still refuses a funded CudaWeights set.
+    let err = set
+        .merge_raw(vec![raw_f32("unfunded")])
+        .expect_err("merge_raw must refuse funded CudaWeights");
+    assert!(
+        matches!(err, EngError::BadRequest(_)),
+        "unexpected: {err:?}"
+    );
+    assert!(set.get("unfunded").is_none());
+
+    drop(set);
+    assert_eq!(
+        ledger
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights
+            )
+            .backed_bytes,
+        0
+    );
+}

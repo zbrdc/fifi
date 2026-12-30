@@ -459,6 +459,29 @@ impl CudaWeights {
         Ok(())
     }
 
+    /// Appends explicitly staged [`CudaWeight::Raw`] override tensors while charging
+    /// the stepper ledger under `category` via a committed [`WorkerBacking`]. Validation
+    /// finishes before reserving or mutating `self`.
+    #[allow(
+        dead_code,
+        reason = "adopted by Slice 4B-2C gated/sparse/PLE CUDA LoopStep serving"
+    )]
+    pub(crate) fn merge_raw_step_funded(
+        &mut self,
+        raw: Vec<CudaWeight>,
+        admission: &VmmAdmission,
+        category: ResourceCategory,
+    ) -> Result<(), EngError> {
+        let total_bytes = self.validate_raw_entries(&raw)?;
+        if total_bytes != 0 {
+            let mut backing = WorkerBacking::step(admission, category, total_bytes)?;
+            backing.commit(total_bytes)?;
+            self.funding.push(backing);
+        }
+        self.push_raw_entries(raw);
+        Ok(())
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.weights.len()
     }

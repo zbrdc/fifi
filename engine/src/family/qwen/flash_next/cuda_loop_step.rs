@@ -514,6 +514,12 @@ mod launch {
                                 &ledger,
                                 ResourceCategory::DenseWeights,
                             )
+                        } else if let Some(admission) = dst.step_admission(None) {
+                            dst.merge_raw_step_funded(
+                                raw_weights,
+                                &admission,
+                                ResourceCategory::DenseWeights,
+                            )
                         } else {
                             dst.merge_raw(raw_weights)
                         }
