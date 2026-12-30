@@ -124,12 +124,67 @@ pub(crate) fn step_section_timing_enabled() -> Result<bool, EngError> {
     parse_step_section_timing(raw.as_deref())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BankFifo {
+    order: [usize; PING_PONG_BANKS],
+    head: usize,
+    len: usize,
+}
+
+impl BankFifo {
+    const fn new() -> Self {
+        Self {
+            order: [0; PING_PONG_BANKS],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn front(&self) -> Option<usize> {
+        (self.len > 0).then(|| self.order[self.head])
+    }
+
+    fn push_back(&mut self, bank: usize) -> Result<(), EngError> {
+        if self.len >= PING_PONG_BANKS {
+            return Err(EngError::BadRequest(format!(
+                "section timing: FIFO queue is full (capacity {PING_PONG_BANKS})"
+            )));
+        }
+        let tail = (self.head + self.len) % PING_PONG_BANKS;
+        self.order[tail] = bank;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, bank: usize) {
+        let mut keep = [0usize; PING_PONG_BANKS];
+        let mut kept = 0usize;
+        for offset in 0..self.len {
+            let entry = self.order[(self.head + offset) % PING_PONG_BANKS];
+            if entry != bank {
+                keep[kept] = entry;
+                kept += 1;
+            }
+        }
+        self.order = keep;
+        self.head = 0;
+        self.len = kept;
+    }
+
+    fn clear(&mut self) {
+        self.order = [0; PING_PONG_BANKS];
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
 /// Pure host state machine rotating between two timing-event banks so consecutive overlapped graph
 /// launches never overwrite an in-flight or unread bank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PingPongBank {
     next_bank: usize,
-    last_launched: Option<usize>,
+    in_flight_fifo: BankFifo,
+    readable_fifo: BankFifo,
     in_flight: [bool; PING_PONG_BANKS],
     readable: [bool; PING_PONG_BANKS],
     swaps: u64,
@@ -146,7 +201,8 @@ impl PingPongBank {
     pub(crate) const fn new() -> Self {
         Self {
             next_bank: 0,
-            last_launched: None,
+            in_flight_fifo: BankFifo::new(),
+            readable_fifo: BankFifo::new(),
             in_flight: [false; PING_PONG_BANKS],
             readable: [false; PING_PONG_BANKS],
             swaps: 0,
@@ -167,6 +223,11 @@ impl PingPongBank {
         self.tokens_timed
     }
 
+    /// Reports true for an in-flight or unread bank.
+    pub(crate) fn has_active_or_unread(&self) -> bool {
+        self.in_flight.iter().any(|&busy| busy) || self.readable.iter().any(|&ready| ready)
+    }
+
     /// Validates the next bank is neither in flight nor unread before mutating a graph.
     pub(crate) fn ensure_next_bank_free(&self) -> Result<usize, EngError> {
         let bank = self.next_bank;
@@ -183,13 +244,34 @@ impl PingPongBank {
     /// A true `counted_swap` increments `swaps`.
     pub(crate) fn begin_launch(&mut self, counted_swap: bool) -> Result<usize, EngError> {
         let bank = self.ensure_next_bank_free()?;
+        self.in_flight_fifo.push_back(bank)?;
         self.in_flight[bank] = true;
-        self.last_launched = Some(bank);
         self.next_bank = (bank + 1) % PING_PONG_BANKS;
         if counted_swap {
             self.swaps = self.swaps.saturating_add(1);
         }
         Ok(bank)
+    }
+
+    /// Resets bank rotation to bank 0 and reserves bank 0 for an unswapped launch.
+    ///
+    /// Returns [`EngError::BadRequest`] without resetting for an in-flight or unread bank.
+    #[cfg_attr(
+        not(any(feature = "native-cuda", test)),
+        allow(
+            dead_code,
+            reason = "called by CUDA StepSectionMarks::note_bank0_launch"
+        )
+    )]
+    pub(crate) fn note_bank0_launch(&mut self) -> Result<usize, EngError> {
+        if self.has_active_or_unread() {
+            return Err(EngError::BadRequest(
+                "section timing: cannot record bank 0 launch while a bank is in flight or unread"
+                    .to_owned(),
+            ));
+        }
+        self.reset();
+        self.begin_launch(false)
     }
 
     /// Records that `bank` (0 or 1) completed on the device and is safe to query.
@@ -199,55 +281,47 @@ impl PingPongBank {
                 "section timing: invalid bank {bank} (expected < {PING_PONG_BANKS})"
             )));
         }
-        self.in_flight[bank] = false;
-        self.readable[bank] = true;
-        if self.last_launched == Some(bank) {
-            self.last_launched = None;
+        if self.in_flight[bank] {
+            self.in_flight[bank] = false;
+            self.in_flight_fifo.remove(bank);
+        }
+        if !self.readable[bank] {
+            self.readable_fifo.push_back(bank)?;
+            self.readable[bank] = true;
         }
         Ok(())
     }
 
-    /// Marks the most recently launched in-flight bank complete and returns it, or `Ok(None)`
-    /// with none active.
+    /// Marks the oldest launched in-flight bank complete in FIFO order and returns it.
     pub(crate) fn complete_in_flight(&mut self) -> Result<Option<usize>, EngError> {
-        let Some(bank) = self.last_launched else {
+        let Some(bank) = self.in_flight_fifo.front() else {
             return Ok(None);
         };
-        if !self.in_flight[bank] {
-            return Ok(None);
-        }
         self.complete_bank(bank)?;
         Ok(Some(bank))
     }
 
-    /// Returns a completed bank whose events are safe to read.
+    /// Returns the oldest completed bank whose events are safe to read.
     pub(crate) fn readable_bank(&self) -> Result<usize, EngError> {
-        for bank in 0..PING_PONG_BANKS {
-            if self.readable[bank] {
-                return Ok(bank);
-            }
-        }
-        Err(EngError::BadRequest(
-            "section timing: no completed marked token to read".to_owned(),
-        ))
+        self.readable_fifo.front().ok_or_else(|| {
+            EngError::BadRequest("section timing: no completed marked token to read".to_owned())
+        })
     }
 
     /// Marks `bank` as read by the host.
     pub(crate) fn mark_read(&mut self, bank: usize) {
         if bank < PING_PONG_BANKS && self.readable[bank] {
             self.readable[bank] = false;
+            self.readable_fifo.remove(bank);
             self.tokens_timed = self.tokens_timed.saturating_add(1);
         }
     }
 
     /// Clears all in-flight and completed bank flags while preserving lifetime counters.
-    #[cfg_attr(
-        not(feature = "native-cuda"),
-        allow(dead_code, reason = "called by CUDA StepSectionMarks")
-    )]
     pub(crate) fn reset(&mut self) {
         self.next_bank = 0;
-        self.last_launched = None;
+        self.in_flight_fifo.clear();
+        self.readable_fifo.clear();
         self.in_flight = [false; PING_PONG_BANKS];
         self.readable = [false; PING_PONG_BANKS];
     }
@@ -375,9 +449,10 @@ impl StepSectionMarks {
     }
 
     /// Notes that an eager or freshly captured launch recorded bank 0 on the stream.
+    ///
+    /// Returns [`EngError::BadRequest`] without resetting for an in-flight or unread bank.
     pub(crate) fn note_bank0_launch(&mut self) -> Result<(), EngError> {
-        self.state.reset();
-        let _ = self.state.begin_launch(false)?;
+        let _ = self.state.note_bank0_launch()?;
         Ok(())
     }
 
@@ -781,6 +856,93 @@ mod tests {
             bank.complete_bank(PING_PONG_BANKS),
             Err(EngError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn ping_pong_bank_completes_strictly_fifo_under_overlap() {
+        let mut bank = PingPongBank::new();
+
+        // Launch bank 0 then bank 1 before completing either.
+        assert_eq!(bank.begin_launch(false).unwrap(), 0);
+        assert_eq!(bank.begin_launch(true).unwrap(), 1);
+
+        // Oldest launched bank (0) must complete first, leaving bank 1 in flight.
+        assert_eq!(bank.complete_in_flight().unwrap(), Some(0));
+        assert_eq!(bank.readable_bank().unwrap(), 0);
+        assert!(bank.has_active_or_unread());
+        bank.mark_read(0);
+
+        // Wrap-around launch takes bank 0 while bank 1 remains the oldest in-flight bank.
+        assert_eq!(bank.begin_launch(true).unwrap(), 0);
+        assert_eq!(bank.complete_in_flight().unwrap(), Some(1));
+        assert_eq!(bank.complete_in_flight().unwrap(), Some(0));
+        assert_eq!(bank.complete_in_flight().unwrap(), None);
+
+        // Readable order remains FIFO (bank 1 before bank 0).
+        assert_eq!(bank.readable_bank().unwrap(), 1);
+        bank.mark_read(1);
+        assert_eq!(bank.readable_bank().unwrap(), 0);
+        bank.mark_read(0);
+        assert!(!bank.has_active_or_unread());
+        assert_eq!(bank.swaps(), 2);
+        assert_eq!(bank.tokens_timed(), 3);
+
+        // Out-of-order explicit completion removes the target bank and preserves the other bank.
+        assert_eq!(bank.begin_launch(true).unwrap(), 1);
+        assert_eq!(bank.begin_launch(true).unwrap(), 0);
+        bank.complete_bank(0).unwrap();
+        assert_eq!(bank.complete_in_flight().unwrap(), Some(1));
+        assert_eq!(bank.complete_in_flight().unwrap(), None);
+        assert_eq!(bank.readable_bank().unwrap(), 0);
+        bank.mark_read(0);
+        assert_eq!(bank.readable_bank().unwrap(), 1);
+        bank.mark_read(1);
+        assert_eq!(bank.tokens_timed(), 5);
+    }
+
+    #[test]
+    fn note_bank0_launch_refuses_clobbering_in_flight_alternate_bank() {
+        let mut bank = PingPongBank::new();
+
+        // Idle state accepts a bank 0 launch and reserves bank 0.
+        assert_eq!(bank.note_bank0_launch().unwrap(), 0);
+        assert!(bank.has_active_or_unread());
+        assert_eq!(bank.next_bank(), 1);
+
+        // In-flight bank 0 blocks a second note_bank0_launch without wiping state.
+        assert!(matches!(
+            bank.note_bank0_launch(),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(bank.in_flight[0]);
+        assert_eq!(bank.next_bank(), 1);
+
+        // Advance to an in-flight alternate bank (bank 1).
+        assert_eq!(bank.complete_in_flight().unwrap(), Some(0));
+        bank.mark_read(0);
+        assert_eq!(bank.begin_launch(true).unwrap(), 1);
+        assert_eq!(bank.next_bank(), 0);
+        assert!(matches!(
+            bank.note_bank0_launch(),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(bank.in_flight[1]);
+        assert_eq!(bank.next_bank(), 0);
+
+        // Completing bank 1 without reading it still refuses to clobber the unread bank.
+        assert_eq!(bank.complete_in_flight().unwrap(), Some(1));
+        assert!(matches!(
+            bank.note_bank0_launch(),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(bank.readable_bank().unwrap(), 1);
+
+        // Reading bank 1 clears active/unread state so bank 0 launch succeeds again.
+        bank.mark_read(1);
+        assert_eq!(bank.note_bank0_launch().unwrap(), 0);
+        assert_eq!(bank.complete_in_flight().unwrap(), Some(0));
+        bank.mark_read(0);
+        assert!(!bank.has_active_or_unread());
     }
 
     #[test]
