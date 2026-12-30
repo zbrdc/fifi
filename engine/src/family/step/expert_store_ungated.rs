@@ -2412,11 +2412,14 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    type CassetteSliceSpec = (usize, usize, String, Vec<u8>, Vec<u8>);
+
+    #[cfg(target_os = "linux")]
     fn cassette_bundle_for_slices(
         arch: &str,
         file_size: u64,
         experts: usize,
-        slices: &[(usize, usize, String, Vec<u8>, Vec<u8>)],
+        slices: &[CassetteSliceSpec],
     ) -> crate::family::step::cassette::CassetteBundle {
         use sha2::{Digest, Sha256};
 
