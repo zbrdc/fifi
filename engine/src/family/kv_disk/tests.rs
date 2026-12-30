@@ -23,6 +23,21 @@ fn load(weights: &str) -> LoadIdentity {
     )
 }
 
+/// Whether the direct-buffered reader passes its Linux declines for `dep`.
+#[cfg(unix)]
+fn direct_fast_path_here(root: &disk_store::DiskRoot, dep: &disk_store::Dependency) -> bool {
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        let file = std::fs::File::open(root.object_path(&dep.id)).unwrap();
+        disk_store::direct_fast_path_served(&file, dep.file_bytes)
+    }
+    #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+    {
+        let _ = (root, dep);
+        true
+    }
+}
+
 #[test]
 fn slab_capacity_defaults_to_a_bounded_share_of_free_space() {
     let free = 100u64 << 30;
@@ -5807,8 +5822,10 @@ fn write_path_populates_verified_live_stamps_and_guards_first_restore() {
     let stamp_a = live_stamp_a.expect("finish_and_record_writer must record stamp");
     let _ = live_stamp_b.expect("record_installed must record stamp");
 
-    // First warm read using the write-time stamp must take the crc_only fast path.
-    let mut dst = vec![0u8; payload_a.len()];
+    // First warm read using the write-time stamp must take the crc_only fast path where the kernel
+    // serves a resident `NOWAIT` read. tmpfs returns `EOPNOTSUPP`, and there the reader declines.
+    let mut dst = vec![0xA5u8; payload_a.len()];
+    let fast_path = direct_fast_path_here(&cache.shared.root, &dep_a);
     let first_read = disk_store::read_object_verified_direct_buffered_with_stamp(
         &cache.shared.root,
         &dep_a,
@@ -5816,10 +5833,18 @@ fn write_path_populates_verified_live_stamps_and_guards_first_restore() {
         Some(stamp_a),
         || false,
     )
-    .unwrap()
-    .expect("write-time stamp must succeed on first restore");
-    assert!(first_read.crc_only);
-    assert_eq!(dst, payload_a);
+    .unwrap();
+    assert_eq!(
+        first_read.is_some(),
+        fast_path,
+        "the reader declines only on a residency miss or a refused NOWAIT read"
+    );
+    if let Some(first_read) = first_read {
+        assert!(first_read.crc_only);
+        assert_eq!(dst, payload_a);
+    } else {
+        assert!(dst.iter().all(|&b| b == 0xA5));
+    }
 
     // Same-size external replacement must fail try_dedup_verified_live and clear both maps.
     let obj_path = cache.shared.root.object_path(&dep_a.id);
@@ -5898,7 +5923,7 @@ fn write_path_populates_verified_live_stamps_and_guards_first_restore() {
     assert!(wrote_c3);
     assert_eq!(dep_c3.id, dep_c.id);
     let stamp_c3 = stamp_c3.expect("corrupt repair must return refreshed stamp");
-    let mut repaired = vec![0u8; payload_c.len()];
+    let mut repaired = vec![0xA5u8; payload_c.len()];
     let repair_read = disk_store::read_object_verified_direct_buffered_with_stamp(
         &cache.shared.root,
         &dep_c3,
@@ -5906,10 +5931,18 @@ fn write_path_populates_verified_live_stamps_and_guards_first_restore() {
         Some(stamp_c3),
         || false,
     )
-    .unwrap()
-    .expect("repaired stamp must succeed on restore");
-    assert!(repair_read.crc_only);
-    assert_eq!(repaired, payload_c);
+    .unwrap();
+    assert_eq!(
+        repair_read.is_some(),
+        direct_fast_path_here(&cache.shared.root, &dep_c3),
+        "the reader declines only on a residency miss or a refused NOWAIT read"
+    );
+    if let Some(repair_read) = repair_read {
+        assert!(repair_read.crc_only);
+        assert_eq!(repaired, payload_c);
+    } else {
+        assert!(repaired.iter().all(|&b| b == 0xA5));
+    }
     {
         let mut state = cache.shared.lock();
         record_verified_object_state(&mut state, &dep_c3, true, Some(stamp_c3));

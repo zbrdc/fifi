@@ -1434,6 +1434,19 @@ fn try_preadv2_nowait_exact(
     Ok(filled)
 }
 
+/// Test support: whether `read_object_verified_direct_buffered_impl` passes its Linux declines.
+/// It asks the kernel the reader's two questions: the whole object is resident, and a `NOWAIT` read
+/// returns it in full.
+#[cfg(all(test, target_os = "linux", not(target_os = "android")))]
+pub(crate) fn direct_fast_path_served(file: &std::fs::File, file_len: u64) -> bool {
+    let Ok(len) = usize::try_from(file_len) else {
+        return false;
+    };
+    let mut probe = vec![0u8; len];
+    resident_prefix_bytes(file, file_len) == file_len
+        && try_preadv2_nowait_exact(file, &mut probe, 0).ok() == Some(len)
+}
+
 fn open_owned_with(
     path: &Path,
     owner_uid: u32,
@@ -4142,16 +4155,27 @@ mod tests {
         writer.write(&payload).unwrap();
         let (dep, _) = writer.finish_inner(&root, false).unwrap();
 
+        // The fast path is expected where the kernel served a resident `NOWAIT` read at the probe.
+        // tmpfs returns `EOPNOTSUPP` on the first call, so the buffer stays untouched there.
+        let file = std::fs::File::open(root.object_path(&dep.id)).unwrap();
+        let fast_path = direct_fast_path_served(&file, dep.file_bytes);
         let mut out = vec![0xA5u8; payload.len()];
-        assert!(read_object_verified_direct_buffered(&root, &dep, &mut out, || false).unwrap());
-        assert_eq!(out, payload);
+        assert_eq!(
+            read_object_verified_direct_buffered(&root, &dep, &mut out, || false).unwrap(),
+            fast_path,
+            "the reader declines only on a residency miss or a refused NOWAIT read"
+        );
+        if fast_path {
+            assert_eq!(out, payload);
+        } else {
+            assert!(out.iter().all(|&b| b == 0xA5));
+        }
 
         assert!(matches!(
             read_object_verified_direct_buffered(&root, &dep, &mut out, || true),
             Err(DiskMiss::Refused(_))
         ));
 
-        let file = std::fs::File::open(root.object_path(&dep.id)).unwrap();
         file.sync_all().unwrap();
         crate::weights::page_cache::drop_file_range(&file, 0, dep.file_bytes).unwrap();
         if resident_prefix_bytes(&file, dep.file_bytes) < dep.file_bytes {
