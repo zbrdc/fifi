@@ -133,6 +133,21 @@ impl MetalPartHost {
     pub(crate) fn runner(&self) -> &MetalStepRunner {
         self.serial.step().runner()
     }
+
+    fn finish_cassette_swap(
+        &mut self,
+        outcome: super::cassette::CassetteApplyOutcome,
+    ) -> super::cassette::CassetteApplyOutcome {
+        if outcome.invalidated {
+            if let Some(reuse) = self.reuse.as_mut() {
+                reuse.on_cassette_swap(outcome.active_after);
+            }
+            if let Some(park) = self.park.as_mut() {
+                park.store.clear_all_anchors();
+            }
+        }
+        outcome
+    }
 }
 
 /// Opens a standalone pooled Metal executor and its initial session without any server wrapper.
@@ -192,12 +207,7 @@ impl ExecutorOps for MetalPartHost {
         op: &super::cassette::CassetteSelectOp,
     ) -> super::cassette::CassetteApplyOutcome {
         let outcome = ExecutorOps::apply_cassette(&mut self.serial, op);
-        if outcome.invalidated
-            && let Some(reuse) = self.reuse.as_mut()
-        {
-            reuse.on_cassette_swap(outcome.active_after);
-        }
-        outcome
+        self.finish_cassette_swap(outcome)
     }
 
     fn resolve_forward_steer_effort(
@@ -595,12 +605,7 @@ impl TokenStepper for MetalPartHost {
         op: &super::cassette::CassetteSelectOp,
     ) -> super::cassette::CassetteApplyOutcome {
         let outcome = self.serial.step_mut().apply_cassette_op(op);
-        if outcome.invalidated
-            && let Some(reuse) = self.reuse.as_mut()
-        {
-            reuse.on_cassette_swap(outcome.active_after);
-        }
-        outcome
+        self.finish_cassette_swap(outcome)
     }
 }
 
@@ -5471,5 +5476,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn metal_pooled_cassette_invalidation_clears_session_park_anchors() {
+        use crate::family::session_park::{AnchorKind, SessionParkConfig};
+        use crate::family::step::cassette::{CassetteApplyOutcome, CassetteSelectReply};
+
+        let ctx = 2 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let muse_path = dir.path().join("muse-park-cassette.gguf");
+        write_synthetic_muse_gguf_with_ctx(&muse_path, ctx as u32);
+        let runner =
+            MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, ctx, 16, KvFormat::F16)
+                .expect("open muse");
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 4,
+            block_tokens: 16,
+            gdn_budget_bytes: 4 * 1024 * 1024,
+            park_budget_bytes: 16 * 1024 * 1024,
+            nvme_dir: None,
+            ..SessionParkConfig::default()
+        };
+        let (store, block_tokens) = runner
+            .open_session_park_store(cfg)
+            .expect("open park store");
+        let mut host = wrap_runner(runner, ctx).with_session_park(MetalSessionPark {
+            store,
+            block_tokens,
+        });
+        let mut st = DecodeSession::default();
+        let prompt: Vec<u32> = (0..24).map(|i| ((i * 5 + 1) % 30) as u32).collect();
+        let mut full_prompt = prompt.clone();
+        full_prompt.push(9);
+        <MetalPartHost as ExecutorOps>::reset(&mut host, &mut st).expect("reset");
+        host.prefill(&mut st, &prompt).expect("prefill");
+        let cancel = AtomicBool::new(false);
+        assert!(
+            <MetalPartHost as PartHost>::save_semantic_anchor(
+                &mut host,
+                &st,
+                &prompt,
+                AnchorKind::Root,
+                &cancel,
+            )
+            .expect("save root anchor"),
+            "expected semantic anchor save"
+        );
+        assert!(
+            host.peek_semantic_anchor_len(&full_prompt, prompt.len()) > 0,
+            "anchor must be visible before cassette swap"
+        );
+
+        let unchanged = host.finish_cassette_swap(CassetteApplyOutcome {
+            result: Ok(CassetteSelectReply {
+                active_id: None,
+                generation: 0,
+                snapshot_bytes: 0,
+            }),
+            invalidated: false,
+            active_after: false,
+            generation_after: 0,
+        });
+        assert!(!unchanged.invalidated);
+        assert!(
+            host.peek_semantic_anchor_len(&full_prompt, prompt.len()) > 0,
+            "non-invalidating cassette op must keep anchors"
+        );
+
+        let swapped = host.finish_cassette_swap(CassetteApplyOutcome {
+            result: Ok(CassetteSelectReply {
+                active_id: Some("c1".to_owned()),
+                generation: 1,
+                snapshot_bytes: 0,
+            }),
+            invalidated: true,
+            active_after: true,
+            generation_after: 1,
+        });
+        assert!(swapped.invalidated);
+        assert_eq!(
+            host.peek_semantic_anchor_len(&full_prompt, prompt.len()),
+            0,
+            "invalidating cassette swap must clear parked anchors"
+        );
+        <MetalPartHost as ExecutorOps>::reset(&mut host, &mut st).expect("reset post-swap");
+        assert_eq!(
+            host.restore_semantic_anchor(&mut st, &full_prompt, prompt.len())
+                .expect("restore post-swap"),
+            0,
+            "post-swap restore must miss cleared anchors"
+        );
     }
 }
