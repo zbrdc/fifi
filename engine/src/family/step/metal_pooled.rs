@@ -4792,7 +4792,7 @@ mod tests {
         );
         assert!(
             off_runner
-                .open_session_park_store(SessionParkConfig::default())
+                .open_session_park_store(SessionParkConfig::default(), None, None)
                 .is_err(),
             "QSA sparse runner must refuse SessionParkStore"
         );
@@ -5001,7 +5001,11 @@ mod tests {
         assert!(!ngram_runner.supports_session_park());
         assert!(
             ngram_runner
-                .open_session_park_store(crate::family::session_park::SessionParkConfig::default())
+                .open_session_park_store(
+                    crate::family::session_park::SessionParkConfig::default(),
+                    None,
+                    None,
+                )
                 .is_err(),
             "QSA + n-gram PLE runner must refuse SessionParkStore"
         );
@@ -6154,7 +6158,7 @@ mod tests {
             ..SessionParkConfig::default()
         };
         let (store, block_tokens) = runner
-            .open_session_park_store(cfg)
+            .open_session_park_store(cfg, None, None)
             .expect("open park store");
         let shape = runner.snapshot_shape().clone();
         let reuse = HostSnapshotReuse::new(
