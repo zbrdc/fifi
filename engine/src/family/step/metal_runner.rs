@@ -9746,10 +9746,26 @@ pub(super) mod tests {
         use_bf16: bool,
         with_ngram: bool,
     ) -> (MetalStepRunner, usize) {
+        open_synthetic_gated_sparse_runner_with_ngram_layer(
+            path,
+            cache_rows,
+            max_chunk,
+            use_bf16,
+            with_ngram.then_some(1),
+        )
+    }
+
+    pub(crate) fn open_synthetic_gated_sparse_runner_with_ngram_layer(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        use_bf16: bool,
+        ngram_layer: Option<usize>,
+    ) -> (MetalStepRunner, usize) {
         let r = write_synthetic_qwen4_gguf_with_hyper(path, use_bf16);
         let vocab = r.vocab;
         let runner =
-            open_synthetic_qwen4_runner_opt(path, &r, cache_rows, max_chunk, use_bf16, with_ngram);
+            open_synthetic_qwen4_runner_opt(path, &r, cache_rows, max_chunk, use_bf16, ngram_layer);
         (runner, vocab)
     }
 
@@ -9760,7 +9776,7 @@ pub(super) mod tests {
         max_chunk: usize,
         use_bf16: bool,
     ) -> MetalStepRunner {
-        open_synthetic_qwen4_runner_opt(path, r, cache_rows, max_chunk, use_bf16, true)
+        open_synthetic_qwen4_runner_opt(path, r, cache_rows, max_chunk, use_bf16, Some(1))
     }
 
     fn open_synthetic_qwen4_runner_opt(
@@ -9769,7 +9785,7 @@ pub(super) mod tests {
         cache_rows: usize,
         max_chunk: usize,
         use_bf16: bool,
-        with_ngram: bool,
+        ngram_layer: Option<usize>,
     ) -> MetalStepRunner {
         let ple_table = r.ple_table.clone();
         let hyper_dtype = if use_bf16 {
@@ -9935,8 +9951,8 @@ pub(super) mod tests {
                     )?,
                     format: QsaIndexFormat::Int8G32,
                 },
-                ngram: with_ngram.then(|| NgramSpec {
-                    layer: 1,
+                ngram: ngram_layer.map(|layer| NgramSpec {
+                    layer,
                     branches: r.branches,
                     hidden: r.hidden,
                     embed: r.ngram_embed,

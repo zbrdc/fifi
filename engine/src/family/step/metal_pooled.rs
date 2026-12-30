@@ -243,9 +243,11 @@ impl ExecutorOps for MetalPartHost {
     }
 
     fn prefix_store_active(&self) -> bool {
-        self.reuse
-            .as_ref()
-            .is_some_and(HostSnapshotReuse::has_prefix)
+        self.runner().supports_full_kv_snapshot()
+            && self
+                .reuse
+                .as_ref()
+                .is_some_and(HostSnapshotReuse::has_prefix)
     }
 
     fn prefix_block_spacing(&self) -> Option<usize> {
@@ -377,9 +379,11 @@ impl ExecutorOps for MetalPartHost {
     }
 
     fn has_disk_tier(&self) -> bool {
-        self.reuse
-            .as_ref()
-            .is_some_and(HostSnapshotReuse::has_disk_tier)
+        self.runner().supports_full_kv_snapshot()
+            && self
+                .reuse
+                .as_ref()
+                .is_some_and(HostSnapshotReuse::has_disk_tier)
     }
 
     fn start_async_disk_promote(
@@ -388,6 +392,9 @@ impl ExecutorOps for MetalPartHost {
         tip: Option<usize>,
         cancel: Arc<AtomicBool>,
     ) -> AsyncDiskPromoteStart {
+        if !self.runner().supports_full_kv_snapshot() {
+            return AsyncDiskPromoteStart::NotNeeded;
+        }
         let Some(reuse) = self.reuse.as_mut() else {
             return AsyncDiskPromoteStart::NotNeeded;
         };
@@ -642,12 +649,18 @@ impl PartHost for MetalPartHost {
     }
 
     fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {
+        if !self.runner().supports_full_kv_snapshot() {
+            return 0;
+        }
         self.reuse
             .as_ref()
             .map_or(0, |reuse| reuse.prefix_store_match_len(prompt))
     }
 
     fn disk_match_len(&self, prompt: &[u32]) -> usize {
+        if !self.runner().supports_full_kv_snapshot() {
+            return 0;
+        }
         self.reuse
             .as_ref()
             .map_or(0, |reuse| reuse.disk_match_len(prompt))
@@ -1225,9 +1238,10 @@ mod tests {
     use crate::family::kv_format::KvFormat;
     use crate::family::step::layout::KV_INT8_G32;
     use crate::family::step::metal_runner::tests::{
-        open_synthetic_gated_sparse_runner, open_synthetic_mixed_latent_runner,
-        write_synthetic_mellum_gguf_with_arch_and_ctx, write_synthetic_mixed_latent_gguf,
-        write_synthetic_muse_gguf_with_ctx, write_synthetic_qwen35moe_gguf_with_ctx,
+        open_synthetic_gated_sparse_runner, open_synthetic_gated_sparse_runner_with_ngram_layer,
+        open_synthetic_mixed_latent_runner, write_synthetic_mellum_gguf_with_arch_and_ctx,
+        write_synthetic_mixed_latent_gguf, write_synthetic_muse_gguf_with_ctx,
+        write_synthetic_qwen35moe_gguf_with_ctx,
     };
     use crate::tokenizer::{IncrementalDecoder, Tokenizer};
 
@@ -4413,5 +4427,320 @@ mod tests {
         let (calls, batched_emitted) = run_fake_batched_two_steps(true);
         assert_eq!(calls, 2);
         assert_eq!(batched_emitted, serial_emitted);
+    }
+
+    fn verify_gated_multitile_bf16_arm(
+        model: &std::path::Path,
+        ctx: usize,
+        prompts: &[Vec<u32>; 3],
+        ngram_layer: Option<usize>,
+    ) {
+        let has_ngram = ngram_layer.is_some();
+        let (solo_logits, _) = collect_solo_three(
+            || {
+                open_synthetic_gated_sparse_runner_with_ngram_layer(
+                    model,
+                    ctx,
+                    4,
+                    true,
+                    ngram_layer,
+                )
+                .0
+            },
+            prompts,
+            1,
+        );
+        let tokens = [
+            *prompts[0].last().expect("p0 last"),
+            *prompts[1].last().expect("p1 last"),
+            *prompts[2].last().expect("p2 last"),
+        ];
+        let mut baseline: Option<Vec<Vec<f32>>> = None;
+        for cap in [3usize, 2, 1] {
+            let (runner, _) = open_synthetic_gated_sparse_runner_with_ngram_layer(
+                model,
+                ctx,
+                4,
+                true,
+                ngram_layer,
+            );
+            let mut host = wrap_runner(runner, ctx).with_batched_window(true);
+            let mut parts = prefill_three_parts(&mut host, prompts);
+            let fed_before = [parts[0].fed, parts[1].fed, parts[2].fed];
+            let (p0, rest) = parts.split_first_mut().expect("p0");
+            let (p1, rest) = rest.split_first_mut().expect("p1");
+            let p2 = &mut rest[0];
+            let states = [&p0.state, &p1.state, &p2.state];
+            if cap == 3 {
+                let mut zero_ngs = has_ngram.then(|| {
+                    vec![
+                        p0.ngram.as_mut().expect("p0 ng"),
+                        p1.ngram.as_mut().expect("p1 ng"),
+                        p2.ngram.as_mut().expect("p2 ng"),
+                    ]
+                });
+                let err = host
+                    .serial
+                    .step_mut()
+                    .runner_mut()
+                    .step_window_logits_with_tile_cap(
+                        &states,
+                        &fed_before,
+                        &tokens,
+                        zero_ngs.as_deref_mut(),
+                        0,
+                    )
+                    .expect_err("tile_cap=0 must fail closed");
+                assert!(matches!(err, EngError::BadRequest(_)));
+                assert_eq!([p0.fed, p1.fed, p2.fed], fed_before);
+            }
+            let mut ngs = has_ngram.then(|| {
+                vec![
+                    p0.ngram.as_mut().expect("p0 ng"),
+                    p1.ngram.as_mut().expect("p1 ng"),
+                    p2.ngram.as_mut().expect("p2 ng"),
+                ]
+            });
+            let got = host
+                .serial
+                .step_mut()
+                .runner_mut()
+                .step_window_logits_with_tile_cap(
+                    &states,
+                    &fed_before,
+                    &tokens,
+                    ngs.as_deref_mut(),
+                    cap,
+                )
+                .expect("bf16 multitile step_window_logits");
+            let worst = got
+                .iter()
+                .zip(&solo_logits)
+                .flat_map(|(g, w)| g.iter().zip(w).map(|(a, b)| (a - b).abs()))
+                .fold(0.0f32, f32::max);
+            eprintln!("METAL_GATED_MULTITILE_BF16 ngram={has_ngram} cap={cap} max_abs={worst:.6e}");
+            assert_logits_close(
+                &format!("bf16_ngram_{has_ngram}_cap{cap}_vs_solo"),
+                &got,
+                &solo_logits,
+                1e-4,
+            );
+            if let Some(ref base) = baseline {
+                assert_logits_close(
+                    &format!("bf16_ngram_{has_ngram}_cap{cap}_vs_cap3"),
+                    &got,
+                    base,
+                    1e-5,
+                );
+            } else {
+                baseline = Some(got);
+            }
+            host.sync_for_reclaim().expect("sync reclaim");
+        }
+    }
+
+    fn verify_gated_ngram_boundary_layer(
+        model: &std::path::Path,
+        ctx: usize,
+        prompts: &[Vec<u32>; 3],
+        tok: &Tokenizer,
+        layer: usize,
+    ) {
+        let (_, expected_steps) = collect_solo_three(
+            || {
+                open_synthetic_gated_sparse_runner_with_ngram_layer(
+                    model,
+                    ctx,
+                    4,
+                    false,
+                    Some(layer),
+                )
+                .0
+            },
+            prompts,
+            3,
+        );
+        let (runner, _) =
+            open_synthetic_gated_sparse_runner_with_ngram_layer(model, ctx, 4, false, Some(layer));
+        let mut host = wrap_runner(runner, ctx).with_batched_window(true);
+        let [mut p0, mut p1, mut p2] = prefill_three_parts(&mut host, prompts);
+        let mut next_toks = [
+            *prompts[0].last().expect("p0 last"),
+            *prompts[1].last().expect("p1 last"),
+            *prompts[2].last().expect("p2 last"),
+        ];
+        let mut worst = 0.0f32;
+        for (step_i, expected_row) in expected_steps.iter().enumerate() {
+            let mut solo_rows = Vec::with_capacity(3);
+            for (slot, prompt) in prompts.iter().enumerate() {
+                let (mut r, _) = open_synthetic_gated_sparse_runner_with_ngram_layer(
+                    model,
+                    ctx,
+                    4,
+                    false,
+                    Some(layer),
+                );
+                r.feed_tokens(&prompt[..prompt.len() - 1], 0)
+                    .expect("solo feed");
+                let mut t = *prompt.last().expect("prompt last");
+                let mut logits = Vec::new();
+                for (s, step_row) in expected_steps.iter().enumerate().take(step_i + 1) {
+                    logits = r
+                        .decode_logits(t, prompt.len() - 1 + s)
+                        .expect("solo logits");
+                    t = step_row[slot];
+                }
+                solo_rows.push(logits);
+            }
+            let fed_before = [p0.fed, p1.fed, p2.fed];
+            let states = [&p0.state, &p1.state, &p2.state];
+            let mut ngs = [
+                p0.ngram.as_mut().expect("p0 ng"),
+                p1.ngram.as_mut().expect("p1 ng"),
+                p2.ngram.as_mut().expect("p2 ng"),
+            ];
+            let got = host
+                .serial
+                .step_mut()
+                .runner_mut()
+                .step_window_logits_with_tile_cap(
+                    &states,
+                    &fed_before,
+                    &next_toks,
+                    Some(&mut ngs),
+                    1,
+                )
+                .expect("boundary layer tile_cap=1");
+            for (row_idx, (g, w)) in got.iter().zip(&solo_rows).enumerate() {
+                let max_abs = g
+                    .iter()
+                    .zip(w)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                worst = worst.max(max_abs);
+                assert!(
+                    max_abs <= 1e-4,
+                    "layer={layer} step={step_i} row={row_idx}: {max_abs:.6e}"
+                );
+                assert_eq!(argmax(g), expected_row[row_idx]);
+                next_toks[row_idx] = expected_row[row_idx];
+            }
+            p0.fed += 1;
+            p1.fed += 1;
+            p2.fed += 1;
+        }
+        eprintln!("METAL_GATED_NGRAM_LAYER layer={layer} max_abs={worst:.6e}");
+        host.sync_for_reclaim().expect("sync reclaim");
+        drop((p0, p1, p2, host));
+
+        let (mode_runner, _) =
+            open_synthetic_gated_sparse_runner_with_ngram_layer(model, ctx, 4, false, Some(layer));
+        let mode_host = wrap_runner(mode_runner, ctx).with_batched_window(true);
+        let (mut pooled, mut s0) =
+            open_metal_pooled_sessions(mode_host, 3, false).expect("open pooled");
+        let mut s1 = pooled.new_session().expect("s1");
+        let mut s2 = pooled.new_session().expect("s2");
+        let mut sessions = [&mut s0, &mut s1, &mut s2];
+        for (s, prompt) in sessions.iter_mut().zip(prompts) {
+            pooled.reset(s).expect("reset");
+            pooled.prefill(s, prompt).expect("prefill");
+        }
+        let mut g0 = GenerationState::non_sampling(IncrementalDecoder::new(tok)).with_max_tokens(3);
+        let mut g1 = GenerationState::non_sampling(IncrementalDecoder::new(tok)).with_max_tokens(3);
+        let mut g2 = GenerationState::non_sampling(IncrementalDecoder::new(tok)).with_max_tokens(3);
+        for (step_i, expected_row) in expected_steps.iter().enumerate() {
+            let mut gens = [&mut g0, &mut g1, &mut g2];
+            let out = pooled
+                .decode_window(&mut sessions, &mut gens)
+                .expect("decode_window");
+            for (row_idx, (row, &want)) in out.into_iter().zip(expected_row).enumerate() {
+                assert_eq!(
+                    row.expect("row ok").tokens,
+                    vec![want],
+                    "layer={layer} step={step_i} row={row_idx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn metal_batched_window_multitile_gated_sparse_bf16_and_ngram_layers() {
+        let ctx = 3 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("gated-sparse-multitile.gguf");
+        let prompts: [Vec<u32>; 3] = [
+            vec![1, 4, 7],
+            vec![2, 5, 8, 11, 14, 17],
+            vec![3, 6, 9, 12, 15, 18, 21, 24, 27],
+        ];
+        // Part A: offset > 0 multi-tile Gated::read_at with HyperDtype::Bf16 (non-ngram and ngram).
+        verify_gated_multitile_bf16_arm(&model, ctx, &prompts, None);
+        verify_gated_multitile_bf16_arm(&model, ctx, &prompts, Some(1));
+
+        // Part B: boundary n-gram PLE hooks (layer == 0 post-begin, layer == layers.len() post-walk).
+        let (_, vocab) =
+            open_synthetic_gated_sparse_runner_with_ngram_layer(&model, ctx, 4, false, Some(0));
+        let tok = test_tokenizer(vocab);
+        verify_gated_ngram_boundary_layer(&model, ctx, &prompts, &tok, 0);
+        verify_gated_ngram_boundary_layer(&model, ctx, &prompts, &tok, 2);
+
+        // Part C: negative fail-closed guards (unexpected n-gram, swap mismatch, prefix_store_active).
+        let (ng_runner, _) =
+            open_synthetic_gated_sparse_runner_with_ngram_layer(&model, ctx, 4, false, Some(1));
+        let mut ng_host = wrap_runner(ng_runner, ctx).with_batched_window(true);
+        let mut ng_part = ng_host.new_part(INITIAL_CELLS).expect("ng part");
+        let ng_shape = ng_host.runner().snapshot_shape().clone();
+        let ng_reuse = HostSnapshotReuse::new(
+            StoreLimits {
+                roots: 4,
+                entries: 8,
+            },
+            None,
+            ng_shape,
+            ctx,
+        );
+        ng_host = ng_host.with_snapshot_reuse(ng_reuse);
+        assert!(
+            !ng_host.prefix_store_active(),
+            "prefix_store_active must stay false when supports_full_kv_snapshot() is false"
+        );
+        let mut stolen_ng = ng_part.ngram.take().expect("take ng");
+        ng_host.sync_for_reclaim().expect("ng sync");
+        drop(ng_part);
+
+        let (plain_runner, _) =
+            open_synthetic_gated_sparse_runner_with_ngram_layer(&model, ctx, 4, false, None);
+        let mut plain_host = wrap_runner(plain_runner, ctx).with_batched_window(true);
+        let mut p0 = plain_host.new_part(INITIAL_CELLS).expect("p0");
+        let p1 = plain_host.new_part(INITIAL_CELLS).expect("p1");
+        let unexpected_err = plain_host
+            .serial
+            .step_mut()
+            .runner_mut()
+            .step_window_logits(
+                &[&p0.state, &p1.state],
+                &[0, 0],
+                &[1, 2],
+                Some(&mut [&mut stolen_ng]),
+            )
+            .expect_err("unexpected n-gram state must fail closed");
+        assert!(matches!(unexpected_err, EngError::BadRequest(_)));
+        let mut mismatch_ng = Some(stolen_ng);
+        let swap_err = plain_host
+            .serial
+            .step_mut()
+            .swap_part_state(
+                &mut p0.state,
+                &mut p0.streaming_restore,
+                &mut mismatch_ng,
+                &mut p0.fed,
+                &mut p0.generation,
+                &mut p0.failed,
+            )
+            .expect_err("mismatched swap_part_state must fail closed");
+        assert!(matches!(swap_err, EngError::BadRequest(_)));
+        assert!(p0.failed && plain_host.serial.step().is_failed() && mismatch_ng.is_some());
+        plain_host.sync_for_reclaim().expect("plain sync");
+        drop((p0, p1, mismatch_ng, plain_host, ng_host));
     }
 }

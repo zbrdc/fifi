@@ -4076,3 +4076,222 @@ fn metal_ngram_block_project_and_fold_match_host_iq4_nl_160() {
         5e-4,
     );
 }
+
+#[test]
+fn metal_ngram_block_fold_multi_ring_matches_independent_and_rejects_hazards() {
+    use super::input_rows::MetalNgramBlock;
+
+    let (branches, hidden, row_dim, row_bytes, rows_per_token) =
+        (4usize, 32usize, 160usize, 90usize, 2usize);
+    let (conv_kernel, ngram, n) = (4usize, 2usize, 3usize);
+    let (eps, scale) = (1e-6f32, 0.5f32);
+    let width = branches * hidden;
+    let embed = rows_per_token * row_dim;
+    let ring_len = width * (conv_kernel - 1) * ngram;
+    let ring_bytes = ring_len * 4;
+    let rows_count = n * rows_per_token;
+
+    let mut state = 0x5d21_1601u32;
+    let mut next_f32 = |amp: f32| -> f32 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 16) as f32 / 32767.5 - 1.0) * amp
+    };
+    let mut raw = Vec::with_capacity(rows_count * row_bytes);
+    for _ in 0..(rows_count * row_dim / 32) {
+        let d = 0.04 + next_f32(0.03).abs();
+        raw.extend_from_slice(&f16::from_f32(d).to_bits().to_le_bytes());
+        for _ in 0..16 {
+            let low = (next_f32(7.0).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+            let high = (next_f32(7.0).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+            raw.push(low | (high << 4));
+        }
+    }
+
+    let (key_b, _) = f16_vec(&pseudo_vec(width * embed, 0x5d21_0002, 0.12));
+    let (val_b, _) = f16_vec(&pseudo_vec(hidden * embed, 0x5d21_0003, 0.12));
+    let norm_key = pseudo_vec(width, 0x5d21_0004, 0.25);
+    let norm_query = pseudo_vec(width, 0x5d21_0005, 0.25);
+    let norm_conv = pseudo_vec(width, 0x5d21_0006, 0.25);
+    let conv = pseudo_vec(width * conv_kernel, 0x5d21_0007, 0.5);
+    let cur_vals = pseudo_vec(n * width, 0x5d21_0008, 1.0);
+    let init_rings = [
+        pseudo_vec(ring_len, 0x5d21_0010, 0.6),
+        pseudo_vec(ring_len, 0x5d21_0011, 0.6),
+        pseudo_vec(ring_len, 0x5d21_0012, 0.6),
+    ];
+
+    let ctx = MetalContext::new().expect("Metal device");
+    let frame = MetalFrame::new(ctx.frame());
+    let key_buf = ctx.upload(&key_b).expect("key");
+    let val_buf = ctx.upload(&val_b).expect("value");
+    let nk_buf = ctx.upload(&f32_bytes(&norm_key)).expect("norm_key");
+    let nq_buf = ctx.upload(&f32_bytes(&norm_query)).expect("norm_query");
+    let nc_buf = ctx.upload(&f32_bytes(&norm_conv)).expect("norm_conv");
+    let conv_buf = ctx.upload(&f32_bytes(&conv)).expect("conv");
+    let raw_buf = ctx.upload(&raw).expect("raw");
+    let rows_buf = ctx.allocate(n * embed * 4).expect("rows");
+    let keys_buf = ctx.allocate(n * width * 4).expect("keys");
+    let proj_buf = ctx.allocate(n * hidden * 4).expect("projected");
+    let gated_buf = ctx.allocate(width * 4).expect("gated");
+    let normed_buf = ctx.allocate(width * 4).expect("normed");
+    let update_buf = ctx.allocate(n * width * 4).expect("update");
+    let cur_buf = ctx.upload(&f32_bytes(&cur_vals)).expect("cur");
+    let next_buf = ctx.allocate(n * width * 4).expect("next");
+    let rings: Vec<_> = init_rings
+        .iter()
+        .map(|v| ctx.upload(&f32_bytes(v)).expect("ring"))
+        .collect();
+    let ref_rings: Vec<_> = init_rings
+        .iter()
+        .map(|v| ctx.upload(&f32_bytes(v)).expect("ref ring"))
+        .collect();
+    let align_buf = ctx.allocate(ring_bytes + 4).expect("align buf");
+
+    let r0 = rings[0].range(0, ring_bytes).expect("r0");
+    let r1 = rings[1].range(0, ring_bytes).expect("r1");
+    let r2 = rings[2].range(0, ring_bytes).expect("r2");
+    let block = MetalNgramBlock {
+        branches,
+        hidden,
+        embed,
+        rows_per_token,
+        row_dim,
+        row_bytes,
+        conv_kernel,
+        ngram,
+        eps,
+        scale,
+        dtype: DenseDtype::F16,
+        key: key_buf.range(0, key_b.len()).expect("key range"),
+        value: val_buf.range(0, val_buf.bytes()).expect("val range"),
+        norm_key: nk_buf.range(0, width * 4).expect("nk range"),
+        norm_query: nq_buf.range(0, width * 4).expect("nq range"),
+        norm_conv: nc_buf.range(0, width * 4).expect("nc range"),
+        conv: conv_buf.range(0, conv.len() * 4).expect("conv range"),
+        raw: raw_buf.range(0, raw.len()).expect("raw range"),
+        rows: rows_buf.range(0, n * embed * 4).expect("rows range"),
+        keys: keys_buf.range(0, n * width * 4).expect("keys range"),
+        projected: proj_buf.range(0, n * hidden * 4).expect("proj range"),
+        gated: gated_buf.range(0, width * 4).expect("gated range"),
+        normed: normed_buf.range(0, width * 4).expect("normed range"),
+        update: update_buf.range(0, n * width * 4).expect("update range"),
+        ring: r0,
+    };
+    let cur_all = cur_buf.range(0, n * width * 4).expect("cur all");
+    let next_all = next_buf.range(0, n * width * 4).expect("next all");
+    let cur_one = cur_buf.range(0, width * 4).expect("cur one");
+    let next_one = next_buf.range(0, width * 4).expect("next one");
+
+    // Pairwise overlapping rings fail closed.
+    let err = block
+        .fold_multi_ring(&frame, cur_all, next_all, &[r0, r1, r0])
+        .expect_err("overlapping rings must fail");
+    assert!(matches!(err, EngError::BadRequest(ref msg) if msg.contains("overlap")));
+    // Ring overlapping full_next fails closed.
+    let err = block
+        .fold_multi_ring(&frame, cur_one, r0, &[r0])
+        .expect_err("ring overlapping next must fail");
+    assert!(matches!(err, EngError::BadRequest(ref msg) if msg.contains("overlap")));
+    // Misaligned ring offset fails closed inside validate_fold_ring.
+    let bad_align = align_buf.range(2, ring_bytes).expect("misaligned range");
+    let err = block
+        .fold_multi_ring(&frame, cur_one, next_one, &[bad_align])
+        .expect_err("misaligned ring offset must fail");
+    assert!(matches!(err, EngError::BadRequest(ref msg) if msg.contains("aligned")));
+    // Short cur/next buffers for 3 rings fail closed independently.
+    let short_cur = cur_buf.range(0, 2 * width * 4).expect("short cur");
+    let short_next = next_buf.range(0, 2 * width * 4).expect("short next");
+    let err = block
+        .fold_multi_ring(&frame, short_cur, next_all, &[r0, r1, r2])
+        .expect_err("short cur must fail");
+    assert!(matches!(err, EngError::BadRequest(_)));
+    let err = block
+        .fold_multi_ring(&frame, cur_all, short_next, &[r0, r1, r2])
+        .expect_err("short next must fail");
+    assert!(matches!(err, EngError::BadRequest(_)));
+    // Rings must stay untouched after all rejected calls.
+    for (idx, want) in init_rings.iter().enumerate() {
+        assert_f32_close(
+            &format!("unchanged ring {idx}"),
+            &read_f32(&rings[idx], ring_len),
+            want,
+            0.0,
+        );
+    }
+
+    // Batched multi-ring execution must match 3 independent single-token folds.
+    block.project(&frame, n).expect("multi project");
+    block
+        .fold_multi_ring(&frame, cur_all, next_all, &[r0, r1, r2])
+        .expect("multi fold");
+    frame.drain().expect("drain multi");
+    let got_next = read_f32(&next_buf, n * width);
+    let mut worst_abs = 0.0f32;
+
+    let one_raw_bytes = rows_per_token * row_bytes;
+    let one_next_buf = ctx.allocate(width * 4).expect("one next");
+    for (t, ref_ring_buf) in ref_rings.iter().enumerate() {
+        let one_block = MetalNgramBlock {
+            branches: block.branches,
+            hidden: block.hidden,
+            embed: block.embed,
+            rows_per_token: block.rows_per_token,
+            row_dim: block.row_dim,
+            row_bytes: block.row_bytes,
+            conv_kernel: block.conv_kernel,
+            ngram: block.ngram,
+            eps: block.eps,
+            scale: block.scale,
+            dtype: block.dtype,
+            key: block.key,
+            value: block.value,
+            norm_key: block.norm_key,
+            norm_query: block.norm_query,
+            norm_conv: block.norm_conv,
+            conv: block.conv,
+            raw: raw_buf
+                .range(t * one_raw_bytes, one_raw_bytes)
+                .expect("one raw"),
+            rows: block.rows,
+            keys: block.keys,
+            projected: block.projected,
+            gated: block.gated,
+            normed: block.normed,
+            update: block.update,
+            ring: ref_ring_buf.range(0, ring_bytes).expect("ref ring range"),
+        };
+        one_block.project(&frame, 1).expect("solo project");
+        one_block
+            .fold(
+                &frame,
+                cur_buf.range(t * width * 4, width * 4).expect("solo cur"),
+                one_next_buf.range(0, width * 4).expect("solo next"),
+                1,
+            )
+            .expect("solo fold");
+        frame.drain().expect("drain solo");
+        let want_row = read_f32(&one_next_buf, width);
+        let got_row = &got_next[t * width..(t + 1) * width];
+        for (&g, &w) in got_row.iter().zip(&want_row) {
+            worst_abs = worst_abs.max((g - w).abs());
+        }
+        assert_f32_close(
+            &format!("multi ring next row {t}"),
+            got_row,
+            &want_row,
+            1e-6,
+        );
+        let got_ring = read_f32(&rings[t], ring_len);
+        let want_ring = read_f32(ref_ring_buf, ring_len);
+        for (&g, &w) in got_ring.iter().zip(&want_ring) {
+            worst_abs = worst_abs.max((g - w).abs());
+        }
+        assert_f32_close(
+            &format!("multi ring state {t}"),
+            &got_ring,
+            &want_ring,
+            1e-6,
+        );
+    }
+    eprintln!("METAL_NGRAM_MULTI_RING_UNIT max_abs={worst_abs:.6e}");
+}
