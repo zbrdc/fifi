@@ -19,7 +19,7 @@ pub(crate) use crate::family::step::card_device::CardStep;
 use crate::family::{
     engine_announce::{bounded_context, spawn_planned_either, spawn_planned_engine},
     executor::{EitherExecutor, SerialDecode},
-    mem::moe_evict::{MoeEvictQualificationEnvelope, MoeEvictStructuralProfile},
+    mem::moe_evict::{MoeActivationKind, MoeEvictQualificationEnvelope, MoeEvictStructuralProfile},
     pooled_sessions::{pooled_sessions_refusal, resolve_pooled_sessions_with_notice},
     project::cuda::{CudaWeights, served_admission},
     session::{DecodeSession, StoreLimits},
@@ -123,8 +123,9 @@ pub(crate) fn load_card_step(
         // qualification envelope). Explicit FIFI_MOE_EVICT=0 and FIFI_MOE_EVICT_POLICY=static
         // rollbacks always take precedence.
         let routed = expert_store::routed_visit_entries(&model_layers).1.len();
+        let act = MoeActivationKind::Swiglu;
         let path_struct =
-            MoeEvictStructuralProfile::qwen_routed_step(routed, experts, used, sessions > 1);
+            MoeEvictStructuralProfile::routed_step(routed, experts, used, act, true, sessions > 1);
         let evict_cfg = evict_cfg.resolve_for_cuda_path(
             &ctx,
             path_struct,

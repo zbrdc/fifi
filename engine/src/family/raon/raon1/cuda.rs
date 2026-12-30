@@ -19,7 +19,7 @@ use crate::EngError;
 use crate::family::kv_disk::RecurrenceDescriptor;
 use crate::family::mem::DEVICE;
 use crate::family::mem::moe_evict::{
-    MoeEvictConfig, MoeEvictQualificationEnvelope, MoeEvictStructuralProfile,
+    MoeActivationKind, MoeEvictConfig, MoeEvictQualificationEnvelope, MoeEvictStructuralProfile,
 };
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
@@ -353,10 +353,12 @@ fn load_raon1_parts(
         <= free_boot;
     let evict_cfg = evict_cfg.resolve_for_cuda_path(
         &ctx,
-        MoeEvictStructuralProfile::raon_routed_step(
+        MoeEvictStructuralProfile::routed_step(
             spec.layers.saturating_sub(spec.leading_dense),
             spec.experts as usize,
             spec.experts_used as usize,
+            MoeActivationKind::Situ,
+            false,
             mode != RaonLoadMode::ForceSerial,
         ),
         MoeEvictQualificationEnvelope::Unqualified,

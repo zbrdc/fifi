@@ -387,44 +387,22 @@ pub(crate) struct MoeEvictStructuralProfile {
 }
 
 impl MoeEvictStructuralProfile {
-    /// Structural profile for the shared Qwen routed-expert `LoopStep` path.
+    /// Structural profile for a routed-expert `LoopStep` path.
     #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-    pub(crate) const fn qwen_routed_step(
+    pub(crate) const fn routed_step(
         routed_layers: usize,
         experts_per_layer: usize,
         top_k: usize,
+        activation: MoeActivationKind,
+        has_gated_shared_expert: bool,
         pooled: bool,
     ) -> Self {
         Self {
             routed_layers,
             experts_per_layer,
             top_k,
-            activation: MoeActivationKind::Swiglu,
-            has_gated_shared_expert: true,
-            execution_host: if pooled {
-                MoeExecutionHost::PooledLoopStep
-            } else {
-                MoeExecutionHost::SoloLoopStep
-            },
-            staging_backend: MoeColdStagingBackend::FixedColdStageBank,
-            progressive_kv_active: true,
-        }
-    }
-
-    /// Structural profile for the Raon-1 routed-expert `LoopStep` path.
-    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-    pub(crate) const fn raon_routed_step(
-        routed_layers: usize,
-        experts_per_layer: usize,
-        top_k: usize,
-        pooled: bool,
-    ) -> Self {
-        Self {
-            routed_layers,
-            experts_per_layer,
-            top_k,
-            activation: MoeActivationKind::Situ,
-            has_gated_shared_expert: false,
+            activation,
+            has_gated_shared_expert,
             execution_host: if pooled {
                 MoeExecutionHost::PooledLoopStep
             } else {
@@ -7228,12 +7206,40 @@ mod tests {
         assert_eq!(parse_compute_capability(Some("invalid")), None);
         assert_eq!(parse_compute_capability(None), None);
 
-        let qwen_pooled = MoeEvictStructuralProfile::qwen_routed_step(40, 256, 8, true);
-        let qwen_solo = MoeEvictStructuralProfile::qwen_routed_step(40, 256, 8, false);
+        let qwen_pooled = MoeEvictStructuralProfile::routed_step(
+            40,
+            256,
+            8,
+            MoeActivationKind::Swiglu,
+            true,
+            true,
+        );
+        let qwen_solo = MoeEvictStructuralProfile::routed_step(
+            40,
+            256,
+            8,
+            MoeActivationKind::Swiglu,
+            true,
+            false,
+        );
         let qwen_raw_stage = qwen_pooled.with_staging_backend(MoeColdStagingBackend::RawStagePool);
         let qwen_no_prog_kv = qwen_pooled.with_progressive_kv(false);
-        let qwen_other_layout = MoeEvictStructuralProfile::qwen_routed_step(48, 128, 8, true);
-        let raon_pooled = MoeEvictStructuralProfile::raon_routed_step(24, 128, 6, true);
+        let qwen_other_layout = MoeEvictStructuralProfile::routed_step(
+            48,
+            128,
+            8,
+            MoeActivationKind::Swiglu,
+            true,
+            true,
+        );
+        let raon_pooled = MoeEvictStructuralProfile::routed_step(
+            24,
+            128,
+            6,
+            MoeActivationKind::Situ,
+            false,
+            true,
+        );
         let inkling_packed = MoeEvictStructuralProfile::packed_other(20, 64, 4);
         let invalid_struct = MoeEvictStructuralProfile::packed_other(0, 64, 4);
 
