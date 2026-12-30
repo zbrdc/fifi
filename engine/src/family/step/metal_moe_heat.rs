@@ -69,6 +69,9 @@ fn layer_heat_key(visit: usize, forward: &Forward) -> Option<(Vec<String>, Optio
     match forward {
         Forward::Routed(names) => Some((names.stacks.to_vec(), Some(names.stacks[0].as_str()))),
         Forward::RoutedUngated { stacks, .. } => Some((stacks.to_vec(), Some(stacks[0].as_str()))),
+        Forward::RoutedUngatedLatent(names) => {
+            Some((names.stacks.to_vec(), Some(names.stacks[0].as_str())))
+        }
         Forward::StackedRouted => Some((vec![format!("__stacked_visit_{visit}")], None)),
         Forward::Dense(_) | Forward::DenseUngated { .. } | Forward::None => None,
     }
@@ -357,5 +360,46 @@ impl MetalMoeHeat {
             tracker.prefill_counts(),
         )
         .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::layer_heat_key;
+    use crate::family::step::recipe::{Forward, LatentUngatedNames};
+
+    #[test]
+    fn layer_heat_key_covers_routed_ungated_latent_and_non_routed_arms() {
+        let latent = Forward::RoutedUngatedLatent(Box::new(LatentUngatedNames {
+            shortcut: None,
+            router: "blk.1.ffn_gate_inp.weight".into(),
+            bias: "blk.1.exp_probs_b.bias".into(),
+            latent_down: "blk.1.ffn_down_latent.weight".into(),
+            routed_norm: "blk.1.ffn_routed_norm.weight".into(),
+            latent_up: "blk.1.ffn_up_latent.weight".into(),
+            stacks: [
+                "blk.1.ffn_up_exps.weight".into(),
+                "blk.1.ffn_down_exps.weight".into(),
+            ],
+            shared: None,
+            store_slot: 0,
+        }));
+        assert_eq!(
+            layer_heat_key(1, &latent),
+            Some((
+                vec![
+                    "blk.1.ffn_up_exps.weight".to_owned(),
+                    "blk.1.ffn_down_exps.weight".to_owned(),
+                ],
+                Some("blk.1.ffn_up_exps.weight"),
+            ))
+        );
+        let dense = Forward::DenseUngated {
+            up: "blk.0.ffn_up.weight".into(),
+            down: "blk.0.ffn_down.weight".into(),
+            clamp: 1.0,
+        };
+        assert_eq!(layer_heat_key(0, &dense), None);
+        assert_eq!(layer_heat_key(2, &Forward::None), None);
     }
 }
