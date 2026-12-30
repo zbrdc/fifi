@@ -1507,7 +1507,7 @@ fn plan_flash_next_demand(
     {
         let _ = budget;
         let index_format = QsaIndexFormat::from_env().map_err(|e| map_eng_err(engine, e))?;
-        return plan_flash_next_metal_gguf_demand(engine, &selected.path, index_format);
+        plan_flash_next_metal_gguf_demand(engine, &selected.path, index_format)
     }
 
     #[cfg(all(
