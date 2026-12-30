@@ -996,7 +996,7 @@ mod cuda_tests {
         use sha2::{Digest, Sha256};
         use std::time::Instant;
 
-        crate::server::trace::install_from_env();
+        crate::trace::install_from_env();
         let path = PathBuf::from(std::env::var("MUSE_GLIMMER_GGUF_FILE").unwrap());
         let dir = PathBuf::from(std::env::var("MUSE_GLIMMER_TOKENIZER_DIR").unwrap());
         let bundle =

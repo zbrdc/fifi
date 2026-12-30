@@ -63,7 +63,7 @@ fn lineage_full_greedy_replay() -> Result<(), EngError> {
             let file = open_file(&path);
             let (model, routing) = model_of(&file)?;
             let ctx = Rc::new(CudaContext::new()?);
-            let loaded = Box::leak(Box::new(load_model(&ctx, &file, &model)?));
+            let loaded = Rc::new(load_model(&ctx, &file, &model)?);
             let step = LoopStep::open_model(ctx, loaded, &model, routing, rows)?;
             CardStep::new(step, &file, &model)
         },
