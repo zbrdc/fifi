@@ -1777,13 +1777,13 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
     empty_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
     empty_l.push(str_arr("raon1.reasoning_effort.names", &["low"]));
     empty_l.push(u32_arr("raon1.reasoning_effort.layers", &[]));
-    assert!(rejection(open(&empty_l, &with_steer, spec)).contains("non-empty"));
+    assert!(rejection(open(&empty_l, &with_steer, spec)).contains("must not be empty"));
 
     let mut empty_n = base_kvs.clone();
     empty_n.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
     empty_n.push(str_arr("raon1.reasoning_effort.names", &[""]));
     empty_n.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
-    assert!(rejection(open(&empty_n, &with_steer, spec)).contains("1..=63"));
+    assert!(rejection(open(&empty_n, &with_steer, spec)).contains("invalid reasoning effort name"));
 
     let mut oob_l = base_kvs.clone();
     oob_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
