@@ -165,6 +165,38 @@ pub(crate) fn open_metal_pooled_sessions(
 impl ExecutorOps for MetalPartHost {
     type Session = DecodeSession;
 
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        self.serial.accounting_slot()
+    }
+
+    fn enforces_output_constraints(&self) -> bool {
+        self.serial.enforces_output_constraints()
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.serial.numerical_terms()
+    }
+
+    fn residency_degradation(&self) -> Option<String> {
+        self.serial.residency_degradation()
+    }
+
+    fn prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
+        self.serial.prefill_bank_report()
+    }
+
+    fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        self.serial.layer_visit_report()
+    }
+
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        self.serial.moe_heat_report()
+    }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.serial.moe_evict_report()
+    }
+
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
         self.serial.check_prompt(prompt_tokens)
     }
@@ -381,7 +413,7 @@ impl ExecutorOps for MetalPartHost {
     }
 
     fn dormant_report(&self) -> Option<DormantReport> {
-        None
+        self.serial.dormant_report()
     }
 
     fn kv_dtype_label(&self) -> Option<String> {
@@ -618,6 +650,42 @@ impl TokenStepper for MetalPartHost {
 
     fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
         self.serial.step().moe_heat_counts()
+    }
+
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        self.serial.step().accounting_slot()
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.serial.step().numerical_terms()
+    }
+
+    fn residency_degradation(&self) -> Option<String> {
+        self.serial.step().residency_degradation()
+    }
+
+    fn stepper_prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
+        self.serial.step().stepper_prefill_bank_report()
+    }
+
+    fn stepper_layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        self.serial.step().stepper_layer_visit_report()
+    }
+
+    fn dormant_report(&self) -> Option<DormantReport> {
+        self.serial.step().dormant_report()
+    }
+
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        self.serial.step().moe_heat_report()
+    }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.serial.step().moe_evict_report()
+    }
+
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.serial.step().kv_transform()
     }
 
     fn apply_cassette_op(
@@ -1078,6 +1146,26 @@ impl<S: SerialPartStepper> ExecutorOps for SerialPartHost<S> {
         self.serial.residency_degradation()
     }
 
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.serial.numerical_terms()
+    }
+
+    fn prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
+        self.serial.prefill_bank_report()
+    }
+
+    fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        self.serial.layer_visit_report()
+    }
+
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        self.serial.moe_heat_report()
+    }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.serial.moe_evict_report()
+    }
+
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
         self.serial.check_prompt(prompt_tokens)
     }
@@ -1403,6 +1491,42 @@ impl<S: SerialPartStepper> TokenStepper for SerialPartHost<S> {
 
     fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
         self.serial.step().moe_heat_counts()
+    }
+
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        self.serial.step().accounting_slot()
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.serial.step().numerical_terms()
+    }
+
+    fn residency_degradation(&self) -> Option<String> {
+        self.serial.step().residency_degradation()
+    }
+
+    fn stepper_prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
+        self.serial.step().stepper_prefill_bank_report()
+    }
+
+    fn stepper_layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        self.serial.step().stepper_layer_visit_report()
+    }
+
+    fn dormant_report(&self) -> Option<DormantReport> {
+        self.serial.step().dormant_report()
+    }
+
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        self.serial.step().moe_heat_report()
+    }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.serial.step().moe_evict_report()
+    }
+
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.serial.step().kv_transform()
     }
 
     fn apply_cassette_op(
@@ -4102,9 +4226,15 @@ mod tests {
 
     #[test]
     fn serial_part_host_forwards_cassette_budget_turn_end_and_embed_rows() {
+        use crate::family::execution_identity::NumericalTerms;
+        use crate::family::kv_format::KvTransformMeta;
+        use crate::family::mem::accounting_report::AccountingSlot;
+        use crate::family::mem::moe_evict::MoeEvictReport;
+        use crate::family::mem::moe_heat::MoeHeatReport;
         use crate::family::step::cassette::{
             CassetteApplyOutcome, CassetteRegistry, CassetteSelectOp, CassetteSelectReply,
         };
+        use crate::sched::job::{LayerVisitReport, PrefillBankReport};
         use std::sync::Mutex;
 
         struct RecordingStepper {
@@ -4113,10 +4243,53 @@ mod tests {
             turn_ends: Vec<bool>,
             embed_calls: usize,
             cassette_calls: usize,
+            slot: AccountingSlot,
+            terms: NumericalTerms,
+            bank: PrefillBankReport,
+            visits: LayerVisitReport,
+            dormant: DormantReport,
+            heat: MoeHeatReport,
+            evict: MoeEvictReport,
         }
 
         impl TokenStepper for RecordingStepper {
             const OPERATION: &'static str = "recording serial step";
+
+            fn accounting_slot(&self) -> Option<AccountingSlot> {
+                Some(self.slot.clone())
+            }
+
+            fn numerical_terms(&self) -> Option<NumericalTerms> {
+                Some(self.terms.clone())
+            }
+
+            fn residency_degradation(&self) -> Option<String> {
+                Some("recording-degraded".to_owned())
+            }
+
+            fn stepper_prefill_bank_report(&self) -> Option<PrefillBankReport> {
+                Some(self.bank.clone())
+            }
+
+            fn stepper_layer_visit_report(&self) -> Option<LayerVisitReport> {
+                Some(self.visits)
+            }
+
+            fn dormant_report(&self) -> Option<DormantReport> {
+                Some(self.dormant)
+            }
+
+            fn moe_heat_report(&self) -> Option<MoeHeatReport> {
+                Some(self.heat)
+            }
+
+            fn moe_evict_report(&self) -> Option<MoeEvictReport> {
+                Some(self.evict)
+            }
+
+            fn kv_transform(&self) -> KvTransformMeta {
+                KvTransformMeta::FWHT_Q8_D256
+            }
 
             fn feed(&mut self, _token: u32) -> Result<()> {
                 self.fed += 1;
@@ -4228,6 +4401,35 @@ mod tests {
             }
         }
 
+        let slot = AccountingSlot::new();
+        let terms = NumericalTerms {
+            weights: Some("recording-weights".to_owned()),
+            ..Default::default()
+        };
+        let bank = PrefillBankReport {
+            passes: 3,
+            misses: 7,
+            ..Default::default()
+        };
+        let visits = LayerVisitReport {
+            passes: 2,
+            logical_visits: 16,
+            ..Default::default()
+        };
+        let dormant = DormantReport {
+            mode: "recording",
+            blocks_demoted: 4,
+            ..Default::default()
+        };
+        let heat = MoeHeatReport {
+            decode_tokens: 9,
+            ..Default::default()
+        };
+        let evict = MoeEvictReport {
+            enabled: true,
+            evicted_experts: 5,
+            ..Default::default()
+        };
         let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0);
         let serial = SerialDecode::new(
             RecordingStepper {
@@ -4236,6 +4438,13 @@ mod tests {
                 turn_ends: Vec::new(),
                 embed_calls: 0,
                 cassette_calls: 0,
+                slot: slot.clone(),
+                terms: terms.clone(),
+                bank: bank.clone(),
+                visits,
+                dormant,
+                heat,
+                evict,
             },
             vec![0],
             8,
@@ -4262,6 +4471,58 @@ mod tests {
         assert_eq!(TokenStepper::fed(&host), 2);
         TokenStepper::on_turn_end(&mut host, true);
         assert_eq!(host.serial.step().turn_ends, vec![true]);
+
+        slot.mark_dirty();
+        assert!(
+            TokenStepper::accounting_slot(&host)
+                .expect("token accounting_slot")
+                .take_dirty()
+        );
+        assert!(!slot.take_dirty());
+        slot.mark_dirty();
+        assert!(
+            ExecutorOps::accounting_slot(&host)
+                .expect("exec accounting_slot")
+                .take_dirty()
+        );
+        assert!(!slot.take_dirty());
+        assert_eq!(TokenStepper::numerical_terms(&host).as_ref(), Some(&terms));
+        assert_eq!(ExecutorOps::numerical_terms(&host).as_ref(), Some(&terms));
+        assert_eq!(
+            TokenStepper::residency_degradation(&host).as_deref(),
+            Some("recording-degraded")
+        );
+        assert_eq!(
+            ExecutorOps::residency_degradation(&host).as_deref(),
+            Some("recording-degraded")
+        );
+        assert_eq!(
+            TokenStepper::stepper_prefill_bank_report(&host).as_ref(),
+            Some(&bank)
+        );
+        assert_eq!(
+            ExecutorOps::prefill_bank_report(&host).as_ref(),
+            Some(&bank)
+        );
+        assert_eq!(
+            TokenStepper::stepper_layer_visit_report(&host),
+            Some(visits)
+        );
+        assert_eq!(ExecutorOps::layer_visit_report(&host), Some(visits));
+        assert_eq!(TokenStepper::dormant_report(&host), Some(dormant));
+        assert_eq!(ExecutorOps::dormant_report(&host), Some(dormant));
+        assert_eq!(TokenStepper::moe_heat_report(&host), Some(heat));
+        assert_eq!(ExecutorOps::moe_heat_report(&host), Some(heat));
+        assert_eq!(TokenStepper::moe_evict_report(&host), Some(evict));
+        assert_eq!(ExecutorOps::moe_evict_report(&host), Some(evict));
+        assert_eq!(
+            TokenStepper::kv_transform(&host),
+            KvTransformMeta::FWHT_Q8_D256
+        );
+        assert_eq!(
+            ExecutorOps::kv_transform(&host),
+            KvTransformMeta::FWHT_Q8_D256
+        );
 
         let op = CassetteSelectOp {
             registry: Arc::new(Mutex::new(CassetteRegistry::new())),
@@ -4312,6 +4573,19 @@ mod tests {
         assert_eq!(direct_exec_op.generation_after, 2);
 
         let (mut pooled, _s0) = open_serial_pooled_sessions(host, 2, true).expect("open pooled");
+        assert_eq!(ExecutorOps::numerical_terms(&pooled).as_ref(), Some(&terms));
+        assert_eq!(
+            ExecutorOps::residency_degradation(&pooled).as_deref(),
+            Some("recording-degraded")
+        );
+        assert_eq!(
+            ExecutorOps::prefill_bank_report(&pooled).as_ref(),
+            Some(&bank)
+        );
+        assert_eq!(ExecutorOps::layer_visit_report(&pooled), Some(visits));
+        assert_eq!(ExecutorOps::dormant_report(&pooled), Some(dormant));
+        assert_eq!(ExecutorOps::moe_heat_report(&pooled), Some(heat));
+        assert_eq!(ExecutorOps::moe_evict_report(&pooled), Some(evict));
         let pooled_op = ExecutorOps::apply_cassette(&mut pooled, &op);
         assert!(pooled_op.invalidated);
         assert!(pooled_op.active_after);
@@ -5942,6 +6216,18 @@ mod tests {
             0,
             "post-swap restore must miss cleared anchors"
         );
+
+        let expected_terms = TokenStepper::numerical_terms(&host);
+        assert!(
+            expected_terms.is_some(),
+            "MetalTokenStepper emits numerical_terms"
+        );
+        assert!(!ExecutorOps::enforces_output_constraints(&host));
+        assert_eq!(ExecutorOps::numerical_terms(&host), expected_terms);
+        let (pooled, _s0) =
+            PooledSessions::new(host, DecodeSession::default(), 1, true).expect("open pooled");
+        assert!(!ExecutorOps::enforces_output_constraints(&pooled));
+        assert_eq!(ExecutorOps::numerical_terms(&pooled), expected_terms);
     }
 
     #[test]

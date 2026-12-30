@@ -6305,6 +6305,18 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::numerical_terms(&self.step)
     }
 
+    fn residency_degradation(&self) -> Option<String> {
+        ExecutorOps::residency_degradation(&self.step)
+    }
+
+    fn prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
+        ExecutorOps::prefill_bank_report(&self.step)
+    }
+
+    fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        ExecutorOps::layer_visit_report(&self.step)
+    }
+
     fn kv_dtype_label(&self) -> Option<String> {
         ExecutorOps::kv_dtype_label(&self.step)
     }
@@ -7296,6 +7308,9 @@ mod tests {
         prefix_store_active_override: Option<bool>,
         embed_rows_supported: bool,
         embed_row_calls: Vec<(usize, usize)>,
+        residency_degradation_override: Option<String>,
+        prefill_bank_report_override: Option<crate::sched::job::PrefillBankReport>,
+        layer_visit_report_override: Option<crate::sched::job::LayerVisitReport>,
     }
 
     impl Fake {
@@ -7385,6 +7400,9 @@ mod tests {
                 prefix_store_active_override: None,
                 embed_rows_supported: false,
                 embed_row_calls: Vec::new(),
+                residency_degradation_override: None,
+                prefill_bank_report_override: None,
+                layer_visit_report_override: None,
             }
         }
 
@@ -7485,6 +7503,18 @@ mod tests {
 
         fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
             self.accounting.clone()
+        }
+
+        fn residency_degradation(&self) -> Option<String> {
+            self.residency_degradation_override.clone()
+        }
+
+        fn prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
+            self.prefill_bank_report_override.clone()
+        }
+
+        fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+            self.layer_visit_report_override
         }
 
         fn enforces_output_constraints(&self) -> bool {
@@ -14818,5 +14848,34 @@ mod tests {
             .expect("RowStep feed_embed_rows");
         assert_eq!(fake.embed_row_calls, vec![(4, 2)]);
         assert_eq!(fake.running.fed, 2);
+    }
+
+    #[test]
+    fn pooled_sessions_forwards_residency_and_report_metadata() {
+        let mut fake = Fake::new(false);
+        let bank = crate::sched::job::PrefillBankReport {
+            passes: 4,
+            misses: 2,
+            ..Default::default()
+        };
+        let visits = crate::sched::job::LayerVisitReport {
+            passes: 3,
+            logical_visits: 12,
+            ..Default::default()
+        };
+        fake.residency_degradation_override = Some("pooled-degraded".to_owned());
+        fake.prefill_bank_report_override = Some(bank.clone());
+        fake.layer_visit_report_override = Some(visits);
+        let (pooled, _s0) =
+            PooledSessions::new(fake, DecodeSession::default(), 2, true).expect("open pooled");
+        assert_eq!(
+            ExecutorOps::residency_degradation(&pooled).as_deref(),
+            Some("pooled-degraded")
+        );
+        assert_eq!(
+            ExecutorOps::prefill_bank_report(&pooled).as_ref(),
+            Some(&bank)
+        );
+        assert_eq!(ExecutorOps::layer_visit_report(&pooled), Some(visits));
     }
 }
