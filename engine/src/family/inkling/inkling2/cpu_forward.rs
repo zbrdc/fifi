@@ -1157,7 +1157,9 @@ impl CpuForward {
         positions: &[usize],
         tokens: &[u32],
     ) -> Result<Option<Vec<Vec<f32>>>, EngError> {
-        use crate::family::inkling::metal_decode::{VisitConvTails, resident_decode_enabled};
+        use crate::family::inkling::metal_decode::{
+            ExportedVisitConvs, VisitConvTails, resident_decode_enabled,
+        };
         if !resident_decode_enabled() || !self.taps.is_empty() {
             return Ok(None);
         }
@@ -1177,7 +1179,7 @@ impl CpuForward {
             .iter()
             .map(|&id| self.embed(id).map(Stream::into_current))
             .collect::<Result<_, _>>()?;
-        let owned_tails: Vec<Option<Vec<[Vec<Vec<f32>>; 4]>>> = parts
+        let owned_tails: Vec<Option<ExportedVisitConvs>> = parts
             .iter()
             .zip(states.iter())
             .map(|(part, st)| {
