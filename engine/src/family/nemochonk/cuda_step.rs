@@ -23,9 +23,10 @@ use crate::family::step::attend::dsa;
 use crate::family::step::delta::{self, DeltaNames, DeltaRows, DeltaState, RuleNames};
 use crate::family::step::expert_store_ungated::{
     UngatedExpertStore, UngatedLayerNames, UngatedScratch, UngatedStoreConfig,
-    plan_resident_layers_with_stage,
+    execute_ungated_cuda_cassette_op, plan_resident_layers_with_stage,
 };
 use crate::family::step::ffn;
+use crate::family::step::moe_heat_gpu::{StepMoeHeat, moe_heat_counts_from_map};
 use crate::family::step::rows::{Out, Rows, StepIo};
 use crate::family::step::site::StaticHyper;
 use crate::family::step::stepper::compact_row_from_device_range;
@@ -167,6 +168,7 @@ pub(crate) struct CudaStep {
     sparse_caches: Vec<SparseCache>,
     sc: Scratch,
     experts: UngatedExpertStore,
+    moe_heat: Option<StepMoeHeat>,
     weights: CudaWeights,
     derived: CudaWeights,
     _ledger: Arc<ResourceLedger>,
@@ -617,6 +619,10 @@ impl CudaStep {
 
         let q_w = g.heads * g.head_dim;
         let kv_w = g.kv_heads * g.head_dim;
+        let kv_bytes_per_cell = (sp_count as u64)
+            .saturating_mul((kv_w.saturating_mul(2).saturating_add(g.dsa_head_dim)) as u64)
+            .saturating_mul(F32 as u64);
+        let moe_heat = experts.open_moe_heat(&ctx, FAMILY, kv_bytes_per_cell)?;
         let idx_q_w = g.dsa_heads * g.dsa_head_dim;
         let inner = g.inner();
         let conv_dim = g.conv_dim();
@@ -722,6 +728,7 @@ impl CudaStep {
             weights,
             derived,
             experts,
+            moe_heat,
             _ledger: ledger,
             blocks,
             gdp_rings,
@@ -1100,6 +1107,17 @@ impl CudaStep {
                         self.sc.router_ids.range(0, n * g.top_k * I32)?,
                         self.sc.router_weights.range(0, n * g.top_k * F32)?,
                     )?)?;
+                    if let Some(heat) = &self.moe_heat {
+                        heat.observe_ids(
+                            &self.ctx,
+                            &self.stream,
+                            *slot,
+                            !want_logits,
+                            n,
+                            g.top_k,
+                            &self.sc.router_ids,
+                        )?;
+                    }
                     io.ctx.quantize_q8_1_rows(
                         &self.stream,
                         QuantizeCall {
@@ -1193,6 +1211,9 @@ impl CudaStep {
             }
         }
 
+        if let Some(heat) = &self.moe_heat {
+            heat.on_step_end(&self.ctx, &self.stream, !want_logits)?;
+        }
         self.pos = end_pos;
         if !want_logits {
             return Ok(());
@@ -1427,6 +1448,32 @@ impl TokenStepper for CudaStep {
 
     fn kept_generation(&self) -> u64 {
         self.generation
+    }
+
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        moe_heat_counts_from_map(
+            self.moe_heat.as_ref(),
+            &self.ctx,
+            &self.stream,
+            &self.experts.layer_map(),
+        )
+    }
+
+    fn apply_cassette_op(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        let outcome = execute_ungated_cuda_cassette_op(
+            &self.ctx,
+            &self.stream,
+            &self.weights,
+            &mut self.experts,
+            op,
+        );
+        if outcome.invalidated {
+            self.generation = self.generation.wrapping_add(1).max(1);
+        }
+        outcome
     }
 }
 

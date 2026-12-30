@@ -26,7 +26,17 @@ use crate::family::mem::resource_ledger::{
     parse_tristate_switch, resolve_qualified_switch,
 };
 use crate::family::mem::{CUDA_HOST_STAGING_RESERVE, CUDA_UNGATED_RING_SLOTS, HostFacts};
+#[cfg(target_os = "linux")]
+use crate::family::project::cuda::{CudaWeight, CudaWeights};
+#[cfg(target_os = "linux")]
+use crate::family::step::cassette::{
+    CassetteApplyOutcome, CassetteBackend, CassetteEntry, CassetteManifest, CassetteSelectOp,
+    CassetteTargetMetadata, CudaCassetteBackend,
+};
+use crate::family::step::moe_heat_gpu::StepMoeHeat;
 use crate::family::step::rows::{Rows, StepIo};
+#[cfg(target_os = "linux")]
+use crate::kernels::cuda::BufferBacking;
 use crate::kernels::cuda::resident::block_ops::BlockOp;
 use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
@@ -35,6 +45,8 @@ use crate::kernels::cuda::{
     CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceEvent, DeviceStream, ExpertBank,
     ExpertBankGeometry, NativeWeight, PinnedBuf, QuantTensor,
 };
+#[cfg(target_os = "linux")]
+use crate::weights::MetaValue;
 use crate::weights::{GgufType, GgufWeights, page_cache};
 
 const F32: usize = size_of::<f32>();
@@ -857,6 +869,232 @@ impl UngatedExpertStore {
         self.layers.len()
     }
 
+    /// Maps dense routed-layer indices to physical GGUF block indices parsed from `names.up`.
+    /// Uses dense `0..layers.len()` for non-unique or non-numeric `blk.<N>` prefixes.
+    pub(crate) fn layer_map(&self) -> Vec<usize> {
+        let names: Vec<&str> = self.layers.iter().map(|l| l.names.up.as_str()).collect();
+        layer_map_from_names(&names)
+    }
+
+    /// Opens the shared step-level MoE heat observer for this store's routed layers.
+    pub(crate) fn open_moe_heat(
+        &self,
+        ctx: &CudaContext,
+        family: &str,
+        kv_bytes_per_cell: u64,
+    ) -> Result<Option<StepMoeHeat>, EngError> {
+        if self.layers.is_empty() {
+            return Ok(None);
+        }
+        let total_routed_bytes = self.layers.iter().fold(0u64, |acc, layer| {
+            acc.saturating_add(layer.total_bytes(self.cfg.experts))
+        });
+        let total_experts = (self.layers.len() as u64)
+            .saturating_mul(self.cfg.experts as u64)
+            .max(1);
+        let mean_expert_bytes = (total_routed_bytes / total_experts).max(1);
+        StepMoeHeat::open_with_default_granule(
+            ctx,
+            family,
+            self.layers.len(),
+            self.cfg.experts,
+            self.cfg.top_k,
+            mean_expert_bytes,
+            kv_bytes_per_cell.max(1),
+            false,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gguf_architecture(&self) -> Option<&str> {
+        match self.gguf.header().meta("general.architecture") {
+            Some(MetaValue::String(arch)) => Some(arch.as_str()),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_cassette_layer(&self, tensor: &str) -> Option<(usize, usize)> {
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if layer.names.up == tensor {
+                return Some((layer_idx, 0));
+            }
+            if layer.names.down == tensor {
+                return Some((layer_idx, 1));
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn validate_cassette_entry(&self, entry: &CassetteEntry) -> Result<bool, EngError> {
+        let Some((layer_idx, stack_idx)) = self.resolve_cassette_layer(&entry.tensor) else {
+            return Ok(false);
+        };
+        let layer = &self.layers[layer_idx];
+        let offset = check_cassette_slice_bounds(
+            &entry.tensor,
+            entry.slot,
+            entry.byte_len,
+            &entry.tensor_type,
+            layer.slice_bytes[stack_idx],
+            layer.quant[stack_idx],
+            self.cfg.experts,
+        )?;
+        let end = offset
+            .checked_add(entry.byte_len)
+            .ok_or_else(|| EngError::BadRequest("cassette slice end overflow".into()))?;
+        match &layer.backing {
+            LayerBacking::Resident(pair) | LayerBacking::HostMapped(pair) => {
+                let buf = pair[stack_idx].buffer();
+                if !matches!(
+                    buf.backing(),
+                    BufferBacking::Device | BufferBacking::HostMapped
+                ) {
+                    return Err(EngError::BadRequest(format!(
+                        "cassette slice IO over {} buffers is not supported yet for {}",
+                        buf.backing().label(),
+                        entry.tensor
+                    )));
+                }
+                if end > buf.bytes() {
+                    return Err(EngError::BadRequest(format!(
+                        "cassette slice {}[{}] ({offset}..{end}) exceeds buffer length {}",
+                        entry.tensor,
+                        entry.slot,
+                        buf.bytes()
+                    )));
+                }
+            }
+            LayerBacking::HostPinned(pair) => {
+                if end > pair[stack_idx].len() {
+                    return Err(EngError::BadRequest(format!(
+                        "cassette slice {}[{}] ({offset}..{end}) exceeds pinned buffer length {}",
+                        entry.tensor,
+                        entry.slot,
+                        pair[stack_idx].len()
+                    )));
+                }
+            }
+            LayerBacking::Disk => {
+                return Err(EngError::BadRequest(format!(
+                    "cassette tensor {} is Disk-backed (read-only); resident, host-mapped, or host-pinned backing required",
+                    entry.tensor
+                )));
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_cassette_slice(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        synced: &mut bool,
+        entry: &CassetteEntry,
+        out: &mut [u8],
+    ) -> Result<bool, EngError> {
+        let Some((layer_idx, stack_idx)) = self.resolve_cassette_layer(&entry.tensor) else {
+            return Ok(false);
+        };
+        self.validate_cassette_entry(entry)?;
+        if out.len() != entry.byte_len {
+            return Err(EngError::BadRequest(format!(
+                "cassette read buffer length {} does not match entry byte_len {}",
+                out.len(),
+                entry.byte_len
+            )));
+        }
+        let offset = entry
+            .slot
+            .checked_mul(entry.byte_len)
+            .ok_or_else(|| EngError::BadRequest("cassette slot offset overflow".into()))?;
+        if !*synced {
+            stream.synchronize()?;
+            *synced = true;
+        }
+        let is_pinned = matches!(self.layers[layer_idx].backing, LayerBacking::HostPinned(_));
+        if is_pinned && let Some(stages) = self.stages.as_mut() {
+            stages.drain();
+        }
+        let copy_stream = self.stages.as_ref().map(|s| &s.copy_stream);
+        match &mut self.layers[layer_idx].backing {
+            LayerBacking::Resident(pair) | LayerBacking::HostMapped(pair) => {
+                ctx.download_range(pair[stack_idx].buffer().range(offset, entry.byte_len)?, out)?;
+            }
+            LayerBacking::HostPinned(pair) => {
+                if let Some(cs) = copy_stream {
+                    pair[stack_idx].complete(cs)?;
+                }
+                pair[stack_idx].read(offset, out)?;
+            }
+            LayerBacking::Disk => {
+                return Err(EngError::BadRequest(format!(
+                    "cassette tensor {} is Disk-backed (read-only); resident, host-mapped, or host-pinned backing required",
+                    entry.tensor
+                )));
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_cassette_slice(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        synced: &mut bool,
+        entry: &CassetteEntry,
+        data: &[u8],
+    ) -> Result<bool, EngError> {
+        let Some((layer_idx, stack_idx)) = self.resolve_cassette_layer(&entry.tensor) else {
+            return Ok(false);
+        };
+        self.validate_cassette_entry(entry)?;
+        if data.len() != entry.byte_len {
+            return Err(EngError::BadRequest(format!(
+                "cassette write buffer length {} does not match entry byte_len {}",
+                data.len(),
+                entry.byte_len
+            )));
+        }
+        let offset = entry
+            .slot
+            .checked_mul(entry.byte_len)
+            .ok_or_else(|| EngError::BadRequest("cassette slot offset overflow".into()))?;
+        if !*synced {
+            stream.synchronize()?;
+            *synced = true;
+        }
+        let is_pinned = matches!(self.layers[layer_idx].backing, LayerBacking::HostPinned(_));
+        if is_pinned && let Some(stages) = self.stages.as_mut() {
+            stages.drain();
+        }
+        let copy_stream = self.stages.as_ref().map(|s| &s.copy_stream);
+        match &mut self.layers[layer_idx].backing {
+            LayerBacking::Resident(pair) | LayerBacking::HostMapped(pair) => {
+                ctx.upload_at(pair[stack_idx].buffer(), offset, data)?;
+            }
+            LayerBacking::HostPinned(pair) => {
+                if let Some(cs) = copy_stream {
+                    pair[stack_idx].complete(cs)?;
+                }
+                pair[stack_idx].fill_range(offset, data.len(), |dst| {
+                    dst.copy_from_slice(data);
+                    Ok(())
+                })?;
+            }
+            LayerBacking::Disk => {
+                return Err(EngError::BadRequest(format!(
+                    "cassette tensor {} is Disk-backed (read-only); resident, host-mapped, or host-pinned backing required",
+                    entry.tensor
+                )));
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn resident_layer_count(&self) -> usize {
         self.layers
             .iter()
@@ -1315,6 +1553,260 @@ impl Drop for UngatedExpertStore {
     }
 }
 
+fn parse_blk_layer(stack_name: &str) -> Option<usize> {
+    let rest = stack_name.strip_prefix("blk.")?;
+    let digits = rest.split('.').next()?;
+    digits.parse::<usize>().ok()
+}
+
+fn layer_map_from_names(names: &[&str]) -> Vec<usize> {
+    let mut parsed = Vec::with_capacity(names.len());
+    let mut seen = std::collections::HashSet::with_capacity(names.len());
+    for name in names {
+        match parse_blk_layer(name) {
+            Some(idx) if seen.insert(idx) => parsed.push(idx),
+            _ => return (0..names.len()).collect(),
+        }
+    }
+    parsed
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn check_cassette_slice_bounds(
+    entry_tensor: &str,
+    entry_slot: usize,
+    entry_byte_len: usize,
+    entry_type: &str,
+    slice_bytes: usize,
+    quant: GgufType,
+    experts: usize,
+) -> Result<usize, EngError> {
+    if entry_byte_len == 0 {
+        return Err(EngError::BadRequest(format!(
+            "cassette slice {entry_tensor} has zero length"
+        )));
+    }
+    if entry_slot >= experts {
+        return Err(EngError::BadRequest(format!(
+            "cassette slice {entry_tensor}[{entry_slot}] exceeds expert_count {experts}"
+        )));
+    }
+    if entry_byte_len != slice_bytes {
+        return Err(EngError::BadRequest(format!(
+            "cassette slice {entry_tensor} byte_len mismatch: manifest says {entry_byte_len}, engine holds {slice_bytes}"
+        )));
+    }
+    if !quant.name().eq_ignore_ascii_case(entry_type) {
+        return Err(EngError::BadRequest(format!(
+            "cassette tensor {entry_tensor} dtype mismatch: manifest says {entry_type}, engine holds {}",
+            quant.name()
+        )));
+    }
+    entry_slot
+        .checked_mul(entry_byte_len)
+        .and_then(|off| off.checked_add(entry_byte_len).map(|_| off))
+        .ok_or_else(|| EngError::BadRequest("cassette slice offset overflow".into()))
+}
+
+#[cfg(target_os = "linux")]
+fn validate_dense_cassette_entry<'a>(
+    weights: &'a CudaWeights,
+    target_experts: Option<usize>,
+    entry: &CassetteEntry,
+) -> Result<(&'a DeviceBuffer, usize), EngError> {
+    let (buf, weight_type_name, weight_experts) = match weights.get(&entry.tensor) {
+        Some(CudaWeight::Native { weight, .. }) => (
+            weight.buffer(),
+            weight.quant().gguf().name(),
+            weight.experts(),
+        ),
+        Some(CudaWeight::Raw { ty, buffer, .. }) => (buffer, ty.name(), None),
+        Some(CudaWeight::Tiled { .. }) => {
+            return Err(EngError::BadRequest(format!(
+                "cassette tensor {} uses tiled layout; native block layout required",
+                entry.tensor
+            )));
+        }
+        None => {
+            return Err(EngError::BadRequest(format!(
+                "cassette tensor {} not loaded on this engine",
+                entry.tensor
+            )));
+        }
+    };
+    if !matches!(
+        buf.backing(),
+        BufferBacking::Device | BufferBacking::HostMapped
+    ) {
+        return Err(EngError::BadRequest(format!(
+            "cassette slice IO over {} buffers is not supported yet for {}",
+            buf.backing().label(),
+            entry.tensor
+        )));
+    }
+    if entry.byte_len == 0 {
+        return Err(EngError::BadRequest(format!(
+            "cassette slice {} has zero length",
+            entry.tensor
+        )));
+    }
+    if !weight_type_name.eq_ignore_ascii_case(&entry.tensor_type) {
+        return Err(EngError::BadRequest(format!(
+            "cassette tensor {} dtype mismatch: manifest says {}, engine holds {weight_type_name}",
+            entry.tensor, entry.tensor_type
+        )));
+    }
+    if let Some(experts) = target_experts.or(weight_experts) {
+        let expected_bytes = entry.byte_len.checked_mul(experts).ok_or_else(|| {
+            EngError::BadRequest("cassette expected tensor byte length overflow".into())
+        })?;
+        if experts == 0 || entry.slot >= experts || buf.bytes() != expected_bytes {
+            return Err(EngError::BadRequest(format!(
+                "cassette tensor {} size mismatch: engine holds {} bytes, expected {expected_bytes} ({experts} experts * {})",
+                entry.tensor,
+                buf.bytes(),
+                entry.byte_len
+            )));
+        }
+    }
+    let offset = entry
+        .slot
+        .checked_mul(entry.byte_len)
+        .ok_or_else(|| EngError::BadRequest("cassette slot offset overflow".into()))?;
+    let end = offset
+        .checked_add(entry.byte_len)
+        .ok_or_else(|| EngError::BadRequest("cassette slice end overflow".into()))?;
+    if end > buf.bytes() {
+        return Err(EngError::BadRequest(format!(
+            "cassette slice {}[{}] ({offset}..{end}) exceeds buffer length {}",
+            entry.tensor,
+            entry.slot,
+            buf.bytes()
+        )));
+    }
+    Ok((buf, offset))
+}
+
+#[cfg(target_os = "linux")]
+struct UngatedCudaCassetteBackend<'a> {
+    ctx: &'a CudaContext,
+    stream: &'a DeviceStream,
+    weights: &'a CudaWeights,
+    experts: &'a mut UngatedExpertStore,
+    target: CassetteTargetMetadata,
+    synced: bool,
+    invalidated: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl UngatedCudaCassetteBackend<'_> {
+    fn ensure_synced(&mut self) -> Result<(), EngError> {
+        if !self.synced {
+            self.stream.synchronize()?;
+            self.synced = true;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CassetteBackend for UngatedCudaCassetteBackend<'_> {
+    fn validate_manifest(&self, manifest: &CassetteManifest) -> Result<(), EngError> {
+        let mut ignored = || {};
+        let dense = CudaCassetteBackend::new(
+            self.ctx,
+            self.stream,
+            self.weights,
+            None,
+            self.target.clone(),
+            &mut ignored,
+        );
+        dense.validate_manifest(manifest)?;
+        for entry in &manifest.entries {
+            if !self.experts.validate_cassette_entry(entry)? {
+                validate_dense_cassette_entry(self.weights, self.target.expert_count, entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_slice(&mut self, entry: &CassetteEntry, out: &mut [u8]) -> Result<(), EngError> {
+        if self
+            .experts
+            .read_cassette_slice(self.ctx, self.stream, &mut self.synced, entry, out)?
+        {
+            return Ok(());
+        }
+        let (buf, offset) =
+            validate_dense_cassette_entry(self.weights, self.target.expert_count, entry)?;
+        if out.len() != entry.byte_len {
+            return Err(EngError::BadRequest(format!(
+                "cassette read buffer length {} does not match entry byte_len {}",
+                out.len(),
+                entry.byte_len
+            )));
+        }
+        self.ensure_synced()?;
+        self.ctx
+            .download_range(buf.range(offset, entry.byte_len)?, out)
+    }
+
+    fn write_slice(&mut self, entry: &CassetteEntry, data: &[u8]) -> Result<(), EngError> {
+        if self.experts.write_cassette_slice(
+            self.ctx,
+            self.stream,
+            &mut self.synced,
+            entry,
+            data,
+        )? {
+            return Ok(());
+        }
+        let (buf, offset) =
+            validate_dense_cassette_entry(self.weights, self.target.expert_count, entry)?;
+        if data.len() != entry.byte_len {
+            return Err(EngError::BadRequest(format!(
+                "cassette write buffer length {} does not match entry byte_len {}",
+                data.len(),
+                entry.byte_len
+            )));
+        }
+        self.ensure_synced()?;
+        self.ctx.upload_at(buf, offset, data)
+    }
+
+    fn invalidate_after_swap(&mut self) {
+        self.invalidated = true;
+    }
+}
+
+/// Runs a step-boundary MoE cassette switch over an [`UngatedExpertStore`] and dense weights.
+///
+/// Validates all entries before any revert or write. Rejects Disk-backed layers, tiled layouts,
+/// VMM buffers, and shape or dtype mismatches without mutating state.
+#[cfg(target_os = "linux")]
+pub(crate) fn execute_ungated_cuda_cassette_op(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    weights: &CudaWeights,
+    experts: &mut UngatedExpertStore,
+    op: &CassetteSelectOp,
+) -> CassetteApplyOutcome {
+    let target =
+        CassetteTargetMetadata::new(experts.gguf_architecture(), Some(experts.cfg.experts));
+    let mut backend = UngatedCudaCassetteBackend {
+        ctx,
+        stream,
+        weights,
+        experts,
+        target,
+        synced: false,
+        invalidated: false,
+    };
+    let mut outcome = op.execute_outcome(&mut backend);
+    outcome.invalidated |= backend.invalidated;
+    outcome
+}
+
 fn pin_cold_layer(
     ctx: &CudaContext,
     gguf: &GgufWeights,
@@ -1754,5 +2246,411 @@ mod tests {
         assert!(resolve_host_mapped(Some("true")));
         assert!(resolve_host_mapped(Some("on")));
         assert!(!resolve_host_mapped(Some("bogus")));
+    }
+
+    #[test]
+    fn layer_map_from_names_parses_unique_blk_indices_and_falls_back() {
+        assert_eq!(
+            layer_map_from_names(&["blk.3.ffn_up_exps.weight", "blk.7.ffn_up_exps.weight"]),
+            vec![3, 7]
+        );
+        assert_eq!(
+            layer_map_from_names(&["blk.3.ffn_up_exps.weight", "blk.3.ffn_up_exps.weight"]),
+            vec![0, 1]
+        );
+        assert_eq!(
+            layer_map_from_names(&["layer_a.up", "blk.4.ffn_up_exps.weight"]),
+            vec![0, 1]
+        );
+        assert!(layer_map_from_names(&[]).is_empty());
+    }
+
+    #[test]
+    fn check_cassette_slice_bounds_rejects_invalid_entries() {
+        assert_eq!(
+            check_cassette_slice_bounds(
+                "blk.0.ffn_up_exps.weight",
+                2,
+                1088,
+                "q8_0",
+                1088,
+                GgufType::Q80,
+                4
+            )
+            .unwrap(),
+            2176
+        );
+        assert!(
+            check_cassette_slice_bounds(
+                "blk.0.ffn_up_exps.weight",
+                0,
+                0,
+                "Q8_0",
+                1088,
+                GgufType::Q80,
+                4
+            )
+            .is_err()
+        );
+        assert!(
+            check_cassette_slice_bounds(
+                "blk.0.ffn_up_exps.weight",
+                4,
+                1088,
+                "Q8_0",
+                1088,
+                GgufType::Q80,
+                4
+            )
+            .is_err()
+        );
+        assert!(
+            check_cassette_slice_bounds(
+                "blk.0.ffn_up_exps.weight",
+                1,
+                512,
+                "Q8_0",
+                1088,
+                GgufType::Q80,
+                4
+            )
+            .is_err()
+        );
+        assert!(
+            check_cassette_slice_bounds(
+                "blk.0.ffn_up_exps.weight",
+                1,
+                1088,
+                "Q4_K",
+                1088,
+                GgufType::Q80,
+                4
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_synthetic_ungated_gguf(
+        path: &std::path::Path,
+        arch: &str,
+        layers: usize,
+        experts: usize,
+        hidden: usize,
+        inter: usize,
+    ) {
+        let up_slice = (hidden / 32) * inter * 34;
+        let down_slice = (inter / 32) * hidden * 34;
+        let mut entries: Vec<(String, [u64; 3], Vec<u8>)> = Vec::new();
+        for l in 0..layers {
+            let mut up = vec![0u8; experts * up_slice];
+            let mut down = vec![0u8; experts * down_slice];
+            for (i, b) in up.iter_mut().enumerate() {
+                *b = ((l * 131 + i) & 0xff) as u8;
+            }
+            for (i, b) in down.iter_mut().enumerate() {
+                *b = ((l * 197 + i * 3) & 0xff) as u8;
+            }
+            entries.push((
+                format!("blk.{l}.ffn_up_exps.weight"),
+                [hidden as u64, inter as u64, experts as u64],
+                up,
+            ));
+            entries.push((
+                format!("blk.{l}.ffn_down_exps.weight"),
+                [inter as u64, hidden as u64, experts as u64],
+                down,
+            ));
+        }
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes()); // 1 KV entry: general.architecture
+        let key = "general.architecture";
+        out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes()); // GGUF string
+        out.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        out.extend_from_slice(arch.as_bytes());
+        for ((name, dims, _), &off) in entries.iter().zip(&offsets) {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&3u32.to_le_bytes());
+            for d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&8u32.to_le_bytes()); // Q8_0
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        let data_start = out.len();
+        for ((_, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if out.len() < at + payload.len() {
+                out.resize(at + payload.len(), 0);
+            }
+            out[at..at + payload.len()].copy_from_slice(payload);
+        }
+        std::fs::write(path, out).expect("write synthetic ungated gguf");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cassette_bundle_for_slices(
+        arch: &str,
+        file_size: u64,
+        experts: usize,
+        slices: &[(usize, usize, String, Vec<u8>, Vec<u8>)],
+    ) -> crate::family::step::cassette::CassetteBundle {
+        use sha2::{Digest, Sha256};
+
+        fn hex_sha(bytes: &[u8]) -> String {
+            let mut s = String::with_capacity(64);
+            for b in Sha256::digest(bytes) {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+            }
+            s
+        }
+
+        let mut payload = Vec::new();
+        let mut entries = Vec::with_capacity(slices.len());
+        for (idx, (layer, slot, tensor, orig, new_data)) in slices.iter().enumerate() {
+            let orig_off = payload.len() as u64;
+            payload.extend_from_slice(orig);
+            let new_off = payload.len() as u64;
+            payload.extend_from_slice(new_data);
+            entries.push(CassetteEntry {
+                layer: *layer,
+                slot: *slot,
+                tensor: tensor.clone(),
+                tensor_type: "Q8_0".to_owned(),
+                abs_offset: (idx as u64 + 1) * 4096,
+                byte_len: orig.len(),
+                orig_sha256: hex_sha(orig),
+                new_sha256: hex_sha(new_data),
+                orig_payload_offset: orig_off,
+                new_payload_offset: new_off,
+            });
+        }
+        let manifest = CassetteManifest {
+            schema: crate::family::step::cassette::CASSETTE_SCHEMA_VERSION,
+            kind: "expert_patch".to_owned(),
+            arch: arch.to_owned(),
+            source_file_size: file_size,
+            expert_count: experts,
+            payload_file: "patch.bin".to_owned(),
+            payload_bytes: payload.len() as u64,
+            entries,
+        };
+        crate::family::step::cassette::CassetteBundle::from_parts(manifest, payload)
+            .expect("cassette bundle")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
+    fn ungated_store_cassette_swaps_resident_and_pinned_and_refuses_disk() {
+        use crate::family::step::cassette::CassetteRegistry;
+        use crate::weights::GgufLimits;
+        use std::sync::Mutex;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("ungated_cassette.gguf");
+        let (hidden, inter, experts, top_k) = (32usize, 32usize, 32usize, 2usize);
+        let slice_bytes = (hidden / 32) * inter * 34;
+        let layer_bytes = (experts * 2 * slice_bytes) as u64;
+        let disk_ring_bytes = stage_host_ring_bytes(slice_bytes).unwrap().1;
+        write_synthetic_ungated_gguf(&path, "test_ungated", 3, experts, hidden, inter);
+        let file_size = std::fs::metadata(&path).expect("metadata").len();
+        let gguf = Arc::new(
+            GgufWeights::open_any_type(
+                &path,
+                GgufLimits {
+                    max_header_bytes: 1 << 20,
+                    max_tensor_bytes: 16 << 20,
+                },
+                None,
+            )
+            .expect("open gguf"),
+        );
+        let names: Vec<UngatedLayerNames> = (0..3)
+            .map(|l| UngatedLayerNames {
+                up: format!("blk.{l}.ffn_up_exps.weight"),
+                down: format!("blk.{l}.ffn_down_exps.weight"),
+            })
+            .collect();
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let cfg = UngatedStoreConfig {
+            hidden,
+            inter,
+            experts,
+            top_k,
+            stage_slots: 4,
+            resident_layers: 1,
+            host_budget_bytes: CUDA_HOST_STAGING_RESERVE
+                + layer_rung::STAGE_CHUNK_RING_BYTES
+                + disk_ring_bytes
+                + layer_bytes,
+            host_mapped: false,
+            clamp: 16.0,
+        };
+        let mut store = UngatedExpertStore::from_gguf(&ctx, Arc::clone(&gguf), &names, cfg)
+            .expect("open ungated store");
+        assert_eq!(store.resident_layer_count(), 1);
+        assert_eq!(store.host_pinned_layer_count(), 1);
+        assert_eq!(store.disk_layer_count(), 1);
+
+        let weights = CudaWeights::from_weights(Vec::new()).expect("empty dense weights");
+        let read_orig = |name: &str, slot: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; slice_bytes];
+            gguf.read_range(name, (slot * slice_bytes) as u64, &mut buf)
+                .expect("read orig");
+            buf
+        };
+        let orig0 = read_orig("blk.0.ffn_up_exps.weight", 1);
+        let new0 = orig0.iter().map(|b| b ^ 0x55).collect::<Vec<_>>();
+        let orig1 = read_orig("blk.1.ffn_down_exps.weight", 3);
+        let new1 = orig1.iter().map(|b| b ^ 0xAA).collect::<Vec<_>>();
+        let orig2 = read_orig("blk.2.ffn_up_exps.weight", 0);
+        let new2 = orig2.iter().map(|b| b ^ 0x33).collect::<Vec<_>>();
+
+        let good_bundle = cassette_bundle_for_slices(
+            "test_ungated",
+            file_size,
+            experts,
+            &[
+                (
+                    0,
+                    1,
+                    "blk.0.ffn_up_exps.weight".into(),
+                    orig0.clone(),
+                    new0.clone(),
+                ),
+                (
+                    1,
+                    3,
+                    "blk.1.ffn_down_exps.weight".into(),
+                    orig1.clone(),
+                    new1.clone(),
+                ),
+            ],
+        );
+        let disk_bundle = cassette_bundle_for_slices(
+            "test_ungated",
+            file_size,
+            experts,
+            &[
+                (
+                    0,
+                    1,
+                    "blk.0.ffn_up_exps.weight".into(),
+                    orig0.clone(),
+                    new0.clone(),
+                ),
+                (2, 0, "blk.2.ffn_up_exps.weight".into(), orig2, new2),
+            ],
+        );
+
+        let reg = Arc::new(Mutex::new(CassetteRegistry::default()));
+        {
+            let mut guard = reg.lock().unwrap();
+            guard.register("good", good_bundle).expect("register good");
+            guard.register("disk", disk_bundle).expect("register disk");
+        }
+
+        // 1. Refuse Disk-backed target before touching Resident layer 0.
+        let disk_op = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("disk".into()),
+        };
+        let refused =
+            execute_ungated_cuda_cassette_op(&ctx, &stream, &weights, &mut store, &disk_op);
+        assert!(refused.result.is_err());
+        assert!(!refused.invalidated);
+        assert!(!refused.active_after);
+        assert!(!reg.lock().unwrap().is_dirty());
+
+        // 2. Apply Resident + HostPinned bundle and verify exact patched bytes.
+        let apply_op = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("good".into()),
+        };
+        let applied =
+            execute_ungated_cuda_cassette_op(&ctx, &stream, &weights, &mut store, &apply_op);
+        assert!(applied.result.is_ok());
+        assert!(applied.invalidated);
+        assert!(applied.active_after);
+        let mut synced = false;
+        let mut check0 = vec![0u8; slice_bytes];
+        let mut check1 = vec![0u8; slice_bytes];
+        let e0 = CassetteEntry {
+            layer: 0,
+            slot: 1,
+            tensor: "blk.0.ffn_up_exps.weight".into(),
+            tensor_type: "Q8_0".into(),
+            abs_offset: 4096,
+            byte_len: slice_bytes,
+            orig_sha256: String::new(),
+            new_sha256: String::new(),
+            orig_payload_offset: 0,
+            new_payload_offset: 0,
+        };
+        let e1 = CassetteEntry {
+            layer: 1,
+            slot: 3,
+            tensor: "blk.1.ffn_down_exps.weight".into(),
+            tensor_type: "Q8_0".into(),
+            abs_offset: 8192,
+            byte_len: slice_bytes,
+            orig_sha256: String::new(),
+            new_sha256: String::new(),
+            orig_payload_offset: 0,
+            new_payload_offset: 0,
+        };
+        assert!(
+            store
+                .read_cassette_slice(&ctx, &stream, &mut synced, &e0, &mut check0)
+                .unwrap()
+        );
+        assert!(
+            store
+                .read_cassette_slice(&ctx, &stream, &mut synced, &e1, &mut check1)
+                .unwrap()
+        );
+        assert_eq!(check0, new0);
+        assert_eq!(check1, new1);
+
+        // 3. Revert and verify bit-exact restoration on both Resident and HostPinned.
+        let revert_op = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: None,
+        };
+        let reverted =
+            execute_ungated_cuda_cassette_op(&ctx, &stream, &weights, &mut store, &revert_op);
+        assert!(reverted.result.is_ok());
+        assert!(reverted.invalidated);
+        assert!(!reverted.active_after);
+        assert!(
+            store
+                .read_cassette_slice(&ctx, &stream, &mut synced, &e0, &mut check0)
+                .unwrap()
+        );
+        assert!(
+            store
+                .read_cassette_slice(&ctx, &stream, &mut synced, &e1, &mut check1)
+                .unwrap()
+        );
+        assert_eq!(check0, orig0);
+        assert_eq!(check1, orig1);
     }
 }

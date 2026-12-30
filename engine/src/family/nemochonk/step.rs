@@ -769,6 +769,25 @@ impl TokenStepper for ServeStep {
             Self::Metal { step, .. } => step.kept_generation(),
         }
     }
+
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        match self {
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.moe_heat_counts(),
+            _ => None,
+        }
+    }
+
+    fn apply_cassette_op(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        match self {
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.apply_cassette_op(op),
+            _ => crate::family::step::cassette::unsupported_outcome(),
+        }
+    }
 }
 
 fn read_streams(
