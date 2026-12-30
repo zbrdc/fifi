@@ -117,7 +117,7 @@ fn speculation_start_line(num_draft_tokens: usize, max_seqs: usize) -> String {
     );
     if max_seqs > 1 {
         format!(
-            "{base} (single-row windows only; 2+ concurrent rows run batched decode without speculation)"
+            "{base} (single-row steps only; 2+ concurrent stepping rows decode without speculation)"
         )
     } else {
         base
@@ -169,7 +169,10 @@ fn open_engine(
         executor.set_speculation(&owned.speculation)?;
         eprintln!(
             "{}",
-            speculation_start_line(owned.speculation.num_draft_tokens, owned.max_seqs)
+            speculation_start_line(
+                owned.speculation.num_draft_tokens,
+                crate::family::executor::ExecutorOps::max_seqs(&executor),
+            )
         );
     }
     stages.begin("planning the prefill chunk");
@@ -523,10 +526,10 @@ mod tests {
         let solo = "q36: speculation on: up to 3 draft(s), ngram, verify window on the chunk path";
         assert_eq!(super::speculation_start_line(3, 1), solo);
         assert_eq!(super::speculation_start_line(3, 0), solo);
-        for seqs in [4, crate::family::seq_plan::GLOBAL_SESSION_TARGET] {
+        for seqs in [2, 4, crate::family::seq_plan::GLOBAL_SESSION_TARGET] {
             let line = super::speculation_start_line(3, seqs);
             assert!(line.starts_with(solo), "{line}");
-            assert!(line.contains("single-row windows only"), "{line}");
+            assert!(line.contains("single-row steps only"), "{line}");
             assert!(line.contains("without speculation"), "{line}");
         }
     }
