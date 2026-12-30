@@ -9383,6 +9383,7 @@ mod tests {
 
     #[test]
     fn effective_cache_scope_isolates_non_default_steering_scales() {
+        use super::effective_cache_scope;
         use crate::tokenizer::ReasoningEffort;
         struct SteeredExec {
             steered: bool,
@@ -9398,6 +9399,7 @@ mod tests {
             fn prefill(&mut self, _: &mut Self::Session, _: &[u32]) -> Result<(), EngError> {
                 Ok(())
             }
+            fn boundary(&mut self, _: &mut Self::Session) {}
             fn decode(
                 &mut self,
                 _: &mut Self::Session,

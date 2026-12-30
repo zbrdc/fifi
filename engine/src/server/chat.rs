@@ -2930,7 +2930,7 @@ mod tests {
     async fn chat_submit_propagates_reasoning_effort_onto_job() {
         use crate::exec_fake::FakeExecutor;
         use crate::family::chat_protocols::RAON1_EFFORT_PROTOCOL;
-        use crate::family::executor::ExecutorOps;
+        use crate::family::executor::{ExecutorOps, GenerationState};
         use crate::sched::worker::spawn_engine;
         use crate::tokenizer::{DecodeBatch, ReasoningEffort};
         use std::path::Path;
@@ -2954,6 +2954,10 @@ mod tests {
 
             fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
                 self.inner.prefill(st, toks)
+            }
+
+            fn boundary(&mut self, st: &mut Self::Session) {
+                self.inner.boundary(st);
             }
 
             fn decode(
@@ -2982,12 +2986,13 @@ mod tests {
         let seen_exec = Arc::clone(&seen);
         let engine = spawn_engine(512, move |_| {
             let inner = FakeExecutor::new(
-                vec![
+                [
                     testkit::script("ok"),
                     testkit::script("ok"),
                     testkit::script("ok"),
                     testkit::script("ok"),
-                ],
+                ]
+                .concat(),
                 &[testkit::EOS],
                 100_000,
             );

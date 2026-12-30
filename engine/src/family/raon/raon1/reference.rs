@@ -1236,6 +1236,7 @@ fn attn_half_state(
 
 /// One layer's FFN half: mHC site, norm, dense-or-MoE FFN, mHC fold. `forced`
 /// is the fixture test's teacher-forcing hook into the MoE top-k.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ffn_half(
     model: &Raon1Model,
