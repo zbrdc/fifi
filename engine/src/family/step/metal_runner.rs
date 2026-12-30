@@ -732,6 +732,12 @@ struct IndexerScratch {
     chosen: MetalBuffer,
 }
 
+/// Per-session carried n-gram PLE state on a shared [`MetalStepRunner`].
+pub(crate) struct MetalNgramState {
+    ring: MetalBuffer,
+    history: Vec<u32>,
+}
+
 struct MetalNgramRuntime {
     spec: NgramSpec,
     raw: MetalBuffer,
@@ -2459,13 +2465,19 @@ impl MetalStepRunner {
         self.derived_ring_rows = rows;
     }
 
+    pub(crate) fn has_ngram(&self) -> bool {
+        self.ngram.is_some()
+    }
+
+    pub(super) fn ngram_layer(&self) -> Option<usize> {
+        self.ngram.as_ref().map(|ng| ng.spec.layer)
+    }
+
+    fn ngram_ring_bytes(&self) -> usize {
+        self.ngram.as_ref().map_or(0, |ng| ng.ring.bytes())
+    }
+
     pub(crate) fn layout_for_cells(&self, cells: usize) -> Result<StepStateLayout, EngError> {
-        if self.ngram.is_some() {
-            return Err(EngError::BadRequest(format!(
-                "{}: pooled Metal sessions do not support n-gram PLE state",
-                self.family
-            )));
-        }
         let mut builder = StepStateLayout::builder(cells);
         if let Some(pe) = self.state_layout.position_encoding() {
             builder = builder.position_encoding(pe.clone());
@@ -2512,12 +2524,13 @@ impl MetalStepRunner {
         let kv = metal_kv_admit_bytes(&layout, self.derived_ring_rows) as u64;
         kv.saturating_add(layout.recurrent_exact_bytes() as u64)
             .saturating_add(layout.qsa_raw_rings_bytes() as u64)
+            .saturating_add(self.ngram_ring_bytes() as u64)
     }
 
-    pub(crate) fn allocate_state_for_cells(
+    pub(crate) fn allocate_part_for_cells(
         &self,
         cells: usize,
-    ) -> Result<State<MetalBuffer>, EngError> {
+    ) -> Result<(State<MetalBuffer>, Option<MetalNgramState>), EngError> {
         if self.is_derived_enabled() {
             return Err(EngError::BadRequest(format!(
                 "{}: pooled Metal sessions do not yet support FIFI_KVQ_DERIVED_STATE=1",
@@ -2525,10 +2538,12 @@ impl MetalStepRunner {
             )));
         }
         let layout = self.layout_for_cells(cells)?;
+        let ring_bytes = self.ngram_ring_bytes();
         let add_bytes = layout
             .kv_slab_bytes()
             .saturating_add(layout.recurrent_exact_bytes())
-            .saturating_add(layout.qsa_raw_rings_bytes());
+            .saturating_add(layout.qsa_raw_rings_bytes())
+            .saturating_add(ring_bytes);
         super::metal_serve::check_metal_working_set_admission(
             self.family,
             self.ctx.live_bytes(),
@@ -2538,7 +2553,17 @@ impl MetalStepRunner {
             self.ctx.recommended_max_working_set_size()?,
         )?;
         let alloc = Zeroed(OnMetal(&self.ctx));
-        open_metal_state(&alloc, &layout, None, self.family)
+        let state = open_metal_state(&alloc, &layout, None, self.family)?;
+        let ngram = if ring_bytes > 0 {
+            let ring = self.ctx.upload(&vec![0u8; ring_bytes])?;
+            Some(MetalNgramState {
+                ring,
+                history: Vec::new(),
+            })
+        } else {
+            None
+        };
+        Ok((state, ngram))
     }
 
     pub(crate) fn grow_state_for_cells(
@@ -2551,6 +2576,13 @@ impl MetalStepRunner {
             return Err(EngError::BadRequest(format!(
                 "{}: pooled Metal sessions do not yet support FIFI_KVQ_DERIVED_STATE=1",
                 self.family
+            )));
+        }
+        if cells <= state.rows() {
+            return Err(EngError::BadRequest(format!(
+                "{}: grow target {cells} must exceed current rows {}",
+                self.family,
+                state.rows()
             )));
         }
         let layout = self.layout_for_cells(cells)?;
@@ -2577,7 +2609,25 @@ impl MetalStepRunner {
         &mut self,
         other_state: &mut State<MetalBuffer>,
         other_restore: &mut Option<RowStreamingReassembler>,
+        other_ngram: &mut Option<MetalNgramState>,
     ) -> Result<(), EngError> {
+        match (self.ngram.as_ref(), other_ngram.as_ref()) {
+            (Some(ng), Some(other)) if ng.ring.bytes() != other.ring.bytes() => {
+                return Err(EngError::BadRequest(format!(
+                    "{}: pooled n-gram ring bytes {} do not match runner {}",
+                    self.family,
+                    other.ring.bytes(),
+                    ng.ring.bytes()
+                )));
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(EngError::BadRequest(format!(
+                    "{}: pooled n-gram state presence does not match runner",
+                    self.family
+                )));
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+        }
         self.frame.drain()?;
         self.attn_status.write(0, &0u32.to_le_bytes())?;
         if let Some((_, scratch)) = &self.moe {
@@ -2585,6 +2635,10 @@ impl MetalStepRunner {
         }
         std::mem::swap(&mut self.state, other_state);
         std::mem::swap(&mut self.streaming_restore, other_restore);
+        if let (Some(ng), Some(other)) = (self.ngram.as_mut(), other_ngram.as_mut()) {
+            std::mem::swap(&mut ng.ring, &mut other.ring);
+            std::mem::swap(&mut ng.history, &mut other.history);
+        }
         self.cache_rows = self.state.rows();
         Ok(())
     }
@@ -2626,7 +2680,9 @@ impl MetalStepRunner {
         super::metal_window::supports_batched_window(
             self.max_chunk,
             self.is_derived_enabled(),
-            self.ngram.is_none()
+            self.ngram
+                .as_ref()
+                .is_none_or(|ng| ng.spec.layer <= self.layers.len())
                 && (!has_gated || self.gated.is_some())
                 && (!has_sparse || self.indexer_scratch.is_some())
                 && (!has_mixed || self.mixed_site.is_some())
@@ -2640,13 +2696,17 @@ impl MetalStepRunner {
         super::metal_window::direct_window_rows(self.max_chunk)
     }
 
+    /// Runs one batched decode window across `states`.
+    ///
+    /// Reset every participating part on any error after the walk starts.
     pub(super) fn step_window_logits(
         &mut self,
         states: &[&State<MetalBuffer>],
         positions: &[usize],
         tokens: &[u32],
+        ngrams: Option<&mut [&mut MetalNgramState]>,
     ) -> Result<Vec<Vec<f32>>, EngError> {
-        self.step_window_logits_inner(states, positions, tokens, None)
+        self.step_window_logits_inner(states, positions, tokens, ngrams, None)
     }
 
     #[cfg(test)]
@@ -2655,9 +2715,10 @@ impl MetalStepRunner {
         states: &[&State<MetalBuffer>],
         positions: &[usize],
         tokens: &[u32],
+        ngrams: Option<&mut [&mut MetalNgramState]>,
         tile_cap: usize,
     ) -> Result<Vec<Vec<f32>>, EngError> {
-        self.step_window_logits_inner(states, positions, tokens, Some(tile_cap))
+        self.step_window_logits_inner(states, positions, tokens, ngrams, Some(tile_cap))
     }
 
     fn step_window_logits_inner(
@@ -2665,6 +2726,7 @@ impl MetalStepRunner {
         states: &[&State<MetalBuffer>],
         positions: &[usize],
         tokens: &[u32],
+        ngrams: Option<&mut [&mut MetalNgramState]>,
         max_tile_rows: Option<usize>,
     ) -> Result<Vec<Vec<f32>>, EngError> {
         let n = states.len();
@@ -2677,6 +2739,40 @@ impl MetalStepRunner {
             positions,
             tokens,
         )?;
+        match (self.ngram.as_ref(), ngrams.as_deref()) {
+            (Some(ng_rt), Some(parts)) => {
+                if parts.len() != n {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: Metal batched window expected {n} n-gram states, got {}",
+                        self.family,
+                        parts.len()
+                    )));
+                }
+                let expected = ng_rt.ring.bytes();
+                for (slot, part_ng) in parts.iter().enumerate() {
+                    if part_ng.ring.bytes() != expected {
+                        return Err(EngError::BadRequest(format!(
+                            "{}: window slot {slot} n-gram ring bytes {} != {expected}",
+                            self.family,
+                            part_ng.ring.bytes()
+                        )));
+                    }
+                }
+            }
+            (Some(_), None) => {
+                return Err(EngError::BadRequest(format!(
+                    "{}: Metal batched window requires per-session n-gram PLE state",
+                    self.family
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(EngError::BadRequest(format!(
+                    "{}: Metal batched window received unexpected n-gram PLE state",
+                    self.family
+                )));
+            }
+            (None, None) => {}
+        }
         if max_tile_rows == Some(0) {
             return Err(EngError::BadRequest(format!(
                 "{}: Metal window tile cap must be >= 1",
@@ -2692,8 +2788,44 @@ impl MetalStepRunner {
         if let Some(cap) = max_tile_rows {
             tile_cap = tile_cap.min(cap);
         }
-        self.prepare_chunk_inputs(tokens)?;
-        if let Err(err) = super::metal_window::run_window_walk(self, states, positions, n) {
+        self.embed_chunk_inputs(tokens)?;
+        let next_histories = if let (Some(ng_rt), Some(part_ngrams)) =
+            (&self.ngram, ngrams.as_deref())
+        {
+            let expected = ng_rt
+                .spec
+                .rows_per_token
+                .checked_mul(ng_rt.spec.row_bytes)
+                .ok_or_else(|| EngError::BadRequest("n-gram batch bytes overflow".to_owned()))?;
+            let total = n
+                .checked_mul(expected)
+                .ok_or_else(|| EngError::BadRequest("n-gram window bytes overflow".to_owned()))?;
+            let mut combined = Vec::with_capacity(total);
+            let mut histories = Vec::with_capacity(n);
+            for (slot, (part_ng, &tok)) in part_ngrams.iter().zip(tokens).enumerate() {
+                let batch = gather_ngram(&*ng_rt.spec.source, &part_ng.history, &[tok])?;
+                if batch.bytes.len() != expected {
+                    return Err(EngError::Checkpoint(format!(
+                        "{}: window slot {slot} gathered {} n-gram bytes, expected {expected}",
+                        self.family,
+                        batch.bytes.len()
+                    )));
+                }
+                combined.extend_from_slice(&batch.bytes);
+                histories.push(batch.history);
+            }
+            ng_rt.raw.write(0, &combined)?;
+            Some(histories)
+        } else {
+            None
+        };
+        let walk_res = {
+            let ring_bufs: Option<Vec<&MetalBuffer>> = ngrams
+                .as_deref()
+                .map(|parts| parts.iter().map(|part_ng| &part_ng.ring).collect());
+            super::metal_window::run_window_walk(self, states, positions, n, ring_bufs.as_deref())
+        };
+        if let Err(err) = walk_res {
             let _ = self.frame.drain();
             return Err(err);
         }
@@ -2712,6 +2844,11 @@ impl MetalStepRunner {
                 .expect("allocated batch logits scratch");
             let flat = read_f32(logits_buf, tile_n * self.vocab)?;
             super::metal_window::push_checked_logit_rows(self.family, &flat, self.vocab, &mut out)?;
+        }
+        if let (Some(part_ngrams), Some(histories)) = (ngrams, next_histories) {
+            for (part_ng, history) in part_ngrams.iter_mut().zip(histories) {
+                part_ng.history = history;
+            }
         }
         Ok(out)
     }
@@ -3358,7 +3495,7 @@ impl MetalStepRunner {
         self.embed_row(tok)
     }
 
-    fn prepare_chunk_inputs(&mut self, chunk: &[u32]) -> Result<(), EngError> {
+    fn embed_chunk_inputs(&self, chunk: &[u32]) -> Result<(), EngError> {
         let mut host_rows = Vec::with_capacity(chunk.len() * self.streams * self.hidden);
         for &tok in chunk {
             let row = self.embed_row(tok)?;
@@ -3366,7 +3503,11 @@ impl MetalStepRunner {
                 host_rows.extend_from_slice(&row);
             }
         }
-        self.write_input_rows(&host_rows, chunk.len())?;
+        self.write_input_rows(&host_rows, chunk.len())
+    }
+
+    fn prepare_chunk_inputs(&mut self, chunk: &[u32]) -> Result<(), EngError> {
+        self.embed_chunk_inputs(chunk)?;
         if let Some(ng) = &mut self.ngram {
             let batch = gather_ngram(&*ng.spec.source, &ng.history, chunk)?;
             let expected = chunk
@@ -3387,15 +3528,13 @@ impl MetalStepRunner {
         Ok(())
     }
 
-    fn fold_ngram(&self, n: usize) -> Result<(), EngError> {
-        let Some(ng) = &self.ngram else {
-            return Ok(());
-        };
+    fn build_ngram_block<'a>(
+        io: &StepIo<'a, Metal>,
+        ng: &'a MetalNgramRuntime,
+        ring: crate::kernels::metal::DeviceRange<'a>,
+    ) -> Result<MetalNgramBlock<'a>, EngError> {
         let s = &ng.spec;
-        let width = s.branches * s.hidden;
-        let io = self.io(false);
-        let ring_len = super::input_rows::ring_len(width, s.conv_kernel, s.ngram)?;
-        let block = MetalNgramBlock {
+        Ok(MetalNgramBlock {
             branches: s.branches,
             hidden: s.hidden,
             embed: s.embed,
@@ -3420,8 +3559,19 @@ impl MetalStepRunner {
             gated: ng.gated.range(0, ng.gated.bytes())?,
             normed: ng.normed.range(0, ng.normed.bytes())?,
             update: ng.update.range(0, ng.update.bytes())?,
-            ring: ng.ring.range(0, ring_len * 4)?,
+            ring,
+        })
+    }
+
+    fn fold_ngram(&self, n: usize) -> Result<(), EngError> {
+        let Some(ng) = &self.ngram else {
+            return Ok(());
         };
+        let s = &ng.spec;
+        let width = s.branches * s.hidden;
+        let io = self.io(false);
+        let ring_len = super::input_rows::ring_len(width, s.conv_kernel, s.ngram)?;
+        let block = Self::build_ngram_block(&io, ng, ng.ring.range(0, ring_len * 4)?)?;
         block.project(&self.frame, n)?;
         let (cur, next) = (self.core.cur.get(), self.core.cur.get() ^ 1);
         let bytes = n * width * 4;
@@ -3430,6 +3580,49 @@ impl MetalStepRunner {
             self.core.resid[cur].range(0, bytes)?,
             self.core.resid[next].range(0, bytes)?,
             n,
+        )?;
+        self.core.cur.set(next);
+        Ok(())
+    }
+
+    pub(super) fn fold_ngram_parts(
+        &self,
+        n: usize,
+        rings: Option<&[&MetalBuffer]>,
+    ) -> Result<(), EngError> {
+        let Some(ng) = &self.ngram else {
+            return Ok(());
+        };
+        let Some(rings) = rings else {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal batched window missing per-session n-gram rings",
+                self.family
+            )));
+        };
+        if rings.len() != n {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal batched window expected {n} n-gram rings, got {}",
+                self.family,
+                rings.len()
+            )));
+        }
+        let s = &ng.spec;
+        let width = s.branches * s.hidden;
+        let ring_bytes = super::input_rows::ring_len(width, s.conv_kernel, s.ngram)? * 4;
+        let mut ring_ranges = Vec::with_capacity(n);
+        for &buf in rings {
+            ring_ranges.push(buf.range(0, ring_bytes)?);
+        }
+        let io = self.io(false);
+        let block = Self::build_ngram_block(&io, ng, ring_ranges[0])?;
+        block.project(&self.frame, n)?;
+        let (cur, next) = (self.core.cur.get(), self.core.cur.get() ^ 1);
+        let bytes = n * width * 4;
+        block.fold_multi_ring(
+            &self.frame,
+            self.core.resid[cur].range(0, bytes)?,
+            self.core.resid[next].range(0, bytes)?,
+            &ring_ranges,
         )?;
         self.core.cur.set(next);
         Ok(())
@@ -4722,11 +4915,12 @@ impl MetalTokenStepper {
         &mut self,
         state: &mut State<MetalBuffer>,
         restore: &mut Option<RowStreamingReassembler>,
+        ngram: &mut Option<MetalNgramState>,
         fed: &mut usize,
         generation: &mut u64,
         failed: &mut bool,
     ) -> Result<(), EngError> {
-        if let Err(err) = self.runner.swap_state(state, restore) {
+        if let Err(err) = self.runner.swap_state(state, restore, ngram) {
             self.failed = true;
             *failed = true;
             return Err(err);

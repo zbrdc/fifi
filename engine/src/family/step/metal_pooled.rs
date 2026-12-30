@@ -2,12 +2,12 @@
 //!
 //! Keeps weights, compute pipelines, scratch allocations, and the single [`MetalContext`] adapter
 //! lease shared across sessions. Gives each session its own [`MetalPart`] (`State`, cursor,
-//! and streaming restore slot). All execution stays inside `fifi` library code with zero server
+//! streaming restore slot, and optional `MetalNgramState`). All execution stays inside `fifi` library code with zero server
 //! dependencies. Multi-row batched decode stays off by default behind `FIFI_METAL_BATCHED_WINDOW`.
 
 use std::sync::{Arc, atomic::AtomicBool};
 
-use super::metal_runner::{MetalStepRunner, MetalTokenStepper};
+use super::metal_runner::{MetalNgramState, MetalStepRunner, MetalTokenStepper};
 use super::state::State;
 use super::state_disk::{HostSnapshotReuse, RowStreamingReassembler};
 use crate::EngError;
@@ -77,6 +77,7 @@ pub(crate) struct MetalPart {
     failed: bool,
     generation: u64,
     streaming_restore: Option<RowStreamingReassembler>,
+    ngram: Option<MetalNgramState>,
 }
 
 /// Shared [`PartHost`] over [`SerialDecode<MetalTokenStepper>`] using one [`MetalContext`] lease.
@@ -554,17 +555,14 @@ impl PartHost for MetalPartHost {
     }
 
     fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> {
-        let state = self
-            .serial
-            .step()
-            .runner()
-            .allocate_state_for_cells(cells)?;
+        let (state, ngram) = self.serial.step().runner().allocate_part_for_cells(cells)?;
         Ok(MetalPart {
             state,
             fed: 0,
             failed: false,
             generation: 0,
             streaming_restore: None,
+            ngram,
         })
     }
 
@@ -572,6 +570,7 @@ impl PartHost for MetalPartHost {
         if let Err(err) = self.serial.step_mut().swap_part_state(
             &mut part.state,
             &mut part.streaming_restore,
+            &mut part.ngram,
             &mut part.fed,
             &mut part.generation,
             &mut part.failed,
@@ -694,13 +693,33 @@ impl PartHost for MetalPartHost {
                 )));
             }
         }
-        let states: Vec<&State<MetalBuffer>> = parts.iter().map(|p| &p.state).collect();
-        let positions: Vec<usize> = parts.iter().map(|p| p.fed).collect();
-        let result = self
-            .serial
-            .step_mut()
-            .runner_mut()
-            .step_window_logits(&states, &positions, tokens);
+        let has_ngram = self.runner().has_ngram();
+        let mut states: Vec<&State<MetalBuffer>> = Vec::with_capacity(parts.len());
+        let mut positions: Vec<usize> = Vec::with_capacity(parts.len());
+        let mut ngrams: Option<Vec<&mut MetalNgramState>> =
+            has_ngram.then(|| Vec::with_capacity(parts.len()));
+        for (slot, part) in parts.iter_mut().enumerate() {
+            states.push(&part.state);
+            positions.push(part.fed);
+            if let Some(ref mut list) = ngrams {
+                let ng = part.ngram.as_mut().ok_or_else(|| {
+                    EngError::BadRequest(format!(
+                        "metal batched window slot {slot} is missing n-gram PLE state"
+                    ))
+                })?;
+                list.push(ng);
+            } else if part.ngram.is_some() {
+                return Err(EngError::BadRequest(format!(
+                    "metal batched window slot {slot} carries unexpected n-gram PLE state"
+                )));
+            }
+        }
+        let result = self.serial.step_mut().runner_mut().step_window_logits(
+            &states,
+            &positions,
+            tokens,
+            ngrams.as_deref_mut(),
+        );
         match result {
             Ok(rows) => {
                 for part in parts.iter_mut() {
@@ -3133,7 +3152,7 @@ mod tests {
                     .serial
                     .step_mut()
                     .runner_mut()
-                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, 0)
+                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, None, 0)
                     .expect_err("tile_cap=0 must refuse");
                 assert!(
                     matches!(err, EngError::BadRequest(_)),
@@ -3145,7 +3164,7 @@ mod tests {
                 .serial
                 .step_mut()
                 .runner_mut()
-                .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, cap)
+                .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, None, cap)
                 .expect("mixed tiled step_window_logits");
             assert_logits_close(&format!("mixed_tile{cap}_vs_solo"), &got, &mixed_solo, 1e-3);
             if let Some(ref base) = mixed_untiled {
@@ -3181,7 +3200,7 @@ mod tests {
                     .serial
                     .step_mut()
                     .runner_mut()
-                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, cap)
+                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, None, cap)
                     .expect("muse tiled step_window_logits");
                 for (row_idx, row) in got.iter().enumerate() {
                     for &logit in row {
@@ -3319,7 +3338,7 @@ mod tests {
                     .serial
                     .step_mut()
                     .runner_mut()
-                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, cap)
+                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, None, cap)
                     .expect("muse wrap tiled step_window_logits");
                 for (row_idx, row) in got.iter().enumerate() {
                     for &logit in row {
@@ -3441,7 +3460,7 @@ mod tests {
                     .serial
                     .step_mut()
                     .runner_mut()
-                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, cap)
+                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, None, cap)
                     .expect("qwen35moe tiled step_window_logits");
                 assert_logits_close(
                     &format!("qwen35moe_tile_{fmt_label}_cap{cap}_vs_solo"),
@@ -3560,7 +3579,7 @@ mod tests {
                     .serial
                     .step_mut()
                     .runner_mut()
-                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, cap)
+                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, None, cap)
                     .expect("mellum tiled step_window_logits");
                 assert_logits_close(
                     &format!("mellum_tile_{fmt_label}_cap{cap}_vs_solo"),
@@ -3947,35 +3966,10 @@ mod tests {
     }
 
     #[test]
-    fn metal_batched_window_matches_solo_gated_sparse_and_refuses_ngram() {
+    fn metal_batched_window_matches_solo_gated_sparse() {
         let ctx = 3 * INITIAL_CELLS;
         let dir = tempfile::tempdir().expect("tempdir");
         let model = dir.path().join("gated-sparse-window.gguf");
-
-        // N-gram PLE checkpoints must fail closed for both pooled sessions and batched windows.
-        let (ngram_runner, _) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
-        assert!(
-            !ngram_runner.supports_batched_window(),
-            "ngram PLE runner must refuse batched window"
-        );
-        let mut ngram_host = wrap_runner(ngram_runner, ctx).with_batched_window(true);
-        assert!(!ngram_host.batched());
-        let err = match ngram_host.new_part(INITIAL_CELLS) {
-            Err(e) => e,
-            Ok(_) => panic!("ngram PLE runner must refuse new_part"),
-        };
-        assert!(
-            matches!(err, EngError::BadRequest(ref msg) if msg.contains("n-gram PLE")),
-            "unexpected err: {err:?}"
-        );
-        let err = match open_metal_pooled_sessions(ngram_host, 2, false) {
-            Err(e) => e,
-            Ok(_) => panic!("ngram PLE runner must refuse pooled open"),
-        };
-        assert!(
-            matches!(err, EngError::BadRequest(_)),
-            "unexpected err: {err:?}"
-        );
 
         let (off_runner, vocab) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, false);
         assert!(
@@ -4015,6 +4009,14 @@ mod tests {
             .feed_rows(&grow_prompt[..INITIAL_CELLS - 1])
             .expect("grow initial prefill");
         grow_host.swap_part(&mut gp);
+        let shrink_err = grow_host
+            .grow_part(&mut gp, INITIAL_CELLS)
+            .expect_err("non-increasing grow_part must fail closed");
+        assert!(
+            matches!(shrink_err, EngError::BadRequest(_)),
+            "unexpected shrink err: {shrink_err:?}"
+        );
+        assert_eq!(MetalPartHost::part_cells(&gp), INITIAL_CELLS);
         grow_host
             .grow_part(&mut gp, INITIAL_CELLS + 16)
             .expect("gated-sparse grow_part");
@@ -4156,6 +4158,241 @@ mod tests {
                         batch.tokens,
                         vec![expected_tok],
                         "gated-sparse batched={batched} step={step_i} row={row_idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_batched_window_matches_solo_gated_sparse_ngram_ple() {
+        let ctx = 3 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("gated-sparse-ngram-window.gguf");
+
+        let (plain_runner, _) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, false);
+        let plain_bytes = plain_runner.part_bytes_at(INITIAL_CELLS);
+        drop(plain_runner);
+
+        let (ngram_runner, vocab) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
+        assert!(ngram_runner.has_ngram());
+        assert!(ngram_runner.supports_batched_window());
+        assert!(!ngram_runner.supports_full_kv_snapshot());
+        assert!(!ngram_runner.supports_embed_rows());
+        assert!(matches!(
+            ngram_runner.export_snapshot(0),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(ngram_runner.keep(0), Err(EngError::BadRequest(_))));
+        assert!(
+            ngram_runner.part_bytes_at(INITIAL_CELLS) > plain_bytes,
+            "part_bytes_at must account for per-session n-gram ring"
+        );
+        let mut off_host = wrap_runner(ngram_runner, ctx);
+        assert!(!off_host.batched(), "default-off host must stay unbatched");
+        assert!(matches!(
+            off_host.serial.step_mut().runner_mut().put_back(&Kept {
+                rows: 0,
+                parts: Vec::new(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+        let mut o0 = off_host.new_part(INITIAL_CELLS).expect("o0");
+        let mut o1 = off_host.new_part(INITIAL_CELLS).expect("o1");
+        assert!(o0.ngram.is_some() && o1.ngram.is_some());
+        let err = off_host
+            .step_parts_logits(&mut [&mut o0, &mut o1], &[1, 2])
+            .expect_err("default-off ngram must refuse step_parts_logits");
+        assert!(matches!(err, EngError::BadRequest(_)));
+        assert_eq!((o0.fed, o1.fed), (0, 0));
+        // Missing per-session n-gram state must fail closed before running the walk.
+        let missing_err = off_host
+            .serial
+            .step_mut()
+            .runner_mut()
+            .step_window_logits(&[&o0.state, &o1.state], &[0, 0], &[1, 2], None)
+            .expect_err("missing n-gram slices must fail closed");
+        assert!(matches!(missing_err, EngError::BadRequest(_)));
+        let one_ng = o0.ngram.as_mut().expect("o0 ngram");
+        let count_err = off_host
+            .serial
+            .step_mut()
+            .runner_mut()
+            .step_window_logits(
+                &[&o0.state, &o1.state],
+                &[0, 0],
+                &[1, 2],
+                Some(&mut [one_ng]),
+            )
+            .expect_err("mismatched n-gram slice count must fail closed");
+        assert!(matches!(count_err, EngError::BadRequest(_)));
+        off_host.sync_for_reclaim().expect("off sync");
+        drop((o0, o1, off_host));
+
+        // Verify grow_part across INITIAL_CELLS preserves per-session n-gram ring and history.
+        let grow_prompt: Vec<u32> = (0..INITIAL_CELLS + 6)
+            .map(|i| ((i % (vocab - 2)) + 1) as u32)
+            .collect();
+        let (mut solo_grow, _) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
+        solo_grow
+            .feed_tokens(&grow_prompt[..grow_prompt.len() - 1], 0)
+            .expect("solo ngram grow feed");
+        let solo_grow_logits = solo_grow
+            .decode_logits(*grow_prompt.last().unwrap(), grow_prompt.len() - 1)
+            .expect("solo ngram grow logits");
+        drop(solo_grow);
+
+        let (grow_runner, _) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
+        let mut grow_host = wrap_runner(grow_runner, ctx);
+        let mut gp = grow_host.new_part(INITIAL_CELLS).expect("gp");
+        grow_host.swap_part(&mut gp);
+        grow_host
+            .feed_rows(&grow_prompt[..INITIAL_CELLS - 1])
+            .expect("grow ngram initial prefill");
+        grow_host.swap_part(&mut gp);
+        grow_host
+            .grow_part(&mut gp, INITIAL_CELLS + 16)
+            .expect("gated-sparse ngram grow_part");
+        assert_eq!(MetalPartHost::part_cells(&gp), INITIAL_CELLS + 16);
+        grow_host.swap_part(&mut gp);
+        grow_host
+            .feed_rows(&grow_prompt[INITIAL_CELLS - 1..grow_prompt.len() - 1])
+            .expect("grow ngram tail prefill");
+        let grown_logits = grow_host
+            .logits(*grow_prompt.last().unwrap())
+            .expect("grown ngram logits");
+        let grow_max_abs = grown_logits
+            .iter()
+            .zip(&solo_grow_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("METAL_GATED_SPARSE_NGRAM_GROW max_abs={grow_max_abs:.6e}");
+        assert!(
+            grow_max_abs <= 1e-5,
+            "gated-sparse ngram grow_part diverged: max_abs={grow_max_abs:.6e}"
+        );
+        assert_eq!(argmax(&grown_logits), argmax(&solo_grow_logits));
+        grow_host.swap_part(&mut gp);
+        grow_host.sync_for_reclaim().expect("grow sync");
+        drop((gp, grow_host));
+
+        // 3-session parity with distinct token histories and conv rings across 4 steps.
+        let tok = test_tokenizer(vocab);
+        let prompts: [Vec<u32>; 3] = [
+            vec![1, 4, 7],
+            vec![2, 5, 8, 11, 14, 17],
+            vec![3, 6, 9, 12, 15, 18, 21, 24, 27],
+        ];
+        let mut solo_toks = Vec::with_capacity(3);
+        let mut solo_steps_logits: Vec<Vec<Vec<f32>>> = Vec::with_capacity(4);
+        for _ in 0..4 {
+            solo_steps_logits.push(Vec::with_capacity(3));
+        }
+        for prompt in &prompts {
+            let (mut r, _) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
+            r.feed_tokens(&prompt[..prompt.len() - 1], 0)
+                .expect("solo ngram feed");
+            let mut next = *prompt.last().unwrap();
+            let mut emitted = Vec::with_capacity(4);
+            for (step_i, step_logits) in solo_steps_logits.iter_mut().enumerate() {
+                let pos = prompt.len() - 1 + step_i;
+                let logits = r.decode_logits(next, pos).expect("solo ngram logits");
+                step_logits.push(logits.clone());
+                next = argmax(&logits);
+                emitted.push(next);
+            }
+            solo_toks.push(emitted);
+            drop(r);
+        }
+
+        let (batched_runner, _) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
+        let mut host = wrap_runner(batched_runner, ctx).with_batched_window(true);
+        assert!(
+            host.batched(),
+            "ngram gated-sparse host must report batched"
+        );
+        let mut p0 = host.new_part(INITIAL_CELLS).expect("p0");
+        let mut p1 = host.new_part(INITIAL_CELLS).expect("p1");
+        let mut p2 = host.new_part(INITIAL_CELLS).expect("p2");
+        for (p, prompt) in [
+            (&mut p0, &prompts[0]),
+            (&mut p1, &prompts[1]),
+            (&mut p2, &prompts[2]),
+        ] {
+            host.swap_part(p);
+            host.feed_rows(&prompt[..prompt.len() - 1])
+                .expect("ngram prefill");
+            host.swap_part(p);
+        }
+        let mut next_toks = [
+            *prompts[0].last().unwrap(),
+            *prompts[1].last().unwrap(),
+            *prompts[2].last().unwrap(),
+        ];
+        let mut worst_abs = 0.0f32;
+        for (step_i, expected_logits) in solo_steps_logits.iter().enumerate() {
+            let got = host
+                .step_parts_logits(&mut [&mut p0, &mut p1, &mut p2], &next_toks)
+                .expect("ngram step_parts_logits");
+            assert_eq!(got.len(), 3);
+            for (row_idx, (g, w)) in got.iter().zip(expected_logits).enumerate() {
+                let max_abs = g
+                    .iter()
+                    .zip(w)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                worst_abs = worst_abs.max(max_abs);
+                assert!(
+                    max_abs <= 1e-4,
+                    "gated-sparse ngram step={step_i} row={row_idx} max_abs={max_abs:.6e}"
+                );
+                let pred = argmax(g);
+                assert_eq!(pred, solo_toks[row_idx][step_i]);
+                next_toks[row_idx] = pred;
+            }
+        }
+        eprintln!("METAL_GATED_SPARSE_NGRAM_PARITY steps=4 sessions=3 max_abs={worst_abs:.6e}");
+        assert_eq!(p0.fed, prompts[0].len() + 3);
+        assert_eq!(p1.fed, prompts[1].len() + 3);
+        assert_eq!(p2.fed, prompts[2].len() + 3);
+        host.sync_for_reclaim().expect("sync reclaim");
+        drop((p0, p1, p2, host));
+
+        let expected_steps: Vec<[u32; 3]> = (0..4)
+            .map(|s| [solo_toks[0][s], solo_toks[1][s], solo_toks[2][s]])
+            .collect();
+        for batched in [false, true] {
+            let (mode_runner, _) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
+            let mode_host = wrap_runner(mode_runner, ctx).with_batched_window(batched);
+            assert_eq!(mode_host.batched(), batched);
+            let (mut pooled, mut s0) =
+                open_metal_pooled_sessions(mode_host, 3, false).expect("open ngram pooled 3");
+            let mut s1 = pooled.new_session().expect("s1");
+            let mut s2 = pooled.new_session().expect("s2");
+            let mut sessions = [&mut s0, &mut s1, &mut s2];
+            for (s, prompt) in sessions.iter_mut().zip(&prompts) {
+                pooled.reset(s).expect("reset");
+                pooled.prefill(s, prompt).expect("prefill");
+            }
+            let mut g0 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(4);
+            let mut g1 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(4);
+            let mut g2 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(4);
+            for (step_i, expected_row) in expected_steps.iter().enumerate() {
+                let mut gens = [&mut g0, &mut g1, &mut g2];
+                let out = pooled
+                    .decode_window(&mut sessions, &mut gens)
+                    .expect("ngram decode_window");
+                assert_eq!(out.len(), 3);
+                for (row_idx, (row, &expected_tok)) in out.into_iter().zip(expected_row).enumerate()
+                {
+                    let batch = row.expect("window row ok");
+                    assert_eq!(
+                        batch.tokens,
+                        vec![expected_tok],
+                        "gated-sparse ngram batched={batched} step={step_i} row={row_idx}"
                     );
                 }
             }

@@ -127,13 +127,24 @@ pub(super) fn run_window_walk(
     states: &[&State<MetalBuffer>],
     positions: &[usize],
     n: usize,
+    ngram_rings: Option<&[&MetalBuffer]>,
 ) -> Result<(), EngError> {
     let mut walker = MetalWindowWalk {
         runner,
         states,
         positions,
     };
-    walk::visits(&mut walker, n, 0, |_, _| Ok(()))
+    walker.begin(n)?;
+    if runner.ngram_layer() == Some(0) {
+        runner.fold_ngram_parts(n, ngram_rings)?;
+    }
+    let range = walker.range();
+    walk::visits_in(&mut walker, range, n, 0, |visit, half| {
+        if half == Half::Forward && runner.ngram_layer() == Some(visit + 1) {
+            runner.fold_ngram_parts(n, ngram_rings)?;
+        }
+        Ok(())
+    })
 }
 
 /// Copies finite rows from `[tile_n, vocab]` logits into `out`.
@@ -273,7 +284,7 @@ impl Visits for MetalWindowWalk<'_> {
                         self.runner.family()
                     )));
                 };
-                let (dims, rows, _at) = self.runner.attend_slot(*slot, n, 0)?;
+                let (dims, rows, _at) = self.runner.attend_slot(*slot, 1, 0)?;
                 let resolved = attend::resolve_on(
                     &io.map(),
                     stem,

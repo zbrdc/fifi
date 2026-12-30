@@ -12,8 +12,8 @@
 //! A block keeps two things between chunks: the token history the hash reads, and the convolution
 //! ring the kernels advance in place. A session restores both.
 //!
-//! The execution is CUDA-only today. A step on another device refuses input rows by name until a
-//! block for it is implemented and qualified.
+//! The execution runs on CUDA and Apple Silicon Metal. Other devices refuse input rows by name
+//! until a block is implemented and qualified.
 
 // No step folds input rows in yet: the Qwen4 step is the first caller, and its tests reach the
 // provider and the gather until then.
@@ -1278,6 +1278,91 @@ impl MetalNgramBlock<'_> {
         next: MetalRange<'_>,
         n: usize,
     ) -> Result<(), EngError> {
+        self.fold_with_rings(frame, cur, next, n, None)
+    }
+
+    /// Gates and convolves one token per session against disjoint per-session rings on Metal, then
+    /// writes `next = cur + update` in one batched pass.
+    pub(crate) fn fold_multi_ring(
+        &self,
+        frame: &MetalFrame,
+        cur: MetalRange<'_>,
+        next: MetalRange<'_>,
+        rings: &[MetalRange<'_>],
+    ) -> Result<(), EngError> {
+        self.fold_with_rings(frame, cur, next, rings.len(), Some(rings))
+    }
+
+    fn validate_fold_ring(
+        ring: MetalRange<'_>,
+        index: usize,
+        disjoint: [MetalRange<'_>; 4],
+        all_inputs: &[MetalRange<'_>],
+    ) -> Result<(), EngError> {
+        if !ring.offset().is_multiple_of(F32) {
+            return Err(EngError::BadRequest(format!(
+                "the n-gram ring[{index}] range offset {} is not 4-byte aligned",
+                ring.offset()
+            )));
+        }
+        if disjoint.iter().any(|r| ring.overlaps(r)) || all_inputs.iter().any(|r| ring.overlaps(r))
+        {
+            return Err(EngError::BadRequest(format!(
+                "the n-gram ring[{index}] range overlaps another fold range"
+            )));
+        }
+        Ok(())
+    }
+
+    fn resolve_fold_rings<'a>(
+        &'a self,
+        multi_rings: Option<&[MetalRange<'a>]>,
+        n: usize,
+        ring_bytes: usize,
+        disjoint: [MetalRange<'_>; 4],
+        all_inputs: &[MetalRange<'_>],
+    ) -> Result<Vec<MetalRange<'a>>, EngError> {
+        let mut ring_ranges = Vec::with_capacity(if multi_rings.is_some() { n } else { 1 });
+        match multi_rings {
+            Some(rings) => {
+                if rings.len() != n {
+                    return Err(EngError::BadRequest(format!(
+                        "the n-gram multi-ring count {} does not match token count {n}",
+                        rings.len()
+                    )));
+                }
+                for (i, ring) in rings.iter().enumerate() {
+                    let sliced = ring.slice(0, ring_bytes)?;
+                    Self::validate_fold_ring(sliced, i, disjoint, all_inputs)?;
+                    ring_ranges.push(sliced);
+                }
+                for i in 0..ring_ranges.len() {
+                    for j in (i + 1)..ring_ranges.len() {
+                        if ring_ranges[i].overlaps(&ring_ranges[j]) {
+                            return Err(EngError::BadRequest(format!(
+                                "the n-gram ring[{i}] and ring[{j}] ranges overlap"
+                            )));
+                        }
+                    }
+                }
+            }
+            None => {
+                let sliced = self.ring.slice(0, ring_bytes)?;
+                Self::validate_fold_ring(sliced, 0, disjoint, all_inputs)?;
+                ring_ranges.push(sliced);
+            }
+        }
+        Ok(ring_ranges)
+    }
+
+    fn fold_with_rings(
+        &self,
+        frame: &MetalFrame,
+        cur: MetalRange<'_>,
+        next: MetalRange<'_>,
+        n: usize,
+        multi_rings: Option<&[MetalRange<'_>]>,
+    ) -> Result<(), EngError> {
         self.check()?;
         if n == 0 {
             return Ok(());
@@ -1323,7 +1408,6 @@ impl MetalNgramBlock<'_> {
         let conv = self.conv.slice(0, conv_bytes)?;
         let gated_range = self.gated.slice(0, width_bytes)?;
         let normed_range = self.normed.slice(0, width_bytes)?;
-        let ring_range = self.ring.slice(0, ring_bytes)?;
         for (name, range) in [
             ("next", full_next),
             ("cur", full_cur),
@@ -1336,7 +1420,6 @@ impl MetalNgramBlock<'_> {
             ("conv", conv),
             ("gated", gated_range),
             ("normed", normed_range),
-            ("ring", ring_range),
         ] {
             if !range.offset().is_multiple_of(F32) {
                 return Err(EngError::BadRequest(format!(
@@ -1358,21 +1441,24 @@ impl MetalNgramBlock<'_> {
             || full_next.overlaps(&full_update)
             || full_cur.overlaps(&full_update)
             || gated_range.overlaps(&normed_range)
-            || ring_range.overlaps(&conv)
-            || ring_range.overlaps(&full_update)
             || conv.overlaps(&full_update)
             || all_inputs
                 .iter()
                 .any(|r| gated_range.overlaps(r) || normed_range.overlaps(r))
-            || gated_range.overlaps(&ring_range)
             || gated_range.overlaps(&full_update)
-            || normed_range.overlaps(&ring_range)
             || normed_range.overlaps(&full_update)
         {
             return Err(EngError::BadRequest(
                 "the n-gram fold ranges overlap".to_owned(),
             ));
         }
+        let ring_ranges = self.resolve_fold_rings(
+            multi_rings,
+            n,
+            ring_bytes,
+            [full_next, full_update, gated_range, normed_range],
+            &all_inputs,
+        )?;
         let mut enc = frame.borrow_mut();
         for token in 0..n {
             let at = token.checked_mul(width_bytes).ok_or_else(|| {
@@ -1381,6 +1467,11 @@ impl MetalNgramBlock<'_> {
             let value_at = token.checked_mul(hidden_bytes).ok_or_else(|| {
                 EngError::BadRequest("the n-gram value offset overflows".to_owned())
             })?;
+            let ring_range = if multi_rings.is_some() {
+                ring_ranges[token]
+            } else {
+                ring_ranges[0]
+            };
             enc.ple_gate(MetalPleGateCall {
                 keys: full_keys.slice(at, width_bytes)?,
                 hyper: full_cur.slice(at, width_bytes)?,
