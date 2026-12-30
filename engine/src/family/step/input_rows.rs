@@ -490,6 +490,25 @@ pub(crate) fn split_ngram_opt(
     Ok(Some((base, history, ring_bytes)))
 }
 
+/// Builds a RAM [`Kept`] matching `keep_with_ngram` part order from a full [`StateSnapshot`]
+/// carrying a validated PLE trailer.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn warm_kept_with_ple_tail(
+    snap: &super::snapshot::StateSnapshot,
+    tail_len: usize,
+    ring_len: usize,
+    ngram_order: usize,
+) -> Result<crate::family::session::Kept, EngError> {
+    let (base, tail) = super::snapshot::split_extra_fixed_tail(snap, tail_len)?;
+    let _ = unpack_kept_ngram_tail(tail, ring_len, ngram_order)?;
+    let mut kept = base.recurrent_kept();
+    kept.parts.push(tail.to_vec());
+    Ok(kept)
+}
+
 /// Builds a RAM [`Kept`] matching `keep_with_ngram` part order from a full [`StateSnapshot`].
 #[cfg(feature = "native-cuda")]
 pub(crate) fn warm_kept_with_ngram(
@@ -499,11 +518,12 @@ pub(crate) fn warm_kept_with_ngram(
     let Some(ng) = ngram else {
         return Ok(snap.recurrent_kept());
     };
-    let (base, tail) = super::snapshot::split_extra_fixed_tail(snap, ng.kept_bytes() as usize)?;
-    let _ = ng.unpack_kept(tail)?;
-    let mut kept = base.recurrent_kept();
-    kept.parts.push(tail.to_vec());
-    Ok(kept)
+    warm_kept_with_ple_tail(
+        snap,
+        ng.kept_bytes() as usize,
+        ng.ring.bytes() / F32,
+        ng.spec.ngram,
+    )
 }
 
 /// Writes an optional validated n-gram PLE trailer, resetting running state and PLE on error.

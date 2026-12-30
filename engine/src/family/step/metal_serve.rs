@@ -399,14 +399,46 @@ fn open_metal_disk_tier(
     reuse_limits: Option<crate::family::session::StoreLimits>,
     disk_spec: &MetalDiskTierSpec<'_>,
 ) -> Result<(Option<super::state_disk::StepDiskTier>, String), EngError> {
-    use super::state_disk::{framed_layout_rows, open_serial_disk_tier_framed_row_major};
+    use super::state_disk::{
+        framed_layout_rows, open_serial_disk_tier, open_serial_disk_tier_framed_row_major,
+    };
 
     if reuse_limits.is_none() || !runner.supports_full_kv_snapshot() {
         return Ok((None, String::new()));
     }
     let kv_tag = runner.kv_format_tag();
-    let frame_rows = framed_layout_rows(runner.snapshot_shape(), context_limit as usize)?;
+    let shape = runner.snapshot_shape();
     let numeric_path = metal_numeric_path_with_kv(&disk_spec.numeric_path, kv_tag);
+    if shape.extra_fixed.is_some() || shape.visits.iter().any(|v| v.indexer.is_some()) {
+        let opened = open_serial_disk_tier(
+            disk_spec.label,
+            disk_spec.family_dir,
+            disk_spec.adapter,
+            "metal.apple-silicon",
+            disk_spec.kv_cache,
+            true,
+            runner.weights_hex().to_owned(),
+            disk_spec.text_identity,
+            shape,
+            context_limit as usize,
+            runner.position_encoding(),
+            max_chunk,
+            numeric_path,
+            disk_spec.default_on,
+        )?;
+        let note = if opened.is_some() {
+            let mode = if disk_spec.default_on && disk_spec.kv_cache.is_none() {
+                ", auto"
+            } else {
+                ""
+            };
+            format!(", disk_tier=on (full_snapshot{mode})")
+        } else {
+            String::new()
+        };
+        return Ok((opened, note));
+    }
+    let frame_rows = framed_layout_rows(shape, context_limit as usize)?;
     let opened = open_serial_disk_tier_framed_row_major(
         disk_spec.label,
         disk_spec.family_dir,
@@ -416,7 +448,7 @@ fn open_metal_disk_tier(
         true,
         runner.weights_hex().to_owned(),
         disk_spec.text_identity,
-        runner.snapshot_shape(),
+        shape,
         context_limit as usize,
         runner.position_encoding(),
         max_chunk,

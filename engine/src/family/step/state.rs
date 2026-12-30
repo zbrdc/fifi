@@ -1141,15 +1141,14 @@ impl State<crate::kernels::metal::DeviceBuffer> {
     }
 
     /// Reports whether this Metal state can round-trip canonical full-KV snapshots (`F16` and
-    /// `KV_INT8_G32` K+V planes, or `F16` single-plane states, without derived rings, indexers, or
-    /// KV transforms).
+    /// `KV_INT8_G32` K+V planes, `F16` single-plane states, and QSA index keys, without derived
+    /// rings or KV transforms).
     pub(crate) fn supports_metal_snapshot(&self) -> bool {
         if self.derived_ring {
             return false;
         }
         self.visit_meta.iter().all(|spec| {
-            spec.indexer.is_none()
-                && spec.transform == KvTransformMeta::NONE
+            spec.transform == KvTransformMeta::NONE
                 && Self::metal_visit_formats_supported(spec.k_format, spec.v_format)
         })
     }
@@ -1350,7 +1349,8 @@ impl State<crate::kernels::metal::DeviceBuffer> {
     ) -> Result<StateSnapshot, EngError> {
         if !self.supports_metal_snapshot() {
             return Err(EngError::BadRequest(
-                "metal step state snapshot: unsupported KV format, indexer, transform, or derived ring".into(),
+                "metal step state snapshot: unsupported KV format, transform, or derived ring"
+                    .into(),
             ));
         }
         self.check_snapshot(fed, 0)?;
@@ -1366,11 +1366,12 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                 host_off += len;
             }
         }
-        for ((spec, snap_v), (k_buf, v_buf)) in self
+        for (slot, ((spec, snap_v), (k_buf, v_buf))) in self
             .visit_meta
             .iter()
             .zip(&shape.visits)
             .zip(self.keys.iter().zip(&self.values))
+            .enumerate()
         {
             let (snap_rows, src_row_skip, runs) =
                 Self::visit_runs_for_snapshot(spec, snap_v, fed, fed)?;
@@ -1408,6 +1409,14 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                     spec.transform,
                 )?;
             }
+            if let (Some(indexer), Some(Some(ib))) = (spec.indexer, self.index_keys.get(slot)) {
+                let len = indexer.index_key_bytes(snap_rows)?;
+                if len > 0 {
+                    let bytes = ib.read(0, len)?;
+                    data[host_off..host_off + len].copy_from_slice(&bytes);
+                    host_off += len;
+                }
+            }
         }
         StateSnapshot::from_parts(shape, fed, data)
     }
@@ -1423,7 +1432,8 @@ impl State<crate::kernels::metal::DeviceBuffer> {
     ) -> Result<(), EngError> {
         if !self.supports_metal_snapshot() {
             return Err(EngError::BadRequest(
-                "metal step state restore: unsupported KV format, indexer, transform, or derived ring".into(),
+                "metal step state restore: unsupported KV format, transform, or derived ring"
+                    .into(),
             ));
         }
         self.validate_import(snap, target_fed)?;
@@ -1438,11 +1448,12 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                     host_off += len;
                 }
             }
-            for ((spec, snap_v), (k_buf, v_buf)) in self
+            for (slot, ((spec, snap_v), (k_buf, v_buf))) in self
                 .visit_meta
                 .iter()
                 .zip(&snap.shape.visits)
                 .zip(self.keys.iter().zip(&self.values))
+                .enumerate()
             {
                 let (snap_rows, src_row_skip, runs) =
                     Self::visit_runs_for_snapshot(spec, snap_v, snap.fed, target_fed)?;
@@ -1479,6 +1490,13 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                         vf,
                         spec.transform,
                     )?;
+                }
+                if let (Some(indexer), Some(Some(ib))) = (spec.indexer, self.index_keys.get(slot)) {
+                    let len = indexer.index_key_bytes(snap_rows)?;
+                    if len > 0 {
+                        ib.write(0, &snap.data[host_off..host_off + len])?;
+                        host_off += len;
+                    }
                 }
             }
             Ok(())

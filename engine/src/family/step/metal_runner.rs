@@ -1467,10 +1467,11 @@ impl MetalStepRunner {
         )?;
         let mut snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
         if extra_fixed_bytes > 0 {
+            let ple_tail = super::snapshot::host_ple_tail_bytes(extra_fixed_bytes / 4)?;
             let total = snapshot_shape
                 .extra_fixed
                 .unwrap_or(0)
-                .checked_add(extra_fixed_bytes)
+                .checked_add(ple_tail)
                 .ok_or_else(|| {
                     EngError::MemoryPlan("extra_fixed snapshot size overflow".to_owned())
                 })?;
@@ -2560,46 +2561,59 @@ impl MetalStepRunner {
     }
 
     pub(crate) fn supports_full_kv_snapshot(&self) -> bool {
-        self.ngram.is_none() && !self.is_derived_enabled() && self.state.supports_metal_snapshot()
+        !self.is_derived_enabled() && self.state.supports_metal_snapshot()
     }
 
     pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
-        if self.ngram.is_some() {
-            return Err(EngError::BadRequest(format!(
-                "{}: full-KV snapshot export is not supported with n-gram PLE state",
-                self.family
-            )));
-        }
         if self.is_derived_enabled() {
             return Err(EngError::BadRequest(format!(
                 "{}: full-KV snapshot export is not supported with FIFI_KVQ_DERIVED_STATE=1",
                 self.family
             )));
         }
-        self.state.export_metal_snapshot(&self.frame, fed)
+        let base = self.state.export_metal_snapshot(&self.frame, fed)?;
+        let Some(ng) = &self.ngram else {
+            return Ok(base);
+        };
+        let raw = ng.ring.read(0, ng.ring.bytes())?;
+        let tail = super::input_rows::pack_kept_ngram_tail(&ng.history, &raw, ng.spec.ngram)?;
+        super::snapshot::splice_extra_fixed_tail(base, &tail)
     }
 
     pub(crate) fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
-        if self.ngram.is_some() {
-            return Err(EngError::BadRequest(format!(
-                "{}: full-KV snapshot import is not supported with n-gram PLE state",
-                self.family
-            )));
-        }
         if self.is_derived_enabled() {
             return Err(EngError::BadRequest(format!(
                 "{}: full-KV snapshot import is not supported with FIFI_KVQ_DERIVED_STATE=1",
                 self.family
             )));
         }
+        let split = match &self.ngram {
+            Some(ng) => {
+                let ring_len = ng.ring.bytes() / 4;
+                let tail_len = super::snapshot::host_ple_tail_bytes(ring_len)?;
+                let (base, tail) = super::snapshot::split_extra_fixed_tail(snap, tail_len)?;
+                let (history, ring_bytes) =
+                    super::input_rows::unpack_kept_ngram_tail(tail, ring_len, ng.spec.ngram)?;
+                Some((base, history, ring_bytes))
+            }
+            None => None,
+        };
+        let base_snap = split.as_ref().map_or(snap, |(base, _, _)| base);
         self.state
-            .import_metal_snapshot_at(&self.frame, snap, snap.fed())?;
+            .import_metal_snapshot_at(&self.frame, base_snap, base_snap.fed())?;
         self.streaming_restore = None;
         self.attn_status.write(0, &0u32.to_le_bytes())?;
         if let Some((_, scratch)) = &self.moe {
             scratch.status.write(0, &0u32.to_le_bytes())?;
         }
         self.derived.reset();
+        if let (Some(ng), Some((_, history, ring_bytes))) = (&mut self.ngram, split) {
+            if let Err(err) = ng.ring.write(0, &ring_bytes) {
+                let _ = self.reset_running();
+                return Err(err);
+            }
+            ng.history = history;
+        }
         Ok(())
     }
 
@@ -2878,6 +2892,15 @@ impl MetalStepRunner {
         }
         park.commit_loaded_restore(anchor_idx, &anchor, timings);
         Ok(anchor.key.len())
+    }
+
+    pub(crate) fn warm_kept_from_snapshot(&self, snap: &StateSnapshot) -> Result<Kept, EngError> {
+        let Some(ng) = &self.ngram else {
+            return Ok(snap.recurrent_kept());
+        };
+        let ring_len = ng.ring.bytes() / 4;
+        let tail_len = super::snapshot::host_ple_tail_bytes(ring_len)?;
+        super::input_rows::warm_kept_with_ple_tail(snap, tail_len, ring_len, ng.spec.ngram)
     }
 
     pub(crate) fn position_encoding(&self) -> &PositionEncoding {
@@ -5767,8 +5790,40 @@ impl TokenStepper for MetalTokenStepper {
         self.generation
     }
 
+    fn supports_full_snapshot(&self) -> bool {
+        self.runner.supports_full_kv_snapshot()
+    }
+
     fn supports_streaming_disk_io(&self) -> bool {
-        true
+        self.runner.snapshot_shape.extra_fixed.is_none()
+            && self
+                .runner
+                .snapshot_shape
+                .visits
+                .iter()
+                .all(|v| v.indexer.is_none())
+    }
+
+    fn export_snapshot(&mut self) -> Result<Option<StateSnapshot>, EngError> {
+        if !self.runner.supports_full_kv_snapshot() {
+            return Ok(None);
+        }
+        let res = self.runner.export_snapshot(self.fed).map(Some);
+        self.checked(res)
+    }
+
+    fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
+        let fed = snap.fed();
+        let res = self.runner.import_snapshot(snap);
+        self.checked(res)?;
+        self.fed = fed;
+        self.generation += 1;
+        self.failed = false;
+        Ok(())
+    }
+
+    fn warm_kept_from_snapshot(&mut self, snap: StateSnapshot) -> Result<Kept, EngError> {
+        self.runner.warm_kept_from_snapshot(&snap)
     }
 
     fn export_sparse_slot(
@@ -10982,6 +11037,7 @@ pub(super) mod tests {
         };
         let mut seq_last = Vec::new();
         let mut kept_at_4 = None;
+        let mut snap_at_4 = None;
 
         for (pos, &tok) in tokens.iter().enumerate() {
             let got = runner.decode_logits(tok, pos).expect("decode_logits");
@@ -10999,6 +11055,9 @@ pub(super) mod tests {
                 let kept = runner.keep(4).expect("keep at 4");
                 assert_eq!(kept.bytes(), runner.kept_bytes());
                 kept_at_4 = Some(kept);
+                let snap = runner.export_snapshot(4).expect("export_snapshot at 4");
+                assert_eq!(snap.shape(), runner.snapshot_shape());
+                snap_at_4 = Some(snap);
             }
             if pos + 1 == tokens.len() {
                 seq_last = got;
@@ -11067,6 +11126,77 @@ pub(super) mod tests {
             prefill_diff <= 2e-3,
             "prefill+decode vs sequential decode max_abs={prefill_diff} > 2e-3"
         );
+
+        // Full StateSnapshot export/import + warm_kept_from_snapshot parity and fail-closed checks.
+        assert!(runner.supports_full_kv_snapshot());
+        let snap_at_4 = snap_at_4.expect("snap_at_4 captured");
+        let tail_len = crate::family::step::snapshot::host_ple_tail_bytes(ple_ring_len)
+            .expect("host_ple_tail_bytes");
+        let extra_off = snap_at_4.shape().ring.unwrap_or(0)
+            + snap_at_4.shape().record.unwrap_or(0)
+            + snap_at_4.shape().extra_fixed.unwrap_or(0)
+            - tail_len;
+        let make_bad = |off: usize, val: &[u8]| {
+            let mut bytes = snap_at_4.buffer().to_vec();
+            bytes[off..off + val.len()].copy_from_slice(val);
+            StateSnapshot::from_parts(snap_at_4.shape().clone(), snap_at_4.fed(), bytes)
+                .expect("bad snap")
+        };
+        let mut no_extra_shape = snap_at_4.shape().clone();
+        no_extra_shape.extra_fixed = None;
+        let no_extra_bytes = vec![0u8; no_extra_shape.bytes(snap_at_4.fed()).expect("bytes")];
+        let missing_extra =
+            StateSnapshot::from_parts(no_extra_shape, snap_at_4.fed(), no_extra_bytes)
+                .expect("shape");
+        assert!(runner.import_snapshot(&missing_extra).is_err());
+        let mut short_shape = snap_at_4.shape().clone();
+        short_shape.extra_fixed = Some(tail_len.saturating_sub(1));
+        let short_bytes = vec![0u8; short_shape.bytes(snap_at_4.fed()).expect("bytes")];
+        let short_extra =
+            StateSnapshot::from_parts(short_shape, snap_at_4.fed(), short_bytes).expect("shape");
+        assert!(runner.import_snapshot(&short_extra).is_err());
+        let bad_snap_hist = make_bad(extra_off, &3u32.to_le_bytes());
+        let bad_snap_nan = make_bad(extra_off + hdr, &f32::NAN.to_le_bytes());
+        let bad_snap_inf = make_bad(extra_off + hdr, &f32::INFINITY.to_le_bytes());
+        for bad in [&bad_snap_hist, &bad_snap_nan, &bad_snap_inf] {
+            assert!(runner.import_snapshot(bad).is_err());
+            assert!(runner.warm_kept_from_snapshot(bad).is_err());
+        }
+        let warmed = runner
+            .warm_kept_from_snapshot(&snap_at_4)
+            .expect("warm_kept_from_snapshot");
+        assert_eq!(warmed.parts.len(), runner.state.running().count() + 1);
+        assert_eq!(warmed.bytes(), runner.kept_bytes());
+        runner.reset().expect("reset before import_snapshot");
+        runner
+            .import_snapshot(&snap_at_4)
+            .expect("import_snapshot at 4");
+        for (pos, &tok) in tokens.iter().enumerate().skip(4) {
+            let got = runner.decode_logits(tok, pos).expect("snap replay");
+            if pos + 1 == tokens.len() {
+                let diff = got
+                    .iter()
+                    .zip(&seq_last)
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(diff <= 1e-5, "import_snapshot replay max_abs={diff} > 1e-5");
+            }
+        }
+        runner.put_back(&warmed).expect("put_back warmed");
+        for (pos, &tok) in tokens.iter().enumerate().skip(4) {
+            let got = runner.decode_logits(tok, pos).expect("warmed replay");
+            if pos + 1 == tokens.len() {
+                let diff = got
+                    .iter()
+                    .zip(&seq_last)
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(diff <= 1e-5, "warmed replay max_abs={diff} > 1e-5");
+            }
+        }
+        let stepper = MetalTokenStepper::new(runner);
+        assert!(stepper.supports_full_snapshot());
+        assert!(!stepper.supports_streaming_disk_io());
     }
 
     #[test]

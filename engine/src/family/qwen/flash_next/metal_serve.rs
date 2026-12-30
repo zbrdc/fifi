@@ -477,12 +477,6 @@ mod launch {
         kv_cache: Option<&KvCacheSettings>,
         ready_note: ReadyNote,
     ) -> Result<StartedEngine, EngError> {
-        if kv_cache.is_some() {
-            return Err(EngError::BadRequest(
-                "engine config: kv_cache disk persistence is not yet supported on Flash-Next native Metal"
-                    .to_owned(),
-            ));
-        }
         let context_limit = options
             .and_then(|o| o.context)
             .unwrap_or(METAL_FLASH_NEXT_DEFAULT_CONTEXT_LIMIT);
@@ -512,7 +506,7 @@ mod launch {
                 max_seqs: 1,
                 chunk_source,
                 bundle: &bundle,
-                kv_cache: None,
+                kv_cache: kv_cache.cloned(),
                 reuse_limits: prefix_reuse.then_some(crate::family::executor::KEPT_LIMITS),
                 numeric_path: "MetalStepRunner(Gated,QSA,PLE)".to_owned(),
                 default_on: false,
