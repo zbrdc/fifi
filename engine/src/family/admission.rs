@@ -1114,6 +1114,70 @@ fn account_gguf_split_tensors(
     ))
 }
 
+struct FlashNextStateDims {
+    qsa_layers: u64,
+    delta_layers: u64,
+    heads_kv: u32,
+    head_dim: u32,
+    ratio: u32,
+    idx_dim: u32,
+    value_heads: u64,
+    key_dim: u64,
+    value_dim: u64,
+    conv_dim: u64,
+    conv_kernel: u64,
+    hyper_width: u64,
+    ple_conv: u32,
+    ngram: u32,
+}
+
+fn flash_next_state_bytes(
+    dims: FlashNextStateDims,
+    ctx: u64,
+    index_format: QsaIndexFormat,
+) -> (u64, u64) {
+    let row = KvRowShape {
+        heads_kv: u64::from(dims.heads_kv),
+        head_dim: u64::from(dims.head_dim),
+    };
+    let kv_per_pos = KvFormat::F16.layer_position_bytes(row).unwrap_or(0);
+    let qsa_kv = dims
+        .qsa_layers
+        .saturating_mul(kv_per_pos)
+        .saturating_mul(ctx);
+    let qsa_idx = QsaIndexerSpec::with_format(dims.ratio, dims.idx_dim, index_format)
+        .ok()
+        .map_or(0, |spec| {
+            let per_layer =
+                spec.index_key_bytes(ctx as usize)
+                    .unwrap_or(0)
+                    .saturating_add(spec.raw_ring_bytes().unwrap_or(0)) as u64;
+            dims.qsa_layers.saturating_mul(per_layer)
+        });
+    let delta_per_layer = dims
+        .value_heads
+        .saturating_mul(dims.key_dim)
+        .saturating_mul(dims.value_dim)
+        .saturating_add(
+            dims.conv_dim
+                .saturating_mul(dims.conv_kernel.saturating_sub(1)),
+        )
+        .saturating_mul(4);
+    let delta_state = dims.delta_layers.saturating_mul(delta_per_layer);
+    let ple_ring = dims
+        .hyper_width
+        .saturating_mul(u64::from(dims.ple_conv.saturating_sub(1)))
+        .saturating_mul(u64::from(dims.ngram))
+        .saturating_mul(4);
+    (
+        qsa_kv
+            .saturating_add(qsa_idx)
+            .saturating_add(delta_state)
+            .saturating_add(ple_ring),
+        DEVICE.part_charge.saturating_add(DEVICE.spare_min),
+    )
+}
+
 fn flash_next_pack_state_bytes(
     config_bytes: &[u8],
     ctx: u64,
@@ -1126,37 +1190,196 @@ fn flash_next_pack_state_bytes(
     let delta_layers = (kinds.len() as u64).saturating_sub(qsa_layers);
     let q = shape.qsa.dims();
     let d = &shape.delta;
-    let row = KvRowShape {
-        heads_kv: u64::from(q.heads_kv),
-        head_dim: u64::from(q.head_dim),
-    };
-    let kv_per_pos = KvFormat::F16.layer_position_bytes(row).unwrap_or(0);
-    let qsa_kv = qsa_layers.saturating_mul(kv_per_pos).saturating_mul(ctx);
-    let qsa_idx = QsaIndexerSpec::with_format(q.ratio, q.idx_dim, index_format)
-        .ok()
-        .map_or(0, |spec| {
-            let per_layer =
-                spec.index_key_bytes(ctx as usize)
-                    .unwrap_or(0)
-                    .saturating_add(spec.raw_ring_bytes().unwrap_or(0)) as u64;
-            qsa_layers.saturating_mul(per_layer)
-        });
-    let delta_per_layer = (d.value_heads() * d.key_dim() * d.value_dim()
-        + d.conv_dim() * d.conv_kernel().saturating_sub(1)) as u64
-        * 4;
-    let delta_state = delta_layers.saturating_mul(delta_per_layer);
     let ple = shape.ple.dims();
-    let ple_ring = u64::try_from(shape.hyper.width()).unwrap_or(0)
-        * u64::from(ple.conv_kernel.saturating_sub(1))
-        * u64::from(ple.ngram)
-        * 4;
-    (
-        qsa_kv
-            .saturating_add(qsa_idx)
-            .saturating_add(delta_state)
-            .saturating_add(ple_ring),
-        DEVICE.part_charge.saturating_add(DEVICE.spare_min),
+    flash_next_state_bytes(
+        FlashNextStateDims {
+            qsa_layers,
+            delta_layers,
+            heads_kv: q.heads_kv,
+            head_dim: q.head_dim,
+            ratio: q.ratio,
+            idx_dim: q.idx_dim,
+            value_heads: d.value_heads() as u64,
+            key_dim: d.key_dim() as u64,
+            value_dim: d.value_dim() as u64,
+            conv_dim: d.conv_dim() as u64,
+            conv_kernel: d.conv_kernel() as u64,
+            hyper_width: u64::try_from(shape.hyper.width()).unwrap_or(0),
+            ple_conv: ple.conv_kernel,
+            ngram: ple.ngram,
+        },
+        ctx,
+        index_format,
     )
+}
+
+#[cfg(any(
+    test,
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn qwen4exp_meta_u32(engine: &EngineConfig, header: &GgufHeader, key: &str) -> Result<u32, String> {
+    header
+        .meta_u32(key)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| refuse_plan(engine, format!("missing or zero metadata key {key}")))
+}
+
+#[cfg(any(
+    test,
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn parse_qwen4exp_compress_ratios(
+    engine: &EngineConfig,
+    weights: &crate::weights::GgufWeights,
+) -> Result<(u64, u64, u32), String> {
+    let ratios = weights
+        .read_meta_u32_array("qwen4exp.attention.compress_ratios", 4096)
+        .map_err(|e| map_eng_err(engine, e))?
+        .ok_or_else(|| {
+            refuse_plan(
+                engine,
+                "missing qwen4exp.attention.compress_ratios metadata",
+            )
+        })?;
+    let mut qsa_layers = 0u64;
+    let mut ratio: Option<u32> = None;
+    for &entry in &ratios {
+        if entry == 0 {
+            continue;
+        }
+        if let Some(prev) = ratio
+            && prev != entry
+        {
+            return Err(refuse_plan(
+                engine,
+                "qwen4exp attention layers disagree on their compress ratio",
+            ));
+        }
+        ratio = Some(entry);
+        qsa_layers += 1;
+    }
+    let ratio = ratio.ok_or_else(|| {
+        refuse_plan(
+            engine,
+            "qwen4exp.attention.compress_ratios has no attention layer",
+        )
+    })?;
+    let delta_layers = (ratios.len() as u64).saturating_sub(qsa_layers);
+    Ok((qsa_layers, delta_layers, ratio))
+}
+
+#[cfg(any(
+    test,
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn plan_flash_next_metal_gguf_demand(
+    engine: &EngineConfig,
+    gguf_path: &Path,
+    index_format: QsaIndexFormat,
+) -> Result<RuntimeMemoryDemand, String> {
+    const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
+    let limits = GgufLimits {
+        max_header_bytes: 256 << 20,
+        max_tensor_bytes: 1 << 40,
+    };
+    let (weights, files) = resolve_single_or_split_gguf_any_type(gguf_path, limits)
+        .map_err(|e| map_eng_err(engine, e))?;
+    require_nonempty_files(engine, &files)?;
+    let header = weights.header();
+    let (qsa_layers, delta_layers, ratio) = parse_qwen4exp_compress_ratios(engine, &weights)?;
+    let idx_dim = qwen4exp_meta_u32(engine, header, "qwen4exp.attention.indexer.key_length")?;
+    QsaIndexerSpec::with_format(ratio, idx_dim, index_format)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let heads_kv = qwen4exp_meta_u32(engine, header, "qwen4exp.attention.head_count_kv")?;
+    let head_dim = qwen4exp_meta_u32(engine, header, "qwen4exp.attention.key_length")?;
+    let key_heads = u64::from(qwen4exp_meta_u32(
+        engine,
+        header,
+        "qwen4exp.ssm.group_count",
+    )?);
+    let key_dim = u64::from(qwen4exp_meta_u32(
+        engine,
+        header,
+        "qwen4exp.ssm.state_size",
+    )?);
+    let value_heads = u64::from(qwen4exp_meta_u32(
+        engine,
+        header,
+        "qwen4exp.ssm.time_step_rank",
+    )?);
+    let conv_kernel = u64::from(qwen4exp_meta_u32(
+        engine,
+        header,
+        "qwen4exp.ssm.conv_kernel",
+    )?);
+    let branches = u64::from(qwen4exp_meta_u32(
+        engine,
+        header,
+        "qwen4exp.hyper_connection.count",
+    )?);
+    let hidden = u64::from(qwen4exp_meta_u32(
+        engine,
+        header,
+        "qwen4exp.embedding_length",
+    )?);
+    let ple_conv = qwen4exp_meta_u32(engine, header, "qwen4exp.ple.conv_kernel")?;
+    let ngram = qwen4exp_meta_u32(engine, header, "qwen4exp.ple.ngram_size")?;
+    let max_positions = qwen4exp_meta_u32(engine, header, "qwen4exp.context_length")?;
+    let ctx_cap = max_positions.min(flash_next::metal_serve::METAL_FLASH_NEXT_MAX_CONTEXT_LIMIT);
+    let ctx = u64::from(match engine.context_limit {
+        Some(limit) => limit.min(ctx_cap),
+        None => ctx_cap.min(flash_next::metal_serve::METAL_FLASH_NEXT_DEFAULT_CONTEXT_LIMIT),
+    });
+    let conv_dim = 2u64
+        .saturating_mul(key_heads)
+        .saturating_mul(key_dim)
+        .saturating_add(value_heads.saturating_mul(key_dim));
+    let (inference_state_bytes, workspace_and_peak_bytes) = flash_next_state_bytes(
+        FlashNextStateDims {
+            qsa_layers,
+            delta_layers,
+            heads_kv,
+            head_dim,
+            ratio,
+            idx_dim,
+            value_heads,
+            key_dim,
+            value_dim: key_dim,
+            conv_dim,
+            conv_kernel,
+            hyper_width: branches.saturating_mul(hidden),
+            ple_conv,
+            ngram,
+        },
+        ctx,
+        index_format,
+    );
+    let mut weights_device_bytes = 0u64;
+    let mut largest_device_tensor = 0u64;
+    let mut ngram_bytes = 0u64;
+    for tensor in header.tensors() {
+        let len = tensor.byte_len();
+        if tensor.name() == NGRAM_TABLE {
+            ngram_bytes = ngram_bytes.saturating_add(len);
+        } else {
+            weights_device_bytes = weights_device_bytes.saturating_add(len);
+            largest_device_tensor = largest_device_tensor.max(len);
+        }
+    }
+    Ok(RuntimeMemoryDemand {
+        family: engine.family.clone(),
+        referenced_files: files.unique_files,
+        unique_file_bytes: files.unique_bytes,
+        deduplicated_links: files.deduplicated_links,
+        weights_device_bytes,
+        expansion_and_repack_bytes: 0,
+        inference_state_bytes,
+        workspace_and_peak_bytes,
+        persistent_and_staging_bytes: DEVICE.load_unplanned.saturating_add(largest_device_tensor),
+        host_pinned_and_staging_bytes: DEVICE.part_charge.saturating_add(ngram_bytes),
+        host_persistent_bytes: ngram_bytes,
+        headroom_bytes: DEVICE.load_headroom.saturating_add(DEVICE.admission_margin),
+    })
 }
 
 fn resolve_spill_for_budget(
@@ -1280,7 +1503,17 @@ fn plan_flash_next_demand(
         .first()
         .ok_or_else(|| refuse_plan(engine, "no Flash-Next qwen4exp GGUF resolved"))?;
 
-    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    {
+        let _ = budget;
+        let index_format = QsaIndexFormat::from_env().map_err(|e| map_eng_err(engine, e))?;
+        return plan_flash_next_metal_gguf_demand(engine, &selected.path, index_format);
+    }
+
+    #[cfg(all(
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+        any(test, all(feature = "native-cuda", target_os = "linux"))
+    ))]
     {
         use crate::family::admission_sketch::{
             ADMISSION_UNCERTAINTY_BAND_BYTES, FIXED_ADMISSION_MARGIN_BYTES, PREFILL_SPARE_MIN_BYTES,
@@ -1410,12 +1643,16 @@ fn plan_flash_next_demand(
         })
     }
 
-    #[cfg(not(any(test, all(feature = "native-cuda", target_os = "linux"))))]
+    #[cfg(not(any(
+        test,
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )))]
     {
         let _ = (selected, budget);
         Err(refuse_plan(
             engine,
-            "Flash-Next qwen4exp GGUF requires --features native-cuda on Linux",
+            "Flash-Next qwen4exp GGUF requires --features native-cuda on Linux or --features native-metal on Apple Silicon",
         ))
     }
 }
@@ -4934,5 +5171,143 @@ mod tests {
         assert_eq!(cpu.workspace_and_peak_bytes, 0);
         assert_eq!(cpu.persistent_and_staging_bytes, 0);
         assert!(cpu.host_persistent_bytes >= cpu.unique_file_bytes);
+    }
+
+    fn write_minimal_qwen4exp_gguf(path: &Path, compress_ratios: &[u32], idx_dim: u32) {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&3u64.to_le_bytes());
+        let kv_count_at = out.len();
+        out.extend_from_slice(&0u64.to_le_bytes());
+        let mut kv_count = 0u64;
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let mut push_u32 = |key: &str, val: u32| {
+            push_str(&mut out, key);
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&val.to_le_bytes());
+            kv_count += 1;
+        };
+        push_str(&mut out, "general.architecture");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut out, "qwen4exp");
+        kv_count += 1;
+        push_u32("general.alignment", 32);
+        push_u32("qwen4exp.attention.head_count_kv", 2);
+        push_u32("qwen4exp.attention.key_length", 256);
+        push_u32("qwen4exp.attention.indexer.key_length", idx_dim);
+        push_u32("qwen4exp.ssm.group_count", 4);
+        push_u32("qwen4exp.ssm.state_size", 128);
+        push_u32("qwen4exp.ssm.time_step_rank", 8);
+        push_u32("qwen4exp.ssm.conv_kernel", 4);
+        push_u32("qwen4exp.hyper_connection.count", 4);
+        push_u32("qwen4exp.embedding_length", 256);
+        push_u32("qwen4exp.ple.conv_kernel", 4);
+        push_u32("qwen4exp.ple.ngram_size", 3);
+        push_u32("qwen4exp.context_length", 65_536);
+        push_str(&mut out, "qwen4exp.attention.compress_ratios");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&(compress_ratios.len() as u64).to_le_bytes());
+        for &r in compress_ratios {
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        kv_count += 1;
+        out[kv_count_at..kv_count_at + 8].copy_from_slice(&kv_count.to_le_bytes());
+        let mut off = 0u64;
+        for (name, rows) in [
+            ("token_embd.weight", 32u64),
+            ("blk.0.ffn_gate_exps.weight", 64u64),
+            ("per_layer_token_embd.weight", 16u64),
+        ] {
+            push_str(&mut out, name);
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&256u64.to_le_bytes());
+            out.extend_from_slice(&rows.to_le_bytes());
+            out.extend_from_slice(&GgufType::F16.id().to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            off += 256 * rows * 2;
+        }
+        while !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        let data_start = out.len() as u64;
+        let mut file = fs::File::create(path).expect("create qwen4exp gguf");
+        std::io::Write::write_all(&mut file, &out).expect("write qwen4exp header");
+        file.set_len(data_start + off)
+            .expect("extend qwen4exp payload");
+    }
+
+    #[test]
+    fn flash_next_metal_gguf_admission_sizes_f32_and_int8_index_and_excludes_ngram() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("qwen4exp.gguf");
+        write_minimal_qwen4exp_gguf(&gguf, &[0, 0, 0, 4], 128);
+        let mut engine = test_engine(
+            "flash-metal",
+            "qwen3_8_flash_next",
+            dir.path().to_path_buf(),
+        );
+        engine.context_limit = Some(4096);
+
+        let f32_demand = plan_flash_next_metal_gguf_demand(&engine, &gguf, QsaIndexFormat::F32)
+            .expect("metal f32 demand");
+        let int8_demand =
+            plan_flash_next_metal_gguf_demand(&engine, &gguf, QsaIndexFormat::Int8G32)
+                .expect("metal int8 demand");
+
+        assert_eq!(f32_demand.weights_device_bytes, 49_152);
+        assert_eq!(f32_demand.expansion_and_repack_bytes, 0);
+        assert_eq!(f32_demand.host_persistent_bytes, 8_192);
+        assert_eq!(
+            f32_demand.host_pinned_and_staging_bytes,
+            DEVICE.part_charge + 8_192
+        );
+        assert_eq!(f32_demand.inference_state_bytes, 10_598_400);
+        assert_eq!(int8_demand.inference_state_bytes, 10_213_376);
+        assert_eq!(
+            f32_demand.inference_state_bytes - int8_demand.inference_state_bytes,
+            385_024
+        );
+        assert_eq!(
+            f32_demand.workspace_and_peak_bytes,
+            DEVICE.part_charge + DEVICE.spare_min
+        );
+        assert_eq!(
+            f32_demand.headroom_bytes,
+            DEVICE.load_headroom + DEVICE.admission_margin
+        );
+    }
+
+    #[test]
+    fn flash_next_metal_gguf_admission_fails_closed_on_unaligned_int8_and_bad_ratios() {
+        let dir = tempfile::tempdir().unwrap();
+        let unaligned = dir.path().join("unaligned.gguf");
+        write_minimal_qwen4exp_gguf(&unaligned, &[0, 0, 0, 4], 30);
+        let mut engine = test_engine(
+            "flash-metal",
+            "qwen3_8_flash_next",
+            dir.path().to_path_buf(),
+        );
+        engine.context_limit = Some(4096);
+        assert!(
+            plan_flash_next_metal_gguf_demand(&engine, &unaligned, QsaIndexFormat::Int8G32)
+                .is_err()
+        );
+        assert!(
+            plan_flash_next_metal_gguf_demand(&engine, &unaligned, QsaIndexFormat::F32).is_ok()
+        );
+
+        let bad_ratios = dir.path().join("bad_ratios.gguf");
+        write_minimal_qwen4exp_gguf(&bad_ratios, &[0, 4, 0, 8], 128);
+        assert!(
+            plan_flash_next_metal_gguf_demand(&engine, &bad_ratios, QsaIndexFormat::F32).is_err()
+        );
+
+        let no_qsa = dir.path().join("no_qsa.gguf");
+        write_minimal_qwen4exp_gguf(&no_qsa, &[0, 0, 0, 0], 128);
+        assert!(plan_flash_next_metal_gguf_demand(&engine, &no_qsa, QsaIndexFormat::F32).is_err());
     }
 }

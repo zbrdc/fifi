@@ -12,14 +12,18 @@ use crate::{EngError, family::step::metal_profile::MetalSelection};
 /// Environment switch opting into native Metal GGUF serving for `qwen4exp`.
 pub(crate) const METAL_ENV: &str = "FIFI_FLASH_NEXT_METAL";
 
+fn bad_cfg(msg: impl std::fmt::Display) -> EngError {
+    EngError::BadRequest(format!("engine config: {msg}"))
+}
+
 /// Reads the live value of `FIFI_FLASH_NEXT_METAL`, failing closed on non-UTF-8 bytes.
 pub(crate) fn read_metal_env() -> Result<Option<String>, EngError> {
-    let Some(raw) = std::env::var_os(METAL_ENV) else {
-        return Ok(None);
-    };
-    raw.into_string()
-        .map(Some)
-        .map_err(|_| EngError::BadRequest(format!("engine config: {METAL_ENV} is not valid UTF-8")))
+    std::env::var_os(METAL_ENV)
+        .map(|raw| {
+            raw.into_string()
+                .map_err(|_| bad_cfg(format!("{METAL_ENV} is not valid UTF-8")))
+        })
+        .transpose()
 }
 
 /// Default context limit for `qwen4exp` on native Metal without an explicit `context`.
@@ -27,6 +31,18 @@ pub(crate) const METAL_FLASH_NEXT_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
 /// Maximum admitted context limit for `qwen4exp` on native Metal.
 pub(crate) const METAL_FLASH_NEXT_MAX_CONTEXT_LIMIT: u32 = super::factory::CONTEXT_LIMIT;
+
+/// Resolves `MetalLaunchSpec::max_seqs` from an optional `flash_next.max_seqs` setting.
+#[cfg(any(
+    test,
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn resolve_metal_max_seqs(requested: Option<u32>) -> Result<usize, EngError> {
+    match requested.unwrap_or(1) {
+        0 => Err(bad_cfg("max_seqs must be at least 1, found 0")),
+        n => usize::try_from(n).map_err(|_| bad_cfg("max_seqs exceeds the host limit")),
+    }
+}
 
 /// Pure tri-state selection policy for `FIFI_FLASH_NEXT_METAL`:
 /// - `1`: explicit opt-in. Needs `native-metal` on Apple Silicon and a `qwen4exp` GGUF within
@@ -39,38 +55,35 @@ pub(crate) fn resolve_flash_next_metal_selection(
     has_qwen4_gguf: bool,
     effective_context_limit: u32,
 ) -> Result<MetalSelection, EngError> {
-    let trimmed = env_flag.map(str::trim);
-    match trimmed {
+    match env_flag.map(str::trim) {
         None | Some("") => Ok(MetalSelection::Unavailable(
             "FIFI_FLASH_NEXT_METAL is default-off during qualification",
         )),
         Some("0") => Ok(MetalSelection::ExplicitRollback),
         Some("1") => {
-            if cfg!(not(all(
+            if !cfg!(all(
                 feature = "native-metal",
                 target_os = "macos",
                 target_arch = "aarch64"
-            ))) {
-                return Err(EngError::BadRequest(
-                    "engine config: FIFI_FLASH_NEXT_METAL=1 requires a build with --features native-metal on Apple Silicon"
-                        .to_owned(),
+            )) {
+                return Err(bad_cfg(
+                    "FIFI_FLASH_NEXT_METAL=1 requires a build with --features native-metal on Apple Silicon",
                 ));
             }
             if !has_qwen4_gguf {
-                return Err(EngError::BadRequest(
-                    "engine config: FIFI_FLASH_NEXT_METAL=1 requires a qwen4exp GGUF checkpoint"
-                        .to_owned(),
+                return Err(bad_cfg(
+                    "FIFI_FLASH_NEXT_METAL=1 requires a qwen4exp GGUF checkpoint",
                 ));
             }
             if effective_context_limit > METAL_FLASH_NEXT_MAX_CONTEXT_LIMIT {
-                return Err(EngError::BadRequest(format!(
-                    "engine config: FIFI_FLASH_NEXT_METAL=1 supports context up to {METAL_FLASH_NEXT_MAX_CONTEXT_LIMIT}, found {effective_context_limit}"
+                return Err(bad_cfg(format_args!(
+                    "FIFI_FLASH_NEXT_METAL=1 supports context up to {METAL_FLASH_NEXT_MAX_CONTEXT_LIMIT}, found {effective_context_limit}"
                 )));
             }
             Ok(MetalSelection::ExplicitOptIn)
         }
-        Some(other) => Err(EngError::BadRequest(format!(
-            "engine config: {METAL_ENV} must be 0 or 1, found {other:?}"
+        Some(other) => Err(bad_cfg(format_args!(
+            "{METAL_ENV} must be 0 or 1, found {other:?}"
         ))),
     }
 }
@@ -169,12 +182,11 @@ mod launch {
         check_matrix(&head[1])?;
         check_matrix(&head[2])?;
         for layer in layers.iter() {
-            let Site::Gated { halves } = &layer.site else {
-                continue;
-            };
-            for half in halves {
-                check_matrix(&half[1])?;
-                check_matrix(&half[2])?;
+            if let Site::Gated { halves } = &layer.site {
+                for half in halves {
+                    check_matrix(&half[1])?;
+                    check_matrix(&half[2])?;
+                }
             }
         }
         let dtype = dtype.ok_or_else(|| {
@@ -185,30 +197,29 @@ mod launch {
             HyperDtype::F16 | HyperDtype::Q80AndF16 => GgufType::F16,
         };
         for layer in layers.iter_mut() {
-            let Site::Gated { halves } = &mut layer.site else {
-                continue;
-            };
-            for half in halves {
-                if half[1] == half[3] {
-                    let (_, entries) = rewrite_fused_down_inject_half(
-                        FAMILY_LABEL,
-                        header,
-                        half,
-                        rank,
-                        branches,
-                        Some(f16_cast),
-                    )?;
-                    raw_overrides.extend(entries);
-                    continue;
-                }
-                let ty = tensor_type(header, &half[3])?;
-                if ty == GgufType::F32 && want_inject == GgufType::F16 {
-                    push_unique(f16_cast, &half[3]);
-                } else if ty != want_inject {
-                    return Err(EngError::Checkpoint(format!(
-                        "{FAMILY_LABEL}: hyper inject {} has dtype {ty:?}, expected {want_inject:?}",
-                        half[3]
-                    )));
+            if let Site::Gated { halves } = &mut layer.site {
+                for half in halves {
+                    if half[1] == half[3] {
+                        let (_, entries) = rewrite_fused_down_inject_half(
+                            FAMILY_LABEL,
+                            header,
+                            half,
+                            rank,
+                            branches,
+                            Some(f16_cast),
+                        )?;
+                        raw_overrides.extend(entries);
+                        continue;
+                    }
+                    let ty = tensor_type(header, &half[3])?;
+                    if ty == GgufType::F32 && want_inject == GgufType::F16 {
+                        push_unique(f16_cast, &half[3]);
+                    } else if ty != want_inject {
+                        return Err(EngError::Checkpoint(format!(
+                            "{FAMILY_LABEL}: hyper inject {} has dtype {ty:?}, expected {want_inject:?}",
+                            half[3]
+                        )));
+                    }
                 }
             }
         }
@@ -250,29 +261,22 @@ mod launch {
     }
 
     fn classify_tensors(model: &GgufModel) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
-        let mut exclude = Vec::new();
-        let mut gamma_f16 = Vec::new();
-        let mut gamma_f32 = Vec::new();
-        let mut f16_cast = Vec::new();
+        let (mut exclude, mut gamma_f16, mut gamma_f32, mut f16_cast) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for entry in model.map().entries() {
             if entry.place == Place::Ngram {
                 exclude.push(entry.name.clone());
-                continue;
-            }
-            let is_hyper_norm = matches!(
-                entry.role,
-                Slot::Layer(Wanted::Hyper(_, SiteTensor::Norm))
-                    | Slot::Global(Global::HeadSite(SiteTensor::Norm))
-            );
-            if is_hyper_norm && entry.convention == Convention::GammaOnePlusW {
-                gamma_f16.push(entry.name.clone());
-                continue;
-            }
-            if entry.convention == Convention::GammaOnePlusW && entry.form != Form::NormPlusOne {
-                gamma_f32.push(entry.name.clone());
-                continue;
-            }
-            if entry.form == Form::Half && entry.convention == Convention::AsStored {
+            } else if entry.convention == Convention::GammaOnePlusW {
+                if matches!(
+                    entry.role,
+                    Slot::Layer(Wanted::Hyper(_, SiteTensor::Norm))
+                        | Slot::Global(Global::HeadSite(SiteTensor::Norm))
+                ) {
+                    gamma_f16.push(entry.name.clone());
+                } else if entry.form != Form::NormPlusOne {
+                    gamma_f32.push(entry.name.clone());
+                }
+            } else if entry.form == Form::Half && entry.convention == Convention::AsStored {
                 f16_cast.push(entry.name.clone());
             }
         }
@@ -307,10 +311,9 @@ mod launch {
             &mut f16_cast_raw,
             &mut raw_overrides,
         )?;
-        let (gamma_one_plus_w_f16, gamma_one_plus_w_bf16) = if hyper_dtype == HyperDtype::Bf16 {
-            (Vec::new(), gamma_hyper)
-        } else {
-            (gamma_hyper, Vec::new())
+        let (gamma_one_plus_w_f16, gamma_one_plus_w_bf16) = match hyper_dtype {
+            HyperDtype::Bf16 => (Vec::new(), gamma_hyper),
+            _ => (gamma_hyper, Vec::new()),
         };
         let ngram = match plan.input_rows {
             Some(ir) => {
@@ -343,7 +346,6 @@ mod launch {
                     eps: d.eps,
                 };
                 let rows = model.ngram()?;
-                let row_bytes = rows.row_bytes();
                 Some(NgramSpec {
                     layer: ir.layer as usize,
                     branches: d.branches as usize,
@@ -351,7 +353,7 @@ mod launch {
                     embed: d.ple_embed as usize,
                     rows_per_token: d.ple_heads as usize,
                     row_dim,
-                    row_bytes,
+                    row_bytes: rows.row_bytes(),
                     conv_kernel: d.ple_conv as usize,
                     ngram: d.ngram as usize,
                     eps: d.eps,
@@ -481,14 +483,15 @@ mod launch {
             .and_then(|o| o.context)
             .unwrap_or(METAL_FLASH_NEXT_DEFAULT_CONTEXT_LIMIT);
         if !(2..=METAL_FLASH_NEXT_MAX_CONTEXT_LIMIT).contains(&context_limit) {
-            return Err(EngError::BadRequest(format!(
-                "engine config: context must be between 2 and {METAL_FLASH_NEXT_MAX_CONTEXT_LIMIT}, found {context_limit}"
+            return Err(super::bad_cfg(format_args!(
+                "context must be between 2 and {METAL_FLASH_NEXT_MAX_CONTEXT_LIMIT}, found {context_limit}"
             )));
         }
         let (max_chunk, chunk_source) = resolve_metal_prefill_chunk_from_env(
             options.and_then(|o| o.prefill_chunk),
             context_limit,
         )?;
+        let max_seqs = super::resolve_metal_max_seqs(options.and_then(|o| o.max_seqs))?;
         let gguf_path = model.first_path().to_path_buf();
         let bundle = load_tokenizer(&gguf_path, tokenizer_dir, &model)?;
         // Validate the spec synchronously so dtype/layout mismatches fail before spawning.
@@ -503,7 +506,7 @@ mod launch {
                 gguf_path,
                 context_limit,
                 max_chunk,
-                max_seqs: 1,
+                max_seqs,
                 chunk_source,
                 bundle: &bundle,
                 kv_cache: kv_cache.cloned(),
@@ -528,16 +531,11 @@ mod launch {
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use launch::start_metal_gguf;
-#[cfg(all(
-    test,
-    feature = "native-metal",
-    target_os = "macos",
-    target_arch = "aarch64"
-))]
-use launch::{gated_sparse_spec_from_gguf, sparse_spec};
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    use super::launch::{gated_sparse_spec_from_gguf, sparse_spec};
     use super::*;
 
     #[test]
@@ -689,5 +687,16 @@ mod tests {
     #[test]
     fn flash_next_metal_adapter_splits_fused_q8_0_down_inject_tensors() {
         assert_non_iq4_nl_ple_refusal(super::super::load::gguf::testkit::Geometry::qwen4(), true);
+    }
+
+    #[test]
+    fn flash_next_metal_max_seqs_defaults_to_one_and_rejects_zero() {
+        assert_eq!(resolve_metal_max_seqs(None).unwrap(), 1);
+        assert_eq!(resolve_metal_max_seqs(Some(1)).unwrap(), 1);
+        assert_eq!(resolve_metal_max_seqs(Some(4)).unwrap(), 4);
+        let err = resolve_metal_max_seqs(Some(0)).expect_err("zero max_seqs must fail");
+        assert!(
+            matches!(err, EngError::BadRequest(msg) if msg.contains("max_seqs must be at least 1"))
+        );
     }
 }
