@@ -9,10 +9,11 @@ use super::super::*;
 use crate::family::project::cuda::{CudaWeight, CudaWeights};
 use crate::family::sampler::Sampler;
 use crate::family::spec::IndexerGeometry;
-use crate::family::step::delta::DeltaNames;
+use crate::family::step::delta::{DeltaNames, GdnHeadsForm};
 use crate::family::step::indexer::{Indexer, IndexerNames};
 use crate::family::step::layout::{QsaIndexFormat, QsaIndexerSpec};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Scoring, Site};
+use crate::family::step::spec_host::StepModelHost;
 use crate::kernels::cuda::{CudaContext, QuantTensor, device_present};
 use crate::weights::GgufType;
 
@@ -355,6 +356,50 @@ fn prefill_part(step: &mut LoopStep<'_>, part: &mut LoopPart, tokens: &[u32]) {
     step.prefill(&embeds, 0).expect("prefill sparse part");
     step.swap_part(part);
     part.fed = tokens.len();
+}
+
+#[test]
+fn add_eps_sigmoid_heads_refuse_graph_capture_and_verify_spec() {
+    if !device_present("add_eps_sigmoid_heads_refuse_graph_capture_and_verify_spec") {
+        return;
+    }
+    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+    // The form changes no weight and no layout, so one fixture opens a step of either form.
+    // A 'static step borrows its weights for its whole life: the test leaks them as serving does.
+    let open = |form| {
+        let (mut spec, loaded) = build_fixture(Rc::clone(&ctx));
+        spec.extensions.gdn_form = form;
+        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let mut none_store = None;
+        LoopStep::open_spec_with(
+            Rc::clone(&ctx),
+            loaded,
+            spec,
+            CACHE_ROWS,
+            false,
+            None,
+            &mut none_store,
+            false,
+            TRAINED_CEILING,
+            PREFILL_ROWS,
+            Some(crate::family::kv_format::KvTransformMeta::NONE),
+            (1, 0),
+        )
+        .expect("open sparse WindowWalk LoopStep")
+    };
+    let plain = open(GdnHeadsForm::GgmlSilu);
+    assert!(plain.host_can_graph(0));
+
+    // The add-epsilon sigmoid scan takes the host position, so a captured graph would bake it (#345).
+    let mut step = open(GdnHeadsForm::AddEpsSigmoid);
+    assert!(!step.host_can_graph(0));
+    let refused = step
+        .enable_verify_spec(1)
+        .expect_err("verify must refuse the head form");
+    assert!(
+        refused.describe().contains("add-epsilon sigmoid head form"),
+        "{refused:?}"
+    );
 }
 
 #[test]

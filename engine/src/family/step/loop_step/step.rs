@@ -2854,6 +2854,12 @@ impl<'a> LoopStep<'a> {
                 self.family
             )));
         }
+        if self.dsa_dims.is_some() || self.gdn_form != delta::GdnHeadsForm::GgmlSilu {
+            return Err(EngError::BadRequest(format!(
+                "{}: speculative verify is unsupported on DSA steps and on the add-epsilon sigmoid head form",
+                self.family
+            )));
+        }
         let s = &self.shape;
         let v = VerifySpecState::allocate(&self.ctx, &self.state, max_drafts, s.hidden, s.vocab)?;
         self.verify_spec = Some(v);

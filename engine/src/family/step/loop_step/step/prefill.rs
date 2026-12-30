@@ -1476,6 +1476,8 @@ impl StepModelHost for LoopStep<'static> {
             && !self.ungated.has_store()
             && self.ngram.is_none()
             && self.dsa_dims.is_none()
+            // The add-epsilon sigmoid scan takes a host position a captured graph would bake.
+            && self.gdn_form == delta::GdnHeadsForm::GgmlSilu
             && self.latent_graph_ok()
             && !self.moe_heat_disables_graph()
             && super::step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos)
