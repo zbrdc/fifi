@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use half::{bf16, f16};
 
-use super::{DenseDtype, DenseGemvCall, DenseGemvShape, GEMV_MAX_COLS, dense_gemv_bytes};
+use super::{
+    DenseDtype, DenseGemvCall, DenseGemvShape, GEMV_MAX_COLS, GEMV_MAX_M, dense_gemv_bytes,
+};
 use crate::EngError;
 use crate::kernels::metal::MetalContext;
 use crate::kernels::metal::testkit::{Padded, Rig, Rng, SENT_BITS, f32_bytes, floats, sentinel};
@@ -320,12 +322,13 @@ fn bad_arguments_are_refused_before_any_launch() {
         },
         "overlap",
     );
+    // A shape over a limit is refused before any range is read. The limits are the kernel's constants.
     for shape in [
         DenseGemvShape::packed(0, 64, 128),
-        DenseGemvShape::packed(32769, 64, 128),
+        DenseGemvShape::packed(GEMV_MAX_M + 1, 64, 128),
         DenseGemvShape::packed(1, 0, 128),
         DenseGemvShape::packed(1, 64, 0),
-        DenseGemvShape::packed(1, 64, 12289),
+        DenseGemvShape::packed(1, 64, GEMV_MAX_COLS + 1),
         DenseGemvShape {
             m: 1,
             rows: 64,
