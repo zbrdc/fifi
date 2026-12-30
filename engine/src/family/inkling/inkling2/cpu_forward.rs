@@ -802,7 +802,12 @@ impl CpuForward {
         Ok(Self::from_parts(spec, config, weights, context))
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
     pub(crate) fn open_synthetic(directory: &Path, context: usize) -> Result<Self, EngError> {
         let bytes = fs::read(directory.join("config.json"))
             .map_err(|error| bad(format!("read text configuration: {error}")))?;
