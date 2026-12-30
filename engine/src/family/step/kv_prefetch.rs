@@ -54,6 +54,13 @@ pub(crate) fn parse_layer_ahead_prefetch_value(raw: Option<&str>) -> Result<bool
 }
 
 /// Reads `FIFI_KV_LAYER_AHEAD_PREFETCH` from the process environment (default off).
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "called by native-cuda dormant_exec; retained for future backends"
+    )
+)]
 pub(crate) fn parse_layer_ahead_prefetch_env() -> Result<bool, EngError> {
     parse_auto_or_bool_env(KV_LAYER_AHEAD_PREFETCH_VAR)
         .map(|opt| opt.unwrap_or(false))
@@ -1724,6 +1731,10 @@ mod tests {
                 fb_done.get(&(0, cid(10))).unwrap().1.as_slice(),
                 p0.as_slice()
             );
+            drop(fb_done);
+            let fb_stats = backend.take_pending_stats();
+            assert_eq!(fb_stats.len(), 1);
+            assert_eq!(fb_stats[0].1[0].logical_read_bytes, stride as u64);
         }
     }
 

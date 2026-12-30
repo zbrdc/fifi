@@ -2872,10 +2872,11 @@ impl StepDormantExecutor {
         let Some(rt_cell) = &self.prefetch else {
             return Ok(());
         };
-        let mut rt = rt_cell.borrow_mut();
+        let mut rt_guard = rt_cell.borrow_mut();
+        let rt = &mut *rt_guard;
         let res = rt.prefetcher.drain_all(&mut rt.backend);
         rt.backend.clear_completed();
-        self.flush_prefetch_side_effects(&mut rt);
+        self.flush_prefetch_side_effects(rt);
         res.map(|_| ())
     }
 
@@ -2897,14 +2898,15 @@ impl StepDormantExecutor {
                 .filter(|&(b, cid)| !stage.is_ram_resident(b, cid))
                 .collect()
         };
-        let mut rt = rt_cell.borrow_mut();
+        let mut rt_guard = rt_cell.borrow_mut();
+        let rt = &mut *rt_guard;
         let res = rt.prefetcher.complete_and_bind_into(
             &mut rt.backend,
             layer,
             &exact_missing,
             &mut rt.scratch,
         );
-        self.flush_prefetch_side_effects(&mut rt);
+        self.flush_prefetch_side_effects(rt);
         res?;
         Ok(rt.backend.take_completed_blocks(layer))
     }
@@ -2957,7 +2959,8 @@ impl StepDormantExecutor {
         if picked_blocks.is_empty() {
             return Ok(());
         }
-        let mut rt = rt_cell.borrow_mut();
+        let mut rt_guard = rt_cell.borrow_mut();
+        let rt = &mut *rt_guard;
         let has_plan = {
             let stages = self.stages.borrow();
             let stage = &stages[next_layer];
