@@ -90,13 +90,11 @@ test("an engine that follows the contract passes every probe the contract itself
   assert.equal(result(ATTRIBUTION)?.ok, established ? true : null);
   assert.equal(record.binary.same, established ? true : null);
   assert.equal(record.binary.attribution, established ? "listener established" : "listener not established");
-  const others = record.results.filter((entry) => entry.probe !== REFERENCES && entry.probe !== ATTRIBUTION);
+  const others = record.results.filter((entry) => entry.probe !== ATTRIBUTION);
   assert.deepEqual(others.filter((entry) => entry.ok !== true), []);
   assert.equal(record.summary.unexercised, established ? 0 : 1);
-  assert.equal(record.summary.failed, 1);
-  // The engine's own contract names a response it does not define; the script reports that, and
-  // it is not this fixture's to fix.
-  assert.equal(result(REFERENCES)?.ok, false);
+  assert.equal(record.summary.failed, 0);
+  assert.equal(result(REFERENCES)?.ok, true);
   for (const probe of [COOKIE, ALONE, REVOKED, AFTER]) {
     assert.equal(result(probe)?.ok, true, probe);
   }
