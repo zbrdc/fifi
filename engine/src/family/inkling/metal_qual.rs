@@ -2469,7 +2469,7 @@ mod batched_decode_parity {
                 b.push_bf16(format!("{layer}.mlp.gate.weight"), N_EXPERTS, HIDDEN);
                 b.push_moe_layer(p, p == 0, "F8_E4M3");
             }
-            // Append all F32 tensors after 16-byte-aligned quantized/BF16 blocks.
+            // Append all 4-byte-aligned F32 tensors after the 16-byte-aligned BF16/quantized blocks.
             for kind in ["cross_pass_queries", "cross_pass_kv_queries"] {
                 let name = format!("model.llm.middle_cycle_{kind}");
                 let vals = synthetic_vec(&name, 4 * HIDDEN).expect("ctrl q");
@@ -2627,7 +2627,7 @@ mod batched_decode_parity {
 
         let mut solo_toks = Vec::with_capacity(3);
         for prompt in &prompts {
-            let mut solo = CpuForward::open(&ckpt.dir, ctx).expect("open solo");
+            let mut solo = CpuForward::open_synthetic(&ckpt.dir, ctx).expect("open solo");
             solo.enable_metal_with_global_kv_format(RelativeKvFormat::F16)
                 .expect("enable solo metal");
             for &t in &prompt[..prompt.len() - 1] {
@@ -2647,7 +2647,7 @@ mod batched_decode_parity {
             .collect();
 
         for batched in [false, true] {
-            let mut fwd = CpuForward::open(&ckpt.dir, ctx).expect("open pooled");
+            let mut fwd = CpuForward::open_synthetic(&ckpt.dir, ctx).expect("open pooled");
             fwd.enable_metal_with_global_kv_format(RelativeKvFormat::F16)
                 .expect("enable pooled metal");
             let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0);
@@ -2692,13 +2692,14 @@ mod batched_decode_parity {
 
     #[test]
     fn inkling_metal_serial_part_nan_unembed_poisons_failed_part() {
+        const CHILD: &str = "family::inkling::metal_qual::batched_decode_parity::inkling_metal_serial_part_nan_unembed_poisons_failed_part";
         use crate::family::inkling::inkling2::CpuForward;
         use crate::family::step::metal_pooled::SerialPartStepper;
 
-        // NaN unembed triggers a non-BadRequest error on both batched and Ok(None) serial
-        // fallback paths; verify the failed part is poisoned and refuses subsequent steps.
+        // Exercise both the default batched path and (in a child process with resident decode
+        // disabled) the Ok(None) serial fallback loop in pooled.rs.
         let ckpt = SyntheticCheckpoint::new(true);
-        let mut fwd = CpuForward::open(&ckpt.dir, 16).expect("open poisoned ckpt");
+        let mut fwd = CpuForward::open_synthetic(&ckpt.dir, 16).expect("open poisoned ckpt");
         fwd.enable_metal_with_global_kv_format(RelativeKvFormat::F16)
             .expect("enable metal");
         let mut p0 = SerialPartStepper::new_part(&mut fwd, 16).expect("p0");
@@ -2715,5 +2716,20 @@ mod batched_decode_parity {
             matches!(err2, EngError::BadRequest(ref msg) if msg.contains("failed")),
             "expected failed-part refusal, got {err2:?}"
         );
+        if std::env::var_os("INKLING_POISON_FALLBACK_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("test binary");
+            let out = std::process::Command::new(exe)
+                .args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+                .env("INKLING_POISON_FALLBACK_CHILD", "1")
+                .env("FIFI_METAL_INKLING_RESIDENT_DECODE", "0")
+                .output()
+                .expect("spawn Ok(None) fallback child");
+            assert!(
+                out.status.success(),
+                "Ok(None) fallback poisoning child failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

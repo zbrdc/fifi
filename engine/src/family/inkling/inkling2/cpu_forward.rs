@@ -799,13 +799,34 @@ impl CpuForward {
             let weights = NativeWeights::open(directory, &spec)?;
             (spec, config, Weights::Native(Box::new(weights)))
         };
+        Ok(Self::from_parts(spec, config, weights, context))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_synthetic(directory: &Path, context: usize) -> Result<Self, EngError> {
+        let bytes = fs::read(directory.join("config.json"))
+            .map_err(|error| bad(format!("read text configuration: {error}")))?;
+        let spec = TextSpec::from_config(&bytes)?;
+        let config: CpuConfig = serde_json::from_slice(&bytes)
+            .map_err(|error| bad(format!("read text forward parameters: {error}")))?;
+        config.text_config.validate_common(context, &spec)?;
+        let weights = NativeWeights::open(directory, &spec)?;
+        Ok(Self::from_parts(
+            spec,
+            config,
+            Weights::Native(Box::new(weights)),
+            context,
+        ))
+    }
+
+    fn from_parts(spec: TextSpec, config: CpuConfig, weights: Weights, context: usize) -> Self {
         let gguf = matches!(&weights, Weights::Gguf(_));
         let profile = (gguf
             && std::env::var("FIFI_INKLING_GGUF_PHASE_PROFILE").as_deref() == Ok("1"))
             || std::env::var("FIFI_INKLING_METAL_PHASE_PROFILE").as_deref() == Ok("1");
         let visits = spec.visits();
         let state = (0..visits.len()).map(|_| VisitState::default()).collect();
-        Ok(Self {
+        Self {
             spec,
             math: config.text_config,
             weights,
@@ -850,7 +871,7 @@ impl CpuForward {
                 all(feature = "native-cuda", target_os = "linux")
             ))]
             device_streaming_restore: None,
-        })
+        }
     }
 
     pub(super) fn phase_span(&self, work: Work) -> Option<Span<'_>> {
@@ -3774,7 +3795,7 @@ impl CpuConfig {
 }
 
 impl TextMath {
-    fn validate(&self, context: usize, spec: &TextSpec) -> Result<(), EngError> {
+    fn validate_common(&self, context: usize, spec: &TextSpec) -> Result<(), EngError> {
         let max = spec.model_max_length as usize;
         if !(1..=max).contains(&context) {
             return Err(bad(format!("Inkling text context must be in 1..={max}")));
@@ -3788,21 +3809,7 @@ impl TextMath {
                 "Inkling log query scale needs a positive floor and a finite, non-negative alpha",
             ));
         }
-        // The CPU pilot accepts the released Mini attention and convolution sizes.
-        let attention_dims = [
-            spec.num_attention_heads,
-            spec.num_key_value_heads,
-            spec.head_dim,
-            spec.swa_num_attention_heads,
-            spec.swa_num_key_value_heads,
-            spec.swa_head_dim,
-        ];
-        if attention_dims != [24, 8, 128, 24, 8, 128]
-            || spec.hidden_size != 2304
-            || spec.vocab_size != 201_024
-            || spec.unpadded_vocab_size != 200_058
-            || [self.d_rel, self.rel_extent, self.sconv_kernel_size] != [16, 1024, 4]
-            || self.q_bias
+        if self.q_bias
             || self.o_bias
             || !self.use_gate_bias
             || !self.attn_res_normalize_values
@@ -3818,6 +3825,28 @@ impl TextMath {
             ]
             .into_iter()
             .all(|value| value.is_finite() && value > 0.0)
+        {
+            return Err(bad("unsupported native CPU forward parameters"));
+        }
+        Ok(())
+    }
+
+    fn validate(&self, context: usize, spec: &TextSpec) -> Result<(), EngError> {
+        self.validate_common(context, spec)?;
+        // The CPU pilot accepts the released Mini attention and convolution sizes.
+        let attention_dims = [
+            spec.num_attention_heads,
+            spec.num_key_value_heads,
+            spec.head_dim,
+            spec.swa_num_attention_heads,
+            spec.swa_num_key_value_heads,
+            spec.swa_head_dim,
+        ];
+        if attention_dims != [24, 8, 128, 24, 8, 128]
+            || spec.hidden_size != 2304
+            || spec.vocab_size != 201_024
+            || spec.unpadded_vocab_size != 200_058
+            || [self.d_rel, self.rel_extent, self.sconv_kernel_size] != [16, 1024, 4]
         {
             return Err(bad("unsupported native CPU forward parameters"));
         }

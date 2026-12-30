@@ -1728,6 +1728,7 @@ impl MetalSafetensorsProjection {
             || rd.n_visits != cfg.visits.len()
             || rd.hidden != cfg.hidden
             || rd.kv_ch != cfg.kv_heads * RELATIVE_HEAD_DIM
+            || rd.n_pairs != n_pairs
             || m > scratch.max_m
             || scratch.vocab != cfg.vocab
         {
