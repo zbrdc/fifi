@@ -27,7 +27,7 @@ const FF: usize = 512;
 const HQ: usize = 16;
 const HKV: usize = 2;
 const HD: usize = 256;
-const VOCAB: usize = 256;
+pub(in crate::family::step) const VOCAB: usize = 256;
 const EOS: u32 = 9999;
 
 fn lcg_f32(state: &mut u64) -> f32 {
@@ -92,7 +92,7 @@ fn raw_f32(ctx: &CudaContext, name: &str, vals: &[f32]) -> CudaWeight {
     }
 }
 
-fn build_synthetic_model(
+pub(in crate::family::step) fn build_synthetic_model(
     ctx: &Rc<CudaContext>,
     cache_rows: usize,
 ) -> (Model, Routing, CudaWeights, Arc<Vec<f32>>) {
@@ -277,7 +277,7 @@ fn test_tokenizer() -> Tokenizer {
     Tokenizer::from_bytes(json.as_bytes()).expect("tokenizer")
 }
 
-fn gather_rows(embeds: &[f32], tokens: &[u32]) -> Vec<f32> {
+pub(in crate::family::step) fn gather_rows(embeds: &[f32], tokens: &[u32]) -> Vec<f32> {
     let mut out = Vec::with_capacity(tokens.len() * HIDDEN);
     for &tok in tokens {
         let idx = (tok as usize) % VOCAB;
@@ -1214,7 +1214,7 @@ fn batch_worker_preemption_and_step_mix_preserve_parity_on_cuda_loop_step() {
     );
 }
 
-fn read_f32_buf(
+pub(in crate::family::step) fn read_f32_buf(
     buf: &crate::kernels::cuda::DeviceBuffer,
     stream: &crate::kernels::cuda::DeviceStream,
     floats: usize,

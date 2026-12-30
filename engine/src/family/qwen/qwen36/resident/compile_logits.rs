@@ -109,30 +109,10 @@ fn top_k(logits: &[f32], k: usize) -> Vec<usize> {
     ranked.into_iter().take(k).map(|r| r.0).collect()
 }
 
-/// `KL(p||q)` over the softmax of two logits rows, accumulated in f64. Let `p` and `q` be the
-/// softmax probabilities of `a` and `b`. The value is `sum_i p_i * ln(p_i / q_i)`. The softmax is
-/// computed against the row maximum, so equal rows give exactly 0.
+/// `KL(p||q)` over the softmax of two logits rows, accumulated in f64.
+/// Delegates to [`crate::family::step::kl_gate::kl_divergence`].
 pub(super) fn kl_divergence(a: &[f32], b: &[f32]) -> Result<f64, String> {
-    let (max_a, max_b) = (
-        a.iter().copied().fold(f32::MIN, f32::max),
-        b.iter().copied().fold(f32::MIN, f32::max),
-    );
-    let (sum_a, sum_b) = (
-        a.iter().map(|v| f64::from(v - max_a).exp()).sum::<f64>(),
-        b.iter().map(|v| f64::from(v - max_b).exp()).sum::<f64>(),
-    );
-    if !(sum_a > 0.0 && sum_b > 0.0) {
-        return Err("a logits row is not finite, so its softmax has no mass".to_string());
-    }
-    let mut kl = 0.0f64;
-    for (&x, &y) in a.iter().zip(b) {
-        let (p, q) = (
-            f64::from(x - max_a).exp() / sum_a,
-            f64::from(y - max_b).exp() / sum_b,
-        );
-        kl += p * (p / q).ln();
-    }
-    Ok(kl)
+    crate::family::step::kl_gate::kl_divergence(a, b)
 }
 
 /// Compares two logits buffers of `rows * vocab` values each. Both buffers must hold the same

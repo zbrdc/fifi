@@ -57,107 +57,19 @@
 //! `f32 | bf16`). The F32-activation/BF16-cache pair is invalid and refused up front. The tiny test
 //! uses a bound calibrated from the first Mac plain-suite receipt.
 
-use super::compile_logits::kl_divergence;
-
-/// The pass bar over the compared positions, boundaries included: mean KL, worst single-position
-/// KL, and top-1 agreement rate. That rate is the share of positions where both rows pick the same
-/// greedy token.
-#[derive(Debug, PartialEq)]
-struct KlBound {
-    mean: f64,
-    row: f64,
-    top1_rate: f64,
-}
-
-/// One kept row of an arm: the logits row and the greedy token it picked.
-#[derive(Debug, PartialEq)]
-struct ArmRow {
-    logits: Vec<f32>,
-    token: Option<u32>,
-}
-
-/// What one compared position reports. `position` is the index in the prompt ids of the id that the
-/// two rows predict. `chunked` marks the multi-row-chunk row.
-#[derive(Debug, PartialEq)]
-struct RowKl {
-    position: usize,
-    kl_nats: f64,
-    top1_equal: bool,
-    chunked: bool,
-}
-
-/// The verdict over the compared rows. Pure: the arms produce the rows, this decides.
-#[derive(Debug, PartialEq)]
-struct KlReport {
-    rows: Vec<RowKl>,
-}
-
-impl KlReport {
-    fn mean_kl(&self) -> f64 {
-        self.rows.iter().map(|row| row.kl_nats).sum::<f64>() / self.rows.len() as f64
-    }
-
-    fn worst(&self) -> &RowKl {
-        self.rows
-            .iter()
-            .max_by(|a, b| a.kl_nats.total_cmp(&b.kl_nats))
-            .expect("the report holds rows")
-    }
-
-    fn top1_rate(&self) -> f64 {
-        self.rows.iter().filter(|row| row.top1_equal).count() as f64 / self.rows.len() as f64
-    }
-
-    /// A report with no rows, a non-finite KL, or any metric past its bound fails. The top-1 rate
-    /// bound is a floor. The other two are ceilings. A KL slightly below zero comes from f64
-    /// rounding of `p * ln(p/q)` on near-equal rows. Thus the sibling gate's `-1e-12` slack applies
-    /// here too (`batch_real_tests.rs`).
-    fn passes(&self, bound: &KlBound) -> bool {
-        self.passes_mean_and_row(bound) && self.top1_rate() >= bound.top1_rate
-    }
-
-    /// The per-prompt part of the verdict: the mean and worst-row bounds, without the pooled
-    /// top-1 floor.
-    fn passes_mean_and_row(&self, bound: &KlBound) -> bool {
-        !self.rows.is_empty()
-            && self
-                .rows
-                .iter()
-                .all(|row| row.kl_nats.is_finite() && row.kl_nats >= -1e-12)
-            && self.mean_kl() <= bound.mean
-            && self.worst().kl_nats <= bound.row
-    }
-}
+use crate::family::step::kl_gate::{ArmRow, KlArmKind, KlBound, KlReport, RowKl};
 
 /// Compares the prefill rows (control) with the decode rows (candidate) position by position. Row
 /// `i` of each arm predicts prompt id `head + i`. The arms must hold the same number of rows,
 /// and every row must hold the full vocabulary.
 fn compare_arms(control: &[ArmRow], candidate: &[ArmRow], head: usize) -> Vec<RowKl> {
-    assert_eq!(
-        control.len(),
-        candidate.len(),
-        "the arms kept different row counts"
-    );
-    control
-        .iter()
-        .zip(candidate)
-        .enumerate()
-        .map(|(index, (control, candidate))| {
-            assert_eq!(
-                control.logits.len(),
-                candidate.logits.len(),
-                "position {}: the rows differ in width",
-                head + index
-            );
-            RowKl {
-                position: head + index,
-                kl_nats: kl_divergence(&control.logits, &candidate.logits)
-                    .unwrap_or_else(|error| panic!("position {}: {error}", head + index)),
-                top1_equal: control.token == candidate.token,
-                chunked: false,
-            }
-        })
-        .collect()
+    crate::family::step::kl_gate::compare_arms(
+        control,
+        candidate,
+        head,
+        KlArmKind::SingleRowPrefill,
+    )
+    .unwrap_or_else(|error| panic!("{error}"))
 }
 
 #[cfg(test)]
@@ -181,7 +93,7 @@ mod tests {
                     position: index,
                     kl_nats: kl,
                     top1_equal: index >= flips,
-                    chunked: false,
+                    arm_kind: KlArmKind::SingleRowPrefill,
                 })
                 .collect();
             KlReport { rows }
@@ -251,7 +163,7 @@ mod tests {
                 position: 7,
                 kl_nats: 0.0,
                 top1_equal: true,
-                chunked: false
+                arm_kind: KlArmKind::SingleRowPrefill,
             }]
         );
         // A shifted candidate: the logits move, so the KL is positive and the greedy token
@@ -280,6 +192,7 @@ mod mac {
     use crate::family::qwen::qwen36::host_load::HostWeights;
     use crate::family::qwen::qwen36::settings::{Activation, KvDtype, kv_dtype_name};
     use crate::family::qwen::qwen36::tiny;
+    use crate::family::step::kl_gate::kl_divergence;
     use crate::kernels::MlxKernels;
 
     /// The decode arm: the head is already prefilled, then every window id feeds one `step`
@@ -377,7 +290,7 @@ mod mac {
             kl_nats: kl_divergence(&chunked.logits.unwrap(), &last.logits)
                 .unwrap_or_else(|error| panic!("the multi-row chunk row: {error}")),
             top1_equal: chunked.token == last.token,
-            chunked: true,
+            arm_kind: KlArmKind::MultiRowChunkPrefill,
         });
         assert_eq!(states[0].pos(), u32::try_from(len - 1).unwrap());
         assert_eq!(states[1].pos(), states[0].pos());
@@ -405,7 +318,7 @@ mod mac {
             "chunked_row_kl": report
                 .rows
                 .iter()
-                .find(|row| row.chunked)
+                .find(|row| row.arm_kind == KlArmKind::MultiRowChunkPrefill)
                 .expect("the gate adds the chunked row")
                 .kl_nats,
         })

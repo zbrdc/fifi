@@ -200,6 +200,14 @@ pub(crate) mod indexer;
 pub(crate) mod input_rows;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod keep;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared decode-vs-prefill and speculative-verify KL gate exercised by unit and device tests"
+    )
+)]
+pub(crate) mod kl_gate;
 pub(crate) mod kv_prefetch;
 #[allow(
     dead_code,
