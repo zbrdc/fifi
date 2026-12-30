@@ -1409,7 +1409,9 @@ pub(crate) fn moe_run_demand(
             })
     });
     invalidate();
-    stream.synchronize()?;
+    // No sync here: nothing enqueues before apply_plan_with_protected, which waits for the stream before it
+    // changes residency. The graph drops of `invalidate` sync the device themselves, and the early returns
+    // change no residency.
     if let Some((_, pool_free_cells)) = deficit_bytes {
         super::expert_store::CompactedExpertStore::apply_reclaim(
             store.as_mut(),
