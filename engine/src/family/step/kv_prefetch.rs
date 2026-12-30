@@ -47,6 +47,10 @@ fn rule(detail: impl Into<String>) -> EngError {
 }
 
 /// Parses an explicit `FIFI_KV_LAYER_AHEAD_PREFETCH` value (default off).
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "unit-tested parser companion for env helper")
+)]
 pub(crate) fn parse_layer_ahead_prefetch_value(raw: Option<&str>) -> Result<bool, EngError> {
     parse_auto_or_bool(KV_LAYER_AHEAD_PREFETCH_VAR, raw)
         .map(|opt| opt.unwrap_or(false))
@@ -71,10 +75,18 @@ pub(crate) fn parse_layer_ahead_prefetch_env() -> Result<bool, EngError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrefetchProducerMode {
     /// Exact lookahead indexer running on an earlier layer (for example `lead_layers = 2`).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "contract variant queued for #544 lookahead")
+    )]
     NativeLookahead { lead_layers: usize },
     /// Opt-in one-layer predictive lookahead with exact fallback on miss.
     PredictiveLeadOne,
     /// Opt-in reuse of prior-step `topk_store` selections with exact fallback on miss.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "contract variant queued for #544 lookahead")
+    )]
     PersistentTopkStore,
 }
 
@@ -88,6 +100,10 @@ impl PrefetchProducerMode {
     }
 
     /// Reports whether this producer guarantees an exact selection for the target layer.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "contract helper queued for #544 lookahead")
+    )]
     pub(crate) const fn is_exact_lookahead(self) -> bool {
         matches!(self, Self::NativeLookahead { .. })
     }
@@ -191,6 +207,10 @@ pub(crate) struct PrefetchMetrics {
 
 impl PrefetchMetrics {
     /// Returns plan-tier residency hit rate `(hot + ram) / (hot + ram + nvme_submitted)`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "telemetry helper exercised by unit/bench tests")
+    )]
     pub(crate) fn plan_hit_rate(&self) -> f64 {
         let hits = u128::from(self.hot_hits) + u128::from(self.ram_hits);
         let total = hits + u128::from(self.nvme_misses_submitted);
@@ -202,6 +222,10 @@ impl PrefetchMetrics {
     }
 
     /// Returns end-to-end hit rate `(hot + ram) / (hot + ram + nvme_submitted + exact_fallback)`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "telemetry helper exercised by unit/bench tests")
+    )]
     pub(crate) fn end_to_end_hit_rate(&self) -> f64 {
         let hits = u128::from(self.hot_hits) + u128::from(self.ram_hits);
         let total =
@@ -214,6 +238,10 @@ impl PrefetchMetrics {
     }
 
     /// Returns `overlapped_waves / (overlapped_waves + late_waits)` (`0.0` before completion).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "telemetry helper exercised by unit/bench tests")
+    )]
     pub(crate) fn overlap_fraction(&self) -> f64 {
         let completed = u128::from(self.overlapped_waves) + u128::from(self.late_waits);
         if completed == 0 {
@@ -294,16 +322,28 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
     }
 
     /// Returns the validated configuration.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "contract accessor exercised by unit tests")
+    )]
     pub(crate) const fn config(&self) -> &PrefetchRingConfig {
         &self.config
     }
 
     /// Returns accumulated telemetry counters.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "contract accessor exercised by unit/bench tests")
+    )]
     pub(crate) const fn metrics(&self) -> &PrefetchMetrics {
         &self.metrics
     }
 
     /// Returns the count of currently occupied ring slots.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "contract accessor exercised by unit tests")
+    )]
     pub(crate) fn in_flight_count(&self) -> usize {
         self.slots.iter().filter(|slot| slot.is_some()).count()
     }
@@ -311,6 +351,13 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
     /// Phase 1: deduplicates `picked_blocks` and separates hot, RAM, and true NVMe misses.
     ///
     /// Returns `Ok(None)` for target layers at or past `num_layers`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "allocating reference path retained for test parity"
+        )
+    )]
     pub(crate) fn select_ahead<F>(
         &self,
         current_layer: usize,
@@ -443,6 +490,13 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
     }
 
     /// Phase 2: binds a fixed ring slot and submits only true NVMe misses to `backend`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "allocating reference path retained for test parity"
+        )
+    )]
     pub(crate) fn submit_missing_blocks(
         &mut self,
         backend: &mut B,
@@ -477,6 +531,13 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
     /// `exact_missing_required` contains only the layer's missing NVMe `(block, chunk_id)` pairs
     /// (excluding hot and RAM hits). This compares both `block` and `chunk_id` so a stale chunk
     /// triggers an exact fallback rather than satisfying a rewritten block.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "allocating reference path retained for test parity"
+        )
+    )]
     pub(crate) fn complete_and_bind(
         &mut self,
         backend: &mut B,
