@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import { deepStrictEqual, strictEqual } from "node:assert";
+import { readFileSync } from "node:fs";
 import {
   buildServeRequest,
   engineDetailLine,
@@ -12,7 +13,7 @@ import {
   snapshotStatus,
 } from "./models.js";
 import { removeHubCache, searchHubModels, startHubDownload, type HubDownloadJob } from "./api.js";
-import { assessFit, ggufVariants } from "./model-fit.js";
+import { assessFit, companionPrefixes, companionTokens, ggufVariants } from "./model-fit.js";
 
 test("GGUF size counts only the complete shard set for each quant", () => {
   const variants = ggufVariants([
@@ -36,6 +37,40 @@ test("fit prefers the fastest tier with headroom without adding VRAM to RAM", ()
   strictEqual(assessFit(20, { ...hardware, vram: undefined }), "unknown");
   strictEqual(assessFit(20, { ...hardware, ssd: 19 }), "too-large");
   strictEqual(assessFit(0, hardware), "unknown");
+});
+
+test("fit variants leave out every companion file the server leaves out", () => {
+  const variants = ggufVariants([
+    { path: "model-Q4_K_M.gguf", size: 1 },
+    { path: "mmproj-F16.gguf", size: 2 },
+    { path: "MTP-Q8_0.gguf", size: 1 },
+    { path: "dflash/model-Q4_K_M.gguf", size: 3 },
+    { path: "engram/model-Q8_0.gguf", size: 5 },
+    { path: "Engram/model-Q8_0.gguf", size: 5 },
+    { path: "model-Q4_K_M-ngram.gguf", size: 6 },
+    { path: "model-Q4_K_M_ngram.gguf", size: 6 },
+    { path: "model-Q4_K_M-imatrix.gguf", size: 4 },
+    { path: "Qwen-IQ2_S-mtp.gguf", size: 2 },
+  ]);
+  deepStrictEqual(variants.map(({ files }) => files), [
+    ["model-Q4_K_M.gguf"],
+    ["Qwen-IQ2_S-mtp.gguf"],
+    ["model-Q4_K_M-imatrix.gguf"],
+  ]);
+});
+
+test("the fit panel's companion rule is a copy of the server's rule", () => {
+  const source = readFileSync(new URL("../../engine/src/server/fetch_name.rs", import.meta.url), "utf8");
+  // Only the server's own rule counts: an unrelated `starts_with` elsewhere in the file is no divergence.
+  const start = source.indexOf("fn is_auxiliary(");
+  const end = source.indexOf("\n}\n", start);
+  const rule = start < 0 || end < 0 ? "" : source.slice(start, end);
+  const serverPrefixes = [...rule.matchAll(/part\.starts_with\("([a-z]+)"\)/g)].map(([, prefix]) => prefix);
+  const tokenLine = /let is_companion_token = \|token: &str\| matches!\(token, ([^)]*)\);/.exec(rule)?.[1] ?? "";
+  const serverTokens = [...tokenLine.matchAll(/"([a-z]+)"/g)].map(([, token]) => token);
+  const align = "companionPrefixes and companionTokens in model-fit.ts must list the server's rule in its order";
+  deepStrictEqual(companionPrefixes, serverPrefixes, align);
+  deepStrictEqual(companionTokens, serverTokens, align);
 });
 
 function job(overrides: Partial<HubDownloadJob>): HubDownloadJob {

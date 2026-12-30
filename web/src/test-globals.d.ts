@@ -24,3 +24,8 @@ declare module "node:assert" {
     message?: string
   ): Promise<void>;
 }
+
+declare module "node:fs" {
+  /** Reads one whole file; `path` may be a `file:` URL. */
+  export function readFileSync(path: string | URL, encoding: "utf8"): string;
+}

@@ -2,6 +2,24 @@ import type { HubTree } from "./api.js";
 
 type HubFile = HubTree["files"][number];
 
+// A copy of the server's rule for a GGUF that is not a standalone checkpoint: `is_auxiliary` in
+// engine/src/server/fetch_name.rs. models.test.ts reads that source and fails when the two lists
+// diverge; the lists are exported for that test only.
+export const companionPrefixes = ["mmproj", "mtp", "dflash", "dspark", "dfly", "imatrix"];
+export const companionTokens = ["engram", "ngram"];
+
+function isCompanionPath(path: string): boolean {
+  const parts = path.toLowerCase().split("/");
+  const name = parts.pop() ?? "";
+  const hasPrefix = (part: string) => companionPrefixes.some((prefix) => part.startsWith(prefix));
+  const isToken = (part: string) => companionTokens.includes(part);
+  return (
+    parts.filter(Boolean).some((part) => hasPrefix(part) || isToken(part)) ||
+    hasPrefix(name) ||
+    name.split(/[-._]/).some(isToken)
+  );
+}
+
 export interface Variant {
   name: string;
   bytes: number;
@@ -11,7 +29,7 @@ export interface Variant {
 export function ggufVariants(files: HubFile[]): Variant[] {
   const groups = new Map<string, { name: string; count: number; parts: Map<number, HubFile> }>();
   for (const file of files) {
-    if (!/\.gguf$/i.test(file.path) || /(^|\/)mmproj/i.test(file.path) || !(file.size > 0)) continue;
+    if (!/\.gguf$/i.test(file.path) || isCompanionPath(file.path) || !(file.size > 0)) continue;
     const stem = file.path.slice(0, -5);
     const split = /^(.*)-(\d{5})-of-(\d{5})$/.exec(stem);
     const name = split?.[1] ?? stem;
