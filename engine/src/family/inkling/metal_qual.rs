@@ -1892,15 +1892,19 @@ mod batched_decode_parity {
             self.push(name, "BF16", vec![rows, cols], &bytes);
         }
 
-        fn push_f32(&mut self, name: String, vals: &[f32]) {
+        fn push_f32_shaped(&mut self, name: String, shape: Vec<usize>, vals: &[f32]) {
             let mut bytes = Vec::with_capacity(vals.len() * 4);
             for &v in vals {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
-            self.push(name, "F32", vec![vals.len()], &bytes);
+            self.push(name, "F32", shape, &bytes);
         }
 
-        fn push_moe_layer(&mut self, layer: usize, use_nvfp4: bool) {
+        fn push_f32(&mut self, name: String, vals: &[f32]) {
+            self.push_f32_shaped(name, vec![vals.len()], vals);
+        }
+
+        fn push_moe_layer(&mut self, layer: usize, use_nvfp4: bool, nvfp4_scale_dtype: &str) {
             let prefix = format!("model.llm.layers.{layer}.mlp.experts");
             for (suf, rows, cols) in [
                 ("w13_weight", N_PAIRS * 2, HIDDEN),
@@ -1924,7 +1928,7 @@ mod batched_decode_parity {
                     );
                     self.push(
                         format!("{name}_scale"),
-                        "U8",
+                        nvfp4_scale_dtype,
                         vec![N_EXPERTS, rows, cols / 16],
                         &scales,
                     );
@@ -2018,7 +2022,7 @@ mod batched_decode_parity {
                     }
                 }
                 b.push_bf16(format!("{layer}.mlp.gate.weight"), N_EXPERTS, HIDDEN);
-                b.push_moe_layer(p, p == 0);
+                b.push_moe_layer(p, p == 0, "U8");
             }
             b.push_bf16("model.llm.unembed.weight".to_owned(), VOCAB, HIDDEN);
             for suf in ["w13_weight", "w2_weight"] {
@@ -2399,5 +2403,319 @@ mod batched_decode_parity {
             sentinel
         );
         assert!(!p0.conv_synced);
+    }
+
+    struct SyntheticCheckpoint {
+        dir: PathBuf,
+    }
+
+    impl Drop for SyntheticCheckpoint {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl SyntheticCheckpoint {
+        fn new(poison_unembed: bool) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let mut b = TensorBuilder::new();
+            // All BF16 / U8 / F8_E4M3 tensors first so F32 tensors stay aligned with zero gaps.
+            for name in ["model.llm.embed.weight", "model.llm.unembed.weight"] {
+                if poison_unembed && name == "model.llm.unembed.weight" {
+                    let nan_bytes = 0x7fc0u16.to_le_bytes();
+                    let mut raw = Vec::with_capacity(VOCAB * HIDDEN * 2);
+                    for _ in 0..(VOCAB * HIDDEN) {
+                        raw.extend_from_slice(&nan_bytes);
+                    }
+                    b.push(name.to_owned(), "BF16", vec![VOCAB, HIDDEN], &raw);
+                } else {
+                    b.push_bf16(name.to_owned(), VOCAB, HIDDEN);
+                }
+            }
+            for name in ["model.llm.embed_norm.weight", "model.llm.norm.weight"] {
+                let mut raw = Vec::with_capacity(HIDDEN * 2);
+                for _ in 0..HIDDEN {
+                    raw.extend_from_slice(&f32_to_bf16_le(1.0));
+                }
+                b.push(name.to_owned(), "BF16", vec![HIDDEN], &raw);
+            }
+            for p in 0..4usize {
+                let local = p == 0 || p == 2;
+                let layer = format!("model.llm.layers.{p}");
+                let attn = format!("{layer}.attn");
+                for (suf, r, c) in [
+                    ("wq_du.weight", Q_CH, HIDDEN),
+                    ("wk_dv.weight", KV_CH, HIDDEN),
+                    ("wv_dv.weight", KV_CH, HIDDEN),
+                    ("wr_du.weight", REL_LEN, HIDDEN),
+                    ("attn_sink_proj.weight", Q_HEADS, HIDDEN),
+                    ("gate_attn.weight", Q_CH, HIDDEN),
+                    ("wo_ud.weight", HIDDEN, Q_CH),
+                ] {
+                    b.push_bf16(format!("{attn}.{suf}"), r, c);
+                }
+                if !local {
+                    b.push_bf16(format!("{attn}.k_sconv.weight_proj"), KV_TAPS, HIDDEN);
+                    b.push_bf16(format!("{attn}.v_sconv.weight_proj"), KV_TAPS, HIDDEN);
+                }
+                if p == 1 || p == 2 {
+                    for tag in ["attn", "k", "v", "mlp"] {
+                        let ctrl = format!("{layer}.controllers.{tag}");
+                        b.push_bf16(format!("{ctrl}.down_weight"), GATE_RANK, 2 * HIDDEN);
+                        b.push_bf16(format!("{ctrl}.gain_weight"), HIDDEN, GATE_RANK);
+                        b.push_bf16(format!("{ctrl}.forget_weight"), HIDDEN, GATE_RANK);
+                    }
+                }
+                b.push_bf16(format!("{layer}.mlp.gate.weight"), N_EXPERTS, HIDDEN);
+                b.push_moe_layer(p, p == 0, "F8_E4M3");
+            }
+            // Append all F32 tensors after 16-byte-aligned quantized/BF16 blocks.
+            for kind in ["cross_pass_queries", "cross_pass_kv_queries"] {
+                let name = format!("model.llm.middle_cycle_{kind}");
+                let vals = synthetic_vec(&name, 4 * HIDDEN).expect("ctrl q");
+                b.push_f32_shaped(name, vec![4, HIDDEN], &vals);
+            }
+            let out_q = "model.llm.attn_res.output_query".to_owned();
+            let out_q_vals = synthetic_vec(&out_q, HIDDEN).expect("out q");
+            b.push_f32(&out_q, &out_q_vals);
+            for p in 0..4usize {
+                let local = p == 0 || p == 2;
+                let layer = format!("model.llm.layers.{p}");
+                let attn = format!("{layer}.attn");
+                let ks_suf = if local { "weight" } else { "static_w" };
+                for (name, len) in [
+                    (format!("{layer}.mlp.gate.bias"), N_EXPERTS),
+                    (format!("{attn}.q_l2_clip.scale"), Q_CH),
+                    (format!("{attn}.rel_l2_clip.scale"), REL_LEN),
+                    (format!("{attn}.k_sconv.{ks_suf}"), 4 * KV_CH),
+                    (format!("{attn}.v_sconv.{ks_suf}"), 4 * KV_CH),
+                    (format!("{layer}.attn_sconv.weight"), 4 * HIDDEN),
+                    (format!("{layer}.mlp_sconv.weight"), 4 * HIDDEN),
+                    (format!("model.llm.attn_res.mlp_queries.{p}"), HIDDEN),
+                    (format!("{layer}.mlp_norm.weight"), HIDDEN),
+                ] {
+                    let vals = synthetic_vec(&name, len).expect("vec");
+                    b.push_f32(&name, &vals);
+                }
+                let tbl_name = format!("{attn}.rel_logits_proj.proj");
+                let tbl = synthetic_vec(&tbl_name, D_REL * REL_EXTENT).expect("rel tbl");
+                b.push_f32_shaped(tbl_name, vec![D_REL, REL_EXTENT], &tbl);
+                if local {
+                    let nm = format!("{layer}.attn_norm.weight");
+                    let vals = synthetic_vec(&nm, HIDDEN).expect("norm");
+                    b.push_f32(&nm, &vals);
+                } else {
+                    for an in ["q_input_norm", "k_input_norm", "v_input_norm"] {
+                        let nm = format!("{layer}.{an}.weight");
+                        let vals = synthetic_vec(&nm, HIDDEN).expect("norm");
+                        b.push_f32(&nm, &vals);
+                    }
+                }
+                if let Some(qidx) = p.checked_sub(1) {
+                    let rows = if local { 1 } else { 3 };
+                    let nm = format!("model.llm.attn_res.attn_queries.{qidx}");
+                    let vals = synthetic_vec(&nm, rows * HIDDEN).expect("attn q");
+                    b.push_f32_shaped(nm, vec![rows, HIDDEN], &vals);
+                }
+            }
+            for suf in ["w13_weight", "w2_weight"] {
+                let name = format!("model.llm.layers.0.mlp.experts.{suf}");
+                b.push_f32(&format!("{name}_outer_scale_denominator"), &[16.0]);
+                b.push_f32(&format!("{name}_amax"), &[4.0, 5.0, 6.0, 7.0]);
+            }
+            let payload_len = b.data.len() as u64;
+            let mut weight_map = serde_json::Map::new();
+            for (name, _, _, _, _) in &b.entries {
+                weight_map.insert(name.clone(), serde_json::json!("model.safetensors"));
+            }
+            let bytes = b.finish_file();
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("fifi-inkling-ckpt-{}-{id}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create ckpt dir");
+            std::fs::write(dir.join("model.safetensors"), &bytes).expect("write shard");
+            let index = serde_json::json!({
+                "metadata": { "total_size": payload_len },
+                "weight_map": weight_map,
+            });
+            std::fs::write(
+                dir.join("model.safetensors.index.json"),
+                serde_json::to_vec(&index).expect("index json"),
+            )
+            .expect("write index");
+            let config = serde_json::json!({
+                "model_type": "inkling2_loop",
+                "architectures": ["Inkling2LoopForConditionalGeneration"],
+                "eos_token_id": 0,
+                "quantization_config": { "quant_method": "modelopt", "quant_algo": "NVFP4" },
+                "text_config": {
+                    "model_type": "inkling2_loop_text",
+                    "model_max_length": 64,
+                    "hidden_size": HIDDEN,
+                    "num_hidden_layers": 4,
+                    "vocab_size": VOCAB,
+                    "unpadded_vocab_size": VOCAB,
+                    "num_attention_heads": Q_HEADS,
+                    "num_key_value_heads": KV_HEADS,
+                    "head_dim": RELATIVE_HEAD_DIM,
+                    "swa_num_attention_heads": Q_HEADS,
+                    "swa_num_key_value_heads": KV_HEADS,
+                    "swa_head_dim": RELATIVE_HEAD_DIM,
+                    "sliding_window_size": CAPACITY,
+                    "local_layer_ids": [0, 2],
+                    "n_layers_per_attn_res_block": 1,
+                    "n_routed_experts": N_EXPERTS,
+                    "num_experts_per_tok": TOP_K,
+                    "n_shared_experts": 0,
+                    "intermediate_size": N_PAIRS,
+                    "loop_config": {
+                        "core_start": 1,
+                        "core_end": 3,
+                        "num_passes": 2,
+                        "gate_rank": GATE_RANK,
+                        "is_varloop": false
+                    },
+                    "d_rel": D_REL,
+                    "rel_extent": REL_EXTENT,
+                    "sconv_kernel_size": 4,
+                    "rms_norm_eps": 1e-6,
+                    "qk_l2_clip_threshold": 1.0,
+                    "rel_l2_clip_threshold": 1.0,
+                    "log_scaling_n_floor": 16,
+                    "log_scaling_alpha": 0.1,
+                    "final_logit_softcapping": 30.0,
+                    "mlp_gate_softcap": 10.0,
+                    "mlp_up_softcap": 10.0,
+                    "route_scale": 1.0,
+                    "q_bias": false,
+                    "o_bias": false,
+                    "attn_res_normalize_values": true,
+                    "use_value_norm_no_gamma": true,
+                    "use_gate_bias": true
+                }
+            });
+            std::fs::write(
+                dir.join("config.json"),
+                serde_json::to_vec(&config).expect("config json"),
+            )
+            .expect("write config");
+            Self { dir }
+        }
+    }
+
+    fn test_tokenizer(vocab: usize) -> crate::tokenizer::Tokenizer {
+        let entries: Vec<String> = (0..vocab).map(|id| format!("\"t{id}\":{id}")).collect();
+        let json = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},"post_processor":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},"decoder":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},"model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{{{}}},"merges":[]}}}}"#,
+            entries.join(",")
+        );
+        crate::tokenizer::Tokenizer::from_bytes(json.as_bytes()).expect("synthetic tokenizer")
+    }
+
+    #[test]
+    fn inkling_metal_serial_part_host_decode_window_matches_solo() {
+        use crate::family::executor::{ExecutorOps, SerialDecode};
+        use crate::family::inkling::inkling2::CpuForward;
+        use crate::family::resource_ledger::ResourceLedger;
+        use crate::family::session::{GenerationState, TokenStepper};
+        use crate::family::step::metal_pooled::{SerialPartHost, open_serial_pooled_sessions};
+        use crate::tokenizer::IncrementalDecoder;
+        use std::sync::Arc;
+
+        let ckpt = SyntheticCheckpoint::new(false);
+        let tok = test_tokenizer(VOCAB);
+        let prompts: [Vec<u32>; 3] = [vec![1], vec![2, 3, 4], vec![5, 6, 7, 8, 9, 10]];
+        let ctx = 24usize;
+
+        let mut solo_toks = Vec::with_capacity(3);
+        for prompt in &prompts {
+            let mut solo = CpuForward::open(&ckpt.dir, ctx).expect("open solo");
+            solo.enable_metal_with_global_kv_format(RelativeKvFormat::F16)
+                .expect("enable solo metal");
+            for &t in &prompt[..prompt.len() - 1] {
+                TokenStepper::feed(&mut solo, t).expect("solo feed");
+            }
+            let mut next = *prompt.last().unwrap();
+            let mut emitted = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let logits = TokenStepper::logits(&mut solo, next).expect("solo logits");
+                next = argmax_low_id(&logits);
+                emitted.push(next);
+            }
+            solo_toks.push(emitted);
+        }
+        let expected_steps: Vec<[u32; 3]> = (0..4)
+            .map(|s| [solo_toks[0][s], solo_toks[1][s], solo_toks[2][s]])
+            .collect();
+
+        for batched in [false, true] {
+            let mut fwd = CpuForward::open(&ckpt.dir, ctx).expect("open pooled");
+            fwd.enable_metal_with_global_kv_format(RelativeKvFormat::F16)
+                .expect("enable pooled metal");
+            let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0);
+            let serial = SerialDecode::new(fwd, vec![], VOCAB, ctx)
+                .with_resource_ledger(Arc::clone(&ledger));
+            let host = SerialPartHost::new(serial, vec![], VOCAB, 1 << 30, ledger)
+                .with_batched_window(batched);
+            assert_eq!(host.batched(), batched);
+            let (mut pooled, mut s0) =
+                open_serial_pooled_sessions(host, 3, true).expect("open serial pooled 3");
+            let mut s1 = pooled.new_session().expect("s1");
+            let mut s2 = pooled.new_session().expect("s2");
+            let mut sessions = [&mut s0, &mut s1, &mut s2];
+            for (s, prompt) in sessions.iter_mut().zip(&prompts) {
+                pooled.reset(s).expect("reset");
+                pooled.prefill(s, prompt).expect("prefill");
+            }
+            let mut g0 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(4);
+            let mut g1 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(4);
+            let mut g2 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(4);
+            for (step_i, expected_row) in expected_steps.iter().enumerate() {
+                let mut gens = [&mut g0, &mut g1, &mut g2];
+                let out = pooled
+                    .decode_window(&mut sessions, &mut gens)
+                    .expect("decode_window");
+                assert_eq!(out.len(), 3);
+                for (row_idx, (row, &want)) in out.into_iter().zip(expected_row).enumerate() {
+                    let batch = row.expect("window row ok");
+                    assert_eq!(
+                        batch.tokens,
+                        vec![want],
+                        "inkling_serial_pooled batched={batched} step={step_i} row={row_idx}"
+                    );
+                }
+            }
+        }
+        println!("INKLING_METAL_POOLED_E2E steps=4 sessions=3 batched_and_serial=exact");
+    }
+
+    #[test]
+    fn inkling_metal_serial_part_nan_unembed_poisons_failed_part() {
+        use crate::family::inkling::inkling2::CpuForward;
+        use crate::family::step::metal_pooled::SerialPartStepper;
+
+        // NaN unembed triggers a non-BadRequest error on both batched and Ok(None) serial
+        // fallback paths; verify the failed part is poisoned and refuses subsequent steps.
+        let ckpt = SyntheticCheckpoint::new(true);
+        let mut fwd = CpuForward::open(&ckpt.dir, 16).expect("open poisoned ckpt");
+        fwd.enable_metal_with_global_kv_format(RelativeKvFormat::F16)
+            .expect("enable metal");
+        let mut p0 = SerialPartStepper::new_part(&mut fwd, 16).expect("p0");
+        let mut p1 = SerialPartStepper::new_part(&mut fwd, 16).expect("p1");
+        let err = SerialPartStepper::step_parts_logits(&mut fwd, &mut [&mut p0, &mut p1], &[1, 2])
+            .expect_err("NaN unembed must fail closed");
+        assert!(
+            !matches!(err, EngError::BadRequest(_)),
+            "expected backend/checkpoint error, got {err:?}"
+        );
+        let err2 = SerialPartStepper::step_parts_logits(&mut fwd, &mut [&mut p0, &mut p1], &[1, 2])
+            .expect_err("poisoned part must refuse reuse");
+        assert!(
+            matches!(err2, EngError::BadRequest(ref msg) if msg.contains("failed")),
+            "expected failed-part refusal, got {err2:?}"
+        );
     }
 }

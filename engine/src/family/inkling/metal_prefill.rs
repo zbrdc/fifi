@@ -1428,6 +1428,7 @@ impl MetalSafetensorsProjection {
     fn verify_prefill_latches(
         attn_status_buf: &DeviceBuffer,
         rd: &InklingResidentDecode,
+        operation: &'static str,
         pm: &mut resident_prefill_profile::ResidentPrefillMetrics,
     ) -> Result<(), EngError> {
         let attn_st = i32::from_le_bytes(attn_status_buf.read(0, 4)?.try_into().expect("4 bytes"));
@@ -1441,9 +1442,9 @@ impl MetalSafetensorsProjection {
         pm.host_bytes_rd += 12;
         if attn_st != 0 || r_st != 0 || !health_val.is_finite() {
             return Err(EngError::Backend {
-                operation: "inkling_metal_resident_prefill",
+                operation,
                 message: format!(
-                    "non-finite or invalid resident prefill state (attn_status={attn_st:#x}, router_status={r_st:#x}, health={health_val})"
+                    "non-finite or invalid resident state (attn_status={attn_st:#x}, router_status={r_st:#x}, health={health_val})"
                 ),
             });
         }
@@ -1551,7 +1552,12 @@ impl MetalSafetensorsProjection {
         }
         pm.drain_gpu_us += gpu_ns / 1_000;
         pm.drains += 1;
-        Self::verify_prefill_latches(&attn_status_buf, rd, &mut pm)?;
+        Self::verify_prefill_latches(
+            &attn_status_buf,
+            rd,
+            "inkling_metal_resident_prefill",
+            &mut pm,
+        )?;
         if prof {
             resident_prefill_profile::record(pm);
         }
@@ -1634,7 +1640,8 @@ impl MetalSafetensorsProjection {
         scratch: &InklingBatchedDecodeScratch,
     ) -> Result<(), EngError> {
         let (h, kv_ch) = (cfg.hidden, cfg.kv_heads * RELATIVE_HEAD_DIM);
-        for (r, part) in parts.iter_mut().enumerate() {
+        let mut newly_synced = Vec::new();
+        for (r, part) in parts.iter().enumerate() {
             if !part.conv_synced {
                 let tails = conv_tails[r].as_ref().expect("validated conv tails");
                 for (bufs, t) in part.convs.iter().zip(tails.iter()) {
@@ -1643,7 +1650,7 @@ impl MetalSafetensorsProjection {
                     bufs.attn_hist.write(0, &pack_conv_history(t.attn, h))?;
                     bufs.mlp_hist.write(0, &pack_conv_history(t.mlp, h))?;
                 }
-                part.conv_synced = true;
+                newly_synced.push(r);
             }
         }
         let pos_bytes: Vec<u8> = positions
@@ -1657,6 +1664,9 @@ impl MetalSafetensorsProjection {
             rd,
             rp,
         )?;
+        for r in newly_synced {
+            parts[r].conv_synced = true;
+        }
         Ok(())
     }
 
@@ -1715,6 +1725,9 @@ impl MetalSafetensorsProjection {
             || rp.hidden != cfg.hidden
             || rp.n_pairs != n_pairs
             || rp.top_k != cfg.top_k
+            || rd.n_visits != cfg.visits.len()
+            || rd.hidden != cfg.hidden
+            || rd.kv_ch != cfg.kv_heads * RELATIVE_HEAD_DIM
             || m > scratch.max_m
             || scratch.vocab != cfg.vocab
         {
@@ -1778,7 +1791,12 @@ impl MetalSafetensorsProjection {
         )?;
         frame.drain()?;
         let mut pm = resident_prefill_profile::ResidentPrefillMetrics::default();
-        Self::verify_prefill_latches(&attn_status_buf, rd, &mut pm)?;
+        Self::verify_prefill_latches(
+            &attn_status_buf,
+            rd,
+            "inkling_metal_batched_decode",
+            &mut pm,
+        )?;
         let raw = scratch.logits_buf.read(0, m * cfg.vocab * 4)?;
         let floats: Vec<f32> = raw
             .as_chunks::<4>()

@@ -1002,7 +1002,15 @@ mod metal {
                         part.try_swap(self)?;
                         let step_res = TokenStepper::logits(self, token);
                         self.swap_part(part);
-                        rows.push(step_res?);
+                        match step_res {
+                            Ok(row) => rows.push(row),
+                            Err(err) => {
+                                if !matches!(err, EngError::BadRequest(_)) {
+                                    part.failed = true;
+                                }
+                                return Err(err);
+                            }
+                        }
                     }
                     Ok(rows)
                 }
