@@ -2543,62 +2543,60 @@ mod batched_decode_parity {
                 serde_json::to_vec(&index).expect("index json"),
             )
             .expect("write index");
-            let config = serde_json::json!({
-                "model_type": "inkling2_loop",
-                "architectures": ["Inkling2LoopForConditionalGeneration"],
-                "eos_token_id": 0,
-                "quantization_config": { "quant_method": "modelopt", "quant_algo": "NVFP4" },
-                "text_config": {
-                    "model_type": "inkling2_loop_text",
-                    "model_max_length": 64,
-                    "hidden_size": HIDDEN,
-                    "num_hidden_layers": 4,
-                    "vocab_size": VOCAB,
-                    "unpadded_vocab_size": VOCAB,
-                    "num_attention_heads": Q_HEADS,
-                    "num_key_value_heads": KV_HEADS,
-                    "head_dim": RELATIVE_HEAD_DIM,
-                    "swa_num_attention_heads": Q_HEADS,
-                    "swa_num_key_value_heads": KV_HEADS,
-                    "swa_head_dim": RELATIVE_HEAD_DIM,
-                    "sliding_window_size": CAPACITY,
-                    "local_layer_ids": [0, 2],
-                    "n_layers_per_attn_res_block": 1,
-                    "n_routed_experts": N_EXPERTS,
-                    "num_experts_per_tok": TOP_K,
-                    "n_shared_experts": 0,
-                    "intermediate_size": N_PAIRS,
-                    "loop_config": {
-                        "core_start": 1,
-                        "core_end": 3,
-                        "num_passes": 2,
-                        "gate_rank": GATE_RANK,
-                        "is_varloop": false
-                    },
-                    "d_rel": D_REL,
-                    "rel_extent": REL_EXTENT,
-                    "sconv_kernel_size": 4,
-                    "rms_norm_eps": 1e-6,
-                    "qk_l2_clip_threshold": 1.0,
-                    "rel_l2_clip_threshold": 1.0,
-                    "log_scaling_n_floor": 16,
-                    "log_scaling_alpha": 0.1,
-                    "final_logit_softcapping": 30.0,
-                    "mlp_gate_softcap": 10.0,
-                    "mlp_up_softcap": 10.0,
-                    "route_scale": 1.0,
-                    "q_bias": false,
-                    "o_bias": false,
-                    "attn_res_normalize_values": true,
-                    "use_value_norm_no_gamma": true,
-                    "use_gate_bias": true
-                }
-            });
-            std::fs::write(
-                dir.join("config.json"),
-                serde_json::to_vec(&config).expect("config json"),
-            )
-            .expect("write config");
+            let config_str = format!(
+                r#"{{
+  "model_type": "inkling2_loop",
+  "architectures": ["Inkling2LoopForConditionalGeneration"],
+  "eos_token_id": 0,
+  "quantization_config": {{ "quant_method": "modelopt", "quant_algo": "NVFP4" }},
+  "text_config": {{
+    "model_type": "inkling2_loop_text",
+    "model_max_length": 64,
+    "hidden_size": {HIDDEN},
+    "num_hidden_layers": 4,
+    "vocab_size": {VOCAB},
+    "unpadded_vocab_size": {VOCAB},
+    "num_attention_heads": {Q_HEADS},
+    "num_key_value_heads": {KV_HEADS},
+    "head_dim": {RELATIVE_HEAD_DIM},
+    "swa_num_attention_heads": {Q_HEADS},
+    "swa_num_key_value_heads": {KV_HEADS},
+    "swa_head_dim": {RELATIVE_HEAD_DIM},
+    "sliding_window_size": {CAPACITY},
+    "local_layer_ids": [0, 2],
+    "n_layers_per_attn_res_block": 1,
+    "n_routed_experts": {N_EXPERTS},
+    "num_experts_per_tok": {TOP_K},
+    "n_shared_experts": 0,
+    "intermediate_size": {N_PAIRS},
+    "loop_config": {{
+      "core_start": 1,
+      "core_end": 3,
+      "num_passes": 2,
+      "gate_rank": {GATE_RANK},
+      "is_varloop": false
+    }},
+    "d_rel": {D_REL},
+    "rel_extent": {REL_EXTENT},
+    "sconv_kernel_size": 4,
+    "rms_norm_eps": 1e-6,
+    "qk_l2_clip_threshold": 1.0,
+    "rel_l2_clip_threshold": 1.0,
+    "log_scaling_n_floor": 16,
+    "log_scaling_alpha": 0.1,
+    "final_logit_softcapping": 30.0,
+    "mlp_gate_softcap": 10.0,
+    "mlp_up_softcap": 10.0,
+    "route_scale": 1.0,
+    "q_bias": false,
+    "o_bias": false,
+    "attn_res_normalize_values": true,
+    "use_value_norm_no_gamma": true,
+    "use_gate_bias": true
+  }}
+}}"#
+            );
+            std::fs::write(dir.join("config.json"), config_str.as_bytes()).expect("write config");
             Self { dir }
         }
     }
