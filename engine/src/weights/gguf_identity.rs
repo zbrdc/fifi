@@ -18,16 +18,72 @@ pub const TENSOR_SAMPLE: u64 = 4096;
 
 /// The identity digest of the checkpoint at `file`, whose header is `header`. `pinned_sha256` is
 /// the operator's configured full-file digest (the open has already checked it against the file).
+/// A multi-shard header (`shard() > 0`) uses the split shard file name for `file`. This function
+/// opens all sibling shards in that directory and calls `digest_from_files` under
+/// `fifi-gguf-split-identity-v1\0`.
 pub fn gguf_identity_digest(
     header: &GgufHeader,
     file: &Path,
     pinned_sha256: Option<&str>,
 ) -> Result<[u8; 32], io::Error> {
-    digest_from_files(header, &[std::fs::File::open(file)?], pinned_sha256)
+    let files = open_shard_files(header, file)?;
+    digest_from_files(header, &files, pinned_sha256)
+}
+
+fn open_shard_files(header: &GgufHeader, file: &Path) -> io::Result<Vec<std::fs::File>> {
+    let max_shard = header
+        .tensors()
+        .iter()
+        .map(|t| t.shard())
+        .max()
+        .unwrap_or(0);
+    if max_shard == 0 {
+        return Ok(vec![std::fs::File::open(file)?]);
+    }
+    let shard_name = super::gguf_split::shard_name_of(file).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "multi-shard header references shard {} but {} is not a split shard file name",
+                max_shard + 1,
+                file.display()
+            ),
+        )
+    })?;
+    if let Some(split) = header.split()
+        && split.count != u64::from(shard_name.count)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "split header count {} disagrees with file name shard count {}",
+                split.count, shard_name.count
+            ),
+        ));
+    }
+    let count = shard_name.count as usize;
+    if max_shard >= count {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "multi-shard header references shard {} out of {count}",
+                max_shard + 1
+            ),
+        ));
+    }
+    let mut files = Vec::with_capacity(count);
+    for idx in 0..count {
+        let path = shard_name.sibling(file, (idx + 1) as u32);
+        let handle = std::fs::File::open(&path).map_err(|err| {
+            io::Error::new(err.kind(), format!("open shard {}: {err}", path.display()))
+        })?;
+        files.push(handle);
+    }
+    Ok(files)
 }
 
 /// Sample the actual open handles. The one-file stream remains byte-for-byte
-/// compatible with the v2 disk key; split offsets are relative to each shard.
+/// compatible with the v2 disk key. Split offsets are relative to each shard.
 pub(super) fn digest_from_files(
     header: &GgufHeader,
     files: &[std::fs::File],
@@ -213,5 +269,119 @@ mod tests {
         std::fs::write(&path, &bytes[..bytes.len() - 1024]).unwrap();
         let error = gguf_identity_digest(&header, &path, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    fn split_shard(
+        split_no: u16,
+        split_count: u16,
+        total_tensors: u64,
+        tensors: &[(&str, Vec<u8>)],
+    ) -> Vec<u8> {
+        let kv_u16 = |key: &str, value: u16| {
+            let mut out = string(key);
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+            out
+        };
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&3u64.to_le_bytes());
+        out.extend(kv_u16("split.no", split_no));
+        out.extend(kv_u16("split.count", split_count));
+        out.extend(kv_u16("split.tensors.count", total_tensors as u16));
+        let mut offset = 0usize;
+        for (name, payload) in tensors {
+            out.extend_from_slice(&string(name));
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u64 / 4).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(offset as u64).to_le_bytes());
+            offset = (offset + payload.len()).div_ceil(ALIGN) * ALIGN;
+        }
+        for (_, payload) in tensors {
+            out.resize(out.len().div_ceil(ALIGN) * ALIGN, 0);
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    fn write_split_pair(
+        dir: &tempfile::TempDir,
+        stem: &str,
+        shard2_mid_byte: u8,
+        shard2_mtime: u64,
+    ) -> (std::path::PathBuf, std::path::PathBuf, GgufHeader) {
+        let small = vec![1u8; 64];
+        let mut large = vec![7u8; 16 * 1024];
+        let mid = (large.len() - TENSOR_SAMPLE as usize) / 2 + 100;
+        large[mid] = shard2_mid_byte;
+        let b1 = split_shard(0, 2, 2, &[("blk.0.weight", small)]);
+        let b2 = split_shard(1, 2, 2, &[("output.weight", large)]);
+        let p1 = dir.path().join(format!("{stem}-00001-of-00002.gguf"));
+        let p2 = dir.path().join(format!("{stem}-00002-of-00002.gguf"));
+        std::fs::write(&p1, &b1).unwrap();
+        std::fs::write(&p2, &b2).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p1)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(10))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p2)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(shard2_mtime))
+            .unwrap();
+        let h1 = GgufHeader::from_bytes(&b1, b1.len() as u64, 1 << 20).unwrap();
+        let h2 = GgufHeader::from_bytes(&b2, b2.len() as u64, 1 << 20).unwrap();
+        let merged = GgufHeader::merge_split(vec![h1, h2]).unwrap();
+        (p1, p2, merged)
+    }
+
+    #[test]
+    fn split_set_samples_each_tensor_from_its_own_shard_and_detects_later_shard_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p1, p2, merged) = write_split_pair(&dir, "base", 7, 10);
+        let (p1_same, _, merged_same) = write_split_pair(&dir, "same", 7, 10);
+        let (p1_edit, _, merged_edit) = write_split_pair(&dir, "edit", 8, 10);
+        let (p1_mtime, _, merged_mtime) = write_split_pair(&dir, "mtime", 7, 11);
+        let d_base = gguf_identity_digest(&merged, &p1, None).unwrap();
+        let d_from_p2 = gguf_identity_digest(&merged, &p2, None).unwrap();
+        let d_direct = digest_from_files(
+            &merged,
+            &[
+                std::fs::File::open(&p1).unwrap(),
+                std::fs::File::open(&p2).unwrap(),
+            ],
+            None,
+        )
+        .unwrap();
+        let d_same = gguf_identity_digest(&merged_same, &p1_same, None).unwrap();
+        let d_edit = gguf_identity_digest(&merged_edit, &p1_edit, None).unwrap();
+        let d_mtime = gguf_identity_digest(&merged_mtime, &p1_mtime, None).unwrap();
+        assert_eq!(d_base, d_from_p2);
+        assert_eq!(d_base, d_direct);
+        assert_eq!(d_base, d_same);
+        assert_ne!(d_base, d_edit);
+        assert_ne!(d_base, d_mtime);
+    }
+
+    #[test]
+    fn split_set_refuses_truncated_later_shard_and_non_split_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p1, p2, merged) = write_split_pair(&dir, "trunc", 7, 10);
+        let b2 = std::fs::read(&p2).unwrap();
+        std::fs::write(&p2, &b2[..b2.len() - 1024]).unwrap();
+        let trunc_err = gguf_identity_digest(&merged, &p1, None).unwrap_err();
+        assert_eq!(trunc_err.kind(), io::ErrorKind::InvalidData);
+        assert!(trunc_err.to_string().contains("output.weight"));
+
+        let non_split = dir.path().join("plain.gguf");
+        std::fs::copy(&p1, &non_split).unwrap();
+        let name_err = gguf_identity_digest(&merged, &non_split, None).unwrap_err();
+        assert_eq!(name_err.kind(), io::ErrorKind::InvalidData);
+        assert!(name_err.to_string().contains("not a split shard"));
     }
 }
