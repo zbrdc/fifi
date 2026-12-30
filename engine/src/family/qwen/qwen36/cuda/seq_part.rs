@@ -15,10 +15,12 @@ use super::super::dims::StepOptions;
 use super::super::run_report::{PrefillReport, RunReport};
 use super::super::state::ResidentState;
 use super::QwenResidentStep;
-use crate::family::session_park;
+use crate::family::session::DecodeSession;
+use crate::family::session_park::{self, AnchorKind, SessionParkStore};
 use crate::family::{kv_disk::SharedDiskBudget, mem::resource_ledger::ResourceLedger};
 use crate::{EngError, family::decode_step::state_layout::StateLayout, kernels::cuda::GraphExec};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// One sequence's state on the device and the bookkeeping that follows it.
 pub(crate) struct SeqPart<'a> {
@@ -209,6 +211,50 @@ impl<'a> QwenResidentStep<'a> {
     pub(crate) fn seq_cells(&self) -> usize {
         self.state.layout().kv.capacity
     }
+
+    fn restore_semantic_anchor_inner(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+        allow_exact: bool,
+    ) -> Result<usize, EngError> {
+        let Some(mut park) = self.park.take() else {
+            return Ok(0);
+        };
+        let res = self.state.park_restore_anchor(
+            self.context,
+            &self.stream,
+            &mut park,
+            prompt,
+            limit,
+            allow_exact,
+        );
+        self.park = Some(park);
+        let n = match res {
+            Ok(n) => n,
+            Err((err, true)) => {
+                let _ = self.reset_state();
+                return Err(err);
+            }
+            Err((err, false)) => return Err(err),
+        };
+        if n > 0 {
+            if let Some(pool) = self.prefix_pins.as_mut()
+                && let Err(e) = pool.invalidate()
+            {
+                let _ = self.reset_state();
+                return Err(e);
+            }
+            self.state.park_finish_import(n - 1);
+            if let Some(sp) = self.res.sparse.as_ref() {
+                sp.note_restore(n - 1);
+            }
+            self.refill_prefill_report();
+            st.apply_restored_prefix(&prompt[..n]);
+        }
+        Ok(n)
+    }
 }
 
 impl crate::family::pooled_sessions::PartHost for QwenResidentStep<'static> {
@@ -344,100 +390,57 @@ impl crate::family::pooled_sessions::PartHost for QwenResidentStep<'static> {
         self.stream.synchronize()
     }
 
+    fn supports_exact_length_anchor_swap(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(SessionParkStore::semantic_anchors_armed)
+    }
+
     fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
         self.park
             .as_ref()
             .map_or(0, |p| p.longest_match_len(prompt, limit))
     }
 
+    fn peek_semantic_anchor_len_exact(&self, prompt: &[u32], limit: usize) -> usize {
+        self.park
+            .as_ref()
+            .map_or(0, |p| p.longest_match_len_exact(prompt, limit))
+    }
+
     fn save_semantic_anchor(
         &mut self,
-        _st: &crate::family::session::DecodeSession,
+        _st: &DecodeSession,
         key: &[u32],
-        kind: crate::family::session_park::AnchorKind,
-        cancel: &std::sync::atomic::AtomicBool,
+        kind: AnchorKind,
+        cancel: &AtomicBool,
     ) -> Result<bool, EngError> {
         let Some(mut park) = self.park.take() else {
             return Ok(false);
         };
-        let res = self.state.park_begin_export(&self.stream).and_then(|()| {
-            let (kv, delta, layout, fed) = self.state.park_kv_and_delta()?;
-            park.save_qwen36_anchor(
-                self.context,
-                &self.stream,
-                kv,
-                delta,
-                &layout,
-                fed,
-                key,
-                kind,
-                cancel,
-            )
-        });
+        let res =
+            self.state
+                .park_save_anchor(self.context, &self.stream, &mut park, key, kind, cancel);
         self.park = Some(park);
         res
     }
 
     fn restore_semantic_anchor(
         &mut self,
-        st: &mut crate::family::session::DecodeSession,
+        st: &mut DecodeSession,
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize, EngError> {
-        let Some(mut park) = self.park.take() else {
-            return Ok(0);
-        };
-        let cap = self.state.layout().kv.capacity;
-        let prep = match park.find_and_load_longest(prompt, limit.min(cap)) {
-            Ok(Some(v)) => v,
-            Ok(None) => {
-                self.park = Some(park);
-                return Ok(0);
-            }
-            Err(e) => {
-                self.park = Some(park);
-                return Err(e);
-            }
-        };
-        let (idx, anchor, loaded) = prep;
-        let res = self.state.park_begin_import(&self.stream).and_then(|()| {
-            let (kv, delta, layout, _) = self.state.park_kv_and_delta()?;
-            park.apply_qwen36_anchor(
-                self.context,
-                &self.stream,
-                kv,
-                delta,
-                &layout,
-                &anchor,
-                &loaded,
-            )
-        });
-        let timings = match res {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = self.reset_state();
-                self.park = Some(park);
-                return Err(e);
-            }
-        };
-        park.commit_loaded_restore(idx, &anchor, timings);
-        self.park = Some(park);
-        let n = anchor.key.len();
-        if let Some(pool) = self.prefix_pins.as_mut()
-            && let Err(e) = pool.invalidate()
-        {
-            let _ = self.reset_state();
-            return Err(e);
-        }
-        if n > 0 {
-            self.state.park_finish_import(n - 1);
-            if let Some(sp) = self.res.sparse.as_ref() {
-                sp.note_restore(n - 1);
-            }
-            self.refill_prefill_report();
-            st.apply_restored_prefix(&prompt[..n]);
-        }
-        Ok(n)
+        self.restore_semantic_anchor_inner(st, prompt, limit, false)
+    }
+
+    fn restore_semantic_anchor_exact(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        self.restore_semantic_anchor_inner(st, prompt, limit, true)
     }
 
     fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {

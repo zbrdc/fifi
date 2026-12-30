@@ -488,6 +488,49 @@ impl<D: PooledDeviceStep> PooledStepHost<D> {
         Ok(())
     }
 
+    fn restore_semantic_anchor_inner(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+        allow_exact: bool,
+    ) -> Result<usize, EngError> {
+        let Some(park) = self.park.as_mut() else {
+            return Ok(0);
+        };
+        let restore_res = {
+            let has_step_state = {
+                let dev = self.stepper.device();
+                dev.step_state().is_some() && dev.shortlist_io().is_some()
+            };
+            if has_step_state {
+                let dev = self.stepper.device();
+                let ((state, stream), io) = (
+                    dev.step_state().expect("checked"),
+                    dev.shortlist_io().expect("checked"),
+                );
+                if allow_exact {
+                    park.restore_loop_step_anchor_exact(io.ctx, stream, state, prompt, limit)
+                } else {
+                    park.restore_loop_step_anchor(io.ctx, stream, state, prompt, limit)
+                }
+            } else {
+                self.stepper
+                    .device_mut()
+                    .restore_mixed_semantic_anchor(park, prompt, limit)
+            }
+        };
+        let n = restore_res.inspect_err(|_| {
+            let _ = self.stepper.reset();
+        })?;
+        if n > 0 {
+            self.stepper.device_mut().after_state_import();
+            self.stepper.set_restored_pos(n - 1);
+            st.apply_restored_prefix(&prompt[..n]);
+        }
+        Ok(n)
+    }
+
     #[cfg(test)]
     pub(crate) fn device_ref(&self) -> &D {
         self.stepper.device()
@@ -1730,6 +1773,14 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
             .is_some_and(SessionParkStore::semantic_anchors_armed)
     }
 
+    fn supports_exact_length_anchor_swap(&self) -> bool {
+        if !PartHost::semantic_anchors_armed(self) {
+            return false;
+        }
+        let dev = self.stepper.device();
+        dev.step_state().is_some() && dev.shortlist_io().is_some()
+    }
+
     fn pressure_demote_armed(&self) -> bool {
         self.park
             .as_ref()
@@ -1740,6 +1791,12 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.park
             .as_ref()
             .map_or(0, |p| p.longest_match_len(prompt, limit))
+    }
+
+    fn peek_semantic_anchor_len_exact(&self, prompt: &[u32], limit: usize) -> usize {
+        self.park
+            .as_ref()
+            .map_or(0, |p| p.longest_match_len_exact(prompt, limit))
     }
 
     fn save_semantic_anchor(
@@ -1789,36 +1846,16 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize, EngError> {
-        let Some(park) = self.park.as_mut() else {
-            return Ok(0);
-        };
-        let restore_res = {
-            let has_step_state = {
-                let dev = self.stepper.device();
-                dev.step_state().is_some() && dev.shortlist_io().is_some()
-            };
-            if has_step_state {
-                let dev = self.stepper.device();
-                let ((state, stream), io) = (
-                    dev.step_state().expect("checked"),
-                    dev.shortlist_io().expect("checked"),
-                );
-                park.restore_loop_step_anchor(io.ctx, stream, state, prompt, limit)
-            } else {
-                self.stepper
-                    .device_mut()
-                    .restore_mixed_semantic_anchor(park, prompt, limit)
-            }
-        };
-        let n = restore_res.inspect_err(|_| {
-            let _ = self.stepper.reset();
-        })?;
-        if n > 0 {
-            self.stepper.device_mut().after_state_import();
-            self.stepper.set_restored_pos(n - 1);
-            st.apply_restored_prefix(&prompt[..n]);
-        }
-        Ok(n)
+        self.restore_semantic_anchor_inner(st, prompt, limit, false)
+    }
+
+    fn restore_semantic_anchor_exact(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        self.restore_semantic_anchor_inner(st, prompt, limit, true)
     }
 
     fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {

@@ -463,10 +463,18 @@ impl<'a> PartHost for SynthHost<'a> {
             .as_ref()
             .is_some_and(SessionParkStore::semantic_anchors_armed)
     }
+    fn supports_exact_length_anchor_swap(&self) -> bool {
+        PartHost::semantic_anchors_armed(self)
+    }
     fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
         self.park
             .as_ref()
             .map_or(0, |p| p.longest_match_len(prompt, limit))
+    }
+    fn peek_semantic_anchor_len_exact(&self, prompt: &[u32], limit: usize) -> usize {
+        self.park
+            .as_ref()
+            .map_or(0, |p| p.longest_match_len_exact(prompt, limit))
     }
     fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
         self.stepper.device().step.sync_for_reclaim()
@@ -501,6 +509,26 @@ impl<'a> PartHost for SynthHost<'a> {
             .device_mut()
             .step
             .park_restore_anchor(park, prompt, limit)?;
+        if n > 0 {
+            self.stepper.set_restored_pos(n - 1);
+            st.apply_restored_prefix(&prompt[..n]);
+        }
+        Ok(n)
+    }
+    fn restore_semantic_anchor_exact(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        let Some(park) = self.park.as_mut() else {
+            return Ok(0);
+        };
+        let n = self
+            .stepper
+            .device_mut()
+            .step
+            .park_restore_anchor_exact(park, prompt, limit)?;
         if n > 0 {
             self.stepper.set_restored_pos(n - 1);
             st.apply_restored_prefix(&prompt[..n]);
@@ -967,6 +995,19 @@ fn batch_worker_preemption_and_step_mix_preserve_parity_on_cuda_loop_step() {
             self.inner.semantic_anchors_armed()
         }
 
+        fn supports_exact_length_anchor_swap(&self) -> bool {
+            self.inner.supports_exact_length_anchor_swap()
+        }
+
+        fn restore_prefix_exact_or_under(
+            &mut self,
+            st: &mut Self::Session,
+            prompt: &[u32],
+        ) -> Result<usize, EngError> {
+            self.inner
+                .restore_prefix_exact_or_under(&mut st.inner, prompt)
+        }
+
         fn save_semantic_anchor(
             &mut self,
             st: &Self::Session,
@@ -1182,6 +1223,10 @@ fn batch_worker_preemption_and_step_mix_preserve_parity_on_cuda_loop_step() {
 
             assert_eq!(u1.prompt_tokens, 32);
             assert_eq!(u1.completion_tokens, 8);
+            assert_eq!(
+                u1.prefill_pieces.count, 0,
+                "mid-decode exact-length swap must resume decode without re-prefill"
+            );
             assert_eq!(u2.prompt_tokens, 16);
             assert_eq!(u2.completion_tokens, 4);
             assert_eq!(
@@ -1195,8 +1240,13 @@ fn batch_worker_preemption_and_step_mix_preserve_parity_on_cuda_loop_step() {
 
             let snap = handle.metrics_snapshot();
             assert!(
-                snap.admission.preempted_recompute + snap.admission.preempted_swap >= 1,
-                "expected at least 1 live CUDA preemption, got {:?}",
+                snap.admission.preempted_swap >= 1,
+                "expected at least 1 live CUDA mid-decode swap preemption, got {:?}",
+                snap.admission
+            );
+            assert_eq!(
+                snap.admission.preempted_recompute, 0,
+                "expected zero recompute preemptions with exact-length swap enabled, got {:?}",
                 snap.admission
             );
         },

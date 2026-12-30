@@ -677,6 +677,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn semantic_anchors_armed(&self) -> bool {
         false
     }
+    /// Whether this host supports exact-length (`key.len() == prompt.len()`) semantic-anchor
+    /// restore for mid-decode preemption swaps.
+    fn supports_exact_length_anchor_swap(&self) -> bool {
+        false
+    }
     /// Whether a host tier exists to demote idle KV to under admission pressure, with parking
     /// and semantic anchors off.
     fn pressure_demote_armed(&self) -> bool {
@@ -701,6 +706,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn peek_semantic_anchor_len(&self, _prompt: &[u32], _limit: usize) -> usize {
         0
     }
+    /// Longest matching semantic GDN anchor length up to `limit` tokens, permitting an exact-length
+    /// match (`key.len() == prompt.len()`) for mid-decode preemption swap restore.
+    fn peek_semantic_anchor_len_exact(&self, prompt: &[u32], limit: usize) -> usize {
+        self.peek_semantic_anchor_len(prompt, limit)
+    }
     /// Restores the longest matching semantic GDN anchor up to `limit` tokens.
     fn restore_semantic_anchor(
         &mut self,
@@ -709,6 +719,16 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
         _limit: usize,
     ) -> Result<usize> {
         Ok(0)
+    }
+    /// Restores the longest matching semantic GDN anchor up to `limit` tokens, permitting an
+    /// exact-length match (`key.len() == prompt.len()`) for mid-decode preemption swap restore.
+    fn restore_semantic_anchor_exact(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize> {
+        self.restore_semantic_anchor(st, prompt, limit)
     }
     /// Longest matching key length in the legacy `PrefixStore`, used to avoid overwriting a
     /// deeper semantic anchor restore.
@@ -975,6 +995,7 @@ struct RestoreQuery<'a> {
     limit_ceiling: usize,
     credit_id: u64,
     park_store_armed: bool,
+    allow_exact: bool,
     legacy_len: usize,
     sem_len: usize,
     best_anchor: Option<&'a crate::family::session_park::AnchorSlotMeta>,
@@ -4971,17 +4992,26 @@ impl<E: PartHost> PooledSessions<E> {
         prompt: &[u32],
         limit: usize,
         park_store_armed: bool,
+        allow_exact: bool,
     ) -> (usize, Option<crate::family::session_park::AnchorSlotMeta>) {
         if limit == 0 {
             return (0, None);
         }
+        // Keep legacy PrefixStore/HostStoreDisk strictly below prompt.len() even for exact swaps.
+        let legacy_limit = prompt.len().saturating_sub(1).min(limit);
         let legacy_len = self
             .step
             .prefix_store_match_len(prompt)
             .max(self.step.disk_match_len(prompt))
-            .min(limit);
+            .min(legacy_limit);
         let best_anchor = park_store_armed
-            .then(|| self.park_telemetry.best_anchor_meta(prompt, limit))
+            .then(|| {
+                if allow_exact {
+                    self.park_telemetry.best_anchor_meta_exact(prompt, limit)
+                } else {
+                    self.park_telemetry.best_anchor_meta(prompt, limit)
+                }
+            })
             .flatten();
         (legacy_len, best_anchor)
     }
@@ -5075,15 +5105,19 @@ impl<E: PartHost> PooledSessions<E> {
         self.materialize_resident_part(entry_part_id, &entry_valid_prefix, anchor.full_blocks)?;
         self.park_telemetry
             .set_restore_skip_blocks(Some(anchor.full_blocks));
-        let semantic_n = self
-            .step
-            .restore_semantic_anchor(&mut st.core, query.prompt, query.limit)
-            .inspect_err(|_| {
-                let _ = self.park_telemetry.take_restore_skip_blocks();
-            })
-            .inspect_err(|_| {
-                self.release_progressive_credit(cid);
-            })?;
+        let semantic_n = if query.allow_exact {
+            self.step
+                .restore_semantic_anchor_exact(&mut st.core, query.prompt, query.limit)
+        } else {
+            self.step
+                .restore_semantic_anchor(&mut st.core, query.prompt, query.limit)
+        }
+        .inspect_err(|_| {
+            let _ = self.park_telemetry.take_restore_skip_blocks();
+        })
+        .inspect_err(|_| {
+            self.release_progressive_credit(cid);
+        })?;
         let _ = self.park_telemetry.take_restore_skip_blocks();
         if semantic_n > 0 {
             st.slot.inner.borrow_mut().valid_prefix = Arc::from(&query.prompt[..semantic_n]);
@@ -5193,12 +5227,16 @@ impl<E: PartHost> PooledSessions<E> {
                 self.materialize_owner_anywhere(owner_id)?;
                 self.activate(&st.slot)?;
             }
-            let semantic_n = self
-                .step
-                .restore_semantic_anchor(&mut st.core, query.prompt, query.limit)
-                .inspect_err(|_| {
-                    self.release_progressive_credit(query.credit_id);
-                })?;
+            let semantic_n = if query.allow_exact {
+                self.step
+                    .restore_semantic_anchor_exact(&mut st.core, query.prompt, query.limit)
+            } else {
+                self.step
+                    .restore_semantic_anchor(&mut st.core, query.prompt, query.limit)
+            }
+            .inspect_err(|_| {
+                self.release_progressive_credit(query.credit_id);
+            })?;
             if semantic_n > 0 {
                 st.slot.inner.borrow_mut().valid_prefix = Arc::from(&query.prompt[..semantic_n]);
                 self.advance_progressive_populated(query.credit_id, semantic_n)?;
@@ -5238,11 +5276,14 @@ impl<E: PartHost> PooledSessions<E> {
         st: &mut PooledSession<E::Part>,
         prompt: &[u32],
         tip_limit: Option<usize>,
+        allow_exact: bool,
     ) -> Result<usize> {
-        let limit = prompt
-            .len()
-            .saturating_sub(1)
-            .min(tip_limit.unwrap_or(usize::MAX));
+        let base_cap = if allow_exact {
+            prompt.len()
+        } else {
+            prompt.len().saturating_sub(1)
+        };
+        let limit = base_cap.min(tip_limit.unwrap_or(usize::MAX));
         let limit_ceiling = if self.step.progressive_kv().is_some() {
             self.max_pool_ceiling
         } else {
@@ -5252,7 +5293,7 @@ impl<E: PartHost> PooledSessions<E> {
         let pending_target = st.slot.inner.borrow_mut().pending_target_cells.take();
         let park_store_armed = self.host_tier_armed();
         let (legacy_len, best_anchor) =
-            self.restore_prefix_match_candidates(prompt, limit, park_store_armed);
+            self.restore_prefix_match_candidates(prompt, limit, park_store_armed, allow_exact);
         let warm_sem_len = best_anchor.as_ref().map_or(0, |a| a.key.len());
         let warm_query = RestoreQuery {
             prompt,
@@ -5260,6 +5301,7 @@ impl<E: PartHost> PooledSessions<E> {
             limit_ceiling,
             credit_id,
             park_store_armed,
+            allow_exact,
             legacy_len,
             sem_len: warm_sem_len,
             best_anchor: best_anchor.as_ref(),
@@ -5271,7 +5313,13 @@ impl<E: PartHost> PooledSessions<E> {
             best_anchor
                 .as_ref()
                 .map(|a| a.key.len())
-                .unwrap_or_else(|| self.step.peek_semantic_anchor_len(prompt, limit))
+                .unwrap_or_else(|| {
+                    if allow_exact {
+                        self.step.peek_semantic_anchor_len_exact(prompt, limit)
+                    } else {
+                        self.step.peek_semantic_anchor_len(prompt, limit)
+                    }
+                })
         } else {
             0
         };
@@ -5289,7 +5337,12 @@ impl<E: PartHost> PooledSessions<E> {
             self.activate(&st.slot)?;
         }
         self.last_restore_semantic = false;
-        let restored = match tip_limit {
+        let legacy_tip = if allow_exact {
+            Some(prompt.len().saturating_sub(1).min(limit))
+        } else {
+            tip_limit
+        };
+        let restored = match legacy_tip {
             Some(tip) => {
                 ExecutorOps::restore_prefix_under(&mut self.step, &mut st.core, prompt, tip)
             }
@@ -6333,7 +6386,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     }
 
     fn restore_prefix(&mut self, st: &mut PooledSession<E::Part>, prompt: &[u32]) -> Result<usize> {
-        self.restore_prefix_with_limit(st, prompt, None)
+        self.restore_prefix_with_limit(st, prompt, None, false)
     }
 
     fn restore_prefix_under(
@@ -6342,7 +6395,20 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         prompt: &[u32],
         tip: usize,
     ) -> Result<usize> {
-        self.restore_prefix_with_limit(st, prompt, Some(tip))
+        self.restore_prefix_with_limit(st, prompt, Some(tip), false)
+    }
+
+    fn supports_exact_length_anchor_swap(&self) -> bool {
+        PartHost::supports_exact_length_anchor_swap(&self.step)
+    }
+
+    fn restore_prefix_exact_or_under(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        prompt: &[u32],
+    ) -> Result<usize> {
+        let allow_exact = PartHost::supports_exact_length_anchor_swap(&self.step);
+        self.restore_prefix_with_limit(st, prompt, None, allow_exact)
     }
 
     fn start_async_disk_promote(

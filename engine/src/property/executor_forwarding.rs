@@ -469,6 +469,30 @@ impl ExecutorOps for Probe {
         self.arm.is_spec()
     }
 
+    fn supports_exact_length_anchor_swap(&self) -> bool {
+        self.note(|| "supports_exact_length_anchor_swap".to_string());
+        self.arm.is_spec()
+    }
+
+    fn restore_prefix_exact_or_under(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+    ) -> Result<usize, EngError> {
+        self.note(|| format!("restore_prefix_exact_or_under {prompt:?}"));
+        if prompt.is_empty() {
+            return Ok(0);
+        }
+        let covered = prompt
+            .iter()
+            .zip(st.history())
+            .take_while(|(wanted, held)| wanted == held)
+            .count();
+        st.apply_restored_prefix(prompt);
+        self.state.borrow_mut().restores += 1;
+        Ok(covered)
+    }
+
     fn save_semantic_anchor(
         &mut self,
         _st: &DecodeSession,
@@ -605,6 +629,10 @@ enum Op {
         prompt: Vec<u32>,
         tip: usize,
     },
+    RestorePrefixExactOrUnder {
+        arm: Arm,
+        prompt: Vec<u32>,
+    },
     SaveSemanticAnchor {
         arm: Arm,
         key: Vec<u32>,
@@ -636,7 +664,7 @@ enum Op {
     },
 }
 
-const OP_COUNT: usize = 18;
+const OP_COUNT: usize = 19;
 const OP_NAMES: [&str; OP_COUNT] = [
     "prefill",
     "decode",
@@ -649,6 +677,7 @@ const OP_NAMES: [&str; OP_COUNT] = [
     "save_prefix",
     "restore_prefix",
     "restore_prefix_under",
+    "restore_prefix_exact_or_under",
     "save_semantic_anchor",
     "park_idle_session",
     "set_tenant_scope",
@@ -672,6 +701,7 @@ impl Op {
             | Op::SavePrefix { arm, .. }
             | Op::RestorePrefix { arm, .. }
             | Op::RestorePrefixUnder { arm, .. }
+            | Op::RestorePrefixExactOrUnder { arm, .. }
             | Op::SaveSemanticAnchor { arm, .. }
             | Op::ParkIdleSession { arm, .. }
             | Op::SetTenantScope { arm, .. }
@@ -704,13 +734,14 @@ impl Op {
             Op::SavePrefix { .. } => 8,
             Op::RestorePrefix { .. } => 9,
             Op::RestorePrefixUnder { .. } => 10,
-            Op::SaveSemanticAnchor { .. } => 11,
-            Op::ParkIdleSession { .. } => 12,
-            Op::SetTenantScope { .. } => 13,
-            Op::BackgroundStep { .. } => 14,
-            Op::BackgroundStepPhase { .. } => 15,
-            Op::BackgroundDrain { .. } => 16,
-            Op::Query { .. } => 17,
+            Op::RestorePrefixExactOrUnder { .. } => 11,
+            Op::SaveSemanticAnchor { .. } => 12,
+            Op::ParkIdleSession { .. } => 13,
+            Op::SetTenantScope { .. } => 14,
+            Op::BackgroundStep { .. } => 15,
+            Op::BackgroundStepPhase { .. } => 16,
+            Op::BackgroundDrain { .. } => 17,
+            Op::Query { .. } => 18,
         }
     }
 }
@@ -742,6 +773,7 @@ enum Query {
     PrefixReport,
     SessionParkingArmed,
     SemanticAnchorsArmed,
+    SupportsExactLengthAnchorSwap,
     SessionParkTelemetry,
     ResourceLedger,
     AccountingSlot,
@@ -749,7 +781,7 @@ enum Query {
     CoalesceQualifiedDefault,
 }
 
-const QUERY_COUNT: usize = 29;
+const QUERY_COUNT: usize = 30;
 
 impl Query {
     const ALL: [Query; QUERY_COUNT] = [
@@ -777,6 +809,7 @@ impl Query {
         Query::PrefixReport,
         Query::SessionParkingArmed,
         Query::SemanticAnchorsArmed,
+        Query::SupportsExactLengthAnchorSwap,
         Query::SessionParkTelemetry,
         Query::ResourceLedger,
         Query::AccountingSlot,
@@ -814,6 +847,7 @@ impl Query {
             Query::PrefixReport => "prefix_report",
             Query::SessionParkingArmed => "session_parking_armed",
             Query::SemanticAnchorsArmed => "semantic_anchors_armed",
+            Query::SupportsExactLengthAnchorSwap => "supports_exact_length_anchor_swap",
             Query::SessionParkTelemetry => "session_park_telemetry_arc",
             Query::ResourceLedger => "resource_ledger_arc",
             Query::AccountingSlot => "accounting_slot",
@@ -903,6 +937,8 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         2 => (arm_strategy(), toks_strategy(), 0usize..12).prop_map(|(arm, prompt, tip)| {
             Op::RestorePrefixUnder { arm, prompt, tip }
         }),
+        2 => (arm_strategy(), toks_strategy())
+            .prop_map(|(arm, prompt)| Op::RestorePrefixExactOrUnder { arm, prompt }),
         2 => (arm_strategy(), toks_strategy(), anchor_kind_strategy(), any::<bool>()).prop_map(
             |(arm, key, kind, cancel)| Op::SaveSemanticAnchor { arm, key, kind, cancel }
         ),
@@ -1085,6 +1121,17 @@ impl RefState {
                 self.restores += 1;
                 format!("Ok({covered})")
             }
+            Op::RestorePrefixExactOrUnder { prompt, .. } => {
+                self.log
+                    .push(format!("restore_prefix_exact_or_under {prompt:?}"));
+                if prompt.is_empty() {
+                    return "Ok(0)".to_string();
+                }
+                let covered = self.covered(prompt);
+                self.history = prompt.clone();
+                self.restores += 1;
+                format!("Ok({covered})")
+            }
             Op::SaveSemanticAnchor {
                 key, kind, cancel, ..
             } => {
@@ -1173,6 +1220,7 @@ impl RefState {
                     Query::KvTransform => format!("{:?}", KvTransformMeta::default()),
                     Query::SessionParkingArmed => format!("{}", !arm.is_spec()),
                     Query::SemanticAnchorsArmed => format!("{}", arm.is_spec()),
+                    Query::SupportsExactLengthAnchorSwap => format!("{}", arm.is_spec()),
                     Query::SessionCapacityBounds => format!(
                         "Some({:?})",
                         SessionCapacityBounds {
@@ -1334,6 +1382,11 @@ impl<F: ExecutorOps<Session = DecodeSession>> SequenceModel for ForwardWorld<F> 
                     &ex.restore_prefix_under(st, prompt, *tip)
                 ))
             }
+            Op::RestorePrefixExactOrUnder { prompt, .. } => {
+                both!(self, index, |ex, st| shown(
+                    &ex.restore_prefix_exact_or_under(st, prompt)
+                ))
+            }
             Op::SaveSemanticAnchor { key, kind, .. } => {
                 both!(self, index, |ex, st| shown(
                     &ex.save_semantic_anchor(st, key, *kind, &cancel)
@@ -1409,6 +1462,9 @@ impl<F: ExecutorOps<Session = DecodeSession>> SequenceModel for ForwardWorld<F> 
                     }
                     Query::SessionParkingArmed => ask!(f, d, session_parking_armed),
                     Query::SemanticAnchorsArmed => ask!(f, d, semantic_anchors_armed),
+                    Query::SupportsExactLengthAnchorSwap => {
+                        ask!(f, d, supports_exact_length_anchor_swap)
+                    }
                     Query::SessionParkTelemetry => (
                         presence(&f.session_park_telemetry_arc()),
                         presence(&d.session_park_telemetry_arc()),
@@ -1730,7 +1786,7 @@ fn extended_forwarding_campaign_is_opt_in() {
 fn fixed_seed_replay_reproduces_operation_digest() {
     let outcome = run_campaign_with_seed("executor_forwarding.bounded", 256, 1);
     assert_eq!(
-        outcome.digest, "0b9380bff71db62d0b10576ee2b28ddb19a49c9118332974088be6e04f4e3dca",
+        outcome.digest, "6bdc708f63e2c6bf15a7ad9b853b74725a947bd1f5e8bd07fed1dac13c0d52bf",
         "a fixed seed must reproduce the exact generated operation-sequence digest"
     );
 }
@@ -1749,8 +1805,8 @@ fn rotating_seed_exploration_is_opt_in() {
 }
 
 /// The methods of the contract `EitherExecutor` forwards. `history` is compared after every
-/// operation.
-const FORWARDED: usize = 47;
+/// operation. The other 48 are the 18 mutating operations and the 30 questions above.
+const FORWARDED: usize = 49;
 
 /// The methods of the contract `EitherExecutor` does not forward: the wrapper answers the
 /// trait default for them whatever the running arm overrides.
@@ -1825,6 +1881,10 @@ fn directed_mutations(arm: Arm) -> Vec<Op> {
             prompt: vec![1, 2],
             tip: 1,
         },
+        Op::RestorePrefixExactOrUnder {
+            arm,
+            prompt: vec![1, 2],
+        },
         Op::SaveSemanticAnchor {
             arm,
             key: vec![1],
@@ -1896,8 +1956,8 @@ fn every_forwarded_method_reaches_its_arm() {
 fn the_methods_the_forwarder_does_not_forward_are_pinned() {
     assert_eq!(
         FORWARDED + NOT_FORWARDED.len(),
-        72,
-        "the ExecutorOps contract including default methods"
+        74,
+        "the contract's five required and sixty-nine default methods"
     );
     for which in Query::ALL {
         assert!(

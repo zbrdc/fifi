@@ -854,7 +854,7 @@ impl ResidentState {
         self.words.zero_at(stream, 0, self.layout.words.total)
     }
 
-    pub(crate) fn park_kv_and_delta(
+    fn park_kv_and_delta(
         &self,
     ) -> Result<(&DeviceBuffer, &DeviceBuffer, StateLayout, usize), EngError> {
         Ok((
@@ -865,16 +865,59 @@ impl ResidentState {
         ))
     }
 
-    pub(crate) fn park_begin_export(&self, stream: &DeviceStream) -> Result<(), EngError> {
+    fn park_begin_export(&self, stream: &DeviceStream) -> Result<(), EngError> {
         self.book.begin_export(stream.id())
     }
 
-    pub(crate) fn park_begin_import(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
+    fn park_begin_import(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
         self.resident_kv()?;
         self.book.begin_import(stream.id(), true)?;
         self.resident_tip = None;
         self.clear_words(stream)?;
         self.clear_delta(stream, 1)
+    }
+
+    /// Exports a semantic GDN anchor from this resident state into `park`.
+    pub(crate) fn park_save_anchor(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        park: &mut crate::family::session_park::SessionParkStore,
+        key: &[u32],
+        kind: crate::family::session_park::AnchorKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EngError> {
+        self.park_begin_export(stream)?;
+        let (kv, d, ly, fed) = self.park_kv_and_delta()?;
+        let tgt = crate::family::session_park::Qwen36AnchorTarget::new(ctx, stream, kv, d, &ly);
+        park.save_qwen36_anchor(tgt, fed, key, kind, cancel)
+    }
+
+    /// Restores a matching semantic GDN anchor into this resident state. Returns `Err((err, true))`
+    /// on an import error so the caller resets the device state.
+    pub(crate) fn park_restore_anchor(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        park: &mut crate::family::session_park::SessionParkStore,
+        prompt: &[u32],
+        limit: usize,
+        allow_exact: bool,
+    ) -> Result<usize, (EngError, bool)> {
+        let cap = self.layout.kv.capacity;
+        let mut import_failed = false;
+        park.restore_qwen36_anchor_with_exact(cap, prompt, limit, allow_exact, |p, a, l| {
+            self.park_begin_import(stream)
+                .and_then(|()| {
+                    let (kv, d, ly, _) = self.park_kv_and_delta()?;
+                    let tgt = crate::family::session_park::Qwen36AnchorTarget::new(
+                        ctx, stream, kv, d, &ly,
+                    );
+                    p.apply_qwen36_anchor(tgt, a, l)
+                })
+                .inspect_err(|_| import_failed = true)
+        })
+        .map_err(|err| (err, import_failed))
     }
 
     pub(crate) fn park_finish_import(&mut self, tokens: usize) {

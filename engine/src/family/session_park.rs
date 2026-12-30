@@ -2271,10 +2271,31 @@ impl SessionParkTelemetry {
     }
 
     pub(crate) fn best_anchor_meta(&self, prompt: &[u32], limit: usize) -> Option<AnchorSlotMeta> {
+        self.best_anchor_meta_with_exact(prompt, limit, false)
+    }
+
+    pub(crate) fn best_anchor_meta_exact(
+        &self,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Option<AnchorSlotMeta> {
+        self.best_anchor_meta_with_exact(prompt, limit, true)
+    }
+
+    fn best_anchor_meta_with_exact(
+        &self,
+        prompt: &[u32],
+        limit: usize,
+        allow_exact: bool,
+    ) -> Option<AnchorSlotMeta> {
         if prompt.len() < 2 {
             return None;
         }
-        let max_len = limit.min(prompt.len() - 1);
+        let max_len = if allow_exact {
+            limit.min(prompt.len())
+        } else {
+            limit.min(prompt.len() - 1)
+        };
         let active_ns = *self
             .active_namespace
             .lock()
@@ -7410,6 +7431,35 @@ pub(crate) struct SessionParkStore {
 static NEXT_STORE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type LoadedBlock = (BlockTier, VerifiedBlockBytes, u64);
+#[cfg(feature = "native-cuda")]
+/// Device buffers and stream targeted by a Qwen3.6 anchor save or restore call.
+pub(crate) struct Qwen36AnchorTarget<'a> {
+    pub(crate) ctx: &'a CudaContext,
+    pub(crate) stream: &'a DeviceStream,
+    pub(crate) kv_buf: &'a DeviceBuffer,
+    pub(crate) delta_buf: &'a DeviceBuffer,
+    pub(crate) layout: &'a StateLayout,
+}
+
+#[cfg(feature = "native-cuda")]
+impl<'a> Qwen36AnchorTarget<'a> {
+    pub(crate) fn new(
+        ctx: &'a CudaContext,
+        stream: &'a DeviceStream,
+        kv_buf: &'a DeviceBuffer,
+        delta_buf: &'a DeviceBuffer,
+        layout: &'a StateLayout,
+    ) -> Self {
+        Self {
+            ctx,
+            stream,
+            kv_buf,
+            delta_buf,
+            layout,
+        }
+    }
+}
+
 pub(crate) type AnchorRestorePlan = (usize, SemanticGdnAnchor, Vec<LoadedBlock>);
 
 enum WaveExportOutcome {
@@ -7879,10 +7929,27 @@ impl SessionParkStore {
     }
 
     pub(crate) fn longest_match_len(&self, prompt: &[u32], limit: usize) -> usize {
+        self.longest_match_len_with_exact(prompt, limit, false)
+    }
+
+    pub(crate) fn longest_match_len_exact(&self, prompt: &[u32], limit: usize) -> usize {
+        self.longest_match_len_with_exact(prompt, limit, true)
+    }
+
+    fn longest_match_len_with_exact(
+        &self,
+        prompt: &[u32],
+        limit: usize,
+        allow_exact: bool,
+    ) -> usize {
         if !self.config.active() || prompt.len() < 2 {
             return 0;
         }
-        let max_len = limit.min(prompt.len() - 1);
+        let max_len = if allow_exact {
+            limit.min(prompt.len())
+        } else {
+            limit.min(prompt.len() - 1)
+        };
         self.anchor_index_by_ns
             .get(&self.namespace)
             .and_then(|trie| trie.longest_prefix(prompt, max_len))
@@ -9348,12 +9415,25 @@ impl SessionParkStore {
         prompt: &[u32],
         limit: usize,
     ) -> Result<Option<AnchorRestorePlan>, EngError> {
+        self.find_and_load_longest_with_exact(prompt, limit, false)
+    }
+
+    fn find_and_load_longest_with_exact(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        allow_exact: bool,
+    ) -> Result<Option<AnchorRestorePlan>, EngError> {
         let skip_blocks = self.telemetry.take_restore_skip_blocks().unwrap_or(0);
         if !self.config.active() || prompt.len() < 2 {
             self.record_restore_miss();
             return Ok(None);
         }
-        let max_len = limit.min(prompt.len() - 1);
+        let max_len = if allow_exact {
+            limit.min(prompt.len())
+        } else {
+            limit.min(prompt.len() - 1)
+        };
         let mut allow_skip = skip_blocks;
         loop {
             let Some(idx) = self.find_best_matching_anchor_idx(prompt, max_len) else {
@@ -11556,6 +11636,34 @@ impl SessionParkStore {
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize, EngError> {
+        self.restore_loop_step_anchor_with_exact(ctx, stream, state, prompt, limit, false)
+    }
+
+    /// Restores the longest valid [`SemanticGdnAnchor`] into a [`LoopStep`] [`State`], allowing
+    /// an exact-length match (`anchor.key.len() == prompt.len()`) for a mid-decode `PostDecode`
+    /// preemption swap resume.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_loop_step_anchor_exact(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &State,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        self.restore_loop_step_anchor_with_exact(ctx, stream, state, prompt, limit, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_loop_step_anchor_with_exact(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &State,
+        prompt: &[u32],
+        limit: usize,
+        allow_exact: bool,
+    ) -> Result<usize, EngError> {
         const RESTORE_WAVE_BLOCKS: usize = 32;
         let total_t0 = Instant::now();
         if !self.config.active() || prompt.len() < 2 {
@@ -11576,7 +11684,17 @@ impl SessionParkStore {
             return Err(err);
         }
         let capacity = state.rows();
-        let max_len = limit.min(capacity).min(prompt.len() - 1);
+        let cap_len = if allow_exact {
+            capacity.saturating_add(1)
+        } else {
+            capacity
+        };
+        let prompt_cap = if allow_exact {
+            prompt.len()
+        } else {
+            prompt.len().saturating_sub(1)
+        };
+        let max_len = limit.min(cap_len).min(prompt_cap);
         let (hkv, hd, q8, single_plane) =
             (self.heads_kv, self.head_dim, self.q8_kv, self.single_plane);
         let attend_slots = self.attend_slots;
@@ -11600,12 +11718,13 @@ impl SessionParkStore {
             layout: layout.as_ref(),
         };
         let Some(mut staging) = self.staging.take() else {
-            return self.restore_loop_step_anchor_sync(
+            return self.restore_loop_step_anchor_sync_with_exact(
                 stream,
                 state,
                 prompt,
                 limit,
                 layout.as_ref(),
+                allow_exact,
             );
         };
         let mut allow_skip = self.telemetry.take_restore_skip_blocks().unwrap_or(0);
@@ -11738,9 +11857,14 @@ impl SessionParkStore {
         match res {
             Ok(n) => Ok(n),
             Err(e @ EngError::BadRequest(_)) => Err(e),
-            Err(_) => {
-                self.restore_loop_step_anchor_sync(stream, state, prompt, limit, layout.as_ref())
-            }
+            Err(_) => self.restore_loop_step_anchor_sync_with_exact(
+                stream,
+                state,
+                prompt,
+                limit,
+                layout.as_ref(),
+                allow_exact,
+            ),
         }
     }
 
@@ -12044,19 +12168,32 @@ impl SessionParkStore {
     /// Synchronous recovery path for `LoopStep` anchor restoration when async ping-pong pinned
     /// staging is unavailable or fails admission/transfer. Uses stream-ordered `DeviceBuffer::write_at`
     /// without pinned staging or background wave threads.
-    fn restore_loop_step_anchor_sync(
+    fn restore_loop_step_anchor_sync_with_exact(
         &mut self,
         stream: &DeviceStream,
         state: &State,
         prompt: &[u32],
         limit: usize,
         layout: Option<&BlockPlaneLayout>,
+        allow_exact: bool,
     ) -> Result<usize, EngError> {
         let total_t0 = Instant::now();
         let capacity = state.rows();
-        let max_len = limit.min(capacity).min(prompt.len().saturating_sub(1));
+        let cap_len = if allow_exact {
+            capacity.saturating_add(1)
+        } else {
+            capacity
+        };
+        let prompt_cap = if allow_exact {
+            prompt.len()
+        } else {
+            prompt.len().saturating_sub(1)
+        };
+        let max_len = limit.min(cap_len).min(prompt_cap);
         self.ensure_loop_step_kv_compatible(state)?;
-        let Some((idx, anchor, loaded)) = self.find_and_load_longest(prompt, max_len)? else {
+        let Some((idx, anchor, loaded)) =
+            self.find_and_load_longest_with_exact(prompt, max_len, allow_exact)?
+        else {
             return Ok(0);
         };
         let fed = anchor.key.len() - 1;
@@ -12635,19 +12772,21 @@ impl SessionParkStore {
     }
 
     /// Saves a semantic GDN anchor from a [`QwenResidentStep`] `ResidentState`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_qwen36_anchor(
         &mut self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
-        kv_buf: &DeviceBuffer,
-        delta_buf: &DeviceBuffer,
-        layout: &StateLayout,
+        target: Qwen36AnchorTarget<'_>,
         fed: usize,
         key: &[u32],
         kind: AnchorKind,
         cancel: &AtomicBool,
     ) -> Result<bool, EngError> {
+        let Qwen36AnchorTarget {
+            ctx,
+            stream,
+            kv_buf,
+            delta_buf,
+            layout,
+        } = target;
         if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
         {
             let _ = self.telemetry.take_save_hint();
@@ -12836,19 +12975,52 @@ impl SessionParkStore {
         res
     }
 
+    /// Restores a matching Qwen3.6 anchor up to `limit`, optionally permitting exact length.
+    pub(crate) fn restore_qwen36_anchor_with_exact(
+        &mut self,
+        cap: usize,
+        prompt: &[u32],
+        limit: usize,
+        allow_exact: bool,
+        apply_fn: impl FnOnce(
+            &mut Self,
+            &SemanticGdnAnchor,
+            &[LoadedBlock],
+        ) -> Result<Vec<(BlockTier, u64, u64)>, EngError>,
+    ) -> Result<usize, EngError> {
+        let max_len = limit.min(if allow_exact {
+            cap.saturating_add(1)
+        } else {
+            cap
+        });
+        let Some((idx, anchor, loaded)) =
+            self.find_and_load_longest_with_exact(prompt, max_len, allow_exact)?
+        else {
+            return Ok(0);
+        };
+        if anchor.key.len().saturating_sub(1) > cap {
+            return Err(bad_request("anchor exceeds session capacity"));
+        }
+        let timings = apply_fn(self, &anchor, &loaded)?;
+        self.commit_loaded_restore(idx, &anchor, timings);
+        Ok(anchor.key.len())
+    }
+
     /// Applies an already-verified [`SemanticGdnAnchor`] into a [`QwenResidentStep`] `ResidentState`
     /// after `begin_import`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_qwen36_anchor(
         &mut self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
-        kv_buf: &DeviceBuffer,
-        delta_buf: &DeviceBuffer,
-        layout: &StateLayout,
+        target: Qwen36AnchorTarget<'_>,
         anchor: &SemanticGdnAnchor,
         loaded: &[LoadedBlock],
     ) -> Result<Vec<(BlockTier, u64, u64)>, EngError> {
+        let Qwen36AnchorTarget {
+            ctx,
+            stream,
+            kv_buf,
+            delta_buf,
+            layout,
+        } = target;
         let capacity = layout.kv.capacity;
         let q8 = layout.kv.mode == KvMode::Int8G32;
         let block_tokens = self.config.block_tokens;
@@ -18702,6 +18874,21 @@ mod tests {
         assert_eq!(store.telemetry_arc().max_vram_owned_blocks(77), None);
         assert_eq!(store.telemetry_arc().snapshot().block_writes_total, 14);
         assert!(store.telemetry_arc().snapshot().parked_blocks_nvme > 0);
+        assert_eq!(store.longest_match_len(&key, key.len()), 0);
+        assert_eq!(store.longest_match_len_exact(&key, key.len()), key.len());
+        assert!(
+            store
+                .telemetry_arc()
+                .best_anchor_meta(&key, key.len())
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .telemetry_arc()
+                .best_anchor_meta_exact(&key, key.len())
+                .map(|a| a.key.len()),
+            Some(key.len())
+        );
 
         let mut followup = key.clone();
         followup.push(999);

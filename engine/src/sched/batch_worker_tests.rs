@@ -169,6 +169,8 @@ struct WindowFake {
     prefix_limits_override: Option<StoreLimits>,
     session_park_armed: bool,
     semantic_anchors_armed: bool,
+    exact_length_anchor_swap: bool,
+    evict_semantic_after_save: bool,
     has_disk_tier: bool,
     semantic_keys: Vec<(Vec<u32>, crate::family::session_park::AnchorKind)>,
     /// Simulated non-blocking disk promote poll ticks + H2D step ticks for overlap/cancel tests.
@@ -237,6 +239,8 @@ impl WindowFake {
             prefix_limits_override: None,
             session_park_armed: false,
             semantic_anchors_armed: false,
+            exact_length_anchor_swap: false,
+            evict_semantic_after_save: false,
             has_disk_tier: false,
             semantic_keys: Vec::new(),
             async_disk_jobs: Vec::new(),
@@ -804,6 +808,34 @@ impl ExecutorOps for WindowFake {
         self.semantic_anchors_armed
     }
 
+    fn supports_exact_length_anchor_swap(&self) -> bool {
+        self.semantic_anchors_armed && self.exact_length_anchor_swap
+    }
+
+    fn restore_prefix_exact_or_under(
+        &mut self,
+        row: &mut Row,
+        prompt: &[u32],
+    ) -> Result<usize, EngError> {
+        self.note(&format!("restore_exact:{}", prompt.len()));
+        if self.semantic_anchors_armed && self.exact_length_anchor_swap {
+            let best = self
+                .semantic_keys
+                .iter()
+                .map(|(k, _)| k)
+                .filter(|key| key.len() <= prompt.len() && prompt.starts_with(key))
+                .max_by_key(|key| key.len())
+                .cloned();
+            if let Some(key) = best {
+                row.fake.prefill(&mut row.state, &key)?;
+                self.note(&format!("restore_semantic_exact:{}", key.len()));
+                return Ok(key.len());
+            }
+        }
+        let limit = prompt.len().saturating_sub(1);
+        self.restore_prefix_under(row, prompt, limit)
+    }
+
     fn has_disk_tier(&self) -> bool {
         self.has_disk_tier
     }
@@ -816,7 +848,9 @@ impl ExecutorOps for WindowFake {
         _cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<bool, EngError> {
         lock(&self.log).semantic_saves.push((key.len(), kind));
-        self.semantic_keys.push((key.to_vec(), kind));
+        if !self.evict_semantic_after_save {
+            self.semantic_keys.push((key.to_vec(), kind));
+        }
         Ok(true)
     }
 
@@ -7373,6 +7407,110 @@ fn mid_decode_recompute_resume_caps_restore_strictly_below_prompt_len() {
     assert!(
         trace.calls.iter().any(|c| c == "restore_under:5"),
         "mid-decode Recompute resume (prompt len 6 after 2 emitted tokens) must cap restore_prefix_under at 5: {:?}",
+        trace.calls
+    );
+    drop(trace);
+    engine.shutdown();
+}
+
+#[test]
+fn mid_decode_exact_swap_resumes_directly_into_decode_without_prefill() {
+    let log = Log::default();
+    let (win_gate, win_obs, win_rel) = gate();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 2;
+    fake.session_cap = Some(1);
+    fake.semantic_anchors_armed = true;
+    fake.exact_length_anchor_swap = true;
+    fake.hold_window_on = Some((1, win_gate));
+    let (engine, release_load) = start(fake);
+    engine.handle().set_preemption_enabled(true);
+    release_load.send(()).expect("release load");
+
+    let (j1, mut h1) = job(&[1, 2, 3, 4], 4);
+    engine.handle().try_submit(j1).expect("job1");
+    win_obs.recv_timeout(WAIT).expect("job1 in window 2");
+    let mut e1 = Vec::new();
+    assert_eq!(recv_batches(&mut h1, 1, &mut e1), 1);
+
+    let (j2, h2) = job(&[9, 8], 2);
+    engine.handle().try_submit(j2).expect("job2");
+    win_rel.send(()).expect("release window 2");
+
+    let e1 = collect_remaining(h1, e1);
+    let e2 = collect(h2);
+    assert_eq!(usage(&e2).prompt_tokens, 2);
+    assert_eq!(usage(&e2).completion_tokens, 2);
+    let u1 = usage(&e1);
+    assert_eq!(u1.prompt_tokens, 4);
+    assert_eq!(u1.completion_tokens, 4);
+    assert_eq!(u1.prefill_pieces.count, 0);
+    let snap = engine.handle().metrics_snapshot();
+    assert_eq!(snap.admission.preempted_swap, 1);
+    assert_eq!(snap.admission.preempted_recompute, 0);
+    let trace = lock(&log);
+    assert!(
+        trace.calls.iter().any(|c| c == "restore_exact:6"),
+        "expected exact-length restore on len-6 resumed prompt: {:?}",
+        trace.calls
+    );
+    assert!(
+        trace.calls.iter().any(|c| c == "restore_semantic_exact:6"),
+        "expected exact semantic restore hit of length 6: {:?}",
+        trace.calls
+    );
+    drop(trace);
+    engine.shutdown();
+}
+
+#[test]
+fn mid_decode_exact_swap_falls_back_to_recompute_when_anchor_evicted() {
+    let log = Log::default();
+    let (win_gate, win_obs, win_rel) = gate();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 2;
+    fake.session_cap = Some(1);
+    fake.semantic_anchors_armed = true;
+    fake.exact_length_anchor_swap = true;
+    fake.evict_semantic_after_save = true;
+    fake.hold_window_on = Some((1, win_gate));
+    let (engine, release_load) = start(fake);
+    engine.handle().set_preemption_enabled(true);
+    release_load.send(()).expect("release load");
+
+    let (j1, mut h1) = job(&[1, 2, 3, 4], 4);
+    engine.handle().try_submit(j1).expect("job1");
+    win_obs.recv_timeout(WAIT).expect("job1 in window 2");
+    let mut e1 = Vec::new();
+    assert_eq!(recv_batches(&mut h1, 1, &mut e1), 1);
+
+    let (j2, h2) = job(&[9, 8], 2);
+    engine.handle().try_submit(j2).expect("job2");
+    win_rel.send(()).expect("release window 2");
+
+    let e1 = collect_remaining(h1, e1);
+    let e2 = collect(h2);
+    assert_eq!(usage(&e2).prompt_tokens, 2);
+    assert_eq!(usage(&e2).completion_tokens, 2);
+    let u1 = usage(&e1);
+    assert_eq!(u1.prompt_tokens, 4);
+    assert_eq!(u1.completion_tokens, 4);
+    assert!(
+        u1.prefill_pieces.count >= 1,
+        "evicted anchor must fall back to re-prefilling the resumed prompt"
+    );
+    let snap = engine.handle().metrics_snapshot();
+    assert_eq!(snap.admission.preempted_swap, 1);
+    assert_eq!(snap.admission.preempted_recompute, 0);
+    let trace = lock(&log);
+    assert!(
+        trace.calls.iter().any(|c| c == "restore_exact:6"),
+        "expected exact-length restore attempt on len-6 resumed prompt: {:?}",
+        trace.calls
+    );
+    assert!(
+        !trace.calls.iter().any(|c| c == "restore_semantic_exact:6"),
+        "evicted anchor must not report exact semantic hit: {:?}",
         trace.calls
     );
     drop(trace);

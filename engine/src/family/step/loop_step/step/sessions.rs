@@ -1341,11 +1341,41 @@ impl LoopStep<'_> {
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize, EngError> {
+        self.park_restore_anchor_inner(park, prompt, limit, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn park_restore_anchor_exact(
+        &mut self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        self.park_restore_anchor_inner(park, prompt, limit, true)
+    }
+
+    #[cfg(test)]
+    fn park_restore_anchor_inner(
+        &mut self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        prompt: &[u32],
+        limit: usize,
+        allow_exact: bool,
+    ) -> Result<usize, EngError> {
         if self.dormant.is_some() {
             return Ok(0);
         }
-        let n =
-            park.restore_loop_step_anchor(&self.ctx, &self.stream, &self.state, prompt, limit)?;
+        let n = if allow_exact {
+            park.restore_loop_step_anchor_exact(
+                &self.ctx,
+                &self.stream,
+                &self.state,
+                prompt,
+                limit,
+            )?
+        } else {
+            park.restore_loop_step_anchor(&self.ctx, &self.stream, &self.state, prompt, limit)?
+        };
         if n > 0 {
             if self.derived.reset() {
                 self.forget_records();

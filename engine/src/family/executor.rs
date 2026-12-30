@@ -928,6 +928,21 @@ pub(crate) trait ExecutorOps {
     fn semantic_anchors_armed(&self) -> bool {
         false
     }
+    /// Whether this executor supports exact-length (`key.len() == prompt.len()`) semantic-anchor
+    /// restore for mid-decode preemption swaps.
+    fn supports_exact_length_anchor_swap(&self) -> bool {
+        false
+    }
+    /// Restores up to exact `prompt.len()` for a mid-decode `PostDecode` anchor swap on
+    /// supporting executors, or a strict prefix strictly below `prompt.len()` otherwise.
+    fn restore_prefix_exact_or_under(
+        &mut self,
+        st: &mut Self::Session,
+        prompt: &[u32],
+    ) -> Result<usize> {
+        let limit = prompt.len().saturating_sub(1);
+        self.restore_prefix_under(st, prompt, limit)
+    }
     /// Anchors exact KV blocks and GDN state at a semantic turn/root boundary.
     fn save_semantic_anchor(
         &mut self,
@@ -3323,6 +3338,24 @@ where
         match self {
             Self::Plain(a) => a.semantic_anchors_armed(),
             Self::Spec(b) => b.semantic_anchors_armed(),
+        }
+    }
+
+    fn supports_exact_length_anchor_swap(&self) -> bool {
+        match self {
+            Self::Plain(a) => a.supports_exact_length_anchor_swap(),
+            Self::Spec(b) => b.supports_exact_length_anchor_swap(),
+        }
+    }
+
+    fn restore_prefix_exact_or_under(
+        &mut self,
+        st: &mut Self::Session,
+        prompt: &[u32],
+    ) -> Result<usize> {
+        match self {
+            Self::Plain(a) => a.restore_prefix_exact_or_under(st, prompt),
+            Self::Spec(b) => b.restore_prefix_exact_or_under(st, prompt),
         }
     }
 

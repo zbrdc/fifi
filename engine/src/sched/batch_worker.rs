@@ -647,6 +647,7 @@ fn finish_slot_after_restore<E: ExecutorOps>(
     prefix: Option<crate::sched::job::PrefixReport>,
     prefill_chunk: usize,
     shared: &Shared,
+    allow_exact: bool,
 ) -> Result<(), EngError> {
     if restored > 0 {
         let is_disk = prefix
@@ -667,7 +668,7 @@ fn finish_slot_after_restore<E: ExecutorOps>(
         }
     }
     sync_prefix_catalog(shared, executor);
-    if restored >= slot.job.prompt.len() {
+    if restored > slot.job.prompt.len() || (!allow_exact && restored == slot.job.prompt.len()) {
         return Err(EngError::BadRequest(
             "restored prefix covers the whole prompt".to_string(),
         ));
@@ -678,10 +679,9 @@ fn finish_slot_after_restore<E: ExecutorOps>(
         boundary: slot.job.prefix_boundary,
         root: slot.job.root_boundary,
     };
-    slot.points = if slot.retried {
-        // The eviction restart admits the prompt with no save points:
-        // a snapshot that charges successfully at its own point can still starve the
-        // prefill tail that follows it, so a restarted slot never saves.
+    slot.points = if slot.retried || restored == slot.job.prompt.len() {
+        // Eviction restarts omit saves so a snapshot cannot starve the prefill tail;
+        // exact-length swap restores have no remaining prefill tail to checkpoint.
         VecDeque::new()
     } else {
         prefill_save_points(
@@ -766,11 +766,17 @@ fn setup_slot_inner<E: ExecutorOps>(
         .resume
         .is_some()
         .then(|| slot.job.prompt.len().saturating_sub(1));
+    let mut allow_exact = false;
     let restored = if slot.job.resume.as_ref().is_some_and(|r| r.swapped)
         && executor.semantic_anchors_armed()
     {
-        let limit = resume_limit.unwrap_or_else(|| slot.job.prompt.len().saturating_sub(1));
-        executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, limit)?
+        if executor.supports_exact_length_anchor_swap() {
+            allow_exact = true;
+            executor.restore_prefix_exact_or_under(&mut slot.session, &slot.job.prompt)?
+        } else {
+            let limit = resume_limit.unwrap_or_else(|| slot.job.prompt.len().saturating_sub(1));
+            executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, limit)?
+        }
     } else if let Some(tip) = slot.job.prefix_boundary {
         let tip = tip.min(resume_limit.unwrap_or(usize::MAX));
         executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, tip)?
@@ -796,6 +802,7 @@ fn setup_slot_inner<E: ExecutorOps>(
         prefix,
         prefill_chunk,
         shared,
+        allow_exact,
     )?;
     Ok(None)
 }
@@ -1337,6 +1344,7 @@ fn step_h2d_restore_turn<E: ExecutorOps>(
                 prefix,
                 prefill_chunk,
                 shared,
+                false,
             ) {
                 Ok(()) => {
                     let admit_wall = step_t0.elapsed();
@@ -2119,6 +2127,7 @@ fn handle_admit_async_h2d<E: ExecutorOps>(
                 prefix,
                 ctx.prefill_chunk,
                 ctx.shared,
+                false,
             ) {
                 Ok(()) => {
                     ctx.shared.admission.record_admitted();
@@ -2698,6 +2707,7 @@ fn build_preempt_candidates<S>(
     slots: &[Slot<S>],
     exclude_slot_id: Option<u64>,
     allow_swap: bool,
+    allow_exact_swap: bool,
 ) -> Vec<PreemptCandidate> {
     slots
         .iter()
@@ -2708,28 +2718,31 @@ fn build_preempt_candidates<S>(
                 && !slot.job.generation.cancel.load(Ordering::SeqCst)
         })
         .map(|slot| {
+            let prior_emitted = slot
+                .job
+                .resume
+                .as_ref()
+                .map_or(0, |r| r.emitted_tokens.len());
+            let new_emitted = slot.emitted_tokens.len().saturating_sub(prior_emitted);
+            let full_key_len = slot.job.prompt.len().saturating_add(new_emitted);
             let held_blocks = if slot.cursor == 0 {
                 0
             } else {
-                let prior_emitted = slot
-                    .job
-                    .resume
-                    .as_ref()
-                    .map_or(0, |r| r.emitted_tokens.len());
-                let new_emitted = slot.emitted_tokens.len().saturating_sub(prior_emitted);
                 slot.cursor
                     .saturating_add(new_emitted)
                     .div_ceil(PREEMPT_HEURISTIC_BLOCK_TOKENS)
+            };
+            let swappable = if slot.ready {
+                allow_exact_swap && full_key_len >= 2
+            } else {
+                allow_swap && slot.cursor >= 2 && slot.cursor < slot.job.prompt.len()
             };
             PreemptCandidate {
                 seq_id: slot.slot_id,
                 generated_tokens: slot.usage.completion_tokens as usize,
                 held_blocks,
                 constrained_output: slot.job.generation.sampler.is_constrained(),
-                swappable: allow_swap
-                    && !slot.ready
-                    && slot.cursor >= 2
-                    && slot.cursor < slot.job.prompt.len(),
+                swappable,
             }
         })
         .collect()
@@ -2742,7 +2755,9 @@ fn preempt_victim_slot<E: ExecutorOps>(
     shared: &Arc<Shared>,
 ) -> Result<Option<PreemptDecision>, EngError> {
     let allow_swap = executor.semantic_anchors_armed();
-    let candidates = build_preempt_candidates(ctx.slots, ctx.exclude_slot_id, allow_swap);
+    let allow_exact_swap = allow_swap && executor.supports_exact_length_anchor_swap();
+    let candidates =
+        build_preempt_candidates(ctx.slots, ctx.exclude_slot_id, allow_swap, allow_exact_swap);
     let Some(decision) = select_preemption_victim(&candidates, allow_swap) else {
         return Ok(None);
     };
@@ -2750,16 +2765,33 @@ fn preempt_victim_slot<E: ExecutorOps>(
         return Ok(None);
     };
     let mut victim = ctx.slots.remove(pos);
+    let (original_prompt_tokens, already_appended) = match &victim.job.resume {
+        Some(prev) => (prev.original_prompt_tokens, prev.emitted_tokens.len()),
+        None => (prompt_tokens(&victim.job.prompt), 0),
+    };
+    if victim.emitted_tokens.len() > already_appended {
+        victim
+            .job
+            .prompt
+            .extend_from_slice(&victim.emitted_tokens[already_appended..]);
+    }
     executor.set_tenant_scope(victim.cache_scope.as_deref());
     let mut actual_action = PreemptAction::Recompute;
-    if decision.action == PreemptAction::Swap
-        && !victim.ready
-        && victim.cursor >= 2
-        && victim.cursor < victim.job.prompt.len()
-    {
+    let swap_key = if decision.action == PreemptAction::Swap {
+        if victim.ready {
+            (allow_exact_swap && victim.job.prompt.len() >= 2)
+                .then_some(victim.job.prompt.as_slice())
+        } else {
+            (victim.cursor >= 2 && victim.cursor < victim.job.prompt.len())
+                .then_some(&victim.job.prompt[..victim.cursor])
+        }
+    } else {
+        None
+    };
+    if let Some(key) = swap_key {
         match executor.save_semantic_anchor(
             &victim.session,
-            &victim.job.prompt[..victim.cursor],
+            key,
             AnchorKind::PostDecode,
             &victim.job.generation.cancel,
         ) {
@@ -2783,16 +2815,6 @@ fn preempt_victim_slot<E: ExecutorOps>(
     pool.give(victim.session);
     shared.admission.record_preempted(actual_action);
 
-    let (original_prompt_tokens, already_appended) = match &victim.job.resume {
-        Some(prev) => (prev.original_prompt_tokens, prev.emitted_tokens.len()),
-        None => (prompt_tokens(&victim.job.prompt), 0),
-    };
-    if victim.emitted_tokens.len() > already_appended {
-        victim
-            .job
-            .prompt
-            .extend_from_slice(&victim.emitted_tokens[already_appended..]);
-    }
     victim.job.resume = Some(PreemptResumeState {
         original_prompt_tokens,
         prior_completion_tokens: victim.usage.completion_tokens,
