@@ -2166,6 +2166,18 @@ impl<E: PartHost> PooledSessions<E> {
         self.moe_restore_cooldown = cooldown;
     }
 
+    /// Reports whether the hosted [`PartHost`] executes batched multi-row decode windows.
+    #[cfg_attr(
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+        allow(
+            dead_code,
+            reason = "used by Metal pooled startup logs to report effective batched-window status"
+        )
+    )]
+    pub(crate) fn is_batched(&self) -> bool {
+        self.step.batched()
+    }
+
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn step_ref(&self) -> &E {
         &self.step

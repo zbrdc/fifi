@@ -112,6 +112,97 @@ const GGUF_MAX_HEADER_BYTES: u64 = 128 << 20;
 /// Opt-in environment switch for multi-session [`crate::family::pooled_sessions::PooledSessions`] on shared Metal runners.
 pub(crate) const METAL_POOLED_SESSIONS_ENV: &str = "FIFI_METAL_POOLED_SESSIONS";
 
+/// Opt-in environment switch for multi-row batched Metal decode windows.
+pub(crate) const METAL_BATCHED_WINDOW_ENV: &str = "FIFI_METAL_BATCHED_WINDOW";
+
+/// Parses `FIFI_METAL_BATCHED_WINDOW` (`0`, empty, or unset returns `false`, `1` returns `true`).
+pub(crate) fn parse_metal_batched_window(raw: Option<&str>) -> Result<bool, EngError> {
+    parse_opt_in_flag(METAL_BATCHED_WINDOW_ENV, raw)
+}
+
+fn read_metal_batched_window_env() -> Result<Option<String>, EngError> {
+    match std::env::var(METAL_BATCHED_WINDOW_ENV) {
+        Ok(val) => Ok(Some(val)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(EngError::BadRequest(format!(
+            "{METAL_BATCHED_WINDOW_ENV} must be valid UTF-8"
+        ))),
+    }
+}
+
+/// Reads `FIFI_METAL_BATCHED_WINDOW` from the process environment.
+pub(crate) fn metal_batched_window_from_env() -> Result<bool, EngError> {
+    parse_metal_batched_window(read_metal_batched_window_env()?.as_deref())
+}
+
+/// Validates `FIFI_METAL_BATCHED_WINDOW` before weight load and emits a notice for `=1` without an active pool.
+pub(crate) fn resolve_metal_batched_window_policy(
+    label: &str,
+    raw: Option<&str>,
+    pooled_active: bool,
+) -> Result<(bool, Option<String>), EngError> {
+    let enabled = parse_metal_batched_window(raw)?;
+    if enabled && !pooled_active {
+        return Ok((
+            false,
+            Some(format!(
+                "{label}: {METAL_BATCHED_WINDOW_ENV}=1 ignored because pooled Metal serving is inactive"
+            )),
+        ));
+    }
+    Ok((enabled, None))
+}
+
+/// Reads `FIFI_METAL_BATCHED_WINDOW` early and prints a notice for inactive `=1`.
+pub(crate) fn resolve_metal_batched_window_from_env(
+    label: &str,
+    pooled_active: bool,
+) -> Result<bool, EngError> {
+    let raw = read_metal_batched_window_env()?;
+    let (enabled, notice) =
+        resolve_metal_batched_window_policy(label, raw.as_deref(), pooled_active)?;
+    if let Some(line) = notice {
+        eprintln!("{line}");
+    }
+    Ok(enabled)
+}
+
+/// Resolves both `FIFI_METAL_POOLED_SESSIONS` and `FIFI_METAL_BATCHED_WINDOW` before weight load.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn resolve_metal_pooled_and_window(
+    label: &str,
+    requested_max_seqs: usize,
+    dflash2_active: bool,
+) -> Result<(Option<usize>, bool), EngError> {
+    let pooled_cap = super::metal_pooled::metal_pooled_sessions_from_env()?;
+    let pooled_max_seqs =
+        resolve_metal_pooled_dflash2_policy(label, pooled_cap, requested_max_seqs, dflash2_active)?;
+    let batched_window = resolve_metal_batched_window_from_env(label, pooled_max_seqs.is_some())?;
+    Ok((pooled_max_seqs, batched_window))
+}
+
+/// Prints the inactive batched-window notice after a pooled fallback to serial decode.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn note_metal_batched_window_inactive(label: &str, requested: bool) {
+    if let Ok((_, Some(line))) =
+        resolve_metal_batched_window_policy(label, requested.then_some("1"), false)
+    {
+        eprintln!("{line}");
+    }
+}
+
+/// Formats the effective runtime batched-window status of a pooled Metal executor.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn metal_batched_window_status_note<H: crate::family::pooled_sessions::PartHost>(
+    pooled: &crate::family::pooled_sessions::PooledSessions<H>,
+) -> &'static str {
+    if pooled.is_batched() {
+        ", batched_window=on"
+    } else {
+        ", batched_window=off"
+    }
+}
+
 /// Returns the pooled session cap for `env_cap` and `requested_max_seqs`.
 pub(crate) fn resolve_metal_pooled_max_seqs(
     env_cap: Option<usize>,
@@ -423,9 +514,7 @@ where
     use crate::family::engine_announce::spawn_planned_either;
     use crate::family::executor::ExecutorOps;
     use crate::family::session::DecodeSession;
-    use crate::family::step::metal_pooled::{
-        MetalPartHost, metal_pooled_sessions_from_env, open_metal_pooled_sessions,
-    };
+    use crate::family::step::metal_pooled::{MetalPartHost, open_metal_pooled_sessions};
     use std::sync::Arc;
 
     let MetalLaunchSpec {
@@ -446,10 +535,9 @@ where
         default_on,
         ready_note,
     } = spec;
-    let pooled_cap = metal_pooled_sessions_from_env()?;
     let dflash2 = super::tapped_spec::Dflash2ServeOptions::from_env()?;
-    let pooled_max_seqs =
-        resolve_metal_pooled_dflash2_policy(label, pooled_cap, max_seqs, dflash2.is_some())?;
+    let (pooled_max_seqs, batched_window) =
+        resolve_metal_pooled_and_window(label, max_seqs, dflash2.is_some())?;
     let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
@@ -576,7 +664,8 @@ where
                 ))
             })?;
             let mut host =
-                MetalPartHost::new(exec, eos, sampler_vocab, cache_rows, Arc::clone(&ledger));
+                MetalPartHost::new(exec, eos, sampler_vocab, cache_rows, Arc::clone(&ledger))
+                    .with_batched_window(batched_window);
             if let Some(limits) = reuse_limits
                 && let Some((state_layout, weights_hex, kv_fmt_tag, supports_full_kv)) = pooled_meta
                 && supports_full_kv
@@ -605,8 +694,9 @@ where
                 host = host.with_snapshot_reuse(reuse);
             }
             let (pooled, seed) = open_metal_pooled_sessions(host, pooled_max_seqs, false)?;
+            let batched_note = metal_batched_window_status_note(&pooled);
             eprintln!(
-                "{label}: loaded {} in {load_s:.2}s ({selection_note}, kv={kv_tag}, pooled_max_seqs={}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+                "{label}: loaded {} in {load_s:.2}s ({selection_note}, kv={kv_tag}, pooled_max_seqs={}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{batched_note}{prefix_note})",
                 gguf_path.display(),
                 pooled.max_seqs(),
                 live_bytes as f64 / (1024.0 * 1024.0),
@@ -873,5 +963,40 @@ mod tests {
             resolve_metal_pooled_dflash2_policy("q36 metal", Some(1), 1, false).expect("floor 2"),
             Some(2)
         );
+    }
+
+    #[test]
+    fn metal_batched_window_policy_validates_early_and_warns_when_non_pooled() {
+        for off in [None, Some(""), Some("0"), Some(" 0 ")] {
+            assert_eq!(
+                resolve_metal_batched_window_policy("q36 metal", off, false).expect("off serial"),
+                (false, None)
+            );
+            assert_eq!(
+                resolve_metal_batched_window_policy("q36 metal", off, true).expect("off pooled"),
+                (false, None)
+            );
+        }
+        for on in [Some("1"), Some(" 1 ")] {
+            assert_eq!(
+                resolve_metal_batched_window_policy("q36 metal", on, true).expect("on pooled"),
+                (true, None)
+            );
+            let (active, notice) =
+                resolve_metal_batched_window_policy("q36 metal", on, false).expect("on serial");
+            assert!(!active);
+            let msg = notice.expect("non-pooled =1 must emit notice");
+            assert!(msg.contains("q36 metal"), "{msg}");
+            assert!(msg.contains(METAL_BATCHED_WINDOW_ENV), "{msg}");
+        }
+
+        for bad in ["bogus", "2", "yes", "true", "on", "-1"] {
+            for pooled in [false, true] {
+                let err = resolve_metal_batched_window_policy("q36 metal", Some(bad), pooled)
+                    .expect_err("invalid value must fail closed");
+                assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+                assert!(err.describe().contains(METAL_BATCHED_WINDOW_ENV));
+            }
+        }
     }
 }

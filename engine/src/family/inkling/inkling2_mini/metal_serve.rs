@@ -14,7 +14,7 @@ use crate::family::step::metal_profile::{
     probe_metal_device_profile, resolve_metal_selection,
 };
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-use crate::family::step::metal_serve::{admit_metal_kept, metal_prefix_reuse_budget};
+use crate::family::step::metal_serve as ms;
 use crate::family::step::metal_serve::{check_metal_working_set_admission, parse_opt_in_flag};
 use crate::sched::worker::{Engine, ReadyNote};
 use crate::tokenizer::TokenizerBundle;
@@ -384,9 +384,7 @@ pub(crate) fn start_inkling2_mini_entry(
     use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::{DecodeSession, StoreLimits, TokenStepper};
     use crate::family::step::layout::PositionEncoding;
-    use crate::family::step::metal_pooled::{
-        SerialPartHost, metal_pooled_sessions_from_env, open_serial_pooled_sessions,
-    };
+    use crate::family::step::metal_pooled::{SerialPartHost, open_serial_pooled_sessions};
     use crate::family::step::state_disk::{
         framed_layout_rows, open_serial_disk_tier_framed_row_major,
     };
@@ -395,7 +393,8 @@ pub(crate) fn start_inkling2_mini_entry(
     const INKLING_METAL_PREFILL_CHUNK: usize = 64;
 
     check_inkling2_mini_metal_backend()?;
-    let pooled_requested = metal_pooled_sessions_from_env()?;
+    let (pooled_requested, batched_window) =
+        ms::resolve_metal_pooled_and_window("inkling2_mini metal", 1, false)?;
     let weights_bytes = model_dir
         .join("model-00001-of-00001.safetensors")
         .metadata()
@@ -507,7 +506,7 @@ pub(crate) fn start_inkling2_mini_entry(
                 .with_resource_ledger(std::sync::Arc::clone(&ledger));
             let prefix_note = match max_kept_bytes {
                 Some(max_kept) => {
-                    let budget = metal_prefix_reuse_budget(working_set_bytes, live_bytes);
+                    let budget = ms::metal_prefix_reuse_budget(working_set_bytes, live_bytes);
                     let max_kept_mib = max_kept as f64 / (1024.0 * 1024.0);
                     let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
                     // When the persistent disk tier is active, allow worker.rs to emit all periodic
@@ -526,7 +525,7 @@ pub(crate) fn start_inkling2_mini_entry(
                         .with_reuse_limits(
                             INKLING_METAL_PREFILL_CHUNK,
                             budget,
-                            admit_metal_kept,
+                            ms::admit_metal_kept,
                             limits,
                         )
                         .with_blocks_per_lineage();
@@ -556,19 +555,22 @@ pub(crate) fn start_inkling2_mini_entry(
                         sampler_vocab,
                         working_set_bytes as u64,
                         ledger,
-                    );
+                    )
+                    .with_batched_window(batched_window);
                     let (pooled, seed) = open_serial_pooled_sessions(host, funded, true)?;
                     eprintln!(
-                        "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, kv_format={}, selection={selection_label}, pooled_max_seqs={}, per_session_mib={:.1}, metal_live_mib={:.1}, metal_buffers={live_buffers}{prefix_note})",
+                        "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, kv_format={}, selection={selection_label}, pooled_max_seqs={}, per_session_mib={:.1}, metal_live_mib={:.1}, metal_buffers={live_buffers}{}{prefix_note})",
                         root.display(),
                         global_kv.label(),
                         ExecutorOps::max_seqs(&pooled),
                         per_session_bytes as f64 / (1024.0 * 1024.0),
                         live_bytes as f64 / (1024.0 * 1024.0),
+                        ms::metal_batched_window_status_note(&pooled),
                     );
                     announce(context);
                     return Ok(BuiltExecutor::Second(pooled, seed));
                 }
+                ms::note_metal_batched_window_inactive("inkling2_mini metal", batched_window);
                 eprintln!(
                     "inkling2_mini metal: pooled_fallback=insufficient_working_set_headroom (requested={req_seqs}, funded={funded}, per_session_mib={:.1})",
                     per_session_bytes as f64 / (1024.0 * 1024.0),

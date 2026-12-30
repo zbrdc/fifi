@@ -7,7 +7,6 @@
 use super::{
     EXACT_BATCH_ROWS, attend, delta,
     metal_runner::MetalStepRunner,
-    metal_serve::parse_opt_in_flag,
     recipe::{DeviceWalk, Forward, Layer, Mixer, Model, Site},
     rows::Metal,
     state::State,
@@ -16,24 +15,9 @@ use super::{
 use crate::EngError;
 use crate::kernels::metal::DeviceBuffer as MetalBuffer;
 
-/// Environment switch opting into multi-row batched Metal decode windows.
-pub(crate) const METAL_BATCHED_WINDOW_ENV: &str = "FIFI_METAL_BATCHED_WINDOW";
-
-/// Parses `FIFI_METAL_BATCHED_WINDOW` (`0`, empty, or unset returns `false`, `1` returns `true`).
-pub(crate) fn parse_metal_batched_window(raw: Option<&str>) -> Result<bool, EngError> {
-    parse_opt_in_flag(METAL_BATCHED_WINDOW_ENV, raw)
-}
-
-/// Reads `FIFI_METAL_BATCHED_WINDOW` from the process environment.
-pub(crate) fn metal_batched_window_from_env() -> Result<bool, EngError> {
-    match std::env::var(METAL_BATCHED_WINDOW_ENV) {
-        Ok(val) => parse_metal_batched_window(Some(&val)),
-        Err(std::env::VarError::NotPresent) => Ok(false),
-        Err(std::env::VarError::NotUnicode(_)) => Err(EngError::BadRequest(format!(
-            "{METAL_BATCHED_WINDOW_ENV} must be valid UTF-8"
-        ))),
-    }
-}
+pub(crate) use super::metal_serve::metal_batched_window_from_env;
+#[cfg(test)]
+pub(crate) use super::metal_serve::parse_metal_batched_window;
 
 /// Reports whether a runner configuration supports batched multi-row Metal decode windows.
 pub(super) fn supports_batched_window(
