@@ -1781,7 +1781,7 @@ mod batched_decode_parity {
             core_start: 1,
             core_end: 3,
             num_passes: 2,
-            n_layers_per_attn_res_block: 1,
+            n_layers_per_attn_res_block: 2,
             hidden: HIDDEN,
             gate_rank: GATE_RANK,
             q_heads: Q_HEADS,
@@ -2164,10 +2164,10 @@ mod batched_decode_parity {
                 .expect("swap out solo");
         }
 
-        // Session 0 tests host-tail sync (`conv_synced == false`) on step 0;
-        // sessions 1 and 2 start with GPU convs already synced.
+        // Session 1 (prefix_len=2) tests non-empty host-tail sync (`conv_synced == false`) on step 0;
+        // sessions 0 and 2 start with GPU convs already synced.
         let mut batched_parts: Vec<MetalRelativePart> = (0..3)
-            .map(|s| fx.clone_part(&solo_parts[s], s != 0))
+            .map(|s| fx.clone_part(&solo_parts[s], s != 1))
             .collect();
         let mut positions = prefix_lens.to_vec();
         let mut max_abs_all = 0.0f32;
@@ -2203,7 +2203,7 @@ mod batched_decode_parity {
             let embeds: Vec<Vec<f32>> = toks.iter().map(|&t| synthetic_embed(t)).collect();
             let tail_opts: Vec<Option<Vec<VisitConvTails<'_>>>> = (0..3)
                 .map(|s| {
-                    (step == 0 && s == 0).then(|| SyntheticFixture::tail_refs(&exported_tails[s]))
+                    (step == 0 && s == 1).then(|| SyntheticFixture::tail_refs(&exported_tails[s]))
                 })
                 .collect();
             let mut refs: Vec<&mut MetalRelativePart> = batched_parts.iter_mut().collect();

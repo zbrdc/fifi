@@ -1107,7 +1107,7 @@ impl CpuForward {
         spec: &TextSpec,
         math: &TextMath,
         hidden: usize,
-        heads: Heads,
+        heads: super::cpu_attention::Heads,
     ) -> crate::family::inkling::metal_decode::InklingDecodeConfig<'a> {
         crate::family::inkling::metal_decode::InklingDecodeConfig {
             visits,
