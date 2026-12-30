@@ -2551,7 +2551,7 @@ mod batched_decode_parity {
   "quantization_config": {{ "quant_method": "modelopt", "quant_algo": "NVFP4" }},
   "text_config": {{
     "model_type": "inkling2_loop_text",
-    "model_max_length": 64,
+    "model_max_length": 4096,
     "hidden_size": {HIDDEN},
     "num_hidden_layers": 4,
     "vocab_size": {VOCAB},
@@ -2624,7 +2624,7 @@ mod batched_decode_parity {
         let ckpt = SyntheticCheckpoint::new(false);
         let tok = test_tokenizer(VOCAB);
         let prompts: [Vec<u32>; 3] = [vec![1], vec![2, 3, 4], vec![5, 6, 7, 8, 9, 10]];
-        let ctx = 24usize;
+        let ctx = 3 * crate::family::cell_pool::INITIAL_CELLS;
 
         let mut solo_toks = Vec::with_capacity(3);
         for prompt in &prompts {
