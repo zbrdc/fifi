@@ -8599,7 +8599,8 @@ mod tests {
             2 * GIB + 512 * MIB + 256 * MIB + 128 * MIB
         );
 
-        let fallback = ResourceLedger::from_mac_option(None, Some(28 * GIB), 0, None, false, 0, 0).unwrap();
+        let fallback =
+            ResourceLedger::from_mac_option(None, Some(28 * GIB), 0, None, false, 0, 0).unwrap();
         let fallback_snap = fallback.snapshot();
         let unified = fallback_snap.domain(PhysicalMemoryDomain::UnifiedMemory);
         if fallback_snap.topology.is_unified() {
