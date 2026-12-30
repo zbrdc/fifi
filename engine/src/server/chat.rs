@@ -3007,8 +3007,42 @@ mod tests {
         .expect("spawn engine");
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
 
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server/testdata/tokenizer");
-        let mut bundle = TokenizerBundle::load_observed_for(&dir, RAON1_EFFORT_PROTOCOL)
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server/testdata/tokenizer");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for name in [
+            "tokenizer_config.json",
+            "generation_config.json",
+            "chat_template.jinja",
+        ] {
+            std::fs::copy(source.join(name), tmp.path().join(name)).expect("copy fixture file");
+        }
+        let mut tok: Value = serde_json::from_str(
+            &std::fs::read_to_string(source.join("tokenizer.json")).expect("read fixture vocab"),
+        )
+        .expect("parse fixture vocab");
+        let added = tok["added_tokens"]
+            .as_array_mut()
+            .expect("added_tokens array");
+        for (offset, content) in ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+            .into_iter()
+            .enumerate()
+        {
+            added.push(serde_json::json!({
+                "id": 258 + offset,
+                "content": content,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+        }
+        std::fs::write(
+            tmp.path().join("tokenizer.json"),
+            serde_json::to_string(&tok).expect("serialize fixture vocab"),
+        )
+        .expect("write fixture vocab");
+        let mut bundle = TokenizerBundle::load_observed_for(tmp.path(), RAON1_EFFORT_PROTOCOL)
             .expect("load raon effort test bundle");
         bundle.force_flags_off();
         let mut entry = testkit::entry("e1", "raon", &engine, 4_096);
