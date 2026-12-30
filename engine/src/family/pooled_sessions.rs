@@ -6684,6 +6684,14 @@ impl<E: PartHost> TokenStepper for RowStep<'_, E> {
         TokenStepper::feed_rows(self.0, tokens)
     }
 
+    fn supports_embed_rows(&self) -> bool {
+        TokenStepper::supports_embed_rows(self.0)
+    }
+
+    fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<()> {
+        TokenStepper::feed_embed_rows(self.0, rows, row_width)
+    }
+
     fn stepper_prefill_piece(&self) -> Option<usize> {
         TokenStepper::stepper_prefill_piece(self.0)
     }
@@ -7286,6 +7294,8 @@ mod tests {
         fail_progressive_growth: bool,
         stepper_prefill_piece_override: Option<usize>,
         prefix_store_active_override: Option<bool>,
+        embed_rows_supported: bool,
+        embed_row_calls: Vec<(usize, usize)>,
     }
 
     impl Fake {
@@ -7373,6 +7383,8 @@ mod tests {
                 fail_progressive_growth: false,
                 stepper_prefill_piece_override: None,
                 prefix_store_active_override: None,
+                embed_rows_supported: false,
+                embed_row_calls: Vec::new(),
             }
         }
 
@@ -7427,6 +7439,21 @@ mod tests {
 
         fn stepper_prefill_piece(&self) -> Option<usize> {
             self.stepper_prefill_piece_override
+        }
+
+        fn supports_embed_rows(&self) -> bool {
+            self.embed_rows_supported
+        }
+
+        fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<()> {
+            if !self.embed_rows_supported {
+                return Err(EngError::BadRequest(
+                    "fake: precomputed embedding row feeds are not supported".into(),
+                ));
+            }
+            self.embed_row_calls.push((rows.len(), row_width));
+            self.running.fed += rows.len() / row_width.max(1);
+            Ok(())
         }
 
         fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
@@ -14774,5 +14801,22 @@ mod tests {
         assert!(resolve_pooled_with_speculation_notice(true, false));
         assert!(!resolve_pooled_with_speculation_notice(false, true));
         assert!(!resolve_pooled_with_speculation_notice(false, false));
+    }
+
+    #[test]
+    fn row_step_forwards_embed_rows() {
+        let mut fake = Fake::new(false);
+        assert!(!RowStep(&mut fake).supports_embed_rows());
+        assert!(matches!(
+            RowStep(&mut fake).feed_embed_rows(&[1.0, 2.0], 2),
+            Err(EngError::BadRequest(_))
+        ));
+        fake.embed_rows_supported = true;
+        assert!(RowStep(&mut fake).supports_embed_rows());
+        RowStep(&mut fake)
+            .feed_embed_rows(&[1.0, 2.0, 3.0, 4.0], 2)
+            .expect("RowStep feed_embed_rows");
+        assert_eq!(fake.embed_row_calls, vec![(4, 2)]);
+        assert_eq!(fake.running.fed, 2);
     }
 }

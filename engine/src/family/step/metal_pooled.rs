@@ -624,7 +624,7 @@ impl TokenStepper for MetalPartHost {
         &mut self,
         op: &super::cassette::CassetteSelectOp,
     ) -> super::cassette::CassetteApplyOutcome {
-        let outcome = self.serial.step_mut().apply_cassette_op(op);
+        let outcome = ExecutorOps::apply_cassette(&mut self.serial, op);
         self.finish_cassette_swap(outcome)
     }
 
@@ -1409,7 +1409,7 @@ impl<S: SerialPartStepper> TokenStepper for SerialPartHost<S> {
         &mut self,
         op: &super::cassette::CassetteSelectOp,
     ) -> super::cassette::CassetteApplyOutcome {
-        self.serial.step_mut().apply_cassette_op(op)
+        ExecutorOps::apply_cassette(&mut self.serial, op)
     }
 
     fn on_turn_end(&mut self, aborted: bool) {
@@ -4152,6 +4152,22 @@ mod tests {
                 Ok(())
             }
 
+            fn kept_bytes(&self) -> Option<u64> {
+                Some(4)
+            }
+
+            fn keep(&mut self) -> Result<Kept> {
+                Ok(Kept {
+                    rows: self.fed,
+                    parts: vec![vec![1, 2, 3, 4]],
+                })
+            }
+
+            fn put_back(&mut self, kept: &Kept) -> Result<()> {
+                self.fed = kept.rows;
+                Ok(())
+            }
+
             fn on_turn_end(&mut self, aborted: bool) {
                 self.turn_ends.push(aborted);
             }
@@ -4225,7 +4241,16 @@ mod tests {
             8,
             4096,
         )
-        .with_resource_ledger(Arc::clone(&ledger));
+        .with_resource_ledger(Arc::clone(&ledger))
+        .with_reuse_limits(
+            2,
+            Some(1024),
+            |_| Ok(()),
+            StoreLimits {
+                roots: 1,
+                entries: 2,
+            },
+        );
         let mut host = SerialPartHost::new(serial, vec![0], 8, 1 << 30, ledger);
 
         TokenStepper::set_request_budget(&mut host, 12, Some(34));
@@ -4253,10 +4278,35 @@ mod tests {
             ExecutorOps::session_capacity_bounds(&host).is_none(),
             "default session_capacity_bounds forwarded"
         );
+        assert!(matches!(
+            ExecutorOps::try_prefill_pair(&mut host, &mut st, &[1, 2], 1, &AtomicBool::new(false)),
+            Ok(PrefillPairOutcome::Declined)
+        ));
         ExecutorOps::prefill_for_decode(&mut host, &mut st, &[1, 2]).expect("prefill_for_decode");
+        assert!(
+            ExecutorOps::save_prefix(&mut host, &st, &[1, 2], SaveKind::Periodic)
+                .expect("save prefix"),
+            "expected SerialDecode reuse entry before cassette swap"
+        );
+        <SerialPartHost<RecordingStepper> as ExecutorOps>::reset(&mut host, &mut st)
+            .expect("reset before restore");
+        assert_eq!(
+            ExecutorOps::restore_prefix(&mut host, &mut st, &[1, 2, 3])
+                .expect("restore prefix before swap"),
+            2,
+            "SerialDecode reuse must hit before cassette swap"
+        );
         let direct_token_op = TokenStepper::apply_cassette_op(&mut host, &op);
         assert!(direct_token_op.invalidated);
         assert_eq!(direct_token_op.generation_after, 1);
+        <SerialPartHost<RecordingStepper> as ExecutorOps>::reset(&mut host, &mut st)
+            .expect("reset after swap");
+        assert_eq!(
+            ExecutorOps::restore_prefix(&mut host, &mut st, &[1, 2, 3])
+                .expect("restore prefix after TokenStepper::apply_cassette_op"),
+            0,
+            "TokenStepper::apply_cassette_op must clear SerialDecode reuse"
+        );
         let direct_exec_op = ExecutorOps::apply_cassette(&mut host, &op);
         assert!(direct_exec_op.invalidated);
         assert_eq!(direct_exec_op.generation_after, 2);
@@ -5800,7 +5850,9 @@ mod tests {
         let mut full_prompt = prompt.clone();
         full_prompt.push(9);
         <MetalPartHost as ExecutorOps>::reset(&mut host, &mut st).expect("reset");
+        TokenStepper::set_request_budget(&mut host, 24, Some(8));
         host.prefill(&mut st, &prompt).expect("prefill");
+        TokenStepper::on_turn_end(&mut host, false);
         assert!(
             <MetalPartHost as ExecutorOps>::save_prefix(
                 &mut host,
