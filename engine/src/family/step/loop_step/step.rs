@@ -4127,7 +4127,7 @@ pub(crate) const STEP_SHORT_Q8_DIRECT_VAR: &str = "FIFI_STEP_SHORT_Q8_DIRECT";
 fn resolve_short_direct_q8(
     raw: Option<&std::ffi::OsStr>,
     integrated: bool,
-    cc: Option<(i32, i32)>,
+    cc: Option<(u32, u32)>,
 ) -> bool {
     let qualified_default = !integrated && cc.is_some_and(|(major, _)| major >= 8);
     crate::env_switch::eval_scoped_switch(STEP_SHORT_Q8_DIRECT_VAR, raw, qualified_default)
