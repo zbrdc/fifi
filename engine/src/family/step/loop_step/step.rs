@@ -432,49 +432,27 @@ fn upload_inv_freq(
     ctx: &CudaContext,
     family: &str,
     layers: &[Layer],
+    attn_slot_dims: &[attend::Dims],
     rot_dims: usize,
     inv_freq_host: &[f32],
 ) -> Result<DeviceBuffer, EngError> {
     if !inv_freq_host.is_empty() {
         return ctx.upload(&le_f32(inv_freq_host));
     }
-    let needs_table = rot_dims > 0
-        && layers.iter().any(|layer| {
-            matches!(
-                &layer.mixer,
-                Mixer::Attend { scoring, .. } if !matches!(scoring, attend::Scoring::Latent(_))
-            )
-        });
+    let needs_table = layers.iter().any(|layer| {
+        matches!(
+            &layer.mixer,
+            Mixer::Attend { scoring, slot }
+                if !matches!(scoring, attend::Scoring::Latent(_))
+                    && attn_slot_dims.get(*slot).map_or(rot_dims, |d| d.rot_dims) > 0
+        )
+    });
     if needs_table {
         return Err(EngError::BadRequest(format!(
             "{family}: empty inv_freq with non-latent rotary attention"
         )));
     }
     ctx.upload(&le_f32(&[0.0]))
-}
-
-fn validate_forward_steer_weights(
-    map: &Map<'_>,
-    family: &str,
-    hidden: usize,
-    forward_steer: Option<&crate::family::step::recipe::ForwardSteerConfig>,
-) -> Result<(), EngError> {
-    let Some(fs) = forward_steer else {
-        return Ok(());
-    };
-    let need = hidden
-        .checked_mul(4)
-        .ok_or_else(|| EngError::BadRequest("forward_steer hidden bytes overflow".into()))?;
-    for name in fs.tensors.iter().flatten() {
-        let range = map.raw(name)?;
-        if range.bytes() < need {
-            return Err(EngError::Checkpoint(format!(
-                "{family}: forward_steer tensor {name} has {} bytes, expected at least {need}",
-                range.bytes()
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn validate_step_extensions_for_layers(
@@ -500,6 +478,7 @@ fn validate_step_extensions_for_layers(
         .ok_or_else(|| EngError::BadRequest(format!("{family}: delta width overflows")))?;
     if let Some(fs) = &ext.forward_steer {
         fs.validate(family, layers.len())?;
+        fs.validate_for_layers(family, layers)?;
     }
     for (idx, layer) in layers.iter().enumerate() {
         if matches!(layer.site, crate::family::step::recipe::Site::Mixed { .. })
@@ -1987,7 +1966,12 @@ impl<'a> LoopStep<'a> {
             weights: weights_ref,
             derived: extensions.derived_weights.as_ref(),
         };
-        validate_forward_steer_weights(&map, family, h, extensions.forward_steer.as_ref())?;
+        crate::family::step::recipe::validate_forward_steer_bytes(
+            family,
+            h,
+            extensions.forward_steer.as_ref(),
+            |name| Ok(map.raw(name)?.bytes()),
+        )?;
         let moe_dims = experts.map(|(experts, used)| moe::Dims {
             hidden: h,
             inner: shape.feed_forward,
@@ -2145,7 +2129,14 @@ impl<'a> LoopStep<'a> {
             .then(|| weights_ref.index_of_required(family, "output_norm.weight"))
             .transpose()?;
         let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
-        let inv_freq = upload_inv_freq(&ctx, family, &layers, attn_dims.rot_dims, &inv_freq_host)?;
+        let inv_freq = upload_inv_freq(
+            &ctx,
+            family,
+            &layers,
+            &attn_slot_dims,
+            attn_dims.rot_dims,
+            &inv_freq_host,
+        )?;
         let (rows, moe) = prefill::open_rows_and_moe(
             &ctx,
             &shape,

@@ -52,25 +52,128 @@ pub(crate) struct Layer {
 pub(crate) struct ForwardSteerConfig {
     pub(crate) tensors: Vec<Option<String>>,
     pub(crate) scale: f32,
+    pub(crate) default_scale: f32,
+    pub(crate) named_scales: Vec<(String, f32)>,
 }
 
 #[cfg(any(
+    test,
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 impl ForwardSteerConfig {
+    pub(crate) fn fixed(tensors: Vec<Option<String>>, scale: f32) -> Self {
+        Self {
+            tensors,
+            scale,
+            default_scale: scale,
+            named_scales: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_presets(
+        tensors: Vec<Option<String>>,
+        default_scale: f32,
+        named_scales: Vec<(String, f32)>,
+    ) -> Self {
+        Self {
+            tensors,
+            scale: default_scale,
+            default_scale,
+            named_scales,
+        }
+    }
+
+    /// Normalizes `-0.0` to `+0.0` before comparing or hashing steering scale bits.
+    pub(crate) fn normalized_scale_bits(scale: f32) -> u32 {
+        if scale == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            scale.to_bits()
+        }
+    }
+
+    pub(crate) fn is_default_scale(&self, scale: f32) -> bool {
+        Self::normalized_scale_bits(scale) == Self::normalized_scale_bits(self.default_scale)
+    }
+
+    /// Resolves an optional per-request [`crate::tokenizer::ReasoningEffort`] to a scalar weight.
+    ///
+    /// `None` returns `default_scale`. `ReasoningEffort::None` uses `"none"` when present or
+    /// `0.0` (unsteered base model). Any other effort must match `named_scales` verbatim.
+    pub(crate) fn resolve_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<f32, EngError> {
+        let Some(effort) = effort else {
+            return Ok(self.default_scale);
+        };
+        let wanted = effort.as_str();
+        if let Some((_, scale)) = self.named_scales.iter().find(|(name, _)| name == wanted) {
+            return Ok(*scale);
+        }
+        if effort == crate::tokenizer::ReasoningEffort::None {
+            return Ok(0.0);
+        }
+        let allowed: Vec<&str> = self
+            .named_scales
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        Err(EngError::BadRequest(format!(
+            "unsupported reasoning_effort {wanted:?} for forward steering (supported: {allowed:?})"
+        )))
+    }
+
     pub(crate) fn validate(&self, family: &str, visits: usize) -> Result<(), EngError> {
-        if !self.scale.is_finite() || self.scale < 0.0 {
-            return Err(EngError::BadRequest(format!(
-                "{family}: forward_steer scale {} must be finite and non-negative",
-                self.scale
-            )));
+        for (label, value) in [("scale", self.scale), ("default_scale", self.default_scale)] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: forward_steer {label} {value} must be finite and non-negative"
+                )));
+            }
         }
         if self.tensors.len() != visits {
             return Err(EngError::BadRequest(format!(
                 "{family}: forward_steer tensors length {} does not match {visits} visits",
                 self.tensors.len()
             )));
+        }
+        for (idx, (name, value)) in self.named_scales.iter().enumerate() {
+            if name.is_empty() {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: forward_steer named_scales[{idx}] name must be non-empty"
+                )));
+            }
+            if !value.is_finite() || *value < 0.0 {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: forward_steer scale {value} for effort {name:?} must be finite and non-negative"
+                )));
+            }
+            if self.named_scales[..idx]
+                .iter()
+                .any(|(prev, _)| prev == name)
+            {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: duplicate forward_steer effort name {name:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects any steering tensor attached to a visit whose feed-forward branch is [`Forward::None`].
+    pub(crate) fn validate_for_layers(&self, family: &str, layers: &[Layer]) -> Result<(), EngError> {
+        for (visit, name) in self.tensors.iter().enumerate() {
+            if name.is_some()
+                && layers
+                    .get(visit)
+                    .is_some_and(|layer| matches!(layer.forward, Forward::None))
+            {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: forward_steer tensor on visit {visit} requires a feed-forward branch"
+                )));
+            }
         }
         Ok(())
     }
@@ -84,6 +187,35 @@ impl ForwardSteerConfig {
             .and_then(|name| name.as_deref())
             .map(|name| (name, self.scale))
     }
+}
+
+/// Validates byte size and 4-byte alignment for every steering tensor referenced by `forward_steer`.
+#[cfg(any(
+    test,
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn validate_forward_steer_bytes(
+    family: &str,
+    hidden: usize,
+    forward_steer: Option<&ForwardSteerConfig>,
+    mut lookup_bytes: impl FnMut(&str) -> Result<usize, EngError>,
+) -> Result<(), EngError> {
+    let Some(fs) = forward_steer else {
+        return Ok(());
+    };
+    let need = hidden
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("forward_steer hidden bytes overflow".into()))?;
+    for name in fs.tensors.iter().flatten() {
+        let bytes = lookup_bytes(name)?;
+        if bytes < need || !bytes.is_multiple_of(4) {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: forward_steer tensor {name} has {bytes} bytes, expected aligned multiple of 4 and at least {need}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How a layer joins its branches to the residual.

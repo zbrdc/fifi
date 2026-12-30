@@ -1861,20 +1861,14 @@ impl MetalStepRunner {
         }
         if let Some(fs) = &spec.forward_steer {
             fs.validate(spec.family, spec.layers.len())?;
-            let need = spec.hidden.checked_mul(4).ok_or_else(|| {
-                EngError::BadRequest("forward_steer hidden bytes overflow".into())
-            })?;
-            for name in fs.tensors.iter().flatten() {
-                let range = weights.raw(spec.family, name)?;
-                if range.bytes() < need {
-                    return Err(EngError::Checkpoint(format!(
-                        "{}: forward_steer tensor {name} has {} bytes, expected at least {need}",
-                        spec.family,
-                        range.bytes()
-                    )));
-                }
-            }
+            fs.validate_for_layers(spec.family, &spec.layers)?;
         }
+        super::recipe::validate_forward_steer_bytes(
+            spec.family,
+            spec.hidden,
+            spec.forward_steer.as_ref(),
+            |name| Ok(weights.raw(spec.family, name)?.bytes()),
+        )?;
         let alloc = Zeroed(OnMetal(&ctx));
         let delta_width = spec.delta_dims.value_heads * spec.delta_dims.value_dim;
         let latent_width = spec.latent_dims.heads * spec.latent_dims.head_dim;
@@ -2404,6 +2398,28 @@ impl MetalStepRunner {
 
     pub(crate) fn trunk_visits(&self) -> usize {
         self.layers.len()
+    }
+
+    pub(crate) fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>, EngError> {
+        let Some(fs) = self.forward_steer.as_ref() else {
+            return Ok(None);
+        };
+        let scale = fs.resolve_effort(effort)?;
+        Ok(Some((scale, fs.is_default_scale(scale))))
+    }
+
+    pub(crate) fn set_forward_steer_effort(
+        &mut self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<(), EngError> {
+        let Some(fs) = self.forward_steer.as_mut() else {
+            return Ok(());
+        };
+        fs.scale = fs.resolve_effort(effort)?;
+        Ok(())
     }
 
     pub(crate) fn embed_norm_eps(&self) -> Option<f32> {

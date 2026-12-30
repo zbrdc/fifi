@@ -706,10 +706,19 @@ pub(crate) fn forward_steer_for_passes(
                 .then(|| format!("blk.{}.ffn_effort_steer.weight", v.layer))
         })
         .collect();
-    Ok(Some(crate::family::step::recipe::ForwardSteerConfig {
-        tensors,
-        scale: effort.default_alpha(),
-    }))
+    let named_scales = effort
+        .names
+        .iter()
+        .zip(effort.alphas.iter())
+        .map(|(name, &alpha)| (name.clone(), alpha))
+        .collect();
+    Ok(Some(
+        crate::family::step::recipe::ForwardSteerConfig::with_presets(
+            tensors,
+            effort.default_alpha(),
+            named_scales,
+        ),
+    ))
 }
 
 fn reject(message: impl Into<String>) -> EngError {

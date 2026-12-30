@@ -56,6 +56,7 @@ pub(crate) struct WindowGraphKey {
     cow_buf_bytes: usize,
     cascade_shared_prefix: usize,
     q8_kv: bool,
+    steer_scale_bits: u32,
 }
 
 impl WindowGraphKey {
@@ -65,6 +66,7 @@ impl WindowGraphKey {
         cow_buf_bytes: usize,
         cascade_shared_prefix: usize,
         q8_kv: bool,
+        steer_scale_bits: u32,
     ) -> Self {
         Self {
             rows,
@@ -72,6 +74,7 @@ impl WindowGraphKey {
             cow_buf_bytes,
             cascade_shared_prefix,
             q8_kv,
+            steer_scale_bits,
         }
     }
 }
@@ -358,13 +361,14 @@ mod tests {
 
     #[test]
     fn window_graph_key_distinguishes_geometry_and_cascade() {
-        let base = WindowGraphKey::new(4, 8, 512, 0, true);
-        assert_ne!(base, WindowGraphKey::new(3, 8, 512, 0, true));
-        assert_ne!(base, WindowGraphKey::new(4, 16, 512, 0, true));
-        assert_ne!(base, WindowGraphKey::new(4, 8, 1024, 0, true));
-        assert_ne!(base, WindowGraphKey::new(4, 8, 512, 256, true));
-        assert_ne!(base, WindowGraphKey::new(4, 8, 512, 0, false));
-        assert_eq!(base, WindowGraphKey::new(4, 8, 512, 0, true));
+        let base = WindowGraphKey::new(4, 8, 512, 0, true, 0);
+        assert_ne!(base, WindowGraphKey::new(3, 8, 512, 0, true, 0));
+        assert_ne!(base, WindowGraphKey::new(4, 16, 512, 0, true, 0));
+        assert_ne!(base, WindowGraphKey::new(4, 8, 1024, 0, true, 0));
+        assert_ne!(base, WindowGraphKey::new(4, 8, 512, 256, true, 0));
+        assert_ne!(base, WindowGraphKey::new(4, 8, 512, 0, false, 0));
+        assert_ne!(base, WindowGraphKey::new(4, 8, 512, 0, true, 0.3f32.to_bits()));
+        assert_eq!(base, WindowGraphKey::new(4, 8, 512, 0, true, 0));
     }
 
     #[test]

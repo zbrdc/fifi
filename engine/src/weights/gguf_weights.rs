@@ -1045,7 +1045,7 @@ impl GgufWeights {
     fn meta_array(
         &self,
         key: &str,
-        elem_type: u32,
+        elem_types: &[u32],
         max_len: usize,
     ) -> Result<Option<ArrayMeta>, EngError> {
         let Some(value) = self.header.meta(key) else {
@@ -1056,9 +1056,14 @@ impl GgufWeights {
                 "metadata key {key} is not a GGUF array"
             )));
         };
-        if arr.elem_type != elem_type {
+        if !elem_types.contains(&arr.elem_type) {
+            let expected = elem_types
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" or ");
             return Err(checkpoint(format!(
-                "metadata key {key} has array elem_type {}, expected {elem_type}",
+                "metadata key {key} has array elem_type {}, expected {expected}",
                 arr.elem_type
             )));
         }
@@ -1077,7 +1082,7 @@ impl GgufWeights {
         key: &str,
         max_len: usize,
     ) -> Result<Option<Vec<f32>>, EngError> {
-        let Some(arr) = self.meta_array(key, 6, max_len)? else {
+        let Some(arr) = self.meta_array(key, &[6], max_len)? else {
             return Ok(None);
         };
         let need = (arr.len as usize)
@@ -1106,27 +1111,9 @@ impl GgufWeights {
         key: &str,
         max_len: usize,
     ) -> Result<Option<Vec<u32>>, EngError> {
-        let Some(value) = self.header.meta(key) else {
+        let Some(arr) = self.meta_array(key, &[4, 5], max_len)? else {
             return Ok(None);
         };
-        let MetaValue::Array(arr) = value else {
-            return Err(checkpoint(format!(
-                "metadata key {key} is not a GGUF array"
-            )));
-        };
-        if !matches!(arr.elem_type, 4 | 5) {
-            return Err(checkpoint(format!(
-                "metadata key {key} has array elem_type {}, expected 4 or 5",
-                arr.elem_type
-            )));
-        }
-        if arr.len > max_len as u64 {
-            return Err(checkpoint(format!(
-                "metadata key {key} has length {}, above limit {max_len}",
-                arr.len
-            )));
-        }
-        let arr = arr.clone();
         let need = (arr.len as usize)
             .checked_mul(4)
             .ok_or_else(|| checkpoint(format!("metadata key {key} byte length overflows")))?;
@@ -1167,7 +1154,7 @@ impl GgufWeights {
         max_len: usize,
         max_bytes: usize,
     ) -> Result<Option<Vec<String>>, EngError> {
-        let Some(arr) = self.meta_array(key, 8, max_len)? else {
+        let Some(arr) = self.meta_array(key, &[8], max_len)? else {
             return Ok(None);
         };
         let span = arr.byte_range.end.saturating_sub(arr.byte_range.start);

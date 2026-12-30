@@ -642,18 +642,20 @@ fn latent_mixed_forward_steer_shifts_logits_and_zero_is_bit_exact() {
             (dec, pre)
         };
     let (base_dec, base_pre) = run(None);
-    let (zero_dec, zero_pre) = run(Some(crate::family::step::recipe::ForwardSteerConfig {
-        tensors: vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
-        scale: 0.0,
-    }));
+    let (zero_dec, zero_pre) = run(Some(crate::family::step::recipe::ForwardSteerConfig::fixed(
+        vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
+        0.0,
+    )));
     for i in 0..VOCAB {
         assert_eq!(zero_dec[i].to_bits(), base_dec[i].to_bits());
         assert_eq!(zero_pre[i].to_bits(), base_pre[i].to_bits());
     }
-    let (steered_dec, steered_pre) = run(Some(crate::family::step::recipe::ForwardSteerConfig {
-        tensors: vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
-        scale: 0.25,
-    }));
+    let (steered_dec, steered_pre) = run(Some(
+        crate::family::step::recipe::ForwardSteerConfig::fixed(
+            vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
+            0.25,
+        ),
+    ));
     assert!(steered_dec.iter().all(|v| v.is_finite()));
     assert!(max_abs_diff(&steered_dec, &base_dec) > 1e-4);
     assert!(max_abs_diff(&steered_pre, &steered_dec) < 2e-3);

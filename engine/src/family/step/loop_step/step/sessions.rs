@@ -89,6 +89,7 @@ pub(crate) struct LoopPart {
     expert_generation: u64,
     cow_backing_generation: u64,
     state_backing_generation: u64,
+    forward_steer_scale: Option<f32>,
     cache_rows: usize,
     pub(crate) fed: usize,
     pub(crate) failed: bool,
@@ -663,14 +664,80 @@ impl LoopStep<'_> {
             expert_generation: self.expert_generation,
             cow_backing_generation,
             state_backing_generation,
+            forward_steer_scale: self.forward_steer.as_ref().map(|fs| fs.default_scale),
             cache_rows: cells,
             fed: 0,
             failed: false,
         })
     }
 
+    /// Resolves an optional reasoning effort to `(scale, is_default)`. Returns `None` for unsteered steps.
+    pub(crate) fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>, EngError> {
+        let Some(fs) = self.forward_steer.as_ref() else {
+            return Ok(None);
+        };
+        let scale = fs.resolve_effort(effort)?;
+        Ok(Some((scale, fs.is_default_scale(scale))))
+    }
+
+    /// Binds an optional reasoning effort onto the active part and drops stale CUDA graphs on change.
+    pub(crate) fn set_forward_steer_effort(
+        &mut self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<(), EngError> {
+        use crate::family::step::recipe::ForwardSteerConfig;
+        let Some(fs) = self.forward_steer.as_mut() else {
+            return Ok(());
+        };
+        let next_scale = fs.resolve_effort(effort)?;
+        if ForwardSteerConfig::normalized_scale_bits(next_scale)
+            != ForwardSteerConfig::normalized_scale_bits(fs.scale)
+        {
+            fs.scale = next_scale;
+            self.graphs.invalidate();
+            if let Some(spec) = self.verify_spec.as_mut() {
+                spec.clear_graphs();
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks whether `parts` share one normalized steering scale (true without steering).
+    pub(crate) fn parts_share_forward_steer(&self, parts: &[&LoopPart]) -> bool {
+        use crate::family::step::recipe::ForwardSteerConfig;
+        let Some(fs) = self.forward_steer.as_ref() else {
+            return true;
+        };
+        let mut iter = parts.iter();
+        let Some(first) = iter.next() else {
+            return true;
+        };
+        let first_bits = ForwardSteerConfig::normalized_scale_bits(
+            first.forward_steer_scale.unwrap_or(fs.default_scale),
+        );
+        iter.all(|part| {
+            ForwardSteerConfig::normalized_scale_bits(
+                part.forward_steer_scale.unwrap_or(fs.default_scale),
+            ) == first_bits
+        })
+    }
+
     /// Exchanges the step's active sequence state and recorded graphs with `part` (zero device work).
     pub(crate) fn swap_part(&mut self, part: &mut LoopPart) {
+        if let Some(fs) = self.forward_steer.as_mut() {
+            use crate::family::step::recipe::ForwardSteerConfig;
+            let part_scale = part.forward_steer_scale.get_or_insert(fs.default_scale);
+            let prev_bits = ForwardSteerConfig::normalized_scale_bits(fs.scale);
+            std::mem::swap(&mut fs.scale, part_scale);
+            if prev_bits != ForwardSteerConfig::normalized_scale_bits(fs.scale)
+                && let Some(spec) = self.verify_spec.as_mut()
+            {
+                spec.clear_graphs();
+            }
+        }
         let cur_cow_gen = self
             .cow_pool
             .as_ref()
@@ -1383,6 +1450,30 @@ impl LoopStep<'_> {
             self.window_kv_scratch = Some((a.zeroed(kv_bytes)?, a.zeroed(kv_bytes)?));
         }
 
+        if let Some(fs) = self.forward_steer.as_mut() {
+            use crate::family::step::recipe::ForwardSteerConfig;
+            let common = parts
+                .first()
+                .and_then(|p| p.forward_steer_scale)
+                .unwrap_or(fs.default_scale);
+            let common_bits = ForwardSteerConfig::normalized_scale_bits(common);
+            if parts.iter().skip(1).any(|p| {
+                ForwardSteerConfig::normalized_scale_bits(
+                    p.forward_steer_scale.unwrap_or(fs.default_scale),
+                ) != common_bits
+            }) {
+                return Err(EngError::BadRequest(format!(
+                    "{}: batched window decode requires matching forward_steer scales across parts",
+                    self.family
+                )));
+            }
+            if ForwardSteerConfig::normalized_scale_bits(fs.scale) != common_bits {
+                fs.scale = common;
+                if let Some(spec) = self.verify_spec.as_mut() {
+                    spec.clear_graphs();
+                }
+            }
+        }
         let mut drawn = Vec::with_capacity(total);
         for (start, len) in window_chunk_ranges(total, direct) {
             let chunk_embeds = gather_embeds(&tokens[start..start + len])?;
@@ -1513,7 +1604,17 @@ impl LoopStep<'_> {
                     .and_then(|g| g.as_ref())
                     .map_or(0, DeviceBuffer::bytes);
                 let cascade_on = cascade_key > 0;
-                let key = WindowGraphKey::new(m, window.cap, cow_bytes, cascade_key, self.q8_kv);
+                let steer_scale_bits = self.forward_steer.as_ref().map_or(0, |fs| {
+                    crate::family::step::recipe::ForwardSteerConfig::normalized_scale_bits(fs.scale)
+                });
+                let key = WindowGraphKey::new(
+                    m,
+                    window.cap,
+                    cow_bytes,
+                    cascade_key,
+                    self.q8_kv,
+                    steer_scale_bits,
+                );
                 let end_cur = run_window_graph(
                     &self.window_replays,
                     &self.window_cow_buf_bytes,

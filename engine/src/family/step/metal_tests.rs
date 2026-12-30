@@ -2933,10 +2933,10 @@ fn run_metal_walk_mixed_site_channel_delta_and_latent(
             ctx.upload(&f32_bytes(&f32_vec_gen(hidden, 3099, 0.5)))
                 .unwrap(),
         );
-        super::recipe::ForwardSteerConfig {
-            tensors: vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
+        super::recipe::ForwardSteerConfig::fixed(
+            vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
             scale,
-        }
+        )
     });
     weights.insert_raw_typed(
         "blk.0.ssm_f_a.weight",
