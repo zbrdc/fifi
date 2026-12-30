@@ -296,11 +296,13 @@ mod tests {
         (file, weights, w13_vals, w2_vals)
     }
 
+    type BundleEntrySpec<'a> = (usize, usize, &'a str, &'a str, u64, Vec<u8>, Vec<u8>);
+
     fn make_bundle(
         arch: &str,
         expert_count: usize,
         source_file_size: u64,
-        entries_spec: Vec<(usize, usize, &str, &str, u64, Vec<u8>, Vec<u8>)>,
+        entries_spec: Vec<BundleEntrySpec<'_>>,
     ) -> CassetteBundle {
         let mut payload = Vec::new();
         let mut entries = Vec::new();
