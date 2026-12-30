@@ -849,6 +849,25 @@ mod metal {
         failed: bool,
     }
 
+    impl InklingMetalPart {
+        fn try_swap(&mut self, fwd: &mut CpuForward) -> Result<(), EngError> {
+            if fwd.swap_metal_relative_part(&mut self.metal).is_err() {
+                fwd.failed = true;
+                self.failed = true;
+                return Err(EngError::Backend {
+                    operation: "inkling_metal_batched_decode",
+                    message: "failed to swap Inkling Metal part".to_owned(),
+                });
+            }
+            std::mem::swap(&mut fwd.state, &mut self.state);
+            std::mem::swap(&mut fwd.position, &mut self.fed);
+            std::mem::swap(&mut fwd.failed, &mut self.failed);
+            fwd.clear_device_streaming_restore();
+            fwd.clear_transient_decode();
+            Ok(())
+        }
+    }
+
     impl SerialPartStepper for CpuForward {
         type Part = InklingMetalPart;
         const LABEL: &'static str = "inkling2_mini_metal";
@@ -875,16 +894,7 @@ mod metal {
         }
 
         fn swap_part(&mut self, part: &mut Self::Part) {
-            if self.swap_metal_relative_part(&mut part.metal).is_err() {
-                self.failed = true;
-                part.failed = true;
-                return;
-            }
-            std::mem::swap(&mut self.state, &mut part.state);
-            std::mem::swap(&mut self.position, &mut part.fed);
-            std::mem::swap(&mut self.failed, &mut part.failed);
-            self.clear_device_streaming_restore();
-            self.clear_transient_decode();
+            let _ = part.try_swap(self);
         }
 
         fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {
@@ -916,6 +926,95 @@ mod metal {
 
         fn vocab_rows(&self) -> usize {
             self.vocab_size() as usize
+        }
+
+        fn batched(&self) -> bool {
+            self.metal_batched_decode_ready()
+        }
+
+        fn direct_window_rows(&self) -> usize {
+            crate::family::inkling::metal_prefill::MAX_BATCHED_DECODE_M
+        }
+
+        fn step_parts_logits(
+            &mut self,
+            parts: &mut [&mut Self::Part],
+            tokens: &[u32],
+        ) -> Result<Vec<Vec<f32>>, EngError> {
+            use crate::family::inkling::metal_prefill::MAX_BATCHED_DECODE_M;
+            use crate::family::session::TokenStepper;
+
+            let m = parts.len();
+            if m != tokens.len() || !(2..=MAX_BATCHED_DECODE_M).contains(&m) {
+                return Err(EngError::BadRequest(format!(
+                    "Inkling Metal batched decode needs 2..={MAX_BATCHED_DECODE_M} matching parts and tokens"
+                )));
+            }
+            for (i, part) in parts.iter().enumerate() {
+                if part.failed {
+                    return Err(EngError::BadRequest(format!(
+                        "Inkling Metal pooled part {i} is marked failed"
+                    )));
+                }
+                if part.fed >= part.ceiling_cells {
+                    return Err(EngError::BadRequest(format!(
+                        "Inkling Metal pooled part {i} reached context ceiling {}",
+                        part.ceiling_cells
+                    )));
+                }
+                if part.state.len() != self.visits.len() {
+                    return Err(EngError::BadRequest(format!(
+                        "Inkling Metal pooled part {i} visit count mismatch"
+                    )));
+                }
+            }
+            let positions: Vec<usize> = parts.iter().map(|p| p.fed).collect();
+            let metal_result = {
+                let mut metal_parts: Vec<&mut crate::family::inkling::metal::MetalRelativePart> =
+                    Vec::with_capacity(m);
+                let mut states: Vec<&[VisitState]> = Vec::with_capacity(m);
+                for part in parts.iter_mut() {
+                    metal_parts.push(&mut part.metal);
+                    states.push(&part.state);
+                }
+                self.decode_metal_parts_resident(&mut metal_parts, &states, &positions, tokens)
+            };
+            match metal_result {
+                Ok(Some(rows)) => {
+                    if rows.len() != m {
+                        for part in parts.iter_mut() {
+                            part.failed = true;
+                        }
+                        return Err(EngError::Backend {
+                            operation: "inkling_metal_batched_decode",
+                            message: "batched decode row count mismatch".to_owned(),
+                        });
+                    }
+                    for part in parts.iter_mut() {
+                        CpuForward::advance_metal_states(&mut part.state);
+                        part.fed += 1;
+                    }
+                    Ok(rows)
+                }
+                Ok(None) => {
+                    let mut rows = Vec::with_capacity(m);
+                    for (part, &token) in parts.iter_mut().zip(tokens) {
+                        part.try_swap(self)?;
+                        let step_res = TokenStepper::logits(self, token);
+                        self.swap_part(part);
+                        rows.push(step_res?);
+                    }
+                    Ok(rows)
+                }
+                Err(err) => {
+                    if !matches!(err, EngError::BadRequest(_)) {
+                        for part in parts.iter_mut() {
+                            part.failed = true;
+                        }
+                    }
+                    Err(err)
+                }
+            }
         }
     }
 }

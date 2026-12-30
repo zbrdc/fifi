@@ -1711,3 +1711,691 @@ fn inkling_metal_native_persistence_restart_and_fork_parity() {
         "metal_live_after_mib": live_after as f64 / (1024.0 * 1024.0),
     }));
 }
+
+mod batched_decode_parity {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::EngError;
+    use crate::family::inkling::inkling2::{Attention, LayerVisit};
+    use crate::family::inkling::metal::{MetalRelativePart, MetalSafetensorsProjection};
+    use crate::family::inkling::metal_decode::{InklingDecodeConfig, SCONV_PAST, VisitConvTails};
+    use crate::family::inkling::metal_prefill::MAX_BATCHED_DECODE_M;
+    use crate::family::mapped_file::MappedFile;
+    use crate::family::step::metal_qual::argmax_low_id;
+    use crate::kernels::metal::{RELATIVE_HEAD_DIM, RelativeAttentionShape, RelativeKvFormat};
+    use crate::weights::safetensors_shards::SafetensorsShardReader;
+
+    const HIDDEN: usize = 32;
+    const GATE_RANK: usize = 8;
+    const Q_HEADS: usize = 2;
+    const KV_HEADS: usize = 1;
+    const D_REL: usize = 4;
+    const REL_EXTENT: usize = 8;
+    const CAPACITY: usize = 8;
+    const N_EXPERTS: usize = 4;
+    const TOP_K: usize = 2;
+    const N_PAIRS: usize = 32;
+    const VOCAB: usize = 32;
+    const Q_CH: usize = Q_HEADS * RELATIVE_HEAD_DIM;
+    const KV_CH: usize = KV_HEADS * RELATIVE_HEAD_DIM;
+    const REL_LEN: usize = Q_HEADS * D_REL;
+    const KV_TAPS: usize = KV_HEADS * 4;
+
+    const VISITS: [LayerVisit; 6] = [
+        LayerVisit {
+            weight_layer: 0,
+            state_slot: 0,
+            attention: Attention::Local,
+        },
+        LayerVisit {
+            weight_layer: 1,
+            state_slot: 1,
+            attention: Attention::Global,
+        },
+        LayerVisit {
+            weight_layer: 2,
+            state_slot: 2,
+            attention: Attention::Local,
+        },
+        LayerVisit {
+            weight_layer: 1,
+            state_slot: 3,
+            attention: Attention::Global,
+        },
+        LayerVisit {
+            weight_layer: 2,
+            state_slot: 4,
+            attention: Attention::Local,
+        },
+        LayerVisit {
+            weight_layer: 3,
+            state_slot: 5,
+            attention: Attention::Local,
+        },
+    ];
+
+    fn decode_cfg() -> InklingDecodeConfig<'static> {
+        InklingDecodeConfig {
+            visits: &VISITS,
+            core_start: 1,
+            core_end: 3,
+            num_passes: 2,
+            n_layers_per_attn_res_block: 1,
+            hidden: HIDDEN,
+            gate_rank: GATE_RANK,
+            q_heads: Q_HEADS,
+            kv_heads: KV_HEADS,
+            d_rel: D_REL,
+            rel_extent: REL_EXTENT,
+            n_routed_experts: N_EXPERTS,
+            top_k: TOP_K,
+            vocab: VOCAB,
+            rms_norm_eps: 1e-6,
+            qk_l2_clip: 10.0,
+            rel_l2_clip: 10.0,
+            log_floor: 2,
+            log_alpha: 0.25,
+            mlp_caps: [16.0, 16.0],
+            route_scale: 1.0,
+            final_logit_softcap: 30.0,
+        }
+    }
+
+    fn mix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    fn hash_str(s: &str) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in s.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    fn det_f32(seed: u64, idx: usize, scale: f32) -> f32 {
+        let v = mix64(seed ^ idx as u64) as f64 / (u64::MAX as f64);
+        ((v * 2.0 - 1.0) as f32) * scale
+    }
+
+    fn f32_to_bf16_le(v: f32) -> [u8; 2] {
+        let bits = v.to_bits();
+        let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+        ((rounded >> 16) as u16).to_le_bytes()
+    }
+
+    fn synthetic_vec(name: &str, len: usize) -> Result<Vec<f32>, EngError> {
+        let seed = hash_str(name);
+        let is_positive_scale = name.ends_with(".weight")
+            && (name.contains("norm") || name == "model.llm.norm.weight")
+            || name.ends_with(".scale");
+        Ok((0..len)
+            .map(|i| {
+                if is_positive_scale {
+                    1.0 + det_f32(seed, i, 0.15)
+                } else if name.contains("rel_logits_proj") {
+                    det_f32(seed, i, 0.15)
+                } else if name.ends_with(".bias") {
+                    det_f32(seed, i, 0.25)
+                } else {
+                    det_f32(seed, i, 0.2)
+                }
+            })
+            .collect())
+    }
+
+    fn synthetic_row(name: &str, row: usize, width: usize) -> Result<Vec<f32>, EngError> {
+        let seed = hash_str(name) ^ ((row as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+        Ok((0..width).map(|i| det_f32(seed, i, 0.2)).collect())
+    }
+
+    fn synthetic_embed(token: u32) -> Vec<f32> {
+        let seed = 0x1234_5678_9abc_def0u64 ^ u64::from(token);
+        (0..HIDDEN).map(|i| det_f32(seed, i, 0.5)).collect()
+    }
+
+    struct TensorBuilder {
+        entries: Vec<(String, String, Vec<usize>, usize, usize)>,
+        data: Vec<u8>,
+    }
+
+    impl TensorBuilder {
+        fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+                data: Vec::new(),
+            }
+        }
+
+        fn push(&mut self, name: String, dtype: &str, shape: Vec<usize>, bytes: &[u8]) {
+            let aligned = self.data.len().next_multiple_of(16);
+            self.data.resize(aligned, 0);
+            let start = self.data.len();
+            self.data.extend_from_slice(bytes);
+            let end = self.data.len();
+            self.entries
+                .push((name, dtype.to_owned(), shape, start, end));
+        }
+
+        fn push_bf16(&mut self, name: String, rows: usize, cols: usize) {
+            let seed = hash_str(&name);
+            let scale = (1.0 / (cols as f32).sqrt()).min(0.25);
+            let mut bytes = Vec::with_capacity(rows * cols * 2);
+            for i in 0..(rows * cols) {
+                bytes.extend_from_slice(&f32_to_bf16_le(det_f32(seed, i, scale)));
+            }
+            self.push(name, "BF16", vec![rows, cols], &bytes);
+        }
+
+        fn push_f32(&mut self, name: String, vals: &[f32]) {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            self.push(name, "F32", vec![vals.len()], &bytes);
+        }
+
+        fn push_moe_layer(&mut self, layer: usize, use_nvfp4: bool) {
+            let prefix = format!("model.llm.layers.{layer}.mlp.experts");
+            for (suf, rows, cols) in [
+                ("w13_weight", N_PAIRS * 2, HIDDEN),
+                ("w2_weight", HIDDEN, N_PAIRS),
+            ] {
+                let name = format!("{prefix}.{suf}");
+                let seed = hash_str(&name);
+                if use_nvfp4 {
+                    let stored_cols = cols / 2;
+                    let codes: Vec<u8> = (0..(N_EXPERTS * rows * stored_cols))
+                        .map(|i| mix64(seed ^ i as u64) as u8)
+                        .collect();
+                    let scales: Vec<u8> = (0..(N_EXPERTS * rows * (cols / 16)))
+                        .map(|i| 0x28 + (mix64(seed ^ (i as u64 + 999)) as u8 % 28))
+                        .collect();
+                    self.push(
+                        name.clone(),
+                        "U8",
+                        vec![N_EXPERTS, rows, stored_cols],
+                        &codes,
+                    );
+                    self.push(
+                        format!("{name}_scale"),
+                        "U8",
+                        vec![N_EXPERTS, rows, cols / 16],
+                        &scales,
+                    );
+                    self.push_f32(format!("{name}_outer_scale_denominator"), &[16.0]);
+                    self.push_f32(format!("{name}_amax"), &[4.0, 5.0, 6.0, 7.0]);
+                } else {
+                    let codes: Vec<u8> = (0..(N_EXPERTS * rows * cols))
+                        .map(|i| {
+                            let h = mix64(seed ^ i as u64) as u8;
+                            let mag = 0x20 + (h % 0x20);
+                            if (h & 0x40) != 0 { mag | 0x80 } else { mag }
+                        })
+                        .collect();
+                    let scales: Vec<u8> = (0..(N_EXPERTS * rows * (cols / 32)))
+                        .map(|i| 125 + (mix64(seed ^ (i as u64 + 777)) as u8 % 3))
+                        .collect();
+                    self.push(name.clone(), "F8_E4M3", vec![N_EXPERTS, rows, cols], &codes);
+                    self.push(
+                        format!("{name}_scale"),
+                        "U8",
+                        vec![N_EXPERTS, rows, cols / 32],
+                        &scales,
+                    );
+                }
+            }
+        }
+
+        fn finish_file(self) -> Vec<u8> {
+            let mut header_map = serde_json::Map::new();
+            for (name, dtype, shape, start, end) in self.entries {
+                header_map.insert(
+                    name,
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [start, end],
+                    }),
+                );
+            }
+            let mut header = serde_json::to_vec(&serde_json::Value::Object(header_map))
+                .expect("serialize synthetic header");
+            let pad = (16 - ((8 + header.len()) % 16)) % 16;
+            header.resize(header.len() + pad, b' ');
+            let mut file = Vec::with_capacity(8 + header.len() + self.data.len() + 16384);
+            file.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            file.extend_from_slice(&header);
+            file.extend_from_slice(&self.data);
+            let total_aligned = file.len().next_multiple_of(16384);
+            file.resize(total_aligned, 0);
+            file
+        }
+    }
+
+    struct SyntheticFixture {
+        dir: PathBuf,
+        meta: SafetensorsShardReader,
+        proj: MetalSafetensorsProjection,
+        _mapped: MappedFile,
+    }
+
+    impl Drop for SyntheticFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl SyntheticFixture {
+        fn new(global_fmt: RelativeKvFormat) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let mut b = TensorBuilder::new();
+            for p in 0..4usize {
+                let layer = format!("model.llm.layers.{p}");
+                let attn = format!("{layer}.attn");
+                for (suf, r, c) in [
+                    ("wq_du.weight", Q_CH, HIDDEN),
+                    ("wk_dv.weight", KV_CH, HIDDEN),
+                    ("wv_dv.weight", KV_CH, HIDDEN),
+                    ("wr_du.weight", REL_LEN, HIDDEN),
+                    ("attn_sink_proj.weight", Q_HEADS, HIDDEN),
+                    ("gate_attn.weight", Q_CH, HIDDEN),
+                    ("wo_ud.weight", HIDDEN, Q_CH),
+                ] {
+                    b.push_bf16(format!("{attn}.{suf}"), r, c);
+                }
+                if p == 1 {
+                    b.push_bf16(format!("{attn}.k_sconv.weight_proj"), KV_TAPS, HIDDEN);
+                    b.push_bf16(format!("{attn}.v_sconv.weight_proj"), KV_TAPS, HIDDEN);
+                }
+                if p == 1 || p == 2 {
+                    for tag in ["attn", "k", "v", "mlp"] {
+                        let ctrl = format!("{layer}.controllers.{tag}");
+                        b.push_bf16(format!("{ctrl}.down_weight"), GATE_RANK, 2 * HIDDEN);
+                        b.push_bf16(format!("{ctrl}.gain_weight"), HIDDEN, GATE_RANK);
+                        b.push_bf16(format!("{ctrl}.forget_weight"), HIDDEN, GATE_RANK);
+                    }
+                }
+                b.push_bf16(format!("{layer}.mlp.gate.weight"), N_EXPERTS, HIDDEN);
+                b.push_moe_layer(p, p == 0);
+            }
+            b.push_bf16("model.llm.unembed.weight".to_owned(), VOCAB, HIDDEN);
+            let bytes = b.finish_file();
+
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("fifi-inkling-batched-{}-{id}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let shard = dir.join("model.safetensors");
+            std::fs::write(&shard, &bytes).expect("write synthetic shard");
+            let meta = SafetensorsShardReader::open(&shard).expect("open shard meta");
+            let mapped = MappedFile::open(&shard, bytes.len() as u64).expect("map shard");
+            let proj = MetalSafetensorsProjection::open(mapped.as_ref()).expect("open metal proj");
+            let shapes: Vec<RelativeAttentionShape> = VISITS
+                .iter()
+                .map(|v| RelativeAttentionShape {
+                    query_heads: Q_HEADS,
+                    kv_heads: KV_HEADS,
+                    relative_dims: D_REL,
+                    relative_extent: REL_EXTENT,
+                    capacity: CAPACITY,
+                    format: if v.attention == Attention::Global {
+                        global_fmt
+                    } else {
+                        RelativeKvFormat::F16
+                    },
+                })
+                .collect();
+            proj.init_relative_rings(&shapes).expect("init rings");
+            Self {
+                dir,
+                meta,
+                proj,
+                _mapped: mapped,
+            }
+        }
+
+        fn empty_tails() -> Vec<[Vec<Vec<f32>>; 4]> {
+            (0..VISITS.len())
+                .map(|_| [Vec::new(), Vec::new(), Vec::new(), Vec::new()])
+                .collect()
+        }
+
+        fn tail_refs(owned: &[[Vec<Vec<f32>>; 4]]) -> Vec<VisitConvTails<'_>> {
+            owned
+                .iter()
+                .map(|t| VisitConvTails {
+                    k: &t[0],
+                    v: &t[1],
+                    attn: &t[2],
+                    mlp: &t[3],
+                })
+                .collect()
+        }
+
+        fn clone_part(&self, src: &MetalRelativePart, keep_conv_synced: bool) -> MetalRelativePart {
+            let mut dst = self
+                .proj
+                .allocate_matching_relative_part(HIDDEN)
+                .expect("alloc cloned part");
+            for (d_ring, s_ring) in dst.rings.iter().zip(src.rings.iter()) {
+                let k = s_ring
+                    .k_cache
+                    .read(0, s_ring.k_cache.bytes())
+                    .expect("read k ring");
+                let v = s_ring
+                    .v_cache
+                    .read(0, s_ring.v_cache.bytes())
+                    .expect("read v ring");
+                d_ring.k_cache.write(0, &k).expect("write k ring");
+                d_ring.v_cache.write(0, &v).expect("write v ring");
+            }
+            if keep_conv_synced {
+                for (d_c, s_c) in dst.convs.iter().zip(src.convs.iter()) {
+                    for (db, sb) in [
+                        (&d_c.k_hist, &s_c.k_hist),
+                        (&d_c.v_hist, &s_c.v_hist),
+                        (&d_c.attn_hist, &s_c.attn_hist),
+                        (&d_c.mlp_hist, &s_c.mlp_hist),
+                    ] {
+                        let raw = sb.read(0, sb.bytes()).expect("read conv");
+                        db.write(0, &raw).expect("write conv");
+                    }
+                }
+                dst.conv_synced = src.conv_synced;
+            }
+            dst
+        }
+    }
+
+    fn verify_format_parity(global_fmt: RelativeKvFormat) {
+        let fx = SyntheticFixture::new(global_fmt);
+        let cfg = decode_cfg();
+        let file_bytes = fx._mapped.as_ref();
+        let prefix_lens = [0usize, 2usize, 5usize];
+        let step_tokens: [[u32; 3]; 4] = [[1, 7, 13], [2, 8, 14], [3, 9, 15], [4, 10, 16]];
+
+        let mut solo_parts: Vec<MetalRelativePart> = (0..3)
+            .map(|_| {
+                fx.proj
+                    .allocate_matching_relative_part(HIDDEN)
+                    .expect("alloc solo part")
+            })
+            .collect();
+        let mut exported_tails: Vec<Vec<[Vec<Vec<f32>>; 4]>> = Vec::with_capacity(3);
+        let empty = SyntheticFixture::empty_tails();
+        let empty_refs = SyntheticFixture::tail_refs(&empty);
+
+        for (s, &plen) in prefix_lens.iter().enumerate() {
+            fx.proj
+                .swap_relative_part(&mut solo_parts[s])
+                .expect("swap in solo");
+            for pos in 0..plen {
+                let emb = synthetic_embed((s as u32) * 5 + pos as u32);
+                let _ = fx
+                    .proj
+                    .decode_token_resident(
+                        &fx.meta,
+                        file_bytes,
+                        &cfg,
+                        pos,
+                        &emb,
+                        &empty_refs,
+                        "model.llm.unembed.weight",
+                        synthetic_vec,
+                        synthetic_row,
+                    )
+                    .expect("solo warmup ok")
+                    .expect("solo warmup ran");
+            }
+            let tails = fx
+                .proj
+                .export_resident_decode_convs(plen)
+                .expect("export convs")
+                .unwrap_or_else(SyntheticFixture::empty_tails);
+            exported_tails.push(tails);
+            fx.proj
+                .swap_relative_part(&mut solo_parts[s])
+                .expect("swap out solo");
+        }
+
+        // Session 0 tests host-tail sync (`conv_synced == false`) on step 0;
+        // sessions 1 and 2 start with GPU convs already synced.
+        let mut batched_parts: Vec<MetalRelativePart> = (0..3)
+            .map(|s| fx.clone_part(&solo_parts[s], s != 0))
+            .collect();
+        let mut positions = prefix_lens.to_vec();
+        let mut max_abs_all = 0.0f32;
+
+        for (step, toks) in step_tokens.iter().enumerate() {
+            let mut solo_logits = Vec::with_capacity(3);
+            for (s, &tok) in toks.iter().enumerate() {
+                fx.proj
+                    .swap_relative_part(&mut solo_parts[s])
+                    .expect("swap in solo step");
+                let emb = synthetic_embed(tok);
+                let out = fx
+                    .proj
+                    .decode_token_resident(
+                        &fx.meta,
+                        file_bytes,
+                        &cfg,
+                        positions[s],
+                        &emb,
+                        &empty_refs,
+                        "model.llm.unembed.weight",
+                        synthetic_vec,
+                        synthetic_row,
+                    )
+                    .expect("solo step ok")
+                    .expect("solo step ran");
+                solo_logits.push(out);
+                fx.proj
+                    .swap_relative_part(&mut solo_parts[s])
+                    .expect("swap out solo step");
+            }
+
+            let embeds: Vec<Vec<f32>> = toks.iter().map(|&t| synthetic_embed(t)).collect();
+            let tail_opts: Vec<Option<Vec<VisitConvTails<'_>>>> = (0..3)
+                .map(|s| {
+                    (step == 0 && s == 0).then(|| SyntheticFixture::tail_refs(&exported_tails[s]))
+                })
+                .collect();
+            let mut refs: Vec<&mut MetalRelativePart> = batched_parts.iter_mut().collect();
+            let batched_logits = fx
+                .proj
+                .decode_parts_resident(
+                    &fx.meta,
+                    file_bytes,
+                    &cfg,
+                    &mut refs,
+                    &positions,
+                    &embeds,
+                    &tail_opts,
+                    "model.llm.unembed.weight",
+                    synthetic_vec,
+                    synthetic_row,
+                )
+                .expect("batched step ok")
+                .expect("batched step ran");
+            assert_eq!(batched_logits.len(), 3);
+            for s in 0..3 {
+                let (solo_id, _) = argmax_low_id(&solo_logits[s]);
+                let (batched_id, _) = argmax_low_id(&batched_logits[s]);
+                let diff = solo_logits[s]
+                    .iter()
+                    .zip(&batched_logits[s])
+                    .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+                max_abs_all = max_abs_all.max(diff);
+                assert_eq!(
+                    batched_id, solo_id,
+                    "fmt={global_fmt:?} step={step} sess={s} pos={} argmax mismatch (diff={diff:.6e})",
+                    positions[s]
+                );
+                assert!(
+                    diff <= 1e-3,
+                    "fmt={global_fmt:?} step={step} sess={s} pos={} max_abs={diff:.6e} > 1e-3",
+                    positions[s]
+                );
+            }
+            for p in &mut positions {
+                *p += 1;
+            }
+        }
+        println!(
+            "INKLING_METAL_BATCHED_PARITY fmt={global_fmt:?} steps=4 sessions=3 max_abs={max_abs_all:.6e}"
+        );
+    }
+
+    #[test]
+    fn inkling_metal_batched_decode_matches_solo_f16_and_int8() {
+        verify_format_parity(RelativeKvFormat::F16);
+        verify_format_parity(RelativeKvFormat::Int8);
+    }
+
+    #[test]
+    fn inkling_metal_batched_decode_refuses_invalid_inputs_without_mutation() {
+        let fx = SyntheticFixture::new(RelativeKvFormat::F16);
+        let cfg = decode_cfg();
+        let file_bytes = fx._mapped.as_ref();
+        let mut p0 = fx.proj.allocate_matching_relative_part(HIDDEN).expect("p0");
+        let sentinel = vec![0x5au8; p0.rings[0].k_cache.bytes()];
+        p0.rings[0]
+            .k_cache
+            .write(0, &sentinel)
+            .expect("write sentinel");
+        let mut extra: Vec<MetalRelativePart> = (0..MAX_BATCHED_DECODE_M)
+            .map(|_| {
+                fx.proj
+                    .allocate_matching_relative_part(HIDDEN)
+                    .expect("extra part")
+            })
+            .collect();
+        let emb = vec![synthetic_embed(1); 2];
+        let none_tails = vec![None, None];
+        let empty = SyntheticFixture::empty_tails();
+        let make_tails = |n: usize| {
+            (0..n)
+                .map(|_| Some(SyntheticFixture::tail_refs(&empty)))
+                .collect::<Vec<_>>()
+        };
+
+        // Fewer than two parts.
+        assert!(
+            fx.proj
+                .decode_parts_resident(
+                    &fx.meta,
+                    file_bytes,
+                    &cfg,
+                    &mut [&mut p0],
+                    &[0],
+                    &emb[..1],
+                    &make_tails(1),
+                    "model.llm.unembed.weight",
+                    synthetic_vec,
+                    synthetic_row,
+                )
+                .is_err()
+        );
+        // More than MAX_BATCHED_DECODE_M parts.
+        {
+            let mut too_many: Vec<&mut MetalRelativePart> =
+                std::iter::once(&mut p0).chain(extra.iter_mut()).collect();
+            let pos_many = vec![0usize; too_many.len()];
+            let emb_many = vec![synthetic_embed(1); too_many.len()];
+            let tails_many = make_tails(too_many.len());
+            assert!(
+                fx.proj
+                    .decode_parts_resident(
+                        &fx.meta,
+                        file_bytes,
+                        &cfg,
+                        &mut too_many,
+                        &pos_many,
+                        &emb_many,
+                        &tails_many,
+                        "model.llm.unembed.weight",
+                        synthetic_vec,
+                        synthetic_row,
+                    )
+                    .is_err()
+            );
+        }
+        // Mismatched lengths.
+        assert!(
+            fx.proj
+                .decode_parts_resident(
+                    &fx.meta,
+                    file_bytes,
+                    &cfg,
+                    &mut [&mut p0, &mut extra[0]],
+                    &[0],
+                    &emb,
+                    &make_tails(2),
+                    "model.llm.unembed.weight",
+                    synthetic_vec,
+                    synthetic_row,
+                )
+                .is_err()
+        );
+        // Missing host conv tails when conv_synced is false.
+        assert!(
+            fx.proj
+                .decode_parts_resident(
+                    &fx.meta,
+                    file_bytes,
+                    &cfg,
+                    &mut [&mut p0, &mut extra[0]],
+                    &[0, 0],
+                    &emb,
+                    &none_tails,
+                    "model.llm.unembed.weight",
+                    synthetic_vec,
+                    synthetic_row,
+                )
+                .is_err()
+        );
+        // Wrong visit count on second part leaves valid part intact.
+        let bad_shape = RelativeAttentionShape {
+            query_heads: Q_HEADS,
+            kv_heads: KV_HEADS,
+            relative_dims: D_REL,
+            relative_extent: REL_EXTENT,
+            capacity: CAPACITY,
+            format: RelativeKvFormat::F16,
+        };
+        let mut wrong = fx
+            .proj
+            .allocate_relative_part(&[bad_shape], HIDDEN, KV_CH)
+            .expect("wrong visit count part");
+        assert!(
+            fx.proj
+                .decode_parts_resident(
+                    &fx.meta,
+                    file_bytes,
+                    &cfg,
+                    &mut [&mut p0, &mut wrong],
+                    &[0, 0],
+                    &emb,
+                    &make_tails(2),
+                    "model.llm.unembed.weight",
+                    synthetic_vec,
+                    synthetic_row,
+                )
+                .is_err()
+        );
+        assert_eq!(
+            p0.rings[0]
+                .k_cache
+                .read(0, sentinel.len())
+                .expect("read sentinel"),
+            sentinel
+        );
+        assert!(!p0.conv_synced);
+    }
+}

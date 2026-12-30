@@ -19,26 +19,29 @@ use std::time::Instant;
 use crate::EngError;
 use crate::family::expert_group_plan::{GroupPlanConfig, INACTIVE_COL, ResidencyTier, TileOrder};
 use crate::family::inkling::inkling2::{Attention, LayerVisit};
+use crate::kernels::metal::resident::softcap::SOFTCAP_MAX_N;
 use crate::kernels::metal::{
     DepthControlNormCall, DepthMixStatesCall, DepthMixStatesShape, DepthNormCatCall, DepthSealCall,
     DepthStates, DepthStreamShape, DeviceBuffer, DeviceRange, FP_QUANT_MAX_MOE_EXPERTS,
     FP_QUANT_MOE_GROUP_TILE_M, FP_QUANT_MOE_INACTIVE_PAIR, FpQuantMoeGroup, FpQuantMoeGroupedCall,
     FpQuantMoeRoutedCall, FpQuantMoeTokenSlot, Frame, MetalContext, RELATIVE_HEAD_DIM,
-    RelativeAttentionBatchCall, RelativeLogScale, RelativePrepCall, RelativePrepMath,
-    RelativePrepShape, RouterShape, RouterSigmoidBias, RouterSigmoidCall, ShortConvBatchCall,
-    relative_position_scale,
+    RelativeAttentionBatchCall, RelativeAttentionCall, RelativeLogScale, RelativePrepCall,
+    RelativePrepMath, RelativePrepShape, RouterShape, RouterSigmoidBias, RouterSigmoidCall,
+    ShortConvBatchCall, ShortConvCall, SoftcapCall, relative_position_scale,
 };
 use crate::weights::safetensors_shards::SafetensorsShardReader;
 
 use super::metal::{
-    MetalSafetensorsProjection, MoeStackMeta, RelativeRing, encode_bf16_tiled, grouped_moe_stats,
+    MetalRelativePart, MetalSafetensorsProjection, MoeStackMeta, RelativeRing, encode_bf16_tiled,
+    grouped_moe_stats, validate_relative_part,
 };
 use super::metal_decode::{
     InklingDecodeConfig, InklingResidentDecode, MIX_EPS, ROUTE_NORMALIZATION_FLOOR, SCONV_PAST,
-    SCONV_TAPS, VisitConvTails,
+    SCONV_TAPS, VisitConvBufs, VisitConvTails, pack_conv_history, resident_decode_enabled,
 };
 
 pub(crate) const MAX_RESIDENT_PREFILL_M: usize = 64;
+pub(crate) const MAX_BATCHED_DECODE_M: usize = 8;
 
 /// Default-on switch for GPU-resident multi-row Inkling prefill. Qualified on M4 Max (live
 /// `fifisrv` 1111 vs 111 vs 00, full-vocab KLD, cancellation/restore, zero allocation drift,
@@ -163,6 +166,36 @@ pub(super) struct InklingResidentPrefill {
     moe_mid_buf: DeviceBuffer,
     moe_yslots_buf: DeviceBuffer,
     moe_out_buf: DeviceBuffer,
+}
+
+/// Lazy scratch holding only multi-row positions and logits for batched Metal decode (`m <= 8`).
+pub(super) struct InklingBatchedDecodeScratch {
+    max_m: usize,
+    vocab: usize,
+    pos_buf: DeviceBuffer,
+    logits_buf: DeviceBuffer,
+}
+
+impl InklingBatchedDecodeScratch {
+    fn new(ctx: &MetalContext, vocab: usize) -> Result<Self, EngError> {
+        let max_m = MAX_BATCHED_DECODE_M;
+        let logits_bytes = max_m
+            .checked_mul(vocab)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| {
+                EngError::BadRequest("batched decode logits bytes overflow".to_owned())
+            })?;
+        Ok(Self {
+            max_m,
+            vocab,
+            pos_buf: ctx.allocate(max_m * 4)?,
+            logits_buf: ctx.allocate(logits_bytes)?,
+        })
+    }
+}
+
+fn row_buf(buf: &DeviceBuffer, row: usize, width: usize) -> Result<DeviceRange<'_>, EngError> {
+    buf.range(row * width * 4, width * 4)
 }
 
 fn compute_stream_stride(cfg: &InklingDecodeConfig<'_>) -> usize {
@@ -596,6 +629,168 @@ impl PrefillVisitCtx<'_, '_> {
         Ok(())
     }
 
+    fn build_prep_call(
+        &self,
+        visit: LayerVisit,
+        (row, count): (usize, usize),
+        vconv: &VisitConvBufs,
+        pos_i32: i32,
+        history: usize,
+    ) -> Result<RelativePrepCall<'_>, EngError> {
+        let (rp, cfg, local) = (self.rp, self.cfg, visit.attention == Attention::Local);
+        let attn = format!("model.llm.layers.{}.attn", visit.weight_layer);
+        let tap = if local { "weight" } else { "static_w" };
+        let sl = |buf: &DeviceBuffer, w: usize| buf.range(row * w * 4, count * w * 4);
+        Ok(RelativePrepCall {
+            q: sl(&rp.q_buf, rp.q_ch)?,
+            relative: sl(&rp.rel_buf, rp.rel_len)?,
+            raw_k: sl(&rp.raw_k_buf, rp.kv_ch)?,
+            raw_v: sl(&rp.raw_v_buf, rp.kv_ch)?,
+            k: sl(&rp.k_buf, rp.kv_ch)?,
+            v: sl(&rp.v_buf, rp.kv_ch)?,
+            sinks: sl(&rp.sinks_buf, cfg.q_heads)?,
+            gates: sl(&rp.gates_buf, rp.q_ch)?,
+            query_scale: self.f32_range(&format!("{attn}.q_l2_clip.scale"))?,
+            relative_scale: self.f32_range(&format!("{attn}.rel_l2_clip.scale"))?,
+            key_taps: self.f32_range(&format!("{attn}.k_sconv.{tap}"))?,
+            value_taps: self.f32_range(&format!("{attn}.v_sconv.{tap}"))?,
+            key_history: vconv.k_hist.range(0, vconv.k_hist.bytes())?,
+            value_history: vconv.v_hist.range(0, vconv.v_hist.bytes())?,
+            status: self
+                .rd
+                .prep_status_buf
+                .range(0, self.rd.prep_status_buf.bytes())?,
+            position: (!local).then_some(pos_i32),
+            shape: RelativePrepShape {
+                queries: cfg.q_heads,
+                kv: cfg.kv_heads,
+                dims: cfg.d_rel,
+            },
+            history,
+            math: RelativePrepMath {
+                qk_limit: cfg.qk_l2_clip,
+                rel_limit: cfg.rel_l2_clip,
+                eps: cfg.rms_norm_eps,
+                log: (!local).then_some(RelativeLogScale {
+                    floor: cfg.log_floor,
+                    alpha: cfg.log_alpha,
+                }),
+            },
+        })
+    }
+
+    fn encode_seal_states(
+        &self,
+        frame: &mut Frame,
+        cur_stream: &DeviceBuffer,
+        n_sealed: &mut usize,
+    ) -> Result<(), EngError> {
+        frame.depth_attention_seal_states(
+            DepthSealCall {
+                state: cur_stream.range(0, self.states_bytes(*n_sealed + 2))?,
+                next: self.f32_buf(&self.rp.sconv_out_buf, self.m * self.rp.hidden)?,
+                health: self.rd.health_buf.range(0, 4)?,
+            },
+            DepthStreamShape {
+                blocks: *n_sealed,
+                width: self.rp.hidden,
+                eps: MIX_EPS,
+            },
+            DepthStates {
+                rows: self.m,
+                stride: self.rp.stream_stride,
+            },
+        )?;
+        *n_sealed += 1;
+        Ok(())
+    }
+
+    fn encode_moe_routed_row(
+        &self,
+        frame: &mut Frame,
+        (w13, w2): (&MoeStackMeta, &MoeStackMeta),
+        (w13_name, w2_name): (&str, &str),
+        row: usize,
+    ) -> Result<(), EngError> {
+        let (rp, rd, cfg) = (self.rp, self.rd, self.cfg);
+        let (h, top_k) = (rp.hidden, cfg.top_k);
+        let moe_r = |abs, len| rd.moe_range(&self.proj.pages, abs, len);
+        let (w13_codes, w13_codes_off) = moe_r(w13.codes_abs, w13.code_bytes_total)?;
+        let (w13_scales, w13_scales_off) = moe_r(w13.scales_abs, w13.scale_bytes_total)?;
+        let (w2_codes, w2_codes_off) = moe_r(w2.codes_abs, w2.code_bytes_total)?;
+        let (w2_scales, w2_scales_off) = moe_r(w2.scales_abs, w2.scale_bytes_total)?;
+        frame.fp_quant_moe_routed(FpQuantMoeRoutedCall {
+            w13_mode: w13.mode,
+            w13_codes,
+            w13_codes_off,
+            w13_scales,
+            w13_scales_off,
+            w2_mode: w2.mode,
+            w2_codes,
+            w2_codes_off,
+            w2_scales,
+            w2_scales_off,
+            n_experts: w13.n_experts,
+            n_used: top_k,
+            n_pairs: w2.cols,
+            hidden: h,
+            caps: cfg.mlp_caps,
+            ids: row_buf(&rp.router_ids_buf, row, top_k)?,
+            weights: row_buf(&rp.router_weights_buf, row, top_k)?,
+            w13_outer: self.f32_range(&format!("{w13_name}#outer"))?,
+            w2_outer: self.f32_range(&format!("{w2_name}#outer"))?,
+            x: row_buf(&rp.norm_in[0], row, h)?,
+            mid: row_buf(&rp.moe_mid_buf, row, top_k * w2.cols)?,
+            y_slots: row_buf(&rp.moe_yslots_buf, row, top_k * h)?,
+            out: row_buf(&rp.moe_out_buf, row, h)?,
+        })
+    }
+
+    fn run_visits_with(
+        &self,
+        frame: &mut Frame,
+        mut run_one: impl FnMut(
+            &mut Frame,
+            LayerVisit,
+            bool,
+            &mut usize,
+            Option<(usize, usize)>,
+        ) -> Result<(), EngError>,
+    ) -> Result<(bool, usize), EngError> {
+        let (mut cur_is_a, mut n_sealed, width) =
+            (true, 0usize, self.cfg.core_end - self.cfg.core_start);
+        let suffix = self.cfg.core_start + self.cfg.num_passes * width;
+        for &visit in &self.cfg.visits[..self.cfg.core_start] {
+            run_one(frame, visit, cur_is_a, &mut n_sealed, None)?;
+        }
+        let prelude_blocks = n_sealed;
+        let prelude_bytes = self.states_bytes(prelude_blocks + 1);
+        frame.copy_device(
+            self.streams(cur_is_a).0.range(0, prelude_bytes)?,
+            self.rp.prelude.range(0, prelude_bytes)?,
+        )?;
+        let mut bank_info: Option<(usize, usize)> = None;
+        for pass in 0..self.cfg.num_passes {
+            let start = self.cfg.core_start + pass * width;
+            if pass > 0 {
+                bank_info = Some((prelude_blocks + 1, n_sealed));
+                cur_is_a = !cur_is_a;
+                n_sealed = prelude_blocks;
+                frame.copy_device(
+                    self.rp.prelude.range(0, prelude_bytes)?,
+                    self.streams(cur_is_a).0.range(0, prelude_bytes)?,
+                )?;
+            }
+            for &visit in &self.cfg.visits[start..start + width] {
+                run_one(frame, visit, cur_is_a, &mut n_sealed, bank_info)?;
+            }
+        }
+        for &visit in &self.cfg.visits[suffix..] {
+            run_one(frame, visit, cur_is_a, &mut n_sealed, None)?;
+        }
+        Ok((cur_is_a, n_sealed))
+    }
+
     fn encode_attention_prep_and_body(
         &self,
         frame: &mut Frame,
@@ -616,49 +811,17 @@ impl PrefillVisitCtx<'_, '_> {
         );
         let (h, q_ch, kv_ch, rel_len) = (rp.hidden, rp.q_ch, rp.kv_ch, rp.rel_len);
         let vconv = &rd.visit_convs[slot];
-        let tap = if local { "weight" } else { "static_w" };
-        let prep_call = RelativePrepCall {
-            q: self.f32_buf(&rp.q_buf, m * q_ch)?,
-            relative: self.f32_buf(&rp.rel_buf, m * rel_len)?,
-            raw_k: self.f32_buf(&rp.raw_k_buf, m * kv_ch)?,
-            raw_v: self.f32_buf(&rp.raw_v_buf, m * kv_ch)?,
-            k: self.f32_buf(&rp.k_buf, m * kv_ch)?,
-            v: self.f32_buf(&rp.v_buf, m * kv_ch)?,
-            sinks: self.f32_buf(&rp.sinks_buf, m * cfg.q_heads)?,
-            gates: self.f32_buf(&rp.gates_buf, m * q_ch)?,
-            query_scale: self.f32_range(&format!("{attn}.q_l2_clip.scale"))?,
-            relative_scale: self.f32_range(&format!("{attn}.rel_l2_clip.scale"))?,
-            key_taps: self.f32_range(&format!("{attn}.k_sconv.{tap}"))?,
-            value_taps: self.f32_range(&format!("{attn}.v_sconv.{tap}"))?,
-            key_history: vconv.k_hist.range(0, vconv.k_hist.bytes())?,
-            value_history: vconv.v_hist.range(0, vconv.v_hist.bytes())?,
-            status: rd.prep_status_buf.range(0, rd.prep_status_buf.bytes())?,
-            position: (!local).then_some(self.first_pos_i32),
-            shape: RelativePrepShape {
-                queries: cfg.q_heads,
-                kv: cfg.kv_heads,
-                dims: cfg.d_rel,
-            },
-            history: self.initial_hist,
-            math: RelativePrepMath {
-                qk_limit: cfg.qk_l2_clip,
-                rel_limit: cfg.rel_l2_clip,
-                eps: cfg.rms_norm_eps,
-                log: (!local).then_some(RelativeLogScale {
-                    floor: cfg.log_floor,
-                    alpha: cfg.log_alpha,
-                }),
-            },
-        };
-        let dyn_taps = if local {
-            None
-        } else {
-            let tn = m * cfg.kv_heads * SCONV_TAPS;
-            Some((
-                self.f32_buf(&rp.k_taps_buf, tn)?,
-                self.f32_buf(&rp.v_taps_buf, tn)?,
-            ))
-        };
+        let prep_call =
+            self.build_prep_call(visit, (0, m), vconv, self.first_pos_i32, self.initial_hist)?;
+        let dyn_taps = (!local)
+            .then(|| {
+                let tn = m * cfg.kv_heads * SCONV_TAPS;
+                Ok::<_, EngError>((
+                    self.f32_buf(&rp.k_taps_buf, tn)?,
+                    self.f32_buf(&rp.v_taps_buf, tn)?,
+                ))
+            })
+            .transpose()?;
         frame.relative_prep_batch(prep_call, m, self.f32_buf(&rp.pos_scales_buf, m)?, dyn_taps)?;
         let ring = &self.rings[slot];
         let tbl = self
@@ -705,23 +868,7 @@ impl PrefillVisitCtx<'_, '_> {
             m,
         )?;
         if seal {
-            frame.depth_attention_seal_states(
-                DepthSealCall {
-                    state: cur_stream.range(0, self.states_bytes(*n_sealed + 2))?,
-                    next: self.f32_buf(&rp.sconv_out_buf, m * h)?,
-                    health: rd.health_buf.range(0, 4)?,
-                },
-                DepthStreamShape {
-                    blocks: *n_sealed,
-                    width: h,
-                    eps: MIX_EPS,
-                },
-                DepthStates {
-                    rows: m,
-                    stride: rp.stream_stride,
-                },
-            )?;
-            *n_sealed += 1;
+            self.encode_seal_states(frame, cur_stream, n_sealed)?;
         }
         Ok(())
     }
@@ -934,31 +1081,7 @@ impl PrefillVisitCtx<'_, '_> {
 
         if m == 1 {
             // Single-token chunk: stay 100% GPU-resident with zero mid-visit sync.
-            frame.fp_quant_moe_routed(FpQuantMoeRoutedCall {
-                w13_mode: w13.mode,
-                w13_codes,
-                w13_codes_off,
-                w13_scales,
-                w13_scales_off,
-                w2_mode: w2.mode,
-                w2_codes,
-                w2_codes_off,
-                w2_scales,
-                w2_scales_off,
-                n_experts: w13.n_experts,
-                n_used: top_k,
-                n_pairs: w2.cols,
-                hidden: h,
-                caps: cfg.mlp_caps,
-                ids: self.f32_buf(&rp.router_ids_buf, top_k)?,
-                weights: self.f32_buf(&rp.router_weights_buf, top_k)?,
-                w13_outer: self.f32_range(&format!("{w13_name}#outer"))?,
-                w2_outer: self.f32_range(&format!("{w2_name}#outer"))?,
-                x: self.f32_buf(&rp.norm_in[0], h)?,
-                mid: self.f32_buf(&rp.moe_mid_buf, top_k * w2.cols)?,
-                y_slots: self.f32_buf(&rp.moe_yslots_buf, top_k * h)?,
-                out: self.f32_buf(&rp.moe_out_buf, h)?,
-            })?;
+            self.encode_moe_routed_row(frame, (w13, w2), (&w13_name, &w2_name), 0)?;
             self.encode_sconv(
                 frame,
                 &mlp_sconv,
@@ -1034,59 +1157,189 @@ impl PrefillVisitCtx<'_, '_> {
         frame: &mut Frame,
         pm: &mut resident_prefill_profile::ResidentPrefillMetrics,
     ) -> Result<(), EngError> {
-        let run_one = |frame: &mut Frame,
-                       pm: &mut resident_prefill_profile::ResidentPrefillMetrics,
-                       visit: LayerVisit,
-                       cur_is_a: bool,
-                       n_sealed: &mut usize,
-                       bank_info: Option<(usize, usize)>|
-         -> Result<(), EngError> {
+        let _ = self.run_visits_with(frame, |frame, visit, cur_is_a, n_sealed, bank_info| {
             let t_enc = self.prof.then(Instant::now);
             self.encode_attention_inputs_and_projs(frame, visit, cur_is_a, *n_sealed, bank_info)?;
             self.encode_attention_prep_and_body(frame, visit, cur_is_a, n_sealed)?;
             self.encode_mlp_and_router(frame, visit, cur_is_a, *n_sealed, bank_info)?;
             self.finish_moe_visit(frame, visit, cur_is_a, pm, t_enc)
-        };
-        let (mut cur_is_a, mut n_sealed, width) =
-            (true, 0usize, self.cfg.core_end - self.cfg.core_start);
-        let suffix = self.cfg.core_start + self.cfg.num_passes * width;
-        for &visit in &self.cfg.visits[..self.cfg.core_start] {
-            run_one(frame, pm, visit, cur_is_a, &mut n_sealed, None)?;
-        }
-        let prelude_blocks = n_sealed;
-        let prelude_bytes = self.states_bytes(prelude_blocks + 1);
-        let t_enc = self.prof.then(Instant::now);
-        frame.copy_device(
-            self.streams(cur_is_a).0.range(0, prelude_bytes)?,
-            self.rp.prelude.range(0, prelude_bytes)?,
-        )?;
-        if let Some(t0) = t_enc {
-            pm.encode_us += t0.elapsed().as_micros() as u64;
-        }
-        let mut bank_info: Option<(usize, usize)> = None;
-        for pass in 0..self.cfg.num_passes {
-            let start = self.cfg.core_start + pass * width;
-            if pass > 0 {
-                bank_info = Some((prelude_blocks + 1, n_sealed));
-                cur_is_a = !cur_is_a;
-                n_sealed = prelude_blocks;
-                let t_enc = self.prof.then(Instant::now);
-                frame.copy_device(
-                    self.rp.prelude.range(0, prelude_bytes)?,
-                    self.streams(cur_is_a).0.range(0, prelude_bytes)?,
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_batched_decode_attn_body(
+        &self,
+        frame: &mut Frame,
+        visit: LayerVisit,
+        cur_is_a: bool,
+        n_sealed: &mut usize,
+        parts: &[&mut MetalRelativePart],
+        positions: &[usize],
+        pos_buf: &DeviceBuffer,
+    ) -> Result<(), EngError> {
+        let (rp, rd, cfg) = (self.rp, self.rd, self.cfg);
+        let (cur_stream, _) = self.streams(cur_is_a);
+        let (p, slot, local) = (
+            visit.weight_layer,
+            visit.state_slot,
+            visit.attention == Attention::Local,
+        );
+        let (layer, attn) = (
+            format!("model.llm.layers.{p}"),
+            format!("model.llm.layers.{p}.attn"),
+        );
+        let (h, q_ch, kv_ch, rel_len) = (rp.hidden, rp.q_ch, rp.kv_ch, rp.rel_len);
+        let kv_taps = cfg.kv_heads * SCONV_TAPS;
+        let tbl = self
+            .tables
+            .get(&format!("{attn}.rel_logits_proj.proj"))
+            .expect("cached rel table");
+        for (r, (part, &pos)) in parts.iter().zip(positions.iter()).enumerate() {
+            let pos_i32 = pos as i32;
+            let prep = self.build_prep_call(
+                visit,
+                (r, 1),
+                &part.convs[slot],
+                pos_i32,
+                pos.min(SCONV_PAST),
+            )?;
+            if local {
+                frame.relative_prep(prep)?;
+            } else {
+                frame.relative_prep_dynamic(
+                    prep,
+                    row_buf(&rp.k_taps_buf, r, kv_taps)?,
+                    row_buf(&rp.v_taps_buf, r, kv_taps)?,
                 )?;
-                if let Some(t0) = t_enc {
-                    pm.encode_us += t0.elapsed().as_micros() as u64;
-                }
             }
-            for &visit in &self.cfg.visits[start..start + width] {
-                run_one(frame, pm, visit, cur_is_a, &mut n_sealed, bank_info)?;
-            }
+            let ring = &part.rings[slot];
+            frame.relative_attention(RelativeAttentionCall {
+                shape: ring.shape,
+                out: row_buf(&rp.attn_out_buf, r, q_ch)?,
+                k_cache: ring.k_cache.range(0, ring.k_cache.bytes())?,
+                v_cache: ring.v_cache.range(0, ring.v_cache.bytes())?,
+                status: self.attn_status_buf.range(0, 4)?,
+                q: row_buf(&rp.q_buf, r, q_ch)?,
+                k: row_buf(&rp.k_buf, r, kv_ch)?,
+                v: row_buf(&rp.v_buf, r, kv_ch)?,
+                relative: row_buf(&rp.rel_buf, r, rel_len)?,
+                table: tbl.range(0, tbl.bytes())?,
+                sinks: row_buf(&rp.sinks_buf, r, cfg.q_heads)?,
+                gates: row_buf(&rp.gates_buf, r, q_ch)?,
+                pos: pos_buf.range(r * 4, 4)?,
+            })?;
         }
-        for &visit in &self.cfg.visits[suffix..] {
-            run_one(frame, pm, visit, cur_is_a, &mut n_sealed, None)?;
+        self.bf16_mm(
+            frame,
+            &format!("{attn}.wo_ud.weight"),
+            (h, q_ch),
+            &rp.attn_out_buf,
+            &rp.wo_out_buf,
+        )?;
+        let seal = p.is_multiple_of(cfg.n_layers_per_attn_res_block);
+        let kernel = self.f32_range(&format!("{layer}.attn_sconv.weight"))?;
+        let health = rd.health_buf.range(0, 4)?;
+        for (r, part) in parts.iter().enumerate() {
+            let state = (!seal)
+                .then(|| cur_stream.range(r * rp.stream_stride * h * 4, h * 4))
+                .transpose()?;
+            let hist = &part.convs[slot].attn_hist;
+            frame.short_conv(ShortConvCall {
+                input: row_buf(&rp.wo_out_buf, r, h)?,
+                kernel,
+                history: hist.range(0, hist.bytes())?,
+                out: row_buf(&rp.sconv_out_buf, r, h)?,
+                state,
+                health,
+                width: h,
+                taps: SCONV_TAPS,
+            })?;
+        }
+        if seal {
+            self.encode_seal_states(frame, cur_stream, n_sealed)?;
         }
         Ok(())
+    }
+
+    fn encode_batched_decode_moe_body(
+        &self,
+        frame: &mut Frame,
+        visit: LayerVisit,
+        cur_is_a: bool,
+        parts: &[&mut MetalRelativePart],
+    ) -> Result<(), EngError> {
+        let (rp, h, slot) = (self.rp, self.rp.hidden, visit.state_slot);
+        let cur_stream = self.streams(cur_is_a).0;
+        let layer = format!("model.llm.layers.{}", visit.weight_layer);
+        let (w13_name, w2_name) = (
+            format!("{layer}.mlp.experts.w13_weight"),
+            format!("{layer}.mlp.experts.w2_weight"),
+        );
+        let w13 = self.moe_cache.get(&w13_name).expect("cached w13");
+        let w2 = self.moe_cache.get(&w2_name).expect("cached w2");
+        let kernel = self.f32_range(&format!("{layer}.mlp_sconv.weight"))?;
+        let health = self.rd.health_buf.range(0, 4)?;
+        for (r, part) in parts.iter().enumerate() {
+            self.encode_moe_routed_row(frame, (w13, w2), (&w13_name, &w2_name), r)?;
+            let hist = &part.convs[slot].mlp_hist;
+            frame.short_conv(ShortConvCall {
+                input: row_buf(&rp.moe_out_buf, r, h)?,
+                kernel,
+                history: hist.range(0, hist.bytes())?,
+                out: row_buf(&rp.sconv_out_buf, r, h)?,
+                state: Some(cur_stream.range(r * rp.stream_stride * h * 4, h * 4)?),
+                health,
+                width: h,
+                taps: SCONV_TAPS,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn finish_batched_decode_head(
+        &self,
+        frame: &mut Frame,
+        cur_is_a: bool,
+        n_sealed: usize,
+        output_head_name: &str,
+        logits_buf: &DeviceBuffer,
+    ) -> Result<(), EngError> {
+        let (m, vocab) = (self.m, self.cfg.vocab);
+        self.encode_depth_mix(
+            frame,
+            self.streams(cur_is_a).0,
+            (0, n_sealed),
+            (
+                Some(self.f32_range("model.llm.attn_res.output_query")?),
+                Some(self.f32_range("model.llm.norm.weight")?),
+            ),
+            &self.rp.norm_in[0],
+        )?;
+        self.bf16_mm(
+            frame,
+            output_head_name,
+            (vocab, self.rp.hidden),
+            &self.rp.norm_in[0],
+            logits_buf,
+        )?;
+        let cap = self.cfg.final_logit_softcap;
+        if m * vocab <= SOFTCAP_MAX_N {
+            frame.softcap_in_place(SoftcapCall {
+                x: logits_buf.range(0, m * vocab * 4)?,
+                n: m * vocab,
+                cap,
+            })
+        } else {
+            for r in 0..m {
+                frame.softcap_in_place(SoftcapCall {
+                    x: row_buf(logits_buf, r, vocab)?,
+                    n: vocab,
+                    cap,
+                })?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1100,6 +1353,49 @@ impl MetalSafetensorsProjection {
             .map_or(0, |rp| rp.workspace_bytes)
     }
 
+    fn write_embed_rows_and_reset_latches(
+        &self,
+        cfg: &InklingDecodeConfig<'_>,
+        embed_rows: &[Vec<f32>],
+        (aux_buf, aux_bytes): (&DeviceBuffer, &[u8]),
+        rd: &InklingResidentDecode,
+        rp: &InklingResidentPrefill,
+    ) -> Result<u64, EngError> {
+        let (h, stride) = (cfg.hidden, rp.stream_stride);
+        let mut st = self.scratch_bytes.borrow_mut();
+        let mut written = 0u64;
+        for (r, row) in embed_rows.iter().enumerate() {
+            st.clear();
+            st.reserve(h * 4);
+            for &v in row {
+                st.extend_from_slice(&v.to_le_bytes());
+            }
+            rp.stream_a.write(r * stride * h * 4, &st)?;
+            written += (h * 4) as u64;
+        }
+        drop(st);
+        aux_buf.write(0, aux_bytes)?;
+        written += aux_bytes.len() as u64;
+        self.attn_status_buf
+            .borrow()
+            .write(0, &0i32.to_le_bytes())?;
+        rd.health_buf.write(0, &0.0f32.to_le_bytes())?;
+        rd.router_status_buf.write(0, &0i32.to_le_bytes())?;
+        Ok(written + 12)
+    }
+
+    fn ensure_prefill_workspace(
+        &self,
+        cfg: &InklingDecodeConfig<'_>,
+        n_pairs: usize,
+    ) -> Result<(), EngError> {
+        if self.resident_prefill.borrow().is_none() {
+            *self.resident_prefill.borrow_mut() =
+                Some(InklingResidentPrefill::new(&self.ctx, cfg, n_pairs)?);
+        }
+        Ok(())
+    }
+
     fn upload_prefill_chunk(
         &self,
         cfg: &InklingDecodeConfig<'_>,
@@ -1109,37 +1405,23 @@ impl MetalSafetensorsProjection {
         rp: &InklingResidentPrefill,
         pm: &mut resident_prefill_profile::ResidentPrefillMetrics,
     ) -> Result<(), EngError> {
-        let (m, h, stride) = (embed_rows.len(), cfg.hidden, rp.stream_stride);
-        let mut st = self.scratch_bytes.borrow_mut();
-        st.clear();
-        st.reserve(h * 4);
-        for (t, row) in embed_rows.iter().enumerate() {
-            st.clear();
-            for &v in row {
-                st.extend_from_slice(&v.to_le_bytes());
-            }
-            rp.stream_a.write(t * stride * h * 4, &st)?;
-            pm.host_bytes_wr += (h * 4) as u64;
-        }
-        st.clear();
         let log_scale = RelativeLogScale {
             floor: cfg.log_floor,
             alpha: cfg.log_alpha,
         };
-        for t in 0..m {
+        let mut scales = Vec::with_capacity(embed_rows.len() * 4);
+        for t in 0..embed_rows.len() {
             let p = i32::try_from(first_pos + t)
                 .map_err(|_| EngError::BadRequest("position overflows i32".to_owned()))?;
-            st.extend_from_slice(&relative_position_scale(p, log_scale).to_le_bytes());
+            scales.extend_from_slice(&relative_position_scale(p, log_scale).to_le_bytes());
         }
-        rp.pos_scales_buf.write(0, &st)?;
-        pm.host_bytes_wr += (m * 4) as u64;
-        drop(st);
-        self.attn_status_buf
-            .borrow()
-            .write(0, &0i32.to_le_bytes())?;
-        rd.health_buf.write(0, &0.0f32.to_le_bytes())?;
-        rd.router_status_buf.write(0, &0i32.to_le_bytes())?;
-        pm.host_bytes_wr += 12;
+        pm.host_bytes_wr += self.write_embed_rows_and_reset_latches(
+            cfg,
+            embed_rows,
+            (&rp.pos_scales_buf, &scales),
+            rd,
+            rp,
+        )?;
         Ok(())
     }
 
@@ -1200,15 +1482,18 @@ impl MetalSafetensorsProjection {
             ..Default::default()
         };
         let Some(n_pairs) = self.ensure_resident_ready(
-            metadata, file_bytes, cfg, conv_tails, None, load_vec, load_row,
+            metadata,
+            file_bytes,
+            cfg,
+            Some(conv_tails),
+            None,
+            load_vec,
+            load_row,
         )?
         else {
             return Ok(false);
         };
-        if self.resident_prefill.borrow().is_none() {
-            *self.resident_prefill.borrow_mut() =
-                Some(InklingResidentPrefill::new(&self.ctx, cfg, n_pairs)?);
-        }
+        self.ensure_prefill_workspace(cfg, n_pairs)?;
         let t_up = prof.then(Instant::now);
         let (rd_borrow, rp_borrow) = (
             self.resident_decode.borrow(),
@@ -1272,6 +1557,243 @@ impl MetalSafetensorsProjection {
         }
         let _ = self.resident_prefill_workspace_bytes();
         Ok(true)
+    }
+
+    fn validate_batched_decode_inputs(
+        &self,
+        cfg: &InklingDecodeConfig<'_>,
+        parts: &[&mut MetalRelativePart],
+        positions: &[usize],
+        embed_rows: &[Vec<f32>],
+        conv_tails: &[Option<Vec<VisitConvTails<'_>>>],
+    ) -> Result<(), EngError> {
+        let m = parts.len();
+        if !(2..=MAX_BATCHED_DECODE_M).contains(&m) {
+            return Err(EngError::BadRequest(format!(
+                "batched decode needs 2..={MAX_BATCHED_DECODE_M} parts, got {m}"
+            )));
+        }
+        if positions.len() != m || embed_rows.len() != m || conv_tails.len() != m {
+            return Err(EngError::BadRequest(
+                "batched decode input lengths mismatch".to_owned(),
+            ));
+        }
+        if embed_rows.iter().any(|row| row.len() != cfg.hidden) {
+            return Err(EngError::BadRequest(
+                "batched decode embed row length mismatches hidden width".to_owned(),
+            ));
+        }
+        for &pos in positions {
+            let _ = i32::try_from(pos)
+                .map_err(|_| EngError::BadRequest("position overflows i32".to_owned()))?;
+        }
+        let active_rings = self.rel_rings.borrow();
+        let n_visits = active_rings.len();
+        let head_bytes = SCONV_PAST
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("conv header byte overflow".to_owned()))?;
+        let rd_dims = Some((
+            cfg.kv_heads
+                .checked_mul(RELATIVE_HEAD_DIM)
+                .and_then(|w| w.checked_mul(head_bytes)),
+            cfg.hidden.checked_mul(head_bytes),
+        ));
+        if n_visits != cfg.visits.len() {
+            return Err(EngError::BadRequest(
+                "Inkling Metal active ring count mismatches config visits".to_owned(),
+            ));
+        }
+        for (r, part) in parts.iter().enumerate() {
+            validate_relative_part(&active_rings, rd_dims, part)?;
+            if !part.conv_synced {
+                let Some(tails) = conv_tails[r].as_ref() else {
+                    return Err(EngError::BadRequest(format!(
+                        "batched decode part {r} missing host conv tails"
+                    )));
+                };
+                if tails.len() != n_visits {
+                    return Err(EngError::BadRequest(format!(
+                        "batched decode part {r} conv tail count mismatch"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_batched_decode_inputs(
+        &self,
+        cfg: &InklingDecodeConfig<'_>,
+        parts: &mut [&mut MetalRelativePart],
+        positions: &[usize],
+        embed_rows: &[Vec<f32>],
+        conv_tails: &[Option<Vec<VisitConvTails<'_>>>],
+        rd: &InklingResidentDecode,
+        rp: &InklingResidentPrefill,
+        scratch: &InklingBatchedDecodeScratch,
+    ) -> Result<(), EngError> {
+        let (h, kv_ch) = (cfg.hidden, cfg.kv_heads * RELATIVE_HEAD_DIM);
+        for (r, part) in parts.iter_mut().enumerate() {
+            if !part.conv_synced {
+                let tails = conv_tails[r].as_ref().expect("validated conv tails");
+                for (bufs, t) in part.convs.iter().zip(tails.iter()) {
+                    bufs.k_hist.write(0, &pack_conv_history(t.k, kv_ch))?;
+                    bufs.v_hist.write(0, &pack_conv_history(t.v, kv_ch))?;
+                    bufs.attn_hist.write(0, &pack_conv_history(t.attn, h))?;
+                    bufs.mlp_hist.write(0, &pack_conv_history(t.mlp, h))?;
+                }
+                part.conv_synced = true;
+            }
+        }
+        let pos_bytes: Vec<u8> = positions
+            .iter()
+            .flat_map(|&p| (p as i32).to_le_bytes())
+            .collect();
+        let _ = self.write_embed_rows_and_reset_latches(
+            cfg,
+            embed_rows,
+            (&scratch.pos_buf, &pos_bytes),
+            rd,
+            rp,
+        )?;
+        Ok(())
+    }
+
+    /// Runs ONE multi-row Inkling 2 Mini batched decode step (`2 <= m <= 8`) across independent
+    /// [`MetalRelativePart`] sessions inside ONE `MetalFrame` (1 GPU sync total).
+    ///
+    /// Returns `Ok(None)` without mutating session state for disabled resident decode,
+    /// inactive rings, or missing BF16 weights.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_parts_resident(
+        &self,
+        metadata: &SafetensorsShardReader,
+        file_bytes: &[u8],
+        cfg: &InklingDecodeConfig<'_>,
+        parts: &mut [&mut MetalRelativePart],
+        positions: &[usize],
+        embed_rows: &[Vec<f32>],
+        conv_tails: &[Option<Vec<VisitConvTails<'_>>>],
+        output_head_name: &str,
+        load_vec: impl FnMut(&str, usize) -> Result<Vec<f32>, EngError>,
+        load_row: impl FnMut(&str, usize, usize) -> Result<Vec<f32>, EngError>,
+    ) -> Result<Option<Vec<Vec<f32>>>, EngError> {
+        if !resident_decode_enabled() || !self.has_relative_rings() {
+            return Ok(None);
+        }
+        self.validate_batched_decode_inputs(cfg, parts, positions, embed_rows, conv_tails)?;
+        let Some(n_pairs) = self.ensure_resident_ready(
+            metadata,
+            file_bytes,
+            cfg,
+            None,
+            Some(output_head_name),
+            load_vec,
+            load_row,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.ensure_prefill_workspace(cfg, n_pairs)?;
+        if self.batched_decode_scratch.borrow().is_none() {
+            *self.batched_decode_scratch.borrow_mut() =
+                Some(InklingBatchedDecodeScratch::new(&self.ctx, cfg.vocab)?);
+        }
+        let m = parts.len();
+        let (rd_borrow, rp_borrow, sc_borrow) = (
+            self.resident_decode.borrow(),
+            self.resident_prefill.borrow(),
+            self.batched_decode_scratch.borrow(),
+        );
+        let (rd, rp, scratch) = (
+            rd_borrow.as_ref().expect("resident decode ready"),
+            rp_borrow.as_ref().expect("resident prefill ready"),
+            sc_borrow.as_ref().expect("batched decode scratch ready"),
+        );
+        if m > rp.max_m
+            || rp.hidden != cfg.hidden
+            || rp.n_pairs != n_pairs
+            || rp.top_k != cfg.top_k
+            || m > scratch.max_m
+            || scratch.vocab != cfg.vocab
+        {
+            return Err(EngError::BadRequest(
+                "batched decode workspace geometry mismatch".to_owned(),
+            ));
+        }
+        self.upload_batched_decode_inputs(
+            cfg, parts, positions, embed_rows, conv_tails, rd, rp, scratch,
+        )?;
+        let (rings, tables, copies) = (
+            self.rel_rings.borrow(),
+            self.rel_tables.borrow(),
+            self.copies.borrow(),
+        );
+        let (bf16_cache, moe_cache, attn_status_buf) = (
+            self.bf16_cache.borrow(),
+            self.moe_cache.borrow(),
+            self.attn_status_buf.borrow(),
+        );
+        let vctx = PrefillVisitCtx {
+            proj: self,
+            cfg,
+            rd,
+            rp,
+            rings: &rings,
+            tables: &tables,
+            copies: &copies,
+            bf16_cache: &bf16_cache,
+            moe_cache: &moe_cache,
+            attn_status_buf: &attn_status_buf,
+            m,
+            first_pos_i32: 0,
+            initial_hist: 0,
+            prof: false,
+        };
+        let mut frame = self.ctx.frame();
+        let (cur_is_a, n_sealed) =
+            vctx.run_visits_with(&mut frame, |frame, visit, cur_is_a, n_sealed, bank_info| {
+                vctx.encode_attention_inputs_and_projs(
+                    frame, visit, cur_is_a, *n_sealed, bank_info,
+                )?;
+                vctx.encode_batched_decode_attn_body(
+                    frame,
+                    visit,
+                    cur_is_a,
+                    n_sealed,
+                    parts,
+                    positions,
+                    &scratch.pos_buf,
+                )?;
+                vctx.encode_mlp_and_router(frame, visit, cur_is_a, *n_sealed, bank_info)?;
+                vctx.encode_batched_decode_moe_body(frame, visit, cur_is_a, parts)
+            })?;
+        vctx.finish_batched_decode_head(
+            &mut frame,
+            cur_is_a,
+            n_sealed,
+            output_head_name,
+            &scratch.logits_buf,
+        )?;
+        frame.drain()?;
+        let mut pm = resident_prefill_profile::ResidentPrefillMetrics::default();
+        Self::verify_prefill_latches(&attn_status_buf, rd, &mut pm)?;
+        let raw = scratch.logits_buf.read(0, m * cfg.vocab * 4)?;
+        let floats: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        if floats.iter().any(|v| !v.is_finite()) {
+            return Err(EngError::Checkpoint(
+                "non-finite Inkling batched Metal logits".to_owned(),
+            ));
+        }
+        Ok(Some(
+            floats.chunks_exact(cfg.vocab).map(|c| c.to_vec()).collect(),
+        ))
     }
 }
 

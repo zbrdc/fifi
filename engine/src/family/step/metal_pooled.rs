@@ -741,14 +741,23 @@ pub(crate) trait SerialPartStepper: TokenStepper + 'static {
     fn live_device_bytes(&self) -> u64;
     fn vocab_rows(&self) -> usize;
 
+    /// Reports whether this stepper supports batched multi-part decode windows.
     fn batched(&self) -> bool {
         false
     }
 
+    /// Maximum rows passed to one `step_parts_logits` call.
     fn direct_window_rows(&self) -> usize {
         2
     }
 
+    /// Computes next-token logits for `parts` and `tokens` in one batched step.
+    ///
+    /// Implementers reject mismatched lengths, fewer than two parts, failed parts,
+    /// and parts at or past `part_cells` before mutating device state.
+    /// Sync host state for parts with unsynced device caches.
+    /// Advance part positions only after the step succeeds.
+    /// Mark affected parts failed after mid-step backend errors.
     fn step_parts_logits(
         &mut self,
         _parts: &mut [&mut Self::Part],
@@ -1165,6 +1174,18 @@ impl<S: SerialPartStepper> PartHost for SerialPartHost<S> {
             return Err(EngError::BadRequest(
                 "serial pooled batched window needs one token per part".to_owned(),
             ));
+        }
+        if parts.len() < 2 {
+            return Err(EngError::BadRequest(
+                "serial pooled batched window needs at least two parts".to_owned(),
+            ));
+        }
+        for part in parts.iter() {
+            if S::part_fed(part) >= S::part_cells(part) {
+                return Err(EngError::BadRequest(
+                    "serial pooled batched window part is at context ceiling".to_owned(),
+                ));
+            }
         }
         self.serial.step_mut().step_parts_logits(parts, tokens)
     }
@@ -3684,11 +3705,22 @@ mod tests {
         let mut host = SerialPartHost::new(serial, vec![0], 8, 1 << 30, ledger);
 
         assert!(!ExecutorOps::enforces_output_constraints(&host));
+        assert!(!host.batched());
+        assert!(!host.draws_on_device());
         assert_eq!(
             ExecutorOps::residency_degradation(&host).as_deref(),
             Some("fake_degraded")
         );
         assert!(ExecutorOps::accounting_slot(&host).is_none());
+
+        let mut host = host.with_batched_window(true);
+        assert!(!host.batched());
+        let mut p0 = host.new_part(4096).expect("p0");
+        let mut p0b = host.new_part(4096).expect("p0b");
+        assert!(
+            host.step_parts_logits(&mut [&mut p0, &mut p0b], &[1, 2])
+                .is_err()
+        );
 
         let mut p1 = host.new_part(4096).expect("p1");
         let mut p2 = host.new_part(4096).expect("p2");
@@ -3848,10 +3880,21 @@ mod tests {
         assert_eq!(host.direct_window_rows(), 4);
         if !enabled {
             let mut p0 = host.new_part(4096).expect("p0");
-            assert!(host.step_parts_logits(&mut [&mut p0], &[1]).is_err());
+            let mut p1 = host.new_part(4096).expect("p1");
+            assert!(
+                host.step_parts_logits(&mut [&mut p0, &mut p1], &[1, 2])
+                    .is_err()
+            );
         } else {
             let mut p0 = host.new_part(4096).expect("p0");
+            let mut p1 = host.new_part(4096).expect("p1");
             assert!(host.step_parts_logits(&mut [&mut p0], &[1, 2]).is_err());
+            assert!(host.step_parts_logits(&mut [&mut p0], &[1]).is_err());
+            p0.fed = 4096;
+            assert!(
+                host.step_parts_logits(&mut [&mut p0, &mut p1], &[1, 2])
+                    .is_err()
+            );
         }
 
         let tok = test_tokenizer(8);

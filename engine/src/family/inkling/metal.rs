@@ -192,6 +192,8 @@ pub(crate) struct MetalSafetensorsProjection {
     pub(super) attn_status_buf: RefCell<DeviceBuffer>,
     pub(super) resident_decode: RefCell<Option<super::metal_decode::InklingResidentDecode>>,
     pub(super) resident_prefill: RefCell<Option<super::metal_prefill::InklingResidentPrefill>>,
+    pub(super) batched_decode_scratch:
+        RefCell<Option<super::metal_prefill::InklingBatchedDecodeScratch>>,
     file_len: usize,
 }
 
@@ -238,6 +240,7 @@ impl MetalSafetensorsProjection {
             attn_status_buf: RefCell::new(attn_status_buf),
             resident_decode: RefCell::new(None),
             resident_prefill: RefCell::new(None),
+            batched_decode_scratch: RefCell::new(None),
             file_len: mapped_bytes.len(),
         })
     }
@@ -1365,6 +1368,60 @@ fn allocate_relative_rings(
     Ok(rings)
 }
 
+pub(super) fn validate_relative_part(
+    active_rings: &[RelativeRing],
+    rd_dims: Option<(Option<usize>, Option<usize>)>,
+    part: &MetalRelativePart,
+) -> Result<(), EngError> {
+    let n = active_rings.len();
+    if n == 0 || n != part.rings.len() || part.convs.len() != n {
+        return Err(EngError::BadRequest(format!(
+            "Inkling Metal part count mismatch: active {n}, rings {}, convs {}",
+            part.rings.len(),
+            part.convs.len()
+        )));
+    }
+    let head_bytes = super::metal_decode::SCONV_PAST
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("conv header byte overflow".to_owned()))?;
+    let head_dim = crate::kernels::metal::RELATIVE_HEAD_DIM;
+    for ((active, cand), conv) in active_rings
+        .iter()
+        .zip(part.rings.iter())
+        .zip(part.convs.iter())
+    {
+        if active.shape != cand.shape {
+            return Err(EngError::BadRequest(
+                "Inkling Metal part visit shape mismatch".to_owned(),
+            ));
+        }
+        let shape_kv = cand
+            .shape
+            .kv_heads
+            .checked_mul(head_dim)
+            .and_then(|w| w.checked_mul(head_bytes));
+        let kv_ok = shape_kv == Some(conv.k_hist.bytes())
+            && shape_kv == Some(conv.v_hist.bytes())
+            && rd_dims.is_none_or(|(rd_kv, _)| rd_kv == shape_kv);
+        let h_ok = match rd_dims {
+            Some((_, rd_h)) => {
+                rd_h == Some(conv.attn_hist.bytes()) && rd_h == Some(conv.mlp_hist.bytes())
+            }
+            None => {
+                conv.attn_hist.bytes() > 0
+                    && conv.attn_hist.bytes() == conv.mlp_hist.bytes()
+                    && conv.attn_hist.bytes().is_multiple_of(head_bytes)
+            }
+        };
+        if !kv_ok || !h_ok {
+            return Err(EngError::BadRequest(
+                "Inkling Metal part conv buffer size mismatch".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl MetalSafetensorsProjection {
     /// Allocates persistent Metal KV rings for every Inkling visit slot.
     pub(crate) fn init_relative_rings(
@@ -1483,18 +1540,10 @@ impl MetalSafetensorsProjection {
         let mut rd_opt = self.resident_decode.try_borrow_mut().map_err(|_| {
             EngError::BadRequest("Inkling resident decode already borrowed".to_owned())
         })?;
-        let n = active_rings.len();
-        if n == 0 || n != part.rings.len() || part.convs.len() != n {
-            return Err(EngError::BadRequest(format!(
-                "Inkling Metal part count mismatch: active {n}, rings {}, convs {}",
-                part.rings.len(),
-                part.convs.len()
-            )));
-        }
         let head_bytes = super::metal_decode::SCONV_PAST
             .checked_mul(4)
             .ok_or_else(|| EngError::BadRequest("conv header byte overflow".to_owned()))?;
-        let head_dim = crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let n = active_rings.len();
         let rd_dims = match rd_opt.as_ref() {
             Some(rd) if rd.n_visits == n && rd.visit_convs.len() == n => Some((
                 rd.kv_ch.checked_mul(head_bytes),
@@ -1513,40 +1562,7 @@ impl MetalSafetensorsProjection {
             }
             None => None,
         };
-        for ((active, cand), conv) in active_rings
-            .iter()
-            .zip(part.rings.iter())
-            .zip(part.convs.iter())
-        {
-            if active.shape != cand.shape {
-                return Err(EngError::BadRequest(
-                    "Inkling Metal part visit shape mismatch".to_owned(),
-                ));
-            }
-            let shape_kv = cand
-                .shape
-                .kv_heads
-                .checked_mul(head_dim)
-                .and_then(|w| w.checked_mul(head_bytes));
-            let kv_ok = shape_kv == Some(conv.k_hist.bytes())
-                && shape_kv == Some(conv.v_hist.bytes())
-                && rd_dims.is_none_or(|(rd_kv, _)| rd_kv == shape_kv);
-            let h_ok = match rd_dims {
-                Some((_, rd_h)) => {
-                    rd_h == Some(conv.attn_hist.bytes()) && rd_h == Some(conv.mlp_hist.bytes())
-                }
-                None => {
-                    conv.attn_hist.bytes() > 0
-                        && conv.attn_hist.bytes() == conv.mlp_hist.bytes()
-                        && conv.attn_hist.bytes().is_multiple_of(head_bytes)
-                }
-            };
-            if !kv_ok || !h_ok {
-                return Err(EngError::BadRequest(
-                    "Inkling Metal part conv buffer size mismatch".to_owned(),
-                ));
-            }
-        }
+        validate_relative_part(&active_rings, rd_dims, part)?;
         std::mem::swap(&mut *active_rings, &mut part.rings);
         if let Some(rd) = rd_opt.as_mut() {
             std::mem::swap(&mut rd.visit_convs, &mut part.convs);

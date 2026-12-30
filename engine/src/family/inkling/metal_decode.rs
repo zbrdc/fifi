@@ -143,7 +143,7 @@ fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-fn pack_conv_history(rows: &[Vec<f32>], width: usize) -> Vec<u8> {
+pub(super) fn pack_conv_history(rows: &[Vec<f32>], width: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; SCONV_PAST * width * 4];
     for (r, row) in rows.iter().take(SCONV_PAST).enumerate() {
         let base = r * width * 4;
@@ -331,7 +331,10 @@ impl InklingResidentDecode {
         }
     }
 
-    fn sync_convs_from_host(&mut self, tails: &[VisitConvTails<'_>]) -> Result<(), EngError> {
+    pub(super) fn sync_convs_from_host(
+        &mut self,
+        tails: &[VisitConvTails<'_>],
+    ) -> Result<(), EngError> {
         if tails.len() != self.n_visits {
             return Err(EngError::BadRequest(
                 "visit conv tail count mismatches resident decode".to_owned(),
@@ -562,7 +565,7 @@ impl MetalSafetensorsProjection {
         metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         cfg: &InklingDecodeConfig<'_>,
-        conv_tails: &[VisitConvTails<'_>],
+        conv_tails: Option<&[VisitConvTails<'_>]>,
         output_head_name: Option<&str>,
         mut load_vec: impl FnMut(&str, usize) -> Result<Vec<f32>, EngError>,
         mut load_row: impl FnMut(&str, usize, usize) -> Result<Vec<f32>, EngError>,
@@ -591,8 +594,10 @@ impl MetalSafetensorsProjection {
             let mut rd_opt = self.resident_decode.borrow_mut();
             let rd = rd_opt.as_mut().expect("resident decode initialized");
             n_pairs = rd.n_pairs;
-            if !rd.conv_synced {
-                rd.sync_convs_from_host(conv_tails)?;
+            if let Some(tails) = conv_tails
+                && !rd.conv_synced
+            {
+                rd.sync_convs_from_host(tails)?;
             }
             if let Some(head_name) = output_head_name
                 && !self.ensure_bf16_resident(metadata, file_bytes, head_name, cfg.vocab, h)?
@@ -658,7 +663,7 @@ impl MetalSafetensorsProjection {
                 metadata,
                 file_bytes,
                 cfg,
-                conv_tails,
+                Some(conv_tails),
                 Some(output_head_name),
                 load_vec,
                 load_row,
