@@ -18,6 +18,14 @@ pub fn env_allows_default_on(name: &str) -> bool {
     env_result_allows_default_on(std::env::var(name))
 }
 
+/// Reads `std::env::var(name)` once and returns `(enabled, raw)` via
+/// [`env_result_allows_default_on`].
+pub fn env_allows_default_on_with_raw(name: &str) -> (bool, Result<String, std::env::VarError>) {
+    let raw = std::env::var(name);
+    let enabled = env_result_allows_default_on(raw.clone());
+    (enabled, raw)
+}
+
 /// The pure `Result`-shaped core of [`env_allows_default_on`] keeps the default
 /// on for an absent variable. Non-UTF-8 and any set value resolve through
 /// [`env_allows_value`]. Switch helpers that receive an already-read env result
@@ -423,7 +431,18 @@ mod tests {
             }
             return;
         }
-        println!("default on child: {}", env_allows_default_on(NAME));
+        let (with_raw_on, _) = env_allows_default_on_with_raw(NAME);
+        let direct_on = env_allows_default_on(NAME);
+        assert_eq!(with_raw_on, direct_on);
+        println!("default on child: {direct_on}");
+    }
+
+    #[test]
+    fn env_allows_default_on_with_raw_returns_flag_and_raw_result() {
+        const NAME: &str = "FIFI_ENGINE_TEST_DEFAULT_ON";
+        let (enabled, raw) = env_allows_default_on_with_raw(NAME);
+        assert!(enabled);
+        assert_eq!(raw, Err(std::env::VarError::NotPresent));
     }
 
     #[test]

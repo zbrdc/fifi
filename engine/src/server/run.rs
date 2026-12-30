@@ -209,17 +209,15 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
         shutdown_signal()
     };
     // Boot lines for the warm-turn and seeded-retry flips share polarity with request paths.
-    log_env_flip(
-        "warm turns",
-        "ENGINESRV_WARM_TURNS",
-        crate::server::chat::warm_flag_on(),
-        std::env::var("ENGINESRV_WARM_TURNS"),
-    );
+    let (warm_on, warm_raw) = crate::server::chat::warm_flag_on_with_raw();
+    log_env_flip("warm turns", "ENGINESRV_WARM_TURNS", warm_on, warm_raw);
+    let (seed_on, seed_raw) =
+        crate::env_switch::env_allows_default_on_with_raw("ENGINESRV_SEED_RESENDS");
     log_env_flip(
         "seeded retries",
         "ENGINESRV_SEED_RESENDS",
-        crate::env_switch::env_allows_default_on("ENGINESRV_SEED_RESENDS"),
-        std::env::var("ENGINESRV_SEED_RESENDS"),
+        seed_on,
+        seed_raw,
     );
     // A cat for the human at a terminal; a piped or redirected log never sees one
     // (a launcher that allocates a pty still captures it).

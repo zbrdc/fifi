@@ -1004,6 +1004,18 @@ pub(crate) fn warm_flag_on() -> bool {
     crate::env_switch::env_allows_default_on(WARM_TURNS_VAR)
 }
 
+/// Reads the warm-turn switch once and returns `(enabled, raw)` for startup logging.
+pub(crate) fn warm_flag_on_with_raw() -> (bool, Result<String, std::env::VarError>) {
+    let (enabled, raw) = crate::env_switch::env_allows_default_on_with_raw(WARM_TURNS_VAR);
+    #[cfg(test)]
+    match TEST_WARM_TURNS.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return (true, raw),
+        -1 => return (false, raw),
+        _ => {}
+    }
+    (enabled, raw)
+}
+
 pub(super) fn refusal(error: SubmitError) -> ServerError {
     match error {
         SubmitError::QueueFull => ServerError::Overloaded("the engine queue is full".to_string()),
