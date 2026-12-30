@@ -217,45 +217,17 @@ async fn serve_pinned() -> (
     (engine, address, server)
 }
 
-/// The opt-in serving path end to end: `INFERENCE_FLASH_NEXT_GGUF_SERVE=1`, the real server on a
-/// loopback port, the pinned GGUF, and a greedy continuation checked against the host oracle's ids
-/// (three for the pinned oracle: `5854, 11, 59710`, the text `_len, eos`).
+/// Shared HTTP smoke runner over the pinned GGUF checkpoint.
 ///
-/// Route: `POST /v1/completions` is the one route whose prompt the tokenizer "encodes as written:
-/// no chat template, no start token" (`completions.rs`), so the engine consumes exactly the bare
-/// ids `9707, 11, 1879`. `/v1/chat/completions` and `/v1/messages` render the chat template, and
-/// a route that prepended a start token would be wrong for this check in the same way: every added
-/// id moves the first logits off the oracle's.
+/// Route: `POST /v1/completions` encodes the prompt as written (`completions.rs`), so the engine
+/// consumes bare ids `9707, 11, 1879`. Both prompt and continuation ids are read through
+/// `POST /v1/token/encode` and compared against the host oracle named by
+/// `FIFI_FLASH_GGUF_HOST_ORACLE` (or `FIFI_FLASH_GGUF_SMOKE_EXPECTED`, default `5854,11,59710`).
 ///
-/// Ids: both lists are read through the engine's own `POST /v1/token/encode`. The prompt is
-/// encoded before the request (a tokenizer mismatch fails there, by name); the completion's text
-/// is encoded after it, which is exact for this continuation because its text `_len, eos`
-/// re-encodes to the same three ids (59710 is the ordinary text token ` eos`, not a special
-/// token). `logprobs` is not served on this route.
-///
-/// What the two lists are compared with is the host oracle file named by `FIFI_FLASH_GGUF_HOST_ORACLE`
-/// when there is one: its `prompt` (the prompt text must encode to exactly these ids) and its
-/// `greedy` tokens, as many as the request asks for. Its content hash must be the pinned oracle's,
-/// or the one `FIFI_FLASH_GGUF_HOST_ORACLE_SHA256` names. The full-model probe reads that file the
-/// same way, so one oracle serves the probe and the smoke.
-///
-/// Inputs: `FIFI_FLASH_GGUF_MODEL_DIR` (the GGUF shards), `FIFI_FLASH_GGUF_TOKENIZER_DIR` (the
-/// tokenizer files AND a `download-manifest.json` with the four pinned entries: the GGUF start
-/// keeps the pack's manifest rule and refuses, with the lookup's own message, without one),
-/// optional `FIFI_FLASH_GGUF_SMOKE_PROMPT` (default `.Q, input`, the pinned oracle's prompt),
-/// `FIFI_FLASH_GGUF_SMOKE_EXPECTED` (default `5854,11,59710`; only the reference when no oracle
-/// file is named) and `FIFI_FLASH_GGUF_SMOKE_CONTEXT` (default 64).
-///
-/// The switch is read from the process environment when the start captures `FlashEnv`. A test does
-/// not write that environment, so the runner sets `INFERENCE_FLASH_NEXT_GGUF_SERVE=1`, and without
-/// it this test fails by name rather than through a start refusal that would hide the cause.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the pinned Flash-Next GGUF, its tokenizer files with a download manifest, and an admitted CUDA device"]
-async fn flash_next_gguf_http_smoke_greedy_matches_host() {
-    assert!(
-        matches!(FlashEnv::capture().gguf_serve(), Ok(true)),
-        "{SWITCH} must be set to 1 in the environment this test runs in"
-    );
+/// Inputs: `FIFI_FLASH_GGUF_MODEL_DIR`, `FIFI_FLASH_GGUF_TOKENIZER_DIR`, optional
+/// `FIFI_FLASH_GGUF_SMOKE_PROMPT`, `FIFI_FLASH_GGUF_SMOKE_EXPECTED`, and
+/// `FIFI_FLASH_GGUF_SMOKE_CONTEXT` (default `64`).
+async fn run_flash_next_gguf_http_smoke(label: &str) {
     let prompt = std::env::var(PROMPT).unwrap_or(".Q, input".to_string());
     let reference = Reference::from_env().unwrap_or_else(|| Reference {
         prompt: PROMPT_IDS.to_vec(),
@@ -276,9 +248,7 @@ async fn flash_next_gguf_http_smoke_greedy_matches_host() {
         .unwrap_or("")
         .to_string();
     let generated = encode(address, &text).await;
-    println!(
-        "flash-next gguf http smoke: prompt {prompt:?} -> {prompt_ids:?}; generated {generated:?} text {text:?}"
-    );
+    println!("{label}: prompt {prompt:?} -> {prompt_ids:?}; generated {generated:?} text {text:?}");
     server.abort();
     let _ = engine.shutdown();
     assert_eq!(
@@ -289,6 +259,39 @@ async fn flash_next_gguf_http_smoke_greedy_matches_host() {
         generated, reference.greedy,
         "the greedy continuation (text {text:?})"
     );
+}
+
+/// The opt-in legacy serving path end to end: `INFERENCE_FLASH_NEXT_GGUF_SERVE=1`.
+///
+/// The switch is read when startup captures `FlashEnv`, so this test requires it in the runner
+/// environment and fails by name when unset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned Flash-Next GGUF, its tokenizer files with a download manifest, and an admitted CUDA device"]
+async fn flash_next_gguf_http_smoke_greedy_matches_host() {
+    assert!(
+        matches!(FlashEnv::capture().gguf_serve(), Ok(true)),
+        "{SWITCH} must be set to 1 in the environment this test runs in"
+    );
+    run_flash_next_gguf_http_smoke("flash-next gguf http smoke").await;
+}
+
+/// Shared `LoopStep` counterpart of [`flash_next_gguf_http_smoke_greedy_matches_host`].
+///
+/// Requires `FIFI_QWEN4_LOOP_STEP=1` so `flash_next::factory` routes the pinned GGUF checkpoint
+/// through `start_qwen4_loop_step` rather than the legacy driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires FIFI_QWEN4_LOOP_STEP=1, the pinned Flash-Next GGUF, its tokenizer files with a download manifest, and an admitted CUDA device"]
+async fn flash_next_gguf_loop_step_http_smoke_greedy_matches_host() {
+    let env_name = crate::family::qwen::flash_next::cuda_loop_step::LOOP_STEP_ENV;
+    assert_eq!(
+        crate::family::qwen::flash_next::cuda_loop_step::read_loop_step_env()
+            .expect("valid UTF-8 FIFI_QWEN4_LOOP_STEP")
+            .as_deref()
+            .map(str::trim),
+        Some("1"),
+        "{env_name} must be set to 1 in the environment this test runs in"
+    );
+    run_flash_next_gguf_http_smoke("flash-next gguf loop_step http smoke").await;
 }
 
 #[test]
