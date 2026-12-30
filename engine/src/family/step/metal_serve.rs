@@ -702,7 +702,8 @@ where
         stages.begin("warming Metal pipelines");
         let pooled_meta = pooled_max_seqs.map(|_| {
             (
-                runner.state_layout().clone(),
+                runner.snapshot_shape().clone(),
+                runner.state_layout().rows(),
                 runner.weights_hex().to_owned(),
                 runner.kv_format_tag(),
                 runner.supports_full_kv_snapshot(),
@@ -745,11 +746,12 @@ where
                 MetalPartHost::new(exec, eos, sampler_vocab, cache_rows, Arc::clone(&ledger))
                     .with_batched_window(batched_window);
             if let Some(limits) = reuse_limits
-                && let Some((state_layout, weights_hex, kv_fmt_tag, supports_full_kv)) = pooled_meta
+                && let Some((snapshot_shape, state_rows, weights_hex, kv_fmt_tag, supports_full_kv)) =
+                    pooled_meta
                 && supports_full_kv
             {
                 let full_numeric = metal_numeric_path_with_kv(&numeric_path, kv_fmt_tag);
-                let mut reuse = crate::family::step::state_disk::HostSnapshotReuse::open_explicit_with_min_disk_entries(
+                let mut reuse = crate::family::step::state_disk::HostSnapshotReuse::open_explicit_with_shape_and_min_disk_entries(
                     label,
                     family_dir,
                     adapter,
@@ -758,7 +760,8 @@ where
                     true,
                     weights_hex,
                     &text_identity,
-                    &state_layout,
+                    snapshot_shape,
+                    state_rows,
                     full_numeric,
                     limits,
                     34,

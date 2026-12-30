@@ -3224,8 +3224,45 @@ impl HostSnapshotReuse {
         limits: StoreLimits,
         min_disk_entries: usize,
     ) -> Result<Self, EngError> {
+        let shape = SnapshotShape::from_layout(layout, 0)?;
+        Self::open_explicit_with_shape_and_min_disk_entries(
+            label,
+            family_dir,
+            adapter,
+            backend_tag,
+            kv_cache,
+            prefix_reuse,
+            weights_hex,
+            text_identity,
+            shape,
+            layout.rows(),
+            numeric_path,
+            limits,
+            min_disk_entries,
+        )
+    }
+
+    /// Opens an explicit-opt-in [`HostSnapshotReuse`] for a precomputed [`SnapshotShape`] and
+    /// maximum position count `longest`. Callers with extended `extra_fixed` trailers pass
+    /// `runner.snapshot_shape().clone()` so RAM and disk shapes match exported snapshots.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_explicit_with_shape_and_min_disk_entries(
+        label: &'static str,
+        family_dir: &'static str,
+        adapter: &'static str,
+        backend_tag: &'static str,
+        kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+        prefix_reuse: bool,
+        weights_hex: String,
+        text_identity: &crate::tokenizer::TokenizerIdentity,
+        shape: SnapshotShape,
+        longest: usize,
+        numeric_path: String,
+        limits: StoreLimits,
+        min_disk_entries: usize,
+    ) -> Result<Self, EngError> {
         let env = crate::family::kv_disk::KvEnv::from_process().for_family(family_dir);
-        Self::open_explicit_with_env_and_min_disk_entries(
+        Self::open_explicit_with_env_shape_and_min_disk_entries(
             label,
             adapter,
             backend_tag,
@@ -3233,7 +3270,8 @@ impl HostSnapshotReuse {
             prefix_reuse,
             weights_hex,
             text_identity,
-            layout,
+            shape,
+            longest,
             numeric_path,
             limits,
             min_disk_entries,
@@ -3241,6 +3279,7 @@ impl HostSnapshotReuse {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn open_explicit_with_env_and_min_disk_entries(
         label: &'static str,
@@ -3257,7 +3296,39 @@ impl HostSnapshotReuse {
         env: &crate::family::kv_disk::KvEnv,
     ) -> Result<Self, EngError> {
         let shape = SnapshotShape::from_layout(layout, 0)?;
-        let longest = layout.rows();
+        Self::open_explicit_with_env_shape_and_min_disk_entries(
+            label,
+            adapter,
+            backend_tag,
+            kv_cache,
+            prefix_reuse,
+            weights_hex,
+            text_identity,
+            shape,
+            layout.rows(),
+            numeric_path,
+            limits,
+            min_disk_entries,
+            env,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_explicit_with_env_shape_and_min_disk_entries(
+        label: &'static str,
+        adapter: &'static str,
+        backend_tag: &'static str,
+        kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+        prefix_reuse: bool,
+        weights_hex: String,
+        text_identity: &crate::tokenizer::TokenizerIdentity,
+        shape: SnapshotShape,
+        longest: usize,
+        numeric_path: String,
+        limits: StoreLimits,
+        min_disk_entries: usize,
+        env: &crate::family::kv_disk::KvEnv,
+    ) -> Result<Self, EngError> {
         let mut effective_limits = if prefix_reuse {
             limits
         } else {
@@ -6529,5 +6600,194 @@ mod tests {
         .expect("fallback disk open succeeds");
         assert!(!fallback.has_disk_tier());
         assert_eq!(fallback.prefix_limits().entries, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_explicit_with_shape_preserves_extra_fixed_tail_on_ram_and_disk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::family::step::snapshot::{host_ple_tail_bytes, pack_host_ple_tail};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("kv-ple");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let layout = StepStateLayout::builder(2_048)
+            .push_attention(AttentionSpec::uniform(
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            ))
+            .position_encoding(test_position())
+            .finalize()
+            .unwrap();
+        let tail = pack_host_ple_tail(&[11, 29], &[0.5f32, -1.0, 2.25, 0.0, 3.5, -4.0, 1.0, 0.25])
+            .expect("pack ple tail");
+        let tail_bytes = host_ple_tail_bytes(8).expect("ple tail bytes");
+        assert_eq!(tail.len(), tail_bytes);
+        let base_shape = SnapshotShape::from_layout(&layout, 0).expect("base shape");
+        let ple_shape = base_shape
+            .clone()
+            .with_extra_fixed_tail(tail_bytes)
+            .expect("ple shape");
+        assert!(base_shape.extra_fixed.is_none());
+        assert_eq!(ple_shape.extra_fixed, Some(tail_bytes));
+
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [3u8; 32],
+            chat_template_jinja: [2u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        let env_on = crate::family::kv_disk::KvEnv {
+            dir: Some(cache_dir.display().to_string()),
+            quota: Some("1073741824".to_owned()),
+            host_bytes: None,
+            switch: Some("1".to_owned()),
+            xdg_cache_home: None,
+            home: None,
+            family_dir: "flash_next",
+        };
+        let limits = StoreLimits {
+            roots: 2,
+            entries: 4,
+        };
+        let prefix_len = MIN_POSITIONS + 8;
+        let prompt: Vec<u32> = (0..prefix_len + 4).map(|i| (i % 31 + 1) as u32).collect();
+        let key = &prompt[..prefix_len + 1];
+
+        let mut payload = vec![0x3cu8; ple_shape.bytes(prefix_len).expect("ple bytes")];
+        payload[..tail.len()].copy_from_slice(&tail);
+        let snap_with_tail =
+            StateSnapshot::from_parts(ple_shape.clone(), prefix_len, payload).expect("ple snap");
+        let snap_without_tail = StateSnapshot::from_parts(
+            base_shape.clone(),
+            prefix_len,
+            vec![0x11u8; base_shape.bytes(prefix_len).expect("base bytes")],
+        )
+        .expect("base snap");
+
+        crate::family::kv_disk::with_test_probe_rate(
+            crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+            || {
+                let mut writer =
+                    HostSnapshotReuse::open_explicit_with_env_shape_and_min_disk_entries(
+                        "flash_next",
+                        "step.flash_next.metal",
+                        "metal",
+                        None,
+                        true,
+                        "ab".repeat(32),
+                        &text_id,
+                        ple_shape.clone(),
+                        layout.rows(),
+                        "metal;kv=f16".to_owned(),
+                        limits,
+                        34,
+                        &env_on,
+                    )
+                    .expect("writer open");
+                assert!(writer.has_disk_tier());
+                assert_eq!(writer.prefix_limits().entries, 34);
+                assert_eq!(writer.shape.extra_fixed, Some(tail_bytes));
+
+                {
+                    let parts = writer.disk_parts(None).expect("disk parts");
+                    assert!(parts.family.view(&snap_with_tail).is_some());
+                    assert!(parts.family.view(&snap_without_tail).is_none());
+                }
+
+                let mut session = DecodeSession::default();
+                session.apply_restored_prefix(key);
+                assert!(
+                    writer
+                        .save(
+                            &session,
+                            prefix_len,
+                            key,
+                            SaveKind::Tip,
+                            "flash_next",
+                            || { Ok(snap_with_tail.clone()) }
+                        )
+                        .expect("save ple tip")
+                );
+                let mut restored_ram = None;
+                let got_ram = writer
+                    .restore(&mut session, &prompt, |snap| {
+                        restored_ram = Some(snap.clone());
+                        Ok(())
+                    })
+                    .expect("ram restore");
+                assert_eq!(got_ram, key.len());
+                let ram_snap = restored_ram.expect("ram snap");
+                assert_eq!(ram_snap.shape().extra_fixed, Some(tail_bytes));
+                assert_eq!(&ram_snap.buffer()[..tail.len()], tail.as_slice());
+
+                writer.spill_entry_now(key, SaveKind::Tip);
+                writer.background_drain();
+                drop(writer);
+
+                let mut reader =
+                    HostSnapshotReuse::open_explicit_with_env_shape_and_min_disk_entries(
+                        "flash_next",
+                        "step.flash_next.metal",
+                        "metal",
+                        None,
+                        true,
+                        "ab".repeat(32),
+                        &text_id,
+                        ple_shape.clone(),
+                        layout.rows(),
+                        "metal;kv=f16".to_owned(),
+                        limits,
+                        34,
+                        &env_on,
+                    )
+                    .expect("reader open");
+                assert!(reader.has_disk_tier());
+                let mut restored_disk = None;
+                let got_disk = reader
+                    .restore(&mut session, &prompt, |snap| {
+                        restored_disk = Some(snap.clone());
+                        Ok(())
+                    })
+                    .expect("disk restore");
+                assert_eq!(got_disk, key.len());
+                let disk_snap = restored_disk.expect("disk snap");
+                assert_eq!(disk_snap.shape().extra_fixed, Some(tail_bytes));
+                assert_eq!(&disk_snap.buffer()[..tail.len()], tail.as_slice());
+                drop(reader);
+
+                let mut wrong_shape =
+                    HostSnapshotReuse::open_explicit_with_env_shape_and_min_disk_entries(
+                        "flash_next",
+                        "step.flash_next.metal",
+                        "metal",
+                        None,
+                        true,
+                        "ab".repeat(32),
+                        &text_id,
+                        base_shape,
+                        layout.rows(),
+                        "metal;kv=f16".to_owned(),
+                        limits,
+                        34,
+                        &env_on,
+                    )
+                    .expect("wrong shape open");
+                assert!(wrong_shape.has_disk_tier());
+                assert_eq!(
+                    wrong_shape
+                        .restore(&mut session, &prompt, |_| Ok(()))
+                        .expect("wrong shape restore"),
+                    0
+                );
+            },
+        );
     }
 }

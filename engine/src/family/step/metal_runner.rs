@@ -2622,6 +2622,7 @@ impl MetalStepRunner {
         self.ngram.is_none()
             && !self.is_derived_enabled()
             && self.state.supports_metal_snapshot()
+            && !self.state.has_indexer()
             && self.state.running().next().is_none()
     }
 

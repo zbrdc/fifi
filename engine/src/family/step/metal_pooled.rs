@@ -4170,14 +4170,26 @@ mod tests {
 
     #[test]
     fn metal_batched_window_matches_solo_gated_sparse() {
+        use crate::family::session_park::SessionParkConfig;
+
         let ctx = 3 * INITIAL_CELLS;
         let dir = tempfile::tempdir().expect("tempdir");
         let model = dir.path().join("gated-sparse-window.gguf");
 
         let (off_runner, vocab) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, false);
         assert!(
-            !off_runner.supports_full_kv_snapshot(),
-            "QSA sparse runner must keep full-KV snapshots disabled"
+            off_runner.supports_full_kv_snapshot(),
+            "QSA sparse runner must support full-KV snapshots"
+        );
+        assert!(
+            !off_runner.supports_session_park(),
+            "QSA sparse runner must keep session park disabled"
+        );
+        assert!(
+            off_runner
+                .open_session_park_store(SessionParkConfig::default())
+                .is_err(),
+            "QSA sparse runner must refuse SessionParkStore"
         );
         let mut off_host = wrap_runner(off_runner, ctx);
         assert!(!off_host.batched(), "default-off host must stay unbatched");
@@ -4380,13 +4392,17 @@ mod tests {
         let (ngram_runner, vocab) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
         assert!(ngram_runner.has_ngram());
         assert!(ngram_runner.supports_batched_window());
-        assert!(!ngram_runner.supports_full_kv_snapshot());
+        assert!(ngram_runner.supports_full_kv_snapshot());
+        assert!(!ngram_runner.supports_session_park());
+        assert!(
+            ngram_runner
+                .open_session_park_store(crate::family::session_park::SessionParkConfig::default())
+                .is_err(),
+            "QSA + n-gram PLE runner must refuse SessionParkStore"
+        );
         assert!(!ngram_runner.supports_embed_rows());
-        assert!(matches!(
-            ngram_runner.export_snapshot(0),
-            Err(EngError::BadRequest(_))
-        ));
-        assert!(matches!(ngram_runner.keep(0), Err(EngError::BadRequest(_))));
+        assert!(ngram_runner.export_snapshot(0).is_ok());
+        assert!(ngram_runner.keep(0).is_ok());
         assert!(
             ngram_runner.part_bytes_at(INITIAL_CELLS) > plain_bytes,
             "part_bytes_at must account for per-session n-gram ring"
@@ -4883,9 +4899,24 @@ mod tests {
         );
         ng_host = ng_host.with_snapshot_reuse(ng_reuse);
         assert!(
+            ng_host.prefix_store_active(),
+            "prefix_store_active must be true when supports_full_kv_snapshot() holds"
+        );
+        ng_host
+            .serial
+            .step_mut()
+            .runner_mut()
+            .set_derived_ring_rows_for_test(Some(16));
+        assert!(!ng_host.runner().supports_full_kv_snapshot());
+        assert!(
             !ng_host.prefix_store_active(),
             "prefix_store_active must stay false when supports_full_kv_snapshot() is false"
         );
+        ng_host
+            .serial
+            .step_mut()
+            .runner_mut()
+            .set_derived_ring_rows_for_test(None);
         let mut stolen_ng = ng_part.ngram.take().expect("take ng");
         ng_host.sync_for_reclaim().expect("ng sync");
         drop(ng_part);
@@ -5239,5 +5270,206 @@ mod tests {
         muse.set_derived_ring_rows_for_test(Some(16));
         assert!(!muse.supports_session_park());
         assert!(muse.open_session_park_store(cfg).is_err());
+    }
+
+    #[test]
+    fn metal_pooled_gated_sparse_ngram_ple_full_kv_disk_restart_and_batched_window_parity() {
+        use crate::family::step::snapshot::SnapshotShape;
+
+        let ctx = 4 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("gated-sparse-ngram-disk.gguf");
+        let disk_dir = dir.path().join("kv-disk");
+        let kv_cfg = crate::family::kv_disk::KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(disk_dir.clone()),
+            quota_bytes: Some(1 << 30),
+        };
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            chat_template_jinja: [3u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        let weights_hex = "cafebabe".repeat(8);
+        let limits = StoreLimits {
+            roots: 4,
+            entries: 34,
+        };
+        let prefix_len = crate::family::kv_disk::MIN_POSITIONS + 16;
+
+        let (probe_runner, vocab) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
+        assert!(probe_runner.supports_full_kv_snapshot());
+        assert!(!probe_runner.supports_session_park());
+        assert!(probe_runner.snapshot_shape().extra_fixed.is_some());
+        let bare_shape =
+            SnapshotShape::from_layout(probe_runner.state_layout(), 0).expect("bare shape");
+        assert!(
+            probe_runner.snapshot_shape().extra_fixed.unwrap_or(0)
+                > bare_shape.extra_fixed.unwrap_or(0),
+            "snapshot_shape must include n-gram PLE trailer beyond state_layout extra_fixed"
+        );
+        drop(probe_runner);
+
+        let prompt_a_prefix: Vec<u32> = (0..prefix_len)
+            .map(|i| ((i * 5 + 1) % (vocab - 2) + 1) as u32)
+            .collect();
+        let mut prompt_a_ext = prompt_a_prefix.clone();
+        prompt_a_ext.extend_from_slice(&[3, 7, 11, 15]);
+        let prompt_b: Vec<u32> = (0..12)
+            .map(|i| ((i * 7 + 3) % (vocab - 2) + 1) as u32)
+            .collect();
+        let prompt_c: Vec<u32> = (0..8)
+            .map(|i| ((i * 3 + 5) % (vocab - 2) + 1) as u32)
+            .collect();
+        let prompts = [&prompt_a_ext, &prompt_b, &prompt_c];
+
+        let mut solo_toks = Vec::with_capacity(3);
+        for prompt in prompts {
+            let (mut r, _) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
+            r.feed_tokens(&prompt[..prompt.len() - 1], 0)
+                .expect("solo feed");
+            let mut next = *prompt.last().unwrap();
+            let mut emitted = Vec::with_capacity(3);
+            for step_i in 0..3 {
+                let logits = r
+                    .decode_logits(next, prompt.len() - 1 + step_i)
+                    .expect("solo logits");
+                next = argmax(&logits);
+                emitted.push(next);
+            }
+            solo_toks.push(emitted);
+        }
+
+        let open_reuse = |shape: SnapshotShape, longest: usize| {
+            crate::family::kv_disk::with_test_probe_rate(
+                crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+                || {
+                    HostSnapshotReuse::open_explicit_with_shape_and_min_disk_entries(
+                        "gated_sparse_ngram_disk_test",
+                        "flash_next",
+                        "step.flash_next.metal",
+                        "metal",
+                        Some(&kv_cfg),
+                        true,
+                        weights_hex.clone(),
+                        &text_id,
+                        shape,
+                        longest,
+                        "gated-sparse-ngram-f16".into(),
+                        limits,
+                        34,
+                    )
+                },
+            )
+            .expect("open disk reuse")
+        };
+
+        {
+            let (runner, _) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
+            let reuse = open_reuse(
+                runner.snapshot_shape().clone(),
+                runner.state_layout().rows(),
+            );
+            assert!(reuse.has_disk_tier(), "disk tier must be active");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&disk_dir)
+                    .expect("stat kv-disk")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "kv-disk must be owner-only");
+            }
+            let host = wrap_runner(runner, ctx).with_snapshot_reuse(reuse);
+            let (mut pooled, mut s0) = open_metal_pooled_sessions(host, 2, false).expect("writer");
+            assert!(pooled.has_disk_tier());
+            pooled.set_tenant_scope(Some("tenant-a"));
+            pooled.reset(&mut s0).expect("reset writer");
+            pooled.prefill(&mut s0, &prompt_a_prefix).expect("prefill");
+            assert!(
+                pooled
+                    .save_prefix(&s0, &prompt_a_prefix, SaveKind::Tip)
+                    .expect("save tip"),
+                "expected disk-backed QSA+PLE tip snapshot save"
+            );
+            pooled.background_drain();
+            assert!(!pooled.background_pending());
+        }
+        let persisted_files = std::fs::read_dir(&disk_dir)
+            .expect("read kv-disk")
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.file_name() != "LOCK")
+            .count();
+        assert!(persisted_files > 0, "kv-disk must hold persisted files");
+
+        let tok = test_tokenizer(vocab);
+        let (runner, _) = open_synthetic_gated_sparse_runner(&model, ctx, 4, false, true);
+        let reuse = open_reuse(
+            runner.snapshot_shape().clone(),
+            runner.state_layout().rows(),
+        );
+        assert!(reuse.has_disk_tier());
+        let host = wrap_runner(runner, ctx)
+            .with_snapshot_reuse(reuse)
+            .with_batched_window(true);
+        assert!(host.batched());
+        let (mut pooled, mut s0) = open_metal_pooled_sessions(host, 3, false).expect("reader");
+        let mut s1 = pooled.new_session().expect("s1");
+        let mut s2 = pooled.new_session().expect("s2");
+
+        pooled.set_tenant_scope(Some("tenant-b"));
+        pooled.reset(&mut s0).expect("reset tenant-b");
+        assert_eq!(
+            pooled
+                .restore_prefix(&mut s0, &prompt_a_ext)
+                .expect("tenant-b restore"),
+            0,
+            "tenant-b must miss tenant-a disk prefix"
+        );
+
+        pooled.set_tenant_scope(Some("tenant-a"));
+        pooled.reset(&mut s0).expect("reset tenant-a");
+        let covered = pooled
+            .restore_prefix(&mut s0, &prompt_a_ext)
+            .expect("tenant-a disk restore");
+        assert_eq!(covered, prompt_a_prefix.len());
+        assert_eq!(
+            pooled.prefix_report().expect("report").tier.source,
+            crate::sched::job::PrefixSource::Disk
+        );
+        pooled
+            .prefill(&mut s0, &prompt_a_ext[covered..])
+            .expect("prefill s0 tail");
+        pooled.reset(&mut s1).expect("reset s1");
+        pooled.prefill(&mut s1, &prompt_b).expect("prefill s1");
+        pooled.reset(&mut s2).expect("reset s2");
+        pooled.prefill(&mut s2, &prompt_c).expect("prefill s2");
+
+        let mut g0 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+        let mut g1 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+        let mut g2 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+        let expected_steps: Vec<[u32; 3]> = (0..3)
+            .map(|s| [solo_toks[0][s], solo_toks[1][s], solo_toks[2][s]])
+            .collect();
+        let mut sessions = [&mut s0, &mut s1, &mut s2];
+        for (step_i, expected_row) in expected_steps.iter().enumerate() {
+            let mut gens = [&mut g0, &mut g1, &mut g2];
+            let out = pooled
+                .decode_window(&mut sessions, &mut gens)
+                .expect("decode_window after QSA+PLE disk restore");
+            assert_eq!(out.len(), 3);
+            for (row_idx, (row, &expected_tok)) in out.into_iter().zip(expected_row).enumerate() {
+                assert_eq!(
+                    row.expect("window row ok").tokens,
+                    vec![expected_tok],
+                    "gated-sparse ngram disk+window step={step_i} row={row_idx}"
+                );
+            }
+        }
     }
 }

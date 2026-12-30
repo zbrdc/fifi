@@ -1153,6 +1153,11 @@ impl State<crate::kernels::metal::DeviceBuffer> {
         })
     }
 
+    /// Reports whether any attention visit carries a QSA sparse indexer.
+    pub(crate) fn has_indexer(&self) -> bool {
+        self.visit_meta.iter().any(|spec| spec.indexer.is_some())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn export_metal_plane(
         buf: &crate::kernels::metal::DeviceBuffer,
@@ -1532,7 +1537,7 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                 "metal session park: block_tokens must be positive".to_owned(),
             ));
         }
-        if !self.supports_metal_snapshot() {
+        if !self.supports_metal_snapshot() || self.has_indexer() {
             return Err(EngError::BadRequest(
                 "metal session park: unsupported KV format, indexer, transform, or derived ring"
                     .to_owned(),
