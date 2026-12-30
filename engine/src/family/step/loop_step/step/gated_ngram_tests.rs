@@ -1239,7 +1239,15 @@ fn loop_step_qwen4_gated_sparse_ngram_matches_host_reference() {
     assert!(step.put_back(&over_rows).is_err());
     assert!(step.keep(CACHE_ROWS + 1).is_err());
     assert!(step.step_state_if_hot().is_none());
-    assert!(step.export_snapshot(4).is_err());
+    assert!(!step.ensure_async_h2d_ready().expect("async h2d check"));
+    assert!(step.supports_full_snapshot());
+    assert_eq!(
+        step.snapshot_shape().extra_fixed,
+        Some(
+            step.state.raw_rings_opt().map_or(0, |b| b.bytes())
+                + step.ngram.as_ref().expect("ngram").kept_bytes() as usize
+        )
+    );
     assert_eq!(
         step.state.epoch(),
         epoch_before,
@@ -1250,6 +1258,7 @@ fn loop_step_qwen4_gated_sparse_ngram_matches_host_reference() {
         ng.stage_tokens(&[99]);
     }
     step.put_back(&kept_at_4).expect("put_back kept_at_4");
+    let mut snap_at_4 = None;
     for (pos, &tok) in tokens.iter().enumerate().skip(4) {
         let row = &embeds[pos * WIDTH..(pos + 1) * WIDTH];
         step.decode_with_ngram_token(row, pos, tok)
@@ -1262,6 +1271,91 @@ fn loop_step_qwen4_gated_sparse_ngram_matches_host_reference() {
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>(),
             "keep/put_back replay did not produce bit-identical logits at pos {pos}"
+        );
+        if pos == 4 {
+            snap_at_4 = Some(step.export_snapshot(5).expect("export_snapshot at 5"));
+        }
+    }
+
+    // 3d. Full StateSnapshot export/import round-trip and fail-closed PLE trailer validation.
+    let snap_at_5 = snap_at_4.expect("snap_at_5 captured");
+    let epoch_snap = step.state.epoch();
+    let ng_tail_len = step.ngram.as_ref().expect("ngram").kept_bytes() as usize;
+    let base_extra = step.state.raw_rings_opt().map_or(0, |b| b.bytes());
+    let tail_off =
+        snap_at_5.shape.ring.unwrap_or(0) + snap_at_5.shape.record.unwrap_or(0) + base_extra;
+    let mut missing_extra = snap_at_5.clone();
+    missing_extra.shape.extra_fixed = None;
+    assert!(step.import_snapshot(&missing_extra, None).is_err());
+    let mut short_extra = snap_at_5.clone();
+    short_extra.shape.extra_fixed = Some(base_extra + ng_tail_len - 1);
+    assert!(step.import_snapshot(&short_extra, None).is_err());
+    let mut bad_snap_hist = snap_at_5.clone();
+    let mut hist_data = (*bad_snap_hist.data).clone();
+    hist_data[tail_off..tail_off + 4].copy_from_slice(&3u32.to_le_bytes());
+    bad_snap_hist.data = std::rc::Rc::new(hist_data);
+    assert!(step.import_snapshot(&bad_snap_hist, None).is_err());
+    let mut bad_snap_nan = snap_at_5.clone();
+    let mut nan_data = (*bad_snap_nan.data).clone();
+    nan_data[tail_off + hdr..tail_off + hdr + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    bad_snap_nan.data = std::rc::Rc::new(nan_data);
+    assert!(step.import_snapshot(&bad_snap_nan, None).is_err());
+    let mut bad_snap_inf = snap_at_5.clone();
+    let mut inf_data = (*bad_snap_inf.data).clone();
+    inf_data[tail_off + hdr..tail_off + hdr + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    bad_snap_inf.data = std::rc::Rc::new(inf_data);
+    assert!(step.import_snapshot(&bad_snap_inf, None).is_err());
+    assert!(step.warm_kept_from_snapshot(&bad_snap_hist).is_err());
+    assert!(step.warm_kept_from_snapshot(&bad_snap_nan).is_err());
+    assert!(step.warm_kept_from_snapshot(&bad_snap_inf).is_err());
+    assert_eq!(
+        step.state.epoch(),
+        epoch_snap,
+        "rejected import_snapshot must not advance state epoch"
+    );
+    // Warming RAM PrefixStore from a disk snapshot splits raw_rings and n-gram PLE trailer into
+    // separate Kept parts matching keep() verbatim.
+    let warmed = step
+        .warm_kept_from_snapshot(&snap_at_5)
+        .expect("warm_kept_from_snapshot");
+    let expected_parts = step.state.running().count() + 1;
+    assert_eq!(warmed.parts.len(), expected_parts);
+    assert_eq!(warmed.bytes(), step.kept_bytes());
+    if let Some(ng) = &step.ngram {
+        ng.stage_tokens(&[99]);
+    }
+    step.put_back(&warmed).expect("put_back warmed kept");
+    for (pos, &tok) in tokens.iter().enumerate().skip(5) {
+        let row = &embeds[pos * WIDTH..(pos + 1) * WIDTH];
+        step.decode_with_ngram_token(row, pos, tok)
+            .expect("decode after warm_kept_from_snapshot");
+        let got = read_logits(&step);
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            seq_logits[pos]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "warm_kept_from_snapshot replay did not produce bit-identical logits at pos {pos}"
+        );
+    }
+    if let Some(ng) = &step.ngram {
+        ng.stage_tokens(&[99]);
+    }
+    step.import_snapshot(&snap_at_5, None)
+        .expect("import_snapshot at 5");
+    for (pos, &tok) in tokens.iter().enumerate().skip(5) {
+        let row = &embeds[pos * WIDTH..(pos + 1) * WIDTH];
+        step.decode_with_ngram_token(row, pos, tok)
+            .expect("decode after import_snapshot");
+        let got = read_logits(&step);
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            seq_logits[pos]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "import_snapshot replay did not produce bit-identical logits at pos {pos}"
         );
     }
 

@@ -1109,11 +1109,8 @@ impl LoopStep<'_> {
 
     /// The parts of a prefix snapshot of this step and their sizes.
     pub(crate) fn snapshot_shape(&self) -> SnapshotShape {
-        let shape = self.state.snapshot_shape();
-        match &self.recurrence {
-            Some((rec, _)) => shape.with_recurrence(rec.clone()),
-            None => shape,
-        }
+        let rec = self.recurrence.as_ref().map(|(r, _)| r);
+        input_rows::snapshot_shape_with_ext(self.state.snapshot_shape(), rec, self.ngram.as_ref())
     }
 
     /// The choices this step resolved at open that change the numbers it computes, in words:
@@ -1142,8 +1139,8 @@ impl LoopStep<'_> {
     /// Returns `Ok(false)` when pinned staging is disabled, busy, unavailable, or dormant KV
     /// recall is active (caller falls back cleanly to synchronous `import_snapshot`).
     pub(crate) fn ensure_async_h2d_ready(&self) -> Result<bool, EngError> {
-        self.stage_owner
-            .ensure_ready(&self.ctx, self.dormant.is_none() && self.cow_pool.is_none())
+        let ok = self.dormant.is_none() && self.cow_pool.is_none() && self.ngram.is_none();
+        self.stage_owner.ensure_ready(&self.ctx, ok)
     }
 
     /// Starts an incremental copy-stream H2D restore of `snap` directly into an inactive
@@ -1203,8 +1200,7 @@ impl LoopStep<'_> {
     /// Exports the active sequence's delta-rule buffers and first `fed` KV positions into a
     /// self-contained host [`StateSnapshot`], using bounded pinned async staging when available.
     pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
-        input_rows::reject_ngram_snapshot(self.ngram.is_some(), self.family, "export")?;
-        export_step_snapshot(
+        let base = export_step_snapshot(
             &self.ctx,
             &self.stream,
             &self.state,
@@ -1212,7 +1208,8 @@ impl LoopStep<'_> {
             self.active_cow.as_ref(),
             &self.stage_owner,
             fed,
-        )
+        )?;
+        input_rows::splice_ngram_export(base, &self.stream, self.ngram.as_ref())
     }
 
     /// Restores a host [`StateSnapshot`] into the active sequence's device buffers using bounded
@@ -1223,25 +1220,24 @@ impl LoopStep<'_> {
         snap: &StateSnapshot,
         tokens: Option<&[u32]>,
     ) -> Result<(), EngError> {
-        input_rows::reject_ngram_snapshot(self.ngram.is_some(), self.family, "import")?;
+        let split = input_rows::split_ngram_opt(snap, self.ngram.as_ref())?;
         if self.derived.reset() {
             self.forget_records();
         }
-        if import_step_snapshot(
-            &self.ctx,
-            &self.stream,
-            &mut self.state,
-            self.dormant.as_deref(),
-            self.cow_pool.as_ref(),
-            self.active_cow.as_mut(),
-            &self.stage_owner,
-            snap,
-            tokens,
-        )? {
+        let (c, s, st, o) = (&self.ctx, &self.stream, &mut self.state, &self.stage_owner);
+        let d = self.dormant.as_deref();
+        let (p, a) = (self.cow_pool.as_ref(), self.active_cow.as_mut());
+        let base = split.as_ref().map_or(snap, |(b, _, _)| b);
+        if import_step_snapshot(c, s, st, d, p, a, o, base, tokens)? {
             self.forget_records();
         }
+        let res = input_rows::finish_ngram(self.ngram.as_ref(), &self.state, &self.stream, split);
         self.rows.core.cur.set(0);
-        Ok(())
+        res
+    }
+
+    pub(crate) fn warm_kept_from_snapshot(&self, snap: &StateSnapshot) -> Result<Kept, EngError> {
+        input_rows::warm_kept_with_ngram(snap, self.ngram.as_ref())
     }
 
     pub(crate) fn open_session_park(
@@ -1256,11 +1252,16 @@ impl LoopStep<'_> {
         self.stage_owner.synchronize_for_reclaim(&self.stream)
     }
 
+    /// Reports whether full [`StateSnapshot`] export/import covers all active sequence state.
+    pub(crate) fn supports_full_snapshot(&self) -> bool {
+        self.has_hot_resident_state() && self.cow_pool.is_none()
+    }
+
     /// Exposes `(state, stream)` for shared `PooledStepHost` parking/anchors unless dormant KV
     /// recall splits state outside the resident planes.
     pub(crate) fn step_state_if_hot(&self) -> Option<(&State, &DeviceStream)> {
-        let hot = self.dormant.is_none() && self.cow_pool.is_none() && self.ngram.is_none();
-        (hot && !self.state.is_derived_ring()).then_some((&self.state, &self.stream))
+        (self.supports_full_snapshot() && self.ngram.is_none())
+            .then_some((&self.state, &self.stream))
     }
 
     pub(crate) fn has_hot_resident_state(&self) -> bool {

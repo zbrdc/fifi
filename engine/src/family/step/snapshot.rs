@@ -976,6 +976,125 @@ impl StateSnapshot {
     }
 }
 
+/// Inserts `tail` at the end of `extra_fixed` (`ring + record + extra_fixed`) and returns a
+/// validated [`StateSnapshot`] with `extra_fixed` grown by `tail.len()`.
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared snapshot trailer splicing helper for CUDA and Metal n-gram PLE state"
+    )
+)]
+pub(crate) fn splice_extra_fixed_tail(
+    snap: StateSnapshot,
+    tail: &[u8],
+) -> Result<StateSnapshot, EngError> {
+    if tail.is_empty() {
+        return Ok(snap);
+    }
+    let overflow =
+        || EngError::MemoryPlan("step state snapshot extra_fixed splice overflows".into());
+    let offset = snap
+        .shape
+        .ring
+        .unwrap_or(0)
+        .checked_add(snap.shape.record.unwrap_or(0))
+        .and_then(|n| n.checked_add(snap.shape.extra_fixed.unwrap_or(0)))
+        .ok_or_else(overflow)?;
+    let (prefix, suffix) = snap.data.split_at_checked(offset).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "step state snapshot splice offset {offset} exceeds buffer len {}",
+            snap.data.len()
+        ))
+    })?;
+    let total = snap
+        .data
+        .len()
+        .checked_add(tail.len())
+        .ok_or_else(overflow)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(total).map_err(|_| {
+        EngError::MemoryPlan(format!(
+            "the host cannot allocate {total} bytes for a spliced snapshot"
+        ))
+    })?;
+    data.extend_from_slice(prefix);
+    data.extend_from_slice(tail);
+    data.extend_from_slice(suffix);
+    let shape = snap.shape.with_extra_fixed_tail(tail.len())?;
+    StateSnapshot::from_parts_with_first_rows(shape, snap.fed, snap.first_stored_rows, data)
+}
+
+/// Removes the final `tail_len` bytes of `extra_fixed` from `snap`, returning a validated base
+/// [`StateSnapshot`] and the borrowed trailer slice.
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared snapshot trailer splitting helper for CUDA and Metal n-gram PLE state"
+    )
+)]
+pub(crate) fn split_extra_fixed_tail(
+    snap: &StateSnapshot,
+    tail_len: usize,
+) -> Result<(StateSnapshot, &[u8]), EngError> {
+    if tail_len == 0 {
+        return Ok((snap.clone(), &[]));
+    }
+    let extra = snap.shape.extra_fixed.ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "step state restore: snapshot lacks extra_fixed trailer ({tail_len} B required)"
+        ))
+    })?;
+    let base_extra = extra.checked_sub(tail_len).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "step state restore: extra_fixed holds {extra} B, fewer than required {tail_len} B trailer"
+        ))
+    })?;
+    let overflow =
+        || EngError::MemoryPlan("step state snapshot extra_fixed split overflows".into());
+    let tail_start = snap
+        .shape
+        .ring
+        .unwrap_or(0)
+        .checked_add(snap.shape.record.unwrap_or(0))
+        .and_then(|n| n.checked_add(base_extra))
+        .ok_or_else(overflow)?;
+    let tail_end = tail_start.checked_add(tail_len).ok_or_else(overflow)?;
+    let tail = snap.data.get(tail_start..tail_end).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "step state restore: extra_fixed trailer [{tail_start}..{tail_end}) exceeds {} B",
+            snap.data.len()
+        ))
+    })?;
+    let mut base_shape = snap.shape.clone();
+    base_shape.extra_fixed = (base_extra > 0).then_some(base_extra);
+    let base_len = snap.data.len().checked_sub(tail_len).ok_or_else(overflow)?;
+    let mut base_data = Vec::new();
+    base_data.try_reserve_exact(base_len).map_err(|_| {
+        EngError::MemoryPlan(format!(
+            "the host cannot allocate {base_len} bytes for a base snapshot"
+        ))
+    })?;
+    base_data.extend_from_slice(&snap.data[..tail_start]);
+    base_data.extend_from_slice(&snap.data[tail_end..]);
+    let base = StateSnapshot::from_parts_with_first_rows(
+        base_shape,
+        snap.fed,
+        snap.first_stored_rows.clone(),
+        base_data,
+    )?;
+    Ok((base, tail))
+}
+
 /// Maximum token history length carried by a 3-gram host PLE state (`ngram - 1`).
 pub(crate) const HOST_PLE_MAX_HISTORY: usize = 2;
 
@@ -1489,5 +1608,84 @@ mod tests {
         assert_ne!(d_dh, d_sink);
         assert_ne!(d_dh, d_asym);
         assert_ne!(d_none, d_carrier);
+    }
+
+    #[test]
+    fn splice_extra_fixed_tail_and_split_roundtrip_and_fail_closed() {
+        let row_shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 4,
+        };
+        let visit = VisitSnapshotShape {
+            row_shape,
+            k_format: KvFormat::F16,
+            v_format: Some(KvFormat::F16),
+            window: Some(WindowSnapshotSpec {
+                window: 4,
+                rollback_slack: 0,
+            }),
+            indexer: None,
+        };
+        for base_extra in [None, Some(16usize)] {
+            let base_shape = SnapshotShape {
+                recurrent_kind: Some(RecurrentKind::DeltaNet),
+                ring: Some(8),
+                record: Some(12),
+                extra_fixed: base_extra,
+                visits: vec![visit],
+                visit_transforms: Vec::new(),
+                position_encoding: None,
+                recurrence: crate::family::kv_disk::RecurrenceDescriptor::stock(),
+            };
+            let fed = 6;
+            let base_len = base_shape.bytes(fed).expect("base len");
+            let base_data: Vec<u8> = (0..base_len).map(|i| (i as u8).wrapping_mul(3)).collect();
+            let base = StateSnapshot::from_parts(base_shape.clone(), fed, base_data.clone())
+                .expect("base snap");
+            let tail = pack_host_ple_tail(&[7, 42], &[1.0, -2.5]).expect("tail");
+            let spliced = splice_extra_fixed_tail(base.clone(), &tail).expect("splice");
+            assert_eq!(
+                spliced.shape.extra_fixed,
+                Some(base_extra.unwrap_or(0) + tail.len())
+            );
+            assert_eq!(spliced.first_stored_rows, vec![2]);
+            let (got_base, got_tail) = split_extra_fixed_tail(&spliced, tail.len()).expect("split");
+            assert_eq!(got_base.shape, base_shape);
+            assert_eq!(got_base.first_stored_rows, vec![2]);
+            assert_eq!(got_base.buffer(), base_data.as_slice());
+            assert_eq!(got_tail, tail.as_slice());
+
+            // tail_len == 0 is a no-op identity.
+            let same = splice_extra_fixed_tail(base.clone(), &[]).expect("empty splice");
+            assert_eq!(same.buffer(), base_data.as_slice());
+            let (same_base, same_tail) = split_extra_fixed_tail(&base, 0).expect("empty split");
+            assert_eq!(same_base.buffer(), base_data.as_slice());
+            assert!(same_tail.is_empty());
+
+            // Short or missing extra_fixed fails closed.
+            let too_big = base_extra.unwrap_or(0) + tail.len() + 1;
+            assert!(split_extra_fixed_tail(&spliced, too_big).is_err());
+            if base_extra.is_none() {
+                assert!(split_extra_fixed_tail(&base, tail.len()).is_err());
+            }
+        }
+        // Truncated payload buffer fails closed.
+        let bad_shape = SnapshotShape {
+            recurrent_kind: None,
+            ring: None,
+            record: None,
+            extra_fixed: Some(12),
+            visits: Vec::new(),
+            visit_transforms: Vec::new(),
+            position_encoding: None,
+            recurrence: crate::family::kv_disk::RecurrenceDescriptor::stock(),
+        };
+        let truncated = StateSnapshot {
+            fed: 0,
+            first_stored_rows: Vec::new(),
+            shape: bad_shape,
+            data: Rc::new(vec![0u8; 4]),
+        };
+        assert!(split_extra_fixed_tail(&truncated, 12).is_err());
     }
 }

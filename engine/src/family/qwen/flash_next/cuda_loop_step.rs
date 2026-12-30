@@ -301,12 +301,6 @@ mod launch {
         kv_cache: Option<&KvCacheSettings>,
         ready_note: ReadyNote,
     ) -> Result<StartedEngine, EngError> {
-        if kv_cache.is_some() {
-            return Err(EngError::BadRequest(
-                "engine config: kv_cache disk persistence is not yet supported on FIFI_QWEN4_LOOP_STEP=1"
-                    .to_owned(),
-            ));
-        }
         let mut plan = qwen4_step_plan(&model)?;
         let cfg = model.config();
         let d = &cfg.dims;
@@ -413,6 +407,7 @@ mod launch {
         let used = d.top_k as usize;
         let ple_embed = d.ple_embed as usize;
         let ple_heads = d.ple_heads as usize;
+        let kv_cache = kv_cache.cloned();
         let (engine, context_limit) =
             spawn_planned_engine(piece_rows, ready_note, "the card", move |_, announce| {
                 let began = Instant::now();
@@ -552,7 +547,7 @@ mod launch {
                     piece_rows,
                     "flash_next",
                     "flash_next.loop_step",
-                    None,
+                    kv_cache.as_ref(),
                     prefix_reuse,
                     &gguf_path,
                     gguf.header(),

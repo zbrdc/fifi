@@ -42,7 +42,8 @@ pub(crate) fn serial_reuse<D: DeviceStep>(
 }
 
 /// Like [`serial_reuse`], additionally attaching a shared versioned GGUF [`StepDiskTier`] when
-/// `prefix_reuse` and the disk plan are enabled and the device exposes [`DeviceStep::step_state`].
+/// `prefix_reuse` and the disk plan are enabled and [`DeviceStep::full_snapshot_shape`] returns
+/// a shape.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serial_reuse_gguf_disk<D: DeviceStep>(
     device: D,
@@ -100,8 +101,7 @@ pub(crate) fn serial_reuse_gguf_disk_with_lattice<D: DeviceStep>(
     position_encoding: &crate::family::step::layout::PositionEncoding,
     numeric_path: String,
 ) -> Result<(SerialDecode<DeviceStepper<D>>, DecodeSession), EngError> {
-    let tier = if let Some((state, _)) = device.step_state() {
-        let shape = state.snapshot_shape();
+    let tier = if let Some(shape) = device.full_snapshot_shape() {
         crate::family::step::state_disk::open_serial_gguf_disk_tier(
             D::OPERATION,
             family_dir,
@@ -2021,6 +2021,20 @@ pub(crate) trait DeviceStep {
         self.step_state().is_some()
     }
 
+    /// Canonical [`SnapshotShape`] of full snapshots for disk-tier identity. Returns `None` for
+    /// devices without full snapshots.
+    fn full_snapshot_shape(&self) -> Option<crate::family::step::snapshot::SnapshotShape> {
+        self.step_state().map(|(s, _)| s.snapshot_shape())
+    }
+
+    /// Builds a RAM [`Kept`] matching [`Self::keep`] part order from a full [`StateSnapshot`].
+    fn warm_kept_from_snapshot(
+        &self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<Kept, EngError> {
+        Ok(snap.recurrent_kept())
+    }
+
     /// Exports a full device [`StateSnapshot`] at `rows` committed positions.
     fn export_snapshot(
         &self,
@@ -2142,7 +2156,7 @@ pub(crate) trait DeviceStep {
     }
 
     /// Owner-scoped variant of [`Self::adopt_initial_ledger`] that isolates per-stepper overlays
-    /// and deducts unattributed startup baseline only when `is_new_shared` is true.
+    /// and deducts unattributed startup baseline solely for `is_new_shared == true`.
     fn adopt_initial_ledger_for_owner(
         &self,
         ledger: &Arc<ResourceLedger>,
@@ -2720,6 +2734,17 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn supports_full_snapshot(&self) -> bool {
         self.device.supports_full_snapshot()
+    }
+
+    fn warm_kept_from_snapshot(
+        &mut self,
+        snap: crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<Kept, EngError> {
+        if self.keeps_full_state_in_ram() {
+            Ok(snap.into_single_kept())
+        } else {
+            self.device.warm_kept_from_snapshot(&snap)
+        }
     }
 
     fn export_snapshot(

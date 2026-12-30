@@ -440,17 +440,87 @@ fn ngram_expected_bytes(
     ])
 }
 
-/// Rejects full-KV snapshot export or import for active n-gram PLE state.
+/// Extends `shape` with optional recurrence metadata and n-gram PLE trailer bytes.
 #[cfg(feature = "native-cuda")]
-pub(crate) fn reject_ngram_snapshot(
-    has_ngram: bool,
-    family: &str,
-    op: &str,
+pub(crate) fn snapshot_shape_with_ext(
+    mut shape: super::snapshot::SnapshotShape,
+    rec: Option<&crate::family::kv_disk::RecurrenceDescriptor>,
+    ngram: Option<&LoopStepNgramRuntime>,
+) -> super::snapshot::SnapshotShape {
+    if let Some(r) = rec {
+        shape = shape.with_recurrence(r.clone());
+    }
+    match ngram {
+        Some(ng) => shape
+            .with_extra_fixed_tail(ng.kept_bytes() as usize)
+            .expect("n-gram PLE trailer fits in SnapshotShape"),
+        None => shape,
+    }
+}
+
+/// Appends the active n-gram PLE trailer into `base` at the end of `extra_fixed`.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn splice_ngram_export(
+    base: super::snapshot::StateSnapshot,
+    stream: &DeviceStream,
+    ngram: Option<&LoopStepNgramRuntime>,
+) -> Result<super::snapshot::StateSnapshot, EngError> {
+    let Some(ng) = ngram else {
+        return Ok(base);
+    };
+    let tail = ng.keep(stream)?;
+    super::snapshot::splice_extra_fixed_tail(base, &tail)
+}
+
+/// Optional validated base snapshot and unpacked PLE trailer produced by [`split_ngram_opt`].
+#[cfg(feature = "native-cuda")]
+pub(crate) type SplitNgramSnapshot = (super::snapshot::StateSnapshot, Vec<u32>, Vec<u8>);
+
+/// Splits and validates the n-gram PLE trailer on the host before device state changes.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn split_ngram_opt(
+    snap: &super::snapshot::StateSnapshot,
+    ngram: Option<&LoopStepNgramRuntime>,
+) -> Result<Option<SplitNgramSnapshot>, EngError> {
+    let Some(ng) = ngram else {
+        return Ok(None);
+    };
+    let (base, tail) = super::snapshot::split_extra_fixed_tail(snap, ng.kept_bytes() as usize)?;
+    let (history, ring_bytes) = ng.unpack_kept(tail)?;
+    Ok(Some((base, history, ring_bytes)))
+}
+
+/// Builds a RAM [`Kept`] matching `keep_with_ngram` part order from a full [`StateSnapshot`].
+#[cfg(feature = "native-cuda")]
+pub(crate) fn warm_kept_with_ngram(
+    snap: &super::snapshot::StateSnapshot,
+    ngram: Option<&LoopStepNgramRuntime>,
+) -> Result<crate::family::session::Kept, EngError> {
+    let Some(ng) = ngram else {
+        return Ok(snap.recurrent_kept());
+    };
+    let (base, tail) = super::snapshot::split_extra_fixed_tail(snap, ng.kept_bytes() as usize)?;
+    let _ = ng.unpack_kept(tail)?;
+    let mut kept = base.recurrent_kept();
+    kept.parts.push(tail.to_vec());
+    Ok(kept)
+}
+
+/// Writes an optional validated n-gram PLE trailer, resetting running state and PLE on error.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn finish_ngram(
+    ngram: Option<&LoopStepNgramRuntime>,
+    state: &super::state::State,
+    stream: &DeviceStream,
+    split: Option<SplitNgramSnapshot>,
 ) -> Result<(), EngError> {
-    if has_ngram {
-        return Err(EngError::BadRequest(format!(
-            "{family}: full-KV snapshot {op} is not supported with n-gram PLE state"
-        )));
+    let (Some(ng), Some((_, history, ring_bytes))) = (ngram, split) else {
+        return Ok(());
+    };
+    if let Err(err) = ng.put_back_unpacked(stream, history, &ring_bytes) {
+        let _ = super::keep::reset_running(state, stream);
+        let _ = ng.reset(stream);
+        return Err(err);
     }
     Ok(())
 }

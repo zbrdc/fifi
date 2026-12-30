@@ -691,6 +691,16 @@ impl DeviceStep for CardDevice {
     fn after_state_import(&mut self) {
         self.step.after_state_import();
     }
+    fn supports_full_snapshot(&self) -> bool {
+        self.step.supports_full_snapshot()
+    }
+    fn full_snapshot_shape(&self) -> Option<SnapshotShape> {
+        self.supports_full_snapshot()
+            .then(|| self.step.snapshot_shape())
+    }
+    fn warm_kept_from_snapshot(&self, snap: &StateSnapshot) -> Result<Kept, EngError> {
+        self.step.warm_kept_from_snapshot(snap)
+    }
     fn export_snapshot(&self, rows: usize) -> Result<Option<StateSnapshot>, EngError> {
         self.step.export_snapshot(rows).map(Some)
     }
