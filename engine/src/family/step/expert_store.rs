@@ -17390,6 +17390,17 @@ mod tests {
         let router_names = vec!["blk.0.ffn_gate_inp.weight".to_owned()];
         let weights = BorrowedLoader::load_native_dense(&ctx, &gguf, &router_names, &[], &[])
             .expect("routers");
+        let make_names = || Names {
+            router: "blk.0.ffn_gate_inp.weight".to_owned(),
+            rule: moe::Router::SoftmaxOnly,
+            stacks: [
+                "blk.0.ffn_gate_exps.weight".to_owned(),
+                "blk.0.ffn_up_exps.weight".to_owned(),
+                "blk.0.ffn_down_exps.weight".to_owned(),
+            ],
+            shared: [String::new(), String::new(), String::new()],
+        };
+        let names = make_names();
         let model_layers: Vec<Layer> = (0..n_layers)
             .map(|l| Layer {
                 norms: [None, None],
@@ -17403,16 +17414,7 @@ mod tests {
                     },
                     slot: l,
                 },
-                forward: Forward::Routed(Names {
-                    router: "blk.0.ffn_gate_inp.weight".to_owned(),
-                    rule: moe::Router::SoftmaxOnly,
-                    stacks: [
-                        "blk.0.ffn_gate_exps.weight".to_owned(),
-                        "blk.0.ffn_up_exps.weight".to_owned(),
-                        "blk.0.ffn_down_exps.weight".to_owned(),
-                    ],
-                    shared: [String::new(), String::new(), String::new()],
-                }),
+                forward: Forward::Routed(make_names()),
             })
             .collect();
         let dims = moe::Dims {
