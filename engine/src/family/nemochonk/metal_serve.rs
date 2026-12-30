@@ -627,9 +627,15 @@ mod tests {
             );
         }
 
-        #[test]
-        fn metal_hybrid_nemochonk_cassette_swaps_reverts_bit_exact_and_records_moe_heat() {
-            use crate::family::mem::moe_heat::MoeHeatConfig;
+        fn build_down_exps_cassette(
+            metal: &MetalHybridStep,
+            file_bytes: &[u8],
+            tensor_name: &str,
+            experts: usize,
+        ) -> (
+            u64,
+            std::sync::Arc<std::sync::Mutex<crate::family::step::cassette::CassetteRegistry>>,
+        ) {
             use crate::family::step::cassette;
             use sha2::{Digest, Sha256};
             use std::sync::Mutex;
@@ -640,50 +646,18 @@ mod tests {
                     .map(|b| format!("{b:02x}"))
                     .collect()
             };
-            let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("synth-nemochonk-cassette.gguf");
-            write_synth_gguf(&path);
-            let file_bytes = std::fs::read(&path).expect("read synth gguf");
-            let mut cur = std::io::Cursor::new(&file_bytes);
+            let mut cur = std::io::Cursor::new(file_bytes);
             let hdr = crate::weights::GgufHeader::parse(
                 &mut cur,
                 file_bytes.len() as u64,
                 LIMITS.max_header_bytes,
             )
             .expect("parse header");
-            let tensor_name = "blk.0.ffn_down_exps.weight";
             let meta = hdr.tensor(tensor_name).expect("down exps meta");
-            let experts = 4usize;
-            let slot_len = (meta.byte_len() as usize) / experts;
-            assert_eq!(slot_len * experts, meta.byte_len() as usize);
+            let expected_bytes = meta.byte_len();
+            let slot_len = (expected_bytes as usize) / experts;
+            assert_eq!(slot_len * experts, expected_bytes as usize);
             assert_eq!(slot_len % 17, 0, "MXFP4 block stride");
-
-            let gguf =
-                Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).expect("open gguf"));
-            let weights = Weights::open(gguf).expect("open weights");
-            let geometry = weights.geometry().clone();
-            let spec = hybrid_spec_for(&geometry);
-            let mut metal = MetalHybridStep::open_gguf(&path, LIMITS.max_header_bytes, spec, 16, 4)
-                .expect("open metal hybrid");
-            assert!(metal.moe_heat_counts().is_none());
-            metal
-                .enable_moe_heat_for_test(MoeHeatConfig::default())
-                .expect("enable moe heat");
-
-            metal.feed_rows(&[1, 2, 3]).expect("prefill");
-            let _ = metal.logits(4).expect("decode 1");
-            let _ = metal.logits(5).expect("decode 2");
-            let snap = metal.moe_heat_counts().expect("moe heat snapshot");
-            assert_eq!(snap.layer_map, vec![0]);
-            assert_eq!(snap.experts_per_layer, experts);
-            assert_eq!(snap.prefill_counts.iter().sum::<u64>(), 6);
-            assert_eq!(snap.decode_counts.iter().sum::<u64>(), 4);
-
-            metal.reset().expect("reset before baseline");
-            let base_logits = metal.logits(3).expect("baseline logits");
-            let gen0 = metal.kept_generation();
-            assert_eq!(metal.weights().cassette_copy_bytes(), 0);
-
             let w = metal
                 .weights()
                 .native(FAMILY, tensor_name)
@@ -737,7 +711,49 @@ mod tests {
                 .unwrap()
                 .register("c1", bundle)
                 .expect("register");
+            (expected_bytes, reg)
+        }
 
+        #[test]
+        fn metal_hybrid_nemochonk_cassette_swaps_reverts_bit_exact_and_records_moe_heat() {
+            use crate::family::mem::moe_heat::MoeHeatConfig;
+            use crate::family::step::cassette;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("synth-nemochonk-cassette.gguf");
+            write_synth_gguf(&path);
+            let file_bytes = std::fs::read(&path).expect("read synth gguf");
+            let tensor_name = "blk.0.ffn_down_exps.weight";
+            let experts = 4usize;
+
+            let gguf =
+                Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).expect("open gguf"));
+            let weights = Weights::open(gguf).expect("open weights");
+            let geometry = weights.geometry().clone();
+            let spec = hybrid_spec_for(&geometry);
+            let mut metal = MetalHybridStep::open_gguf(&path, LIMITS.max_header_bytes, spec, 16, 4)
+                .expect("open metal hybrid");
+            assert!(metal.moe_heat_counts().is_none());
+            metal
+                .enable_moe_heat_for_test(MoeHeatConfig::default())
+                .expect("enable moe heat");
+
+            metal.feed_rows(&[1, 2, 3]).expect("prefill");
+            let _ = metal.logits(4).expect("decode 1");
+            let _ = metal.logits(5).expect("decode 2");
+            let snap = metal.moe_heat_counts().expect("moe heat snapshot");
+            assert_eq!(snap.layer_map, vec![0]);
+            assert_eq!(snap.experts_per_layer, experts);
+            assert_eq!(snap.prefill_counts.iter().sum::<u64>(), 6);
+            assert_eq!(snap.decode_counts.iter().sum::<u64>(), 4);
+
+            metal.reset().expect("reset before baseline");
+            let base_logits = metal.logits(3).expect("baseline logits");
+            let gen0 = metal.kept_generation();
+            assert_eq!(metal.weights().cassette_copy_bytes(), 0);
+
+            let (expected_bytes, reg) =
+                build_down_exps_cassette(&metal, &file_bytes, tensor_name, experts);
             let select = cassette::CassetteSelectOp {
                 registry: Arc::clone(&reg),
                 target_id: Some("c1".to_owned()),
@@ -747,7 +763,7 @@ mod tests {
             assert!(applied.invalidated && applied.active_after);
             assert!(metal.kept_generation() > gen0);
             let gen1 = metal.kept_generation();
-            assert_eq!(metal.weights().cassette_copy_bytes(), meta.byte_len());
+            assert_eq!(metal.weights().cassette_copy_bytes(), expected_bytes);
             metal.reset().expect("reset swapped");
             let swapped_logits = metal.logits(3).expect("swapped logits");
             assert!(swapped_logits.iter().all(|v| v.is_finite()));
@@ -769,6 +785,87 @@ mod tests {
             assert_eq!(metal.weights().cassette_copy_bytes(), 0);
             metal.reset().expect("reset reverted");
             let reverted_logits = metal.logits(3).expect("reverted logits");
+            assert_eq!(
+                reverted_logits
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "revert must restore exact logits bit-for-bit"
+            );
+        }
+
+        #[test]
+        fn serve_step_metal_forwards_cassette_and_moe_heat() {
+            use crate::family::mem::moe_heat::MoeHeatConfig;
+            use crate::family::nemochonk::step::ServeStep;
+            use crate::family::step::cassette;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("synth-nemochonk-serve-metal-cassette.gguf");
+            write_synth_gguf(&path);
+            let file_bytes = std::fs::read(&path).expect("read synth gguf");
+            let tensor_name = "blk.0.ffn_down_exps.weight";
+            let experts = 4usize;
+
+            let gguf =
+                Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).expect("open gguf"));
+            let weights = Weights::open(gguf).expect("open weights");
+            let geometry = weights.geometry().clone();
+            let spec = hybrid_spec_for(&geometry);
+            let mut metal = MetalHybridStep::open_gguf(&path, LIMITS.max_header_bytes, spec, 16, 4)
+                .expect("open metal hybrid");
+            metal
+                .enable_moe_heat_for_test(MoeHeatConfig::default())
+                .expect("enable moe heat");
+            let (_meta, reg) = build_down_exps_cassette(&metal, &file_bytes, tensor_name, experts);
+            let mut serve = ServeStep::Metal {
+                step: Box::new(metal),
+                geometry: Box::new(geometry),
+            };
+
+            serve.feed_rows(&[1, 2, 3]).expect("prefill");
+            let _ = serve.logits(4).expect("decode 1");
+            let _ = serve.logits(5).expect("decode 2");
+            let snap = serve.moe_heat_counts().expect("moe heat snapshot");
+            assert_eq!(snap.layer_map, vec![0]);
+            assert_eq!(snap.experts_per_layer, experts);
+            assert_eq!(snap.prefill_counts.iter().sum::<u64>(), 6);
+            assert_eq!(snap.decode_counts.iter().sum::<u64>(), 4);
+
+            serve.reset().expect("reset before baseline");
+            let base_logits = serve.logits(3).expect("baseline logits");
+            let gen0 = serve.kept_generation();
+
+            let select = cassette::CassetteSelectOp {
+                registry: Arc::clone(&reg),
+                target_id: Some("c1".to_owned()),
+            };
+            let applied = serve.apply_cassette_op(&select);
+            assert!(applied.result.is_ok(), "apply failed: {:?}", applied.result);
+            assert!(applied.invalidated && applied.active_after);
+            assert!(serve.kept_generation() > gen0);
+            let gen1 = serve.kept_generation();
+            serve.reset().expect("reset swapped");
+            let swapped_logits = serve.logits(3).expect("swapped logits");
+            assert!(swapped_logits.iter().all(|v| v.is_finite()));
+            let diff = max_abs_diff(&base_logits, &swapped_logits);
+            assert!(diff > 1e-4, "expected MXFP4 swap divergence, got {diff}");
+
+            let revert = cassette::CassetteSelectOp {
+                registry: Arc::clone(&reg),
+                target_id: None,
+            };
+            let reverted = serve.apply_cassette_op(&revert);
+            assert!(
+                reverted.result.is_ok(),
+                "revert failed: {:?}",
+                reverted.result
+            );
+            assert!(reverted.invalidated && !reverted.active_after);
+            assert!(serve.kept_generation() > gen1);
+            serve.reset().expect("reset reverted");
+            let reverted_logits = serve.logits(3).expect("reverted logits");
             assert_eq!(
                 reverted_logits
                     .iter()

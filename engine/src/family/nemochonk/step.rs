@@ -774,6 +774,8 @@ impl TokenStepper for ServeStep {
         match self {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.moe_heat_counts(),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.moe_heat_counts(),
             _ => None,
         }
     }
@@ -786,6 +788,8 @@ impl TokenStepper for ServeStep {
         match self {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.apply_cassette_op(op),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.apply_cassette_op(op),
             _ => crate::family::step::cassette::unsupported_outcome(),
         }
     }
