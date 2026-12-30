@@ -468,6 +468,11 @@ impl PooledDeviceStep for CardDevice {
         self.step.can_batch_window()
     }
 
+    fn parts_can_batch_together(&self, parts: &[&LoopPart], includes_active: bool) -> bool {
+        self.step
+            .parts_share_forward_steer(parts, includes_active)
+    }
+
     fn direct_window_rows(&self) -> usize {
         self.step.direct_window_rows()
     }
@@ -574,6 +579,20 @@ impl DeviceStep for CardDevice {
 
     fn prefill_rows(&self) -> Option<usize> {
         Some(self.step.prefill_rows().max(1))
+    }
+
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>, EngError> {
+        self.step.resolve_forward_steer_effort(effort)
+    }
+
+    fn set_forward_steer_effort(
+        &mut self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<(), EngError> {
+        self.step.set_forward_steer_effort(effort)
     }
 
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {

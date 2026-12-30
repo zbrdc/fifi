@@ -233,6 +233,7 @@ async fn submit(
         n: input.n,
         constraint: None,
         thinking_enabled: false,
+        reasoning_effort: None,
         // The raw-completions route never arms capture; the field is a
         // chat extension.
         sample_trace: false,

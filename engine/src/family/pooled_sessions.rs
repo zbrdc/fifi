@@ -622,6 +622,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn batched(&self) -> bool {
         false
     }
+    /// Checks whether `parts` can share one batched trunk pass.
+    /// Pass `includes_active = true` to include the currently resident part.
+    fn parts_can_batch_together(&self, _parts: &[&Self::Part], _includes_active: bool) -> bool {
+        true
+    }
     /// Reports whether the batched host draws tokens on the device.
     fn draws_on_device(&self) -> bool {
         self.batched()
@@ -5640,6 +5645,30 @@ impl<E: PartHost> PooledSessions<E> {
             let _ = self.reserve_progressive_turn(credit_id, 0, held);
         }
     }
+    fn can_batch_sessions(&self, sessions: &[&mut PooledSession<E::Part>]) -> bool {
+        let mut includes_active = false;
+        let mut borrows = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            if self
+                .resident
+                .as_ref()
+                .is_some_and(|r| Rc::ptr_eq(r, &s.slot))
+            {
+                includes_active = true;
+            } else {
+                borrows.push(s.slot.inner.borrow());
+            }
+        }
+        let mut refs = Vec::with_capacity(borrows.len());
+        for inner in &borrows {
+            if let Some(part) = inner.part.as_ref() {
+                refs.push(part);
+            } else {
+                return false;
+            }
+        }
+        self.step.parts_can_batch_together(&refs, includes_active)
+    }
 }
 
 impl<E: PartHost> ExecutorOps for PooledSessions<E> {
@@ -5707,6 +5736,22 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         self.current_tenant_scope =
             crate::family::step::chunk_identity::optional_tenant_scope_digest(scope);
         ExecutorOps::set_tenant_scope(&mut self.step, scope);
+    }
+
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>> {
+        TokenStepper::resolve_forward_steer_effort(&self.step, effort)
+    }
+
+    fn set_reasoning_effort(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<()> {
+        self.activate(&st.slot)?;
+        TokenStepper::set_forward_steer_effort(&mut self.step, effort)
     }
 
     fn apply_cassette(
@@ -6054,7 +6099,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         for s in sessions.iter_mut() {
             self.ensure_sized_if_pending(s)?;
         }
-        if self.step.batched() {
+        if self.step.batched() && self.can_batch_sessions(sessions) {
             let res = crate::family::window::decode_window(self, sessions, generations);
             self.sync_allocated_cells();
             let turn_end = match &res {
@@ -6580,6 +6625,20 @@ impl<E: PartHost> TokenStepper for RowStep<'_, E> {
 
     fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
         TokenStepper::set_request_budget(self.0, prompt_tokens, completion_limit);
+    }
+
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>> {
+        TokenStepper::resolve_forward_steer_effort(self.0, effort)
+    }
+
+    fn set_forward_steer_effort(
+        &mut self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<()> {
+        TokenStepper::set_forward_steer_effort(self.0, effort)
     }
 
     fn supports_compact_scoring(&self) -> bool {

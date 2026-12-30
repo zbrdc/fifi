@@ -199,6 +199,21 @@ impl ExecutorOps for MetalPartHost {
         outcome
     }
 
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>> {
+        self.serial.resolve_forward_steer_effort(effort)
+    }
+
+    fn set_reasoning_effort(
+        &mut self,
+        st: &mut Self::Session,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<()> {
+        self.serial.set_reasoning_effort(st, effort)
+    }
+
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
         self.serial.prefill(st, toks)
     }
@@ -1038,6 +1053,21 @@ impl<S: SerialPartStepper> ExecutorOps for SerialPartHost<S> {
 
     fn set_tenant_scope(&mut self, scope: Option<&str>) {
         self.serial.set_tenant_scope(scope);
+    }
+
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>> {
+        self.serial.resolve_forward_steer_effort(effort)
+    }
+
+    fn set_reasoning_effort(
+        &mut self,
+        st: &mut Self::Session,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<()> {
+        self.serial.set_reasoning_effort(st, effort)
     }
 
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {

@@ -5454,6 +5454,20 @@ impl TokenStepper for MetalTokenStepper {
         Ok(())
     }
 
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>, EngError> {
+        self.runner.resolve_forward_steer_effort(effort)
+    }
+
+    fn set_forward_steer_effort(
+        &mut self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<(), EngError> {
+        self.runner.set_forward_steer_effort(effort)
+    }
+
     fn supports_embed_rows(&self) -> bool {
         self.runner.supports_embed_rows()
     }

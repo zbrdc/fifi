@@ -427,6 +427,11 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn batched(&self) -> bool {
         false
     }
+    /// Checks whether the supplied inactive `parts` can share one batched trunk pass.
+    /// Pass `includes_active = true` to include the currently active part.
+    fn parts_can_batch_together(&self, _parts: &[&Self::Part], _includes_active: bool) -> bool {
+        true
+    }
     /// The largest direct multi-row body this device has qualified. The pooled host chunks
     /// larger caller windows exactly at this runtime width.
     fn direct_window_rows(&self) -> usize {
@@ -761,6 +766,20 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
             .set_request_budget(prompt_tokens, completion_limit);
     }
 
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>, EngError> {
+        self.stepper.resolve_forward_steer_effort(effort)
+    }
+
+    fn set_forward_steer_effort(
+        &mut self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<(), EngError> {
+        self.stepper.set_forward_steer_effort(effort)
+    }
+
     fn supports_compact_scoring(&self) -> bool {
         self.stepper.supports_compact_scoring()
     }
@@ -916,6 +935,21 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
             scope,
         );
         self.stepper.device_mut().set_cow_tenant_scope(scope);
+    }
+
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>, EngError> {
+        self.stepper.resolve_forward_steer_effort(effort)
+    }
+
+    fn set_reasoning_effort(
+        &mut self,
+        _st: &mut DecodeSession,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<(), EngError> {
+        self.stepper.set_forward_steer_effort(effort)
     }
 
     fn apply_cassette(
@@ -1639,6 +1673,12 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
 
     fn batched(&self) -> bool {
         self.stepper.device().batched()
+    }
+
+    fn parts_can_batch_together(&self, parts: &[&Self::Part], includes_active: bool) -> bool {
+        self.stepper
+            .device()
+            .parts_can_batch_together(parts, includes_active)
     }
 
     fn direct_window_rows(&self) -> usize {

@@ -706,22 +706,29 @@ impl LoopStep<'_> {
     }
 
     /// Checks whether `parts` share one normalized steering scale (true without steering).
-    pub(crate) fn parts_share_forward_steer(&self, parts: &[&LoopPart]) -> bool {
+    pub(crate) fn parts_share_forward_steer(
+        &self,
+        parts: &[&LoopPart],
+        includes_active: bool,
+    ) -> bool {
         use crate::family::step::recipe::ForwardSteerConfig;
         let Some(fs) = self.forward_steer.as_ref() else {
             return true;
         };
-        let mut iter = parts.iter();
-        let Some(first) = iter.next() else {
-            return true;
+        let target_bits = if includes_active {
+            ForwardSteerConfig::normalized_scale_bits(fs.scale)
+        } else {
+            let Some(first) = parts.first() else {
+                return true;
+            };
+            ForwardSteerConfig::normalized_scale_bits(
+                first.forward_steer_scale.unwrap_or(fs.default_scale),
+            )
         };
-        let first_bits = ForwardSteerConfig::normalized_scale_bits(
-            first.forward_steer_scale.unwrap_or(fs.default_scale),
-        );
-        iter.all(|part| {
+        parts.iter().all(|part| {
             ForwardSteerConfig::normalized_scale_bits(
                 part.forward_steer_scale.unwrap_or(fs.default_scale),
-            ) == first_bits
+            ) == target_bits
         })
     }
 

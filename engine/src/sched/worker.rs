@@ -1757,6 +1757,7 @@ fn run_serial_job<E: ExecutorOps>(
         prefix_boundary,
         root_boundary,
         tenant_scope,
+        reasoning_effort,
         span,
         resume: _,
     } = job;
@@ -1775,8 +1776,17 @@ fn run_serial_job<E: ExecutorOps>(
     send_data(&events, JobEvent::Started);
     tracing::info!("job started");
     let events = current.insert(events);
-    executor.set_tenant_scope(tenant_scope.as_deref());
-    let next = if let Some(decision) = decision {
+    let apply_effort = decision.is_none() && score.is_none();
+    let next = if let Err(error) = prepare_single_slot_effort(
+        executor,
+        session,
+        tenant_scope.as_deref(),
+        reasoning_effort,
+        apply_effort,
+    ) {
+        send_terminal(events, JobEvent::Error(error));
+        EngineState::Ready
+    } else if let Some(decision) = decision {
         run_decision_job(
             executor,
             decision,
@@ -2377,6 +2387,48 @@ fn evict_for_retry<E: ExecutorOps>(
         .and_then(|session| executor.restored_anchor_of(session))
         .or_else(|| executor.restore_candidate(prompt));
     !cancel.load(Ordering::SeqCst) && executor.evict_one_prefix_entry(protect).is_some()
+}
+
+/// Composes the effective cache isolation scope for `tenant_scope` and `effort`.
+///
+/// Unsteered executors and default steering scales preserve `tenant_scope` unchanged.
+/// Non-default steering scales append a normalized IEEE-754 bit suffix so distinct steering
+/// intensities never share KV, prefix, disk, park, or coalesced entries.
+pub(super) fn effective_cache_scope<'a, E: ExecutorOps>(
+    executor: &E,
+    tenant_scope: Option<&'a str>,
+    effort: Option<crate::tokenizer::ReasoningEffort>,
+) -> Result<Option<std::borrow::Cow<'a, str>>, EngError> {
+    let Some((scale, is_default)) = executor.resolve_forward_steer_effort(effort)? else {
+        return Ok(tenant_scope.map(std::borrow::Cow::Borrowed));
+    };
+    if is_default {
+        return Ok(tenant_scope.map(std::borrow::Cow::Borrowed));
+    }
+    let bits = if scale == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        scale.to_bits()
+    };
+    let base = tenant_scope.unwrap_or("");
+    Ok(Some(std::borrow::Cow::Owned(format!(
+        "t:{base}|steer:{bits:08x}"
+    ))))
+}
+
+fn prepare_single_slot_effort<E: ExecutorOps>(
+    executor: &mut E,
+    session: &mut E::Session,
+    tenant_scope: Option<&str>,
+    effort: Option<crate::tokenizer::ReasoningEffort>,
+    apply_effort: bool,
+) -> Result<(), EngError> {
+    let eff_scope = effective_cache_scope(executor, tenant_scope, effort)?;
+    executor.set_tenant_scope(eff_scope.as_deref());
+    if apply_effort {
+        executor.set_reasoning_effort(session, effort)?;
+    }
+    Ok(())
 }
 
 /// Runs one job and returns the state of the engine after it. The first call is the prompt check: a
@@ -3758,6 +3810,21 @@ mod tests {
 
         fn set_tenant_scope(&mut self, scope: Option<&str>) {
             self.inner.set_tenant_scope(scope);
+        }
+
+        fn resolve_forward_steer_effort(
+            &self,
+            effort: Option<crate::tokenizer::ReasoningEffort>,
+        ) -> Result<Option<(f32, bool)>, EngError> {
+            self.inner.resolve_forward_steer_effort(effort)
+        }
+
+        fn set_reasoning_effort(
+            &mut self,
+            st: &mut Self::Session,
+            effort: Option<crate::tokenizer::ReasoningEffort>,
+        ) -> Result<(), EngError> {
+            self.inner.set_reasoning_effort(st, effort)
         }
 
         fn save_prefix(

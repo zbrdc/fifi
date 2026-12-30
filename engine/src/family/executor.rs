@@ -576,6 +576,22 @@ pub(crate) trait ExecutorOps {
     /// Binds the active request's canonical tenant/namespace scope onto this executor before
     /// prefix restore, prefill, and prefix/anchor saves run.
     fn set_tenant_scope(&mut self, _scope: Option<&str>) {}
+    /// Resolves an optional reasoning effort to `(scale, is_default)` for forward steering.
+    /// Returns `Ok(None)` for models without forward steering.
+    fn resolve_forward_steer_effort(
+        &self,
+        _effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>> {
+        Ok(None)
+    }
+    /// Applies an optional per-request reasoning effort onto `st` before prefill or restore.
+    fn set_reasoning_effort(
+        &mut self,
+        _st: &mut Self::Session,
+        _effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Applies a step-boundary MoE cassette selection and invalidates dependent caches.
     fn apply_cassette(
         &mut self,
@@ -2135,6 +2151,21 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         self.step.direct_park_set_tenant_scope(scope);
     }
 
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>> {
+        self.step.resolve_forward_steer_effort(effort)
+    }
+
+    fn set_reasoning_effort(
+        &mut self,
+        _st: &mut Self::Session,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<()> {
+        self.step.set_forward_steer_effort(effort)
+    }
+
     fn apply_cassette(
         &mut self,
         op: &crate::family::step::cassette::CassetteSelectOp,
@@ -3347,6 +3378,27 @@ where
         match self {
             Self::Plain(a) => a.set_tenant_scope(scope),
             Self::Spec(b) => b.set_tenant_scope(scope),
+        }
+    }
+
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>> {
+        match self {
+            Self::Plain(a) => a.resolve_forward_steer_effort(effort),
+            Self::Spec(b) => b.resolve_forward_steer_effort(effort),
+        }
+    }
+
+    fn set_reasoning_effort(
+        &mut self,
+        st: &mut Self::Session,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<()> {
+        match self {
+            Self::Plain(a) => a.set_reasoning_effort(st, effort),
+            Self::Spec(b) => b.set_reasoning_effort(st, effort),
         }
     }
 

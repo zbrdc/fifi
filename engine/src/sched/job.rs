@@ -604,6 +604,8 @@ pub(crate) struct Job {
     pub(super) root_boundary: Option<usize>,
     /// Canonical tenant or trusted shared-namespace cache scope resolved at request auth.
     pub(super) tenant_scope: Option<Arc<str>>,
+    /// Optional per-request reasoning effort forwarded to steering-capable executors.
+    pub(super) reasoning_effort: Option<crate::tokenizer::ReasoningEffort>,
     /// Saved generation continuity for a preempted and re-queued job.
     pub(super) resume: Option<PreemptResumeState>,
     /// The job's tracing span. It carries `request_id` under `spans` after a caller names the
@@ -679,6 +681,7 @@ impl Job {
                 prefix_boundary: None,
                 root_boundary: None,
                 tenant_scope: None,
+                reasoning_effort: None,
                 resume: None,
                 span: tracing::Span::none(),
             },
@@ -734,6 +737,7 @@ impl Job {
                 prefix_boundary: None,
                 root_boundary: None,
                 tenant_scope: None,
+                reasoning_effort: None,
                 resume: None,
                 span: tracing::Span::none(),
             },
@@ -813,6 +817,15 @@ impl Job {
     pub(crate) fn with_tenant_scope(mut self, scope: impl Into<Arc<str>>) -> Self {
         let scope: Arc<str> = scope.into();
         self.tenant_scope = (!scope.is_empty()).then_some(scope);
+        self
+    }
+
+    /// Binds an optional per-request reasoning effort for steering-capable executors.
+    pub(crate) fn with_reasoning_effort(
+        mut self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Self {
+        self.reasoning_effort = effort;
         self
     }
 }

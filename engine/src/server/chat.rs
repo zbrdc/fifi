@@ -23,8 +23,8 @@ use crate::sched::job::Job;
 use crate::sched::worker::SubmitError;
 use crate::tokenizer::toolcall::Start;
 use crate::tokenizer::{
-    IncrementalDecoder, OutputAssembler, OutputConstraintKind, PromptBoundaries, ThinkingMode,
-    ThinkingSchema, TokenizerBundle, ToolSpec, compile_output_constraint,
+    IncrementalDecoder, OutputAssembler, OutputConstraintKind, PromptBoundaries, ReasoningEffort,
+    ThinkingMode, ThinkingSchema, TokenizerBundle, ToolSpec, compile_output_constraint,
 };
 use axum::Extension;
 use axum::Json;
@@ -405,6 +405,10 @@ pub(super) async fn submit_many_for_tenant(
             ThinkingSchema::ModelControlled => start == Start::Reasoning,
         },
     };
+    let reasoning_effort = match (thinking.mode, thinking.effort) {
+        (ThinkingMode::Off, None) => Some(ReasoningEffort::None),
+        (_, effort) => effort,
+    };
     let reply = ReplyMode::Chat {
         start,
         tools: input.tools,
@@ -425,6 +429,7 @@ pub(super) async fn submit_many_for_tenant(
         n: input.n,
         constraint: input.constraint,
         thinking_enabled,
+        reasoning_effort,
         sample_trace: input.sample_trace,
         reply,
         method,
@@ -472,6 +477,7 @@ pub(super) struct Admission {
     pub(super) n: u32,
     pub(super) constraint: Option<OutputConstraintKind>,
     pub(super) thinking_enabled: bool,
+    pub(super) reasoning_effort: Option<ReasoningEffort>,
     /// Whether the request armed sampler-trace capture (`x-sample-trace`).
     pub(super) sample_trace: bool,
     pub(super) reply: ReplyMode,
@@ -505,6 +511,7 @@ pub(super) fn admit_many_for_tenant(
         n,
         constraint,
         thinking_enabled,
+        reasoning_effort,
         sample_trace,
         reply,
         method,
@@ -627,6 +634,7 @@ pub(super) fn admit_many_for_tenant(
         stream,
         constraint: constraint.as_ref(),
         thinking_enabled,
+        reasoning_effort,
         sample_trace,
         reply: &reply,
         method,
@@ -770,6 +778,7 @@ struct ChoicePlan<'a> {
     stream: bool,
     constraint: Option<&'a OutputConstraintKind>,
     thinking_enabled: bool,
+    reasoning_effort: Option<ReasoningEffort>,
     sample_trace: bool,
     reply: &'a ReplyMode,
     method: &'static str,
@@ -845,7 +854,8 @@ fn build_choice_job(
     job.set_request_id(&plan.head.id);
     job = job
         .with_arrived_at(plan.arrived_at)
-        .with_tenant_scope(plan.state.resolve_tenant_scope(plan.tenant));
+        .with_tenant_scope(plan.state.resolve_tenant_scope(plan.tenant))
+        .with_reasoning_effort(plan.reasoning_effort);
     job = apply_job_boundaries(plan, job, primary_log)?;
     let choice_log = primary_log.take().unwrap_or_else(|| {
         RequestLog::new(

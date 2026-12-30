@@ -46,6 +46,21 @@ pub(crate) trait TokenStepper {
     /// before prefill begins so phase-aware residency and progressive KV planners can avoid
     /// redundant intermediate transitions across chunked prefill pieces.
     fn set_request_budget(&mut self, _prompt_tokens: usize, _completion_limit: Option<u32>) {}
+    /// Resolves an optional reasoning effort to `(scale, is_default)` for forward steering.
+    /// Returns `Ok(None)` for models without forward steering.
+    fn resolve_forward_steer_effort(
+        &self,
+        _effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>> {
+        Ok(None)
+    }
+    /// Applies an optional per-request reasoning effort to the active sequence before prefill.
+    fn set_forward_steer_effort(
+        &mut self,
+        _effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Feeds `tokens` in order as prompt rows. The default feeds them one by one. A model that
     /// feeds a prompt in chunks (the Flash-Next executor) overrides it.
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {

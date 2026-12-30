@@ -1719,6 +1719,23 @@ pub(crate) trait DeviceStep {
         None
     }
 
+    /// Resolves an optional reasoning effort to `(scale, is_default)` for forward steering.
+    /// Returns `Ok(None)` when this device has no forward steering.
+    fn resolve_forward_steer_effort(
+        &self,
+        _effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>, EngError> {
+        Ok(None)
+    }
+
+    /// Applies an optional per-request reasoning effort onto the active sequence.
+    fn set_forward_steer_effort(
+        &mut self,
+        _effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<(), EngError> {
+        Ok(())
+    }
+
     /// Runs one decode step at `pos`, leaving the logits row on the device.
     fn decode_to_logits(&mut self, _token: u32, _pos: usize) -> Result<(), EngError> {
         Err(EngError::BadRequest(
@@ -2364,6 +2381,20 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn stepper_prefill_piece(&self) -> Option<usize> {
         self.device.prefill_rows()
+    }
+
+    fn resolve_forward_steer_effort(
+        &self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<Option<(f32, bool)>, EngError> {
+        self.device.resolve_forward_steer_effort(effort)
+    }
+
+    fn set_forward_steer_effort(
+        &mut self,
+        effort: Option<crate::tokenizer::ReasoningEffort>,
+    ) -> Result<(), EngError> {
+        self.device.set_forward_steer_effort(effort)
     }
 
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
