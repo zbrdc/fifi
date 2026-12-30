@@ -62,6 +62,9 @@ test("an unsupported keyword is an error even where no answer reaches it", () =>
   const response = structuredClone(contract);
   response.paths["/x"].get.responses["404"] = { content: { "application/json": { schema: { type: "string", pattern: "^a" } } } };
   assert.throws(() => compile(response), /GET \/x 404 application\/json: unsupported keyword pattern/);
+  const request = structuredClone(contract);
+  request.paths["/x"].post = { responses: {}, requestBody: { content: { "application/json": { schema: { type: "string", pattern: "^a" } } } } };
+  assert.throws(() => compile(request), /POST \/x requestBody application\/json: unsupported keyword pattern/);
 });
 
 test("a reference the contract does not define is reported as a defect, not thrown", () => {
@@ -71,6 +74,10 @@ test("a reference the contract does not define is reported as a defect, not thro
   assert.deepEqual(compiled.defects, ["GET /x 409: unresolved reference #/components/responses/Missing"]);
   assert.deepEqual(compile(contract).defects, []);
   assert.throws(() => responseSchema(dangling, "/x", "get", 409, "application/json"), /does not resolve/);
+  // A request body that is a reference is checked the same way.
+  const body = structuredClone(contract);
+  body.paths["/x"].post = { responses: {}, requestBody: { $ref: "#/components/requestBodies/Missing" } };
+  assert.deepEqual(compile(body).defects, ["POST /x requestBody: unresolved reference #/components/requestBodies/Missing"]);
 });
 
 test("a reference a schema does not define is a defect too, and the rest is still compiled", () => {

@@ -60,6 +60,8 @@ const PROBES = [
 ];
 
 const runScript = promisify(execFile);
+// A run that exits 0 resolves without a code. A run that fails rejects with the code, or with its signal.
+const exitStatus = (run) => (run instanceof Error ? (run.signal ? null : run.code) : 0);
 
 async function check(breakRule, { key = "fake-key", revision = "fixture", modelDir = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
@@ -69,7 +71,7 @@ async function check(breakRule, { key = "fake-key", revision = "fixture", modelD
   try {
     // The fixture shares this process, so the script must run without holding the loop.
     const run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", revision, "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
-    status = run.code;
+    status = exitStatus(run);
     assert.equal(((run.stdout ?? "") + (run.stderr ?? "")).includes(key), false, "the key must not reach the output");
   } finally {
     await engine.close();
@@ -79,14 +81,26 @@ async function check(breakRule, { key = "fake-key", revision = "fixture", modelD
   return { status, record, result: (name) => record.results.find((entry) => entry.probe === name) };
 }
 
+test("the exit status of a run is read from either end of the promise", async () => {
+  // A run that exits 0 resolves. A run that exits 1 rejects with its code. A killed run rejects with its signal.
+  // A command that cannot be spawned rejects with a string code.
+  const run = (code) => runScript(process.execPath, ["-e", code]).catch((err) => err);
+  assert.equal(exitStatus(await run("process.exit(0)")), 0);
+  assert.equal(exitStatus(await run("process.exit(1)")), 1);
+  assert.equal(exitStatus(await run("process.kill(process.pid, 'SIGKILL')")), null);
+  assert.equal(exitStatus(await runScript("/nonexistent/fifi-contract-probe", []).catch((err) => err)), "ENOENT");
+});
+
 test("an engine that follows the contract passes every probe the contract itself can satisfy", { timeout: 180_000 }, async () => {
-  const { record, result } = await check(null);
+  const { status, record, result } = await check(null);
   assert.deepEqual(record.results.map((entry) => entry.probe).sort(), [...PROBES].sort());
   // The binary is attributed to the process that serves the requests only when every process
   // of that socket's user could be inspected. On a host where some cannot be looked into, that
   // probe is unexercised, and the run does not pass by that rule.
   const listener = record.binary.listening_process;
   const established = listener.pid !== undefined && listener.inspection?.not_inspectable === 0;
+  // The run exits 0 only when nothing failed and no rule went unexercised.
+  assert.equal(status, established ? 0 : 1);
   assert.equal(result(ATTRIBUTION)?.ok, established ? true : null);
   assert.equal(record.binary.same, established ? true : null);
   assert.equal(record.binary.attribution, established ? "listener established" : "listener not established");

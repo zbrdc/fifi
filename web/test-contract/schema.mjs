@@ -76,25 +76,32 @@ export function compile(contract) {
     if (schema.else !== undefined) audit(schema.else, `${where} else`, seen);
   };
   for (const [name, schema] of Object.entries(contract.components?.schemas ?? {})) audit(schema, name, new Set());
+  // A request body and a response are walked the same way: each is a reference, or holds a
+  // content type that names a schema.
+  const auditBody = (body, where) => {
+    let node = body;
+    if (typeof node.$ref === "string") {
+      try {
+        node = resolve(node.$ref);
+      } catch (err) {
+        if (err.unresolved !== true) throw err;
+        addDefect(where, err);
+        return;
+      }
+    }
+    for (const [type, content] of Object.entries(isObject(node) ? node.content ?? {} : {})) {
+      if (isObject(content) && content.schema !== undefined) {
+        audit(content.schema, `${where} ${type}`, new Set());
+      }
+    }
+  };
   for (const [path, item] of Object.entries(contract.paths ?? {})) {
     for (const [method, operation] of Object.entries(item)) {
-      if (!isObject(operation) || !isObject(operation.responses)) continue;
-      for (const [status, response] of Object.entries(operation.responses)) {
-        let node = response;
-        if (isObject(response) && typeof response.$ref === "string") {
-          try {
-            node = resolve(response.$ref);
-          } catch (err) {
-            if (err.unresolved !== true) throw err;
-            addDefect(`${method.toUpperCase()} ${path} ${status}`, err);
-            continue;
-          }
-        }
-        for (const [type, content] of Object.entries(isObject(node) ? node.content ?? {} : {})) {
-          if (isObject(content) && content.schema !== undefined) {
-            audit(content.schema, `${method.toUpperCase()} ${path} ${status} ${type}`, new Set());
-          }
-        }
+      if (!isObject(operation)) continue;
+      const where = `${method.toUpperCase()} ${path}`;
+      if (isObject(operation.requestBody)) auditBody(operation.requestBody, `${where} requestBody`);
+      for (const [status, response] of Object.entries(operation.responses ?? {})) {
+        if (isObject(response)) auditBody(response, `${where} ${status}`);
       }
     }
   }
