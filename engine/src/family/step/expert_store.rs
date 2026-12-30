@@ -3261,11 +3261,11 @@ impl CompactedExpertStore {
         !self.cassette_overrides.borrow().is_empty()
     }
 
-    fn resident_cassette_slice<'a>(
-        layer: &'a LayerEntry,
+    fn resident_cassette_slice(
+        layer: &LayerEntry,
         which: usize,
         expert: usize,
-    ) -> Result<Option<(&'a DeviceBuffer, usize)>, EngError> {
+    ) -> Result<Option<(&DeviceBuffer, usize)>, EngError> {
         let slice_bytes = layer.slice_bytes[which];
         match &layer.residency {
             LayerResidency::Full(stacks) => {
@@ -16306,6 +16306,7 @@ mod tests {
                     store.region.as_ref(),
                     Some(&shared),
                     None,
+                    &CassetteOverrideMap::new(),
                     false,
                 )
                 .expect("async cold stage_into");
@@ -16343,6 +16344,7 @@ mod tests {
                     store.region.as_ref(),
                     Some(&shared),
                     None,
+                    &CassetteOverrideMap::new(),
                     false,
                 )
                 .expect("second async cold stage_into");
@@ -17388,16 +17390,6 @@ mod tests {
         let router_names = vec!["blk.0.ffn_gate_inp.weight".to_owned()];
         let weights = BorrowedLoader::load_native_dense(&ctx, &gguf, &router_names, &[], &[])
             .expect("routers");
-        let names = Names {
-            router: "blk.0.ffn_gate_inp.weight".to_owned(),
-            rule: moe::Router::SoftmaxOnly,
-            stacks: [
-                "blk.0.ffn_gate_exps.weight".to_owned(),
-                "blk.0.ffn_up_exps.weight".to_owned(),
-                "blk.0.ffn_down_exps.weight".to_owned(),
-            ],
-            shared: [String::new(), String::new(), String::new()],
-        };
         let model_layers: Vec<Layer> = (0..n_layers)
             .map(|l| Layer {
                 norms: [None, None],
@@ -17411,7 +17403,16 @@ mod tests {
                     },
                     slot: l,
                 },
-                forward: Forward::Routed(names.clone()),
+                forward: Forward::Routed(Names {
+                    router: "blk.0.ffn_gate_inp.weight".to_owned(),
+                    rule: moe::Router::SoftmaxOnly,
+                    stacks: [
+                        "blk.0.ffn_gate_exps.weight".to_owned(),
+                        "blk.0.ffn_up_exps.weight".to_owned(),
+                        "blk.0.ffn_down_exps.weight".to_owned(),
+                    ],
+                    shared: [String::new(), String::new(), String::new()],
+                }),
             })
             .collect();
         let dims = moe::Dims {
