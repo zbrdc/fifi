@@ -732,6 +732,8 @@ pub(crate) trait ExecutorOps {
     }
     /// Lattice granularity enforced by [`Self::save_prefix`] (whether RAM-only or disk-backed),
     /// or `None` to save any token boundary directly.
+    /// The default is [`Self::aligned_tip_checkpoint_piece`]. The two names are one rule: an
+    /// executor with a lattice piece overrides that method only.
     fn prefix_lattice_piece(&self) -> Option<usize> {
         self.aligned_tip_checkpoint_piece()
     }
@@ -2072,14 +2074,6 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         )
     }
 
-    fn prefix_lattice_piece(&self) -> Option<usize> {
-        self.reuse
-            .as_ref()
-            .filter(|_| self.step.kept_bytes().is_some())
-            .map(|r| r.piece)
-            .filter(|&p| p > 1)
-    }
-
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
         self.step.stepper_prefill_bank_report()
     }
@@ -2681,14 +2675,6 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
             self.reuse.as_ref().map(|r| r.piece),
             self.model.kept_bytes().is_some(),
         )
-    }
-
-    fn prefix_lattice_piece(&self) -> Option<usize> {
-        self.reuse
-            .as_ref()
-            .filter(|_| self.model.kept_bytes().is_some())
-            .map(|r| r.piece)
-            .filter(|&p| p > 1)
     }
 
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
