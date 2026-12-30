@@ -4539,6 +4539,48 @@ pub(super) mod phase_timing {
         }
 
         #[test]
+        fn every_stage_variant_has_its_meta_entry_in_enum_order() {
+            // The match is exhaustive. A variant appended to `Stage` fails to compile
+            // until it has an arm here, and the loop ties every row of STAGE_META to the
+            // arm of its variant.
+            // TODO(#578): an arm that names no row compiles. One list that generates the
+            // enum and the table closes that.
+            let index = |stage: Stage| match stage {
+                Stage::NormA => 0,
+                Stage::QuantA => 1,
+                Stage::DeltaProj => 2,
+                Stage::Conv => 3,
+                Stage::Scan => 4,
+                Stage::QuantDOut => 5,
+                Stage::SsmOut => 6,
+                Stage::AttnProj => 7,
+                Stage::Prep => 8,
+                Stage::Flash => 9,
+                Stage::QuantAOut => 10,
+                Stage::AttnOut => 11,
+                Stage::NormF => 12,
+                Stage::Route => 13,
+                Stage::Moe => 14,
+                Stage::MoeStart => 15,
+                Stage::MoeShared => 16,
+                Stage::MoeStage => 17,
+                Stage::MoeScatter => 18,
+                Stage::MoeBankUp => 19,
+                Stage::MoeColdUp => 20,
+                Stage::MoeSwiglu => 21,
+                Stage::MoeGather => 22,
+                Stage::MoeBankDown => 23,
+                Stage::MoeColdDown => 24,
+                Stage::MoeCombine => 25,
+            };
+            let meta = super::super::STAGE_META;
+            assert_eq!(meta.len(), 26);
+            for (i, &(stage, ..)) in meta.iter().enumerate() {
+                assert_eq!(index(stage), i, "{stage:?} sits at {i} in STAGE_META");
+            }
+        }
+
+        #[test]
         fn share_line_splits_classes_and_survives_zero_whole() {
             let spans = [
                 ("attn:flash", 30.0),
