@@ -2477,7 +2477,7 @@ mod batched_decode_parity {
             }
             let out_q = "model.llm.attn_res.output_query".to_owned();
             let out_q_vals = synthetic_vec(&out_q, HIDDEN).expect("out q");
-            b.push_f32(&out_q, &out_q_vals);
+            b.push_f32(out_q, &out_q_vals);
             for p in 0..4usize {
                 let local = p == 0 || p == 2;
                 let layer = format!("model.llm.layers.{p}");
@@ -2495,7 +2495,7 @@ mod batched_decode_parity {
                     (format!("{layer}.mlp_norm.weight"), HIDDEN),
                 ] {
                     let vals = synthetic_vec(&name, len).expect("vec");
-                    b.push_f32(&name, &vals);
+                    b.push_f32(name, &vals);
                 }
                 let tbl_name = format!("{attn}.rel_logits_proj.proj");
                 let tbl = synthetic_vec(&tbl_name, D_REL * REL_EXTENT).expect("rel tbl");
@@ -2503,12 +2503,12 @@ mod batched_decode_parity {
                 if local {
                     let nm = format!("{layer}.attn_norm.weight");
                     let vals = synthetic_vec(&nm, HIDDEN).expect("norm");
-                    b.push_f32(&nm, &vals);
+                    b.push_f32(nm, &vals);
                 } else {
                     for an in ["q_input_norm", "k_input_norm", "v_input_norm"] {
                         let nm = format!("{layer}.{an}.weight");
                         let vals = synthetic_vec(&nm, HIDDEN).expect("norm");
-                        b.push_f32(&nm, &vals);
+                        b.push_f32(nm, &vals);
                     }
                 }
                 if let Some(qidx) = p.checked_sub(1) {
@@ -2520,8 +2520,8 @@ mod batched_decode_parity {
             }
             for suf in ["w13_weight", "w2_weight"] {
                 let name = format!("model.llm.layers.0.mlp.experts.{suf}");
-                b.push_f32(&format!("{name}_outer_scale_denominator"), &[16.0]);
-                b.push_f32(&format!("{name}_amax"), &[4.0, 5.0, 6.0, 7.0]);
+                b.push_f32(format!("{name}_outer_scale_denominator"), &[16.0]);
+                b.push_f32(format!("{name}_amax"), &[4.0, 5.0, 6.0, 7.0]);
             }
             let payload_len = b.data.len() as u64;
             let mut weight_map = serde_json::Map::new();
@@ -2612,10 +2612,11 @@ mod batched_decode_parity {
 
     #[test]
     fn inkling_metal_serial_part_host_decode_window_matches_solo() {
-        use crate::family::executor::{ExecutorOps, SerialDecode};
+        use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
         use crate::family::inkling::inkling2::CpuForward;
-        use crate::family::resource_ledger::ResourceLedger;
-        use crate::family::session::{GenerationState, TokenStepper};
+        use crate::family::mem::resource_ledger::ResourceLedger;
+        use crate::family::pooled_sessions::PartHost;
+        use crate::family::session::TokenStepper;
         use crate::family::step::metal_pooled::{SerialPartHost, open_serial_pooled_sessions};
         use crate::tokenizer::IncrementalDecoder;
         use std::sync::Arc;
@@ -2637,7 +2638,7 @@ mod batched_decode_parity {
             let mut emitted = Vec::with_capacity(4);
             for _ in 0..4 {
                 let logits = TokenStepper::logits(&mut solo, next).expect("solo logits");
-                next = argmax_low_id(&logits);
+                next = argmax_low_id(&logits).0;
                 emitted.push(next);
             }
             solo_toks.push(emitted);
