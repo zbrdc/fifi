@@ -132,6 +132,18 @@ fn q4_0(b: &[u8], y: &mut [f32]) {
     }
 }
 
+/// Q4_1: `d`, `m`, then 16 code bytes. Value `i` (0..32) is the `i / 16` nibble (low first) of
+/// code byte `i % 16`. The product is `q * d + m` in that order, matching the ggml reference
+/// `dequantize_row_q4_1` (`x0*d + m`).
+fn q4_1(b: &[u8], y: &mut [f32]) {
+    let d = rd_f16(b, 0);
+    let m = rd_f16(b, 2);
+    for (i, out) in y.iter_mut().enumerate() {
+        let nib = (b[4 + i % 16] >> (4 * (i / 16))) & 0x0f;
+        *out = f32::from(nib) * d + m;
+    }
+}
+
 /// Unpacks the 6-bit scale and minimum with index `j` (0..8) of a Q4_K or Q5_K block from
 /// its 12 packed scale bytes `q` (the block's bytes 4..16).
 ///
@@ -513,6 +525,7 @@ const DECODERS: &[(GgufType, Decoder)] = &[
     (GgufType::Iq1S, iq1_s),
     (GgufType::Iq1M, iq1_m),
     (GgufType::Q40, q4_0),
+    (GgufType::Q41, q4_1),
     (GgufType::Q3K, q3_k),
     (GgufType::Q4K, q4_k),
     (GgufType::Q50, q5_0),
@@ -1092,5 +1105,38 @@ mod tests {
             [1.0f32.to_le_bytes(), (-2.0f32).to_le_bytes()].concat()
         );
         assert!(widen_to_f32_bytes(GgufType::F16, &[0u8; 3]).is_err());
+    }
+
+    #[test]
+    fn q4_1_decodes_low_and_high_nibbles_with_scale_and_min() {
+        check_dequantizable(GgufType::Q41).expect("Q4_1 must be dequantizable");
+        let mut b = [0u8; 20];
+        b[0..2].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+        b[2..4].copy_from_slice(&0xbc00u16.to_le_bytes()); // m = -1.0
+        for j in 0..16 {
+            let low = j as u8;
+            let high = (15 - j) as u8;
+            b[4 + j] = low | (high << 4);
+        }
+        let y = dequantize(GgufType::Q41, &b).expect("decode q4_1");
+        assert_eq!(y.len(), 32);
+        for j in 0..16 {
+            assert_eq!(y[j], j as f32 * 0.5 - 1.0);
+            assert_eq!(y[16 + j], (15 - j) as f32 * 0.5 - 1.0);
+        }
+    }
+
+    #[test]
+    fn q4_1_rejects_bad_length_and_propagates_non_finite_params() {
+        assert!(dequantize(GgufType::Q41, &[0u8; 19]).is_err());
+        let mut nan_d = [0u8; 20];
+        nan_d[0..2].copy_from_slice(&0x7e00u16.to_le_bytes()); // quiet NaN
+        let y = dequantize(GgufType::Q41, &nan_d).expect("decode nan d");
+        assert!(y.iter().all(|v| v.is_nan()));
+        let mut nan_m = [0u8; 20];
+        nan_m[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1.0
+        nan_m[2..4].copy_from_slice(&0x7e00u16.to_le_bytes()); // quiet NaN m
+        let y = dequantize(GgufType::Q41, &nan_m).expect("decode nan m");
+        assert!(y.iter().all(|v| v.is_nan()));
     }
 }
