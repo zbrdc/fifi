@@ -4390,8 +4390,10 @@ impl CompactedExpertStore {
         res
     }
 
-    /// Commits a pre-validated eviction `plan` after caller-side graph invalidation and compute-
-    /// stream sync, returning `((unlocked_kv_cells_delta, net_reclaimed_bytes_delta), partial_err)`.
+    /// Commits a pre-validated eviction `plan` after caller-side graph invalidation.
+    /// The method synchronizes `stream` itself before it changes residency, so a caller needs no
+    /// sync of its own.
+    /// Returns `((unlocked_kv_cells_delta, net_reclaimed_bytes_delta), partial_err)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_reclaim(
         store: Option<&mut Self>,
@@ -4454,8 +4456,10 @@ impl CompactedExpertStore {
         Ok(((unlocked_delta, net_delta), partial_err))
     }
 
-    /// Commits a pre-validated slack-restoration `plan` after caller-side graph invalidation and
-    /// compute-stream sync, returning `((cells_to_shrink, restored_bytes), partial_err)`.
+    /// Commits a pre-validated slack-restoration `plan` after caller-side graph invalidation.
+    /// The method synchronizes `stream` itself before it changes residency, so a caller needs no
+    /// sync of its own.
+    /// Returns `((cells_to_shrink, restored_bytes), partial_err)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_restore(
         store: Option<&mut Self>,
