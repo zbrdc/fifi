@@ -108,7 +108,7 @@ impl SeqPlan {
         format!(
             "sessions {} of at most {} (bound by {}); each extra session is {} MiB ({} bytes fixed + {} positions x {} bytes) and is allocated when a request needs it; {} extra for {} MiB; {} MiB free after the first session, {} MiB kept as headroom, {} MiB would be left if every extra session were allocated (a figure of the plan, not a reservation)",
             self.seqs,
-            self.inputs.row_cap.min(self.inputs.ceiling),
+            format_session_target(self.inputs.row_cap.min(self.inputs.ceiling), "unbounded"),
             self.bound.name(),
             mib(self.per_seq),
             self.inputs.cost.fixed,
@@ -152,7 +152,8 @@ pub(crate) fn plan_seqs(inputs: SeqInputs, requested: Option<usize>) -> Result<S
             if count > limit {
                 return Err(EngError::BadRequest(format!(
                     "{count} sequences exceed the limit of {limit} (kernel row cap {}, policy ceiling {})",
-                    inputs.row_cap, inputs.ceiling
+                    format_session_target(inputs.row_cap, "unbounded"),
+                    format_session_target(inputs.ceiling, "unbounded")
                 )));
             }
             if count - 1 > funded {
@@ -300,6 +301,32 @@ mod tests {
         };
         let plan = plan_seqs(edge, None).expect("a huge fixed cost plans one extra at most");
         assert_eq!(plan.seqs, 2);
+    }
+
+    #[test]
+    fn describe_and_the_limit_refusal_name_an_unbounded_cap() {
+        let unbounded = SeqInputs {
+            row_cap: GLOBAL_SESSION_TARGET,
+            ceiling: GLOBAL_SESSION_TARGET,
+            ..inputs(5 * GIB)
+        };
+        let plan = plan_seqs(unbounded, None).expect("plan");
+        let line = plan.describe();
+        assert!(line.contains("of at most unbounded"), "{line}");
+        assert!(!line.contains(&GLOBAL_SESSION_TARGET.to_string()), "{line}");
+
+        let row_cap_unbounded = SeqInputs {
+            row_cap: GLOBAL_SESSION_TARGET,
+            ..inputs(5 * GIB)
+        };
+        let refused = match plan_seqs(row_cap_unbounded, Some(9)) {
+            Err(EngError::BadRequest(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert!(
+            refused.contains("kernel row cap unbounded, policy ceiling 8"),
+            "{refused}"
+        );
     }
 
     #[test]

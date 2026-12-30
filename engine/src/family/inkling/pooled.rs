@@ -138,7 +138,8 @@ pub(crate) fn inkling_pooled_plan_decision(
         name: "inkling2.pooled_sessions".to_owned(),
         chosen: if effective {
             format!(
-                "pooled (funded_sessions={funded_sessions}, per_session={} MiB)",
+                "pooled (funded_sessions={}, per_session={} MiB)",
+                crate::family::seq_plan::format_session_target(funded_sessions, "unbounded"),
                 per_session_bytes / (1024 * 1024)
             )
         } else {
@@ -1158,6 +1159,21 @@ mod tests {
                 4
             ),
             4
+        );
+    }
+
+    #[test]
+    fn inkling_pooled_plan_decision_names_an_unbounded_session_count() {
+        let d = inkling_pooled_plan_decision(
+            None,
+            true,
+            crate::family::seq_plan::GLOBAL_SESSION_TARGET,
+            94 * 1024 * 1024,
+        );
+        assert!(
+            d.chosen.starts_with("pooled (funded_sessions=unbounded"),
+            "{}",
+            d.chosen
         );
     }
 
