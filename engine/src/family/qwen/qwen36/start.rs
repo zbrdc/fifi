@@ -111,6 +111,19 @@ pub(crate) fn start(
     Ok((engine, bundle))
 }
 
+fn speculation_start_line(num_draft_tokens: usize, max_seqs: usize) -> String {
+    let base = format!(
+        "q36: speculation on: up to {num_draft_tokens} draft(s), ngram, verify window on the chunk path"
+    );
+    if max_seqs > 1 {
+        format!(
+            "{base} (single-row windows only; 2+ concurrent rows run batched decode without speculation)"
+        )
+    } else {
+        base
+    }
+}
+
 /// Opens the executor and its first session for `owned`: the device budget, the model, the
 /// compile warm-up, the prefill plan and the disk tier. Everything native is built here, on the
 /// engine thread.
@@ -155,8 +168,8 @@ fn open_engine(
     if owned.speculation.enabled() {
         executor.set_speculation(&owned.speculation)?;
         eprintln!(
-            "q36: speculation on: up to {} draft(s), ngram, verify window on the chunk path",
-            owned.speculation.num_draft_tokens
+            "{}",
+            speculation_start_line(owned.speculation.num_draft_tokens, owned.max_seqs)
         );
     }
     stages.begin("planning the prefill chunk");
@@ -503,5 +516,18 @@ mod tests {
             },
             "the override reaches dense as well"
         );
+    }
+
+    #[test]
+    fn speculation_start_line_notes_single_row_limit_when_max_seqs_exceeds_one() {
+        let solo = "q36: speculation on: up to 3 draft(s), ngram, verify window on the chunk path";
+        assert_eq!(super::speculation_start_line(3, 1), solo);
+        assert_eq!(super::speculation_start_line(3, 0), solo);
+        for seqs in [4, crate::family::seq_plan::GLOBAL_SESSION_TARGET] {
+            let line = super::speculation_start_line(3, seqs);
+            assert!(line.starts_with(solo), "{line}");
+            assert!(line.contains("single-row windows only"), "{line}");
+            assert!(line.contains("without speculation"), "{line}");
+        }
     }
 }
