@@ -753,10 +753,10 @@ impl<'a, D: Device> Attend<'a, D> {
 /// Re-export of the single authoritative [`crate::family::kv_format::KV_HADAMARD_VAR`] definition.
 pub(crate) use crate::family::kv_format::KV_HADAMARD_VAR;
 
-/// Capability predicate governing automatic `FWHT_Q8_D256` enablement on shared [`LoopStep`]
-/// when [`KV_HADAMARD_VAR`] is unset or `auto`. Requires discrete Ampere+ CUDA hardware, active
-/// `Int8G32` KV storage, rotary (non-sparse-indexer) attention, disabled dormant KV recall, and
-/// `GQA = 8`, `head_dim = 256` geometry.
+/// The automatic step KV transform for an unset or `auto` [`KV_HADAMARD_VAR`] on shared [`LoopStep`].
+/// The arguments describe the device and the geometry: hardware class, KV storage, attention kind,
+/// dormant recall, head counts and `head_dim`.
+/// The answer is `NONE` on every device, until a receipt qualifies the Hadamard form for automatic use.
 pub(crate) fn step_kv_transform_qualified_default(
     _discrete_ampere_or_newer: bool,
     _q8_kv: bool,
