@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use super::cuda::{HeadRows, Raon1Device};
 use super::reference::{ActivationRule, attn_half, ffn_half, head, hyper, with_activation_rule};
 use super::{Raon1Model, open_raon_1_mini_preview};
+use crate::EngError;
 use crate::kernels::cuda::device_present;
 
 /// The first twelve tokens of the frozen fixture prompt.

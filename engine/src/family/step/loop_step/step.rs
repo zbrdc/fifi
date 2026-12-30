@@ -1961,7 +1961,7 @@ impl<'a> LoopStep<'a> {
             &extensions,
         )?;
         let h = shape.hidden;
-        let map = Map {
+        let map: Map<'_> = Map {
             family,
             weights: weights_ref,
             derived: extensions.derived_weights.as_ref(),
