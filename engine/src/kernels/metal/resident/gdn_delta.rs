@@ -40,13 +40,6 @@ const FLAG_SIGMOID_GATE: u32 = 1 << 1;
 const FLAG_ADD_EPS_L2: u32 = 1 << 2;
 
 /// L2 normalization rule for queries and keys in channel-decay GDN.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum GdnDeltaL2 {
     #[default]
@@ -55,13 +48,6 @@ pub(crate) enum GdnDeltaL2 {
 }
 
 /// Geometry and math mode for per-channel decay Gated DeltaNet calls.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GdnDeltaChannelShape {
     pub(crate) m: usize,
@@ -77,13 +63,6 @@ pub(crate) struct GdnDeltaChannelShape {
 }
 
 /// Arguments for a per-channel decay Gated DeltaNet dispatch.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct GdnDeltaChannelCall<'b> {
     pub(crate) shape: GdnDeltaChannelShape,
@@ -255,10 +234,7 @@ impl MetalContext {
     /// Runs one per-channel decay Gated DeltaNet dispatch and waits for completion.
     #[cfg_attr(
         not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
+        allow(dead_code, reason = "test helper matching Frame::gdn_delta_channels")
     )]
     pub(crate) fn gdn_delta_channels(&self, call: GdnDeltaChannelCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -281,13 +257,6 @@ impl Frame {
     }
 
     /// Encodes per-channel decay Gated DeltaNet recurrence followed by gated RMSNorm.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
-    )]
     pub(crate) fn gdn_delta_channels(
         &mut self,
         call: GdnDeltaChannelCall<'_>,
@@ -490,13 +459,6 @@ fn plan_gdn_delta(
     })
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 fn plan_gdn_delta_channels(
     shared: &Shared,
     call: &GdnDeltaChannelCall<'_>,

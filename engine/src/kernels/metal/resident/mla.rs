@@ -41,13 +41,6 @@ const F32_BYTES: usize = 4;
 const F16_BYTES: usize = 2;
 
 /// Returns the byte length of the split partial buffer for `n`, `heads`, and `splits`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 pub(crate) fn mla_part_bytes(n: usize, heads: usize, splits: usize) -> Result<usize, EngError> {
     if !heads.is_multiple_of(MLA_GROUP) {
         return Err(EngError::BadRequest(format!(
@@ -68,13 +61,6 @@ pub(crate) fn mla_part_bytes(n: usize, heads: usize, splits: usize) -> Result<us
 }
 
 /// Arguments for `mla_kv_prep`: RMSNorm on `kv[:rank]` times `w`, NoPE copy on `kv[rank:]`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct MlaKvPrepCall<'b> {
     pub(crate) n: usize,
@@ -89,13 +75,6 @@ pub(crate) struct MlaKvPrepCall<'b> {
 }
 
 /// Arguments for `mla_q_absorb`: `qeff[t][h] = [wk_b[h] . q_nope | q_rope]`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct MlaQAbsorbCall<'b> {
     pub(crate) n: usize,
@@ -109,13 +88,6 @@ pub(crate) struct MlaQAbsorbCall<'b> {
 }
 
 /// Arguments for `mla_attn`: split-KV partial softmax attention over the `f16` latent cache.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct MlaAttnCall<'b> {
     pub(crate) n: usize,
@@ -132,13 +104,6 @@ pub(crate) struct MlaAttnCall<'b> {
 }
 
 /// Arguments for `mla_reduce`: combines split partials into attended latent rows.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct MlaReduceCall<'b> {
     pub(crate) n: usize,
@@ -150,13 +115,6 @@ pub(crate) struct MlaReduceCall<'b> {
 }
 
 /// Arguments for `mla_project`: `out[t][h][r] = wv_b[h][r] . mix[t][h]`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct MlaProjectCall<'b> {
     pub(crate) n: usize,
@@ -247,10 +205,7 @@ impl MetalContext {
     /// Runs `mla_kv_prep` and waits for completion.
     #[cfg_attr(
         not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
+        allow(dead_code, reason = "test helper matching Frame::mla_kv_prep")
     )]
     pub(crate) fn mla_kv_prep(&self, call: MlaKvPrepCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -261,10 +216,7 @@ impl MetalContext {
     /// Runs `mla_q_absorb` and waits for completion.
     #[cfg_attr(
         not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
+        allow(dead_code, reason = "test helper matching Frame::mla_q_absorb")
     )]
     pub(crate) fn mla_q_absorb(&self, call: MlaQAbsorbCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -275,10 +227,7 @@ impl MetalContext {
     /// Runs `mla_attn` and waits for completion.
     #[cfg_attr(
         not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
+        allow(dead_code, reason = "test helper matching Frame::mla_attn")
     )]
     pub(crate) fn mla_attn(&self, call: MlaAttnCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -289,10 +238,7 @@ impl MetalContext {
     /// Runs `mla_reduce` and waits for completion.
     #[cfg_attr(
         not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
+        allow(dead_code, reason = "test helper matching Frame::mla_reduce")
     )]
     pub(crate) fn mla_reduce(&self, call: MlaReduceCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -303,10 +249,7 @@ impl MetalContext {
     /// Runs `mla_project` and waits for completion.
     #[cfg_attr(
         not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
+        allow(dead_code, reason = "test helper matching Frame::mla_project")
     )]
     pub(crate) fn mla_project(&self, call: MlaProjectCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -317,13 +260,6 @@ impl MetalContext {
 
 impl Frame {
     /// Encodes `mla_kv_prep` into the frame.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
-    )]
     pub(crate) fn mla_kv_prep(&mut self, call: MlaKvPrepCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let (bindings, params) = plan_mla_kv_prep(shared, &call)?;
@@ -333,13 +269,6 @@ impl Frame {
     }
 
     /// Encodes `mla_q_absorb` into the frame.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
-    )]
     pub(crate) fn mla_q_absorb(&mut self, call: MlaQAbsorbCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let (bindings, params) = plan_mla_q_absorb(shared, &call)?;
@@ -349,13 +278,6 @@ impl Frame {
     }
 
     /// Encodes `mla_attn` into the frame.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
-    )]
     pub(crate) fn mla_attn(&mut self, call: MlaAttnCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let (bindings, params) = plan_mla_attn(shared, &call)?;
@@ -366,13 +288,6 @@ impl Frame {
     }
 
     /// Encodes `mla_reduce` into the frame.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
-    )]
     pub(crate) fn mla_reduce(&mut self, call: MlaReduceCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let (bindings, params) = plan_mla_reduce(shared, &call)?;
@@ -382,13 +297,6 @@ impl Frame {
     }
 
     /// Encodes `mla_project` into the frame.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
-    )]
     pub(crate) fn mla_project(&mut self, call: MlaProjectCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let (bindings, params) = plan_mla_project(shared, &call)?;

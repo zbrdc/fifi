@@ -11428,4 +11428,428 @@ pub(super) mod tests {
         assert_eq!(forwarded.prefill_counts, snap.prefill_counts);
         assert_eq!(forwarded.decode_counts, snap.decode_counts);
     }
+
+    fn synthetic_gen_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * scale
+            })
+            .collect()
+    }
+
+    fn synthetic_mixed_latent_layer(layer: usize) -> Layer {
+        let site = Site::Mixed {
+            halves: ["attn", "ffn"]
+                .map(|h| ["fn", "base", "scale"].map(|t| format!("blk.{layer}.hc_{h}_{t}.weight"))),
+        };
+        let norms = [
+            Some(format!("blk.{layer}.attn_norm.weight")),
+            Some(format!("blk.{layer}.ffn_norm.weight")),
+        ];
+        if layer == 0 {
+            return Layer {
+                norms,
+                site,
+                mixer: Mixer::Delta {
+                    slot: 0,
+                    names: Box::new(delta::DeltaNames {
+                        rule: delta::RuleNames::Channels {
+                            inputs: ["attn_q", "attn_k", "attn_v", "ssm_g"]
+                                .map(|t| format!("blk.0.{t}.weight")),
+                            decay_a: "blk.0.ssm_f_a.weight".into(),
+                            decay_b: "blk.0.ssm_f_b.weight".into(),
+                            rank: 16,
+                            beta: "blk.0.ssm_beta.weight".into(),
+                            delta: "blk.0.ssm_rda.weight".into(),
+                            lower_bound: -4.0,
+                            norm_eps: 1e-5,
+                        },
+                        out: "blk.0.attn_output.weight".into(),
+                        conv: "blk.0.ssm_conv1d.weight".into(),
+                        a: "blk.0.ssm_a".into(),
+                        dt_bias: "blk.0.ssm_dt.bias".into(),
+                        norm: "blk.0.ssm_norm.weight".into(),
+                    }),
+                },
+                forward: Forward::Dense(
+                    ["gate", "up", "down"].map(|t| format!("blk.0.ffn_{t}.weight")),
+                ),
+            };
+        }
+        Layer {
+            norms,
+            site,
+            mixer: Mixer::Attend {
+                slot: 0,
+                scoring: Scoring::Latent(Box::new(attend::latent::Names {
+                    query_low: "blk.1.attn_q_a.weight".into(),
+                    query_norm: "blk.1.attn_q_a_norm.weight".into(),
+                    query: "blk.1.attn_q_b.weight".into(),
+                    latent: "blk.1.attn_kv_a_mqa.weight".into(),
+                    latent_norm: "blk.1.attn_kv_a_norm.weight".into(),
+                    gate: "blk.1.attn_gate.weight".into(),
+                    out: "blk.1.attn_output.weight".into(),
+                })),
+            },
+            forward: Forward::Routed(moe::Names {
+                router: "blk.1.ffn_gate_inp.weight".into(),
+                rule: moe::Router::Sigmoid {
+                    bias: Some("blk.1.exp_probs_b.bias".into()),
+                    rule: moe::SigmoidRule::Device,
+                },
+                stacks: ["gate", "up", "down"].map(|t| format!("blk.1.ffn_{t}_exps.weight")),
+                shared: ["gate", "up", "down"].map(|t| format!("blk.1.ffn_{t}_shexp.weight")),
+            }),
+        }
+    }
+
+    fn append_f32_tensor_to_gguf(src: &Path, dst: &Path, name: &str, dims: &[u64], values: &[f32]) {
+        let raw = std::fs::read(src).expect("read source gguf");
+        let hdr = GgufHeader::parse(
+            &mut std::io::Cursor::new(&raw),
+            raw.len() as u64,
+            GGUF_MAX_HEADER_BYTES,
+        )
+        .expect("parse source gguf header");
+        let align = hdr.alignment() as usize;
+        let data = &raw[hdr.data_start() as usize..];
+        let padded_data_len = data.len().next_multiple_of(align);
+        let new_tensor_off = padded_data_len as u64;
+
+        let mut header = raw[..hdr.header_len() as usize].to_vec();
+        let next_count = hdr.tensors().len() as u64 + 1;
+        header[8..16].copy_from_slice(&next_count.to_le_bytes());
+        write_gguf_str(&mut header, name);
+        header.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            header.extend_from_slice(&d.to_le_bytes());
+        }
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&new_tensor_off.to_le_bytes());
+        header.resize(header.len().next_multiple_of(align), 0);
+
+        let payload = f32_bytes(values);
+        let payload_pad = payload.len().next_multiple_of(align) - payload.len();
+        let mut out = std::fs::File::create(dst).expect("create destination gguf");
+        out.write_all(&header).expect("write header");
+        out.write_all(data).expect("write existing data");
+        if padded_data_len > data.len() {
+            out.write_all(&vec![0u8; padded_data_len - data.len()])
+                .expect("pad existing data");
+        }
+        out.write_all(&payload).expect("write appended tensor");
+        if payload_pad > 0 {
+            out.write_all(&vec![0u8; payload_pad])
+                .expect("pad appended tensor");
+        }
+        out.flush().expect("flush destination gguf");
+    }
+
+    fn open_synthetic_mixed_latent_runner_with(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        layers: Vec<Layer>,
+        slot_to_factor: Vec<usize>,
+        forward_steer: Option<crate::family::step::recipe::ForwardSteerConfig>,
+    ) -> Result<MetalStepRunner, EngError> {
+        let context = cache_rows.max(32);
+        let build = move |_p: &Path,
+                          ctx: &MetalContext,
+                          _w: &mut MetalWeights,
+                          _c: usize,
+                          _m: usize| {
+            let wk_b = ctx.upload(&f32_bytes(&synthetic_gen_f32(8 * 512 * 128, 500, 0.05)))?;
+            let wv_b = ctx.upload(&f32_bytes(&synthetic_gen_f32(8 * 128 * 512, 501, 0.05)))?;
+            Ok(MixedLatentMetalSpec {
+                family: "mixed_latent_test",
+                hidden: 64,
+                vocab: 32,
+                context,
+                eps: 1e-5,
+                ffn_join: Join::Situ {
+                    beta: 4.0,
+                    linear_beta: 25.0,
+                },
+                forward_steer,
+                layers,
+                delta_dims: delta::Dims {
+                    key_heads: 1,
+                    key_dim: 128,
+                    value_heads: 1,
+                    value_dim: 128,
+                    conv_kernel: 4,
+                    conv_dim: 384,
+                },
+                channel_time_rank: 16,
+                latent_dims: attend::latent::Dims {
+                    heads: 8,
+                    head_dim: 128,
+                    key_dim: 128,
+                    rank: 512,
+                    rot_dims: 64,
+                    query_rank: 64,
+                    scale: (192.0f64).sqrt().recip() as f32,
+                    eps: 1e-5,
+                },
+                slot_to_factor,
+                factors: vec![(wk_b, wv_b)],
+                hc_eps: 1e-5,
+                hc_magnitude: 2.0,
+                moe: Some(moe::Dims {
+                    hidden: 64,
+                    inner: 64,
+                    experts: 4,
+                    used: 2,
+                    gated_shared: false,
+                }),
+                dense_ff: Some(64),
+                shared_ff: Some(64),
+                max_ff: 64,
+                position_encoding: PositionEncoding::rotary(64, 10_000.0, 1.0, 0, [0, 0, 0], None),
+            })
+        };
+        MetalStepRunner::open_gguf_mixed_latent(path, cache_rows, max_chunk, build)
+    }
+
+    #[test]
+    fn metal_runner_mixed_latent_forward_steer_effort_presets_and_no_batched_window() {
+        use crate::tokenizer::ReasoningEffort;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_path = dir.path().join("tiny-mixed-latent-base.gguf");
+        let steer_path = dir.path().join("tiny-mixed-latent-steer.gguf");
+        write_synthetic_mixed_latent_gguf(&base_path);
+        let steer_vals = synthetic_gen_f32(64, 701, 0.5);
+        append_f32_tensor_to_gguf(
+            &base_path,
+            &steer_path,
+            "blk.1.ffn_effort_steer.weight",
+            &[64],
+            &steer_vals,
+        );
+
+        let cfg = crate::family::step::recipe::ForwardSteerConfig::with_presets(
+            vec![None, Some("blk.1.ffn_effort_steer.weight".to_owned())],
+            0.1,
+            vec![
+                ("low".to_owned(), 0.35),
+                ("high".to_owned(), 0.1),
+                ("max".to_owned(), 0.0),
+            ],
+        );
+        let mut unsteered = open_synthetic_mixed_latent_runner_with(
+            &steer_path,
+            16,
+            4,
+            vec![
+                synthetic_mixed_latent_layer(0),
+                synthetic_mixed_latent_layer(1),
+            ],
+            vec![0],
+            None,
+        )
+        .expect("open unsteered");
+        let mut steered = open_synthetic_mixed_latent_runner_with(
+            &steer_path,
+            16,
+            4,
+            vec![
+                synthetic_mixed_latent_layer(0),
+                synthetic_mixed_latent_layer(1),
+            ],
+            vec![0],
+            Some(cfg),
+        )
+        .expect("open steered");
+
+        assert!(!unsteered.has_forward_steer());
+        assert!(steered.has_forward_steer());
+        assert_eq!(steered.default_forward_steer_scale(), Some(0.1));
+        assert!(!steered.supports_batched_window());
+
+        assert_eq!(
+            steered.resolve_forward_steer_effort(None).expect("default"),
+            Some((0.1, true))
+        );
+        assert_eq!(
+            steered
+                .resolve_forward_steer_effort(Some(ReasoningEffort::Low))
+                .expect("low"),
+            Some((0.35, false))
+        );
+        assert_eq!(
+            steered
+                .resolve_forward_steer_effort(Some(ReasoningEffort::High))
+                .expect("high"),
+            Some((0.1, true))
+        );
+        assert_eq!(
+            steered
+                .resolve_forward_steer_effort(Some(ReasoningEffort::Max))
+                .expect("max"),
+            Some((0.0, false))
+        );
+        assert_eq!(
+            steered
+                .resolve_forward_steer_effort(Some(ReasoningEffort::None))
+                .expect("none"),
+            Some((0.0, false))
+        );
+        assert!(matches!(
+            steered.resolve_forward_steer_effort(Some(ReasoningEffort::Minimal)),
+            Err(EngError::BadRequest(_))
+        ));
+
+        let prompt = [3u32, 11, 7];
+        let run_with_effort = |r: &mut MetalStepRunner, eff: Option<ReasoningEffort>| -> Vec<f32> {
+            r.set_forward_steer_effort(eff).expect("set effort");
+            r.reset().expect("reset");
+            r.feed_tokens(&prompt[..2], 0).expect("feed");
+            r.decode_logits(prompt[2], 2).expect("decode")
+        };
+
+        let base_logits = run_with_effort(&mut unsteered, None);
+        let zero_logits = run_with_effort(&mut steered, Some(ReasoningEffort::Max));
+        let high_logits = run_with_effort(&mut steered, Some(ReasoningEffort::High));
+        let low_logits = run_with_effort(&mut steered, Some(ReasoningEffort::Low));
+        for (a, b) in zero_logits.iter().zip(&base_logits) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let high_shift = max_diff(&high_logits, &zero_logits);
+        let low_shift = max_diff(&low_logits, &zero_logits);
+        let pair_shift = max_diff(&low_logits, &high_logits);
+        assert!(
+            high_shift > 1e-4,
+            "expected high steering shift, got {high_shift}"
+        );
+        assert!(
+            low_shift > 1e-4,
+            "expected low steering shift, got {low_shift}"
+        );
+        assert!(
+            pair_shift > 1e-4,
+            "expected low vs high steering shift, got {pair_shift}"
+        );
+    }
+
+    #[test]
+    fn metal_runner_mixed_latent_two_pass_loop_shares_factors_and_keeps_distinct_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-mixed-latent-loop.gguf");
+        write_synthetic_mixed_latent_gguf(&path);
+
+        let visits =
+            crate::family::step::recipe::looped_visits(2, 0..=1, 2).expect("looped visits");
+        let factor_map = crate::family::step::recipe::attention_slots(&visits, &[1]);
+        assert_eq!(factor_map, vec![0, 0]);
+        let mut layers: Vec<Layer> = visits
+            .iter()
+            .map(|v| synthetic_mixed_latent_layer(v.layer))
+            .collect();
+        crate::family::step::recipe::number_slots(&mut layers);
+
+        let mut runner =
+            open_synthetic_mixed_latent_runner_with(&path, 16, 4, layers, factor_map, None)
+                .expect("open 2-pass mixed-latent");
+        assert_eq!(runner.trunk_visits(), 4);
+        assert_eq!(runner.state.recurrent_slots(), 2);
+        assert_eq!(runner.state.attention_slots(), 2);
+
+        let prompt = [3u32, 11, 7];
+        let argmax = |v: &[f32]| -> u32 {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(i, _)| i as u32)
+                .unwrap()
+        };
+
+        let _ = runner.decode_logits(prompt[0], 0).expect("seq dec0");
+        let _ = runner.decode_logits(prompt[1], 1).expect("seq dec1");
+        let dec2 = runner.decode_logits(prompt[2], 2).expect("seq dec2");
+
+        runner.reset().expect("reset prefill");
+        runner.feed_tokens(&prompt[..2], 0).expect("feed_tokens");
+        let kept = runner.keep(2).expect("keep at 2");
+        assert_eq!(kept.parts.len(), 2, "expected ring + record buffers");
+        for (idx, part) in kept.parts.iter().enumerate() {
+            assert!(
+                part.len().is_multiple_of(2),
+                "part {idx} must split across 2 passes"
+            );
+            let half = part.len() / 2;
+            assert_ne!(
+                &part[..half],
+                &part[half..],
+                "pass 0 and pass 1 state in part {idx} must diverge"
+            );
+        }
+        let kv0_buf = runner.state.key_buffer(0).expect("kv0");
+        let kv1_buf = runner.state.key_buffer(1).expect("kv1");
+        assert_eq!(kv0_buf.bytes(), kv1_buf.bytes());
+        let kv0 = kv0_buf.read(0, kv0_buf.bytes()).expect("read kv0");
+        let kv1 = kv1_buf.read(0, kv1_buf.bytes()).expect("read kv1");
+        assert_ne!(kv0, kv1, "pass 0 and pass 1 latent KV planes must diverge");
+
+        let pre2 = runner
+            .decode_logits(prompt[2], 2)
+            .expect("decode after feed");
+        let pf_diff = pre2
+            .iter()
+            .zip(&dec2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            pf_diff <= 1e-3,
+            "2-pass prefill+decode vs seq max_diff={pf_diff}"
+        );
+        assert_eq!(argmax(&pre2), argmax(&dec2));
+
+        let _ = runner.decode_logits(5, 3).expect("advance 3");
+        let _ = runner.decode_logits(9, 4).expect("advance 4");
+        let advanced = runner.keep(5).expect("keep at 5");
+        for (idx, (before, after)) in kept.parts.iter().zip(&advanced.parts).enumerate() {
+            let half = before.len() / 2;
+            assert_ne!(
+                &before[..half],
+                &after[..half],
+                "pass 0 state in part {idx} should advance"
+            );
+            assert_ne!(
+                &before[half..],
+                &after[half..],
+                "pass 1 state in part {idx} should advance"
+            );
+        }
+
+        runner.reset_running().expect("reset_running");
+        runner.put_back(&kept).expect("put_back at 2");
+        let roundtrip = runner.keep(2).expect("keep after put_back");
+        assert_eq!(
+            roundtrip.parts, kept.parts,
+            "put_back must restore both passes independently"
+        );
+        let restored2 = runner.decode_logits(prompt[2], 2).expect("decode restored");
+        let restore_diff = restored2
+            .iter()
+            .zip(&pre2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            restore_diff <= 1e-5,
+            "2-pass put_back restore_diff={restore_diff}"
+        );
+        assert_eq!(argmax(&restored2), argmax(&pre2));
+    }
 }

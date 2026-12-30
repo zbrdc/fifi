@@ -153,13 +153,6 @@ pub(crate) struct HcBroadcastCall<'b> {
 }
 
 /// Arguments for per-row mean collapse of `[rows, streams, dim]` into `[rows, dim]`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct HcMeanRowsCall<'b> {
     pub(crate) rows: usize,
@@ -170,13 +163,6 @@ pub(crate) struct HcMeanRowsCall<'b> {
 }
 
 /// Arguments for 4-stream mixed hyper-connection read with Helmert 4x3 chart solve.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct HcReadCall<'b> {
     pub(crate) rows: usize,
@@ -210,13 +196,6 @@ pub(crate) struct SituRowsCall<'b> {
 }
 
 /// Arguments for elementwise gated multiplication `out[i] = x[i] * sigmoid(g[i])`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct GatedMulCall<'b> {
     pub(crate) count: usize,
@@ -226,13 +205,6 @@ pub(crate) struct GatedMulCall<'b> {
 }
 
 /// Arguments for channel-decay RDA scan input packing.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 #[derive(Clone, Copy)]
 pub(crate) struct RdaPackCall<'b> {
     pub(crate) rows: usize,
@@ -854,13 +826,6 @@ fn plan_hc_broadcast(
     Ok(([call.src.binding(), call.dst.binding()], params.bytes()))
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 fn plan_hc_mean_rows(
     shared: &Shared,
     call: &HcMeanRowsCall<'_>,
@@ -887,13 +852,6 @@ fn plan_hc_mean_rows(
     Ok(([call.resid.binding(), call.out.binding()], params.bytes()))
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 fn plan_hc_read(
     shared: &Shared,
     call: &HcReadCall<'_>,
@@ -1012,13 +970,6 @@ fn plan_situ_rows(
     ))
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 fn plan_gated_mul(
     shared: &Shared,
     call: &GatedMulCall<'_>,
@@ -1044,13 +995,6 @@ fn plan_gated_mul(
     ))
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-    )
-)]
 fn plan_rda_pack_rows(
     shared: &Shared,
     call: &RdaPackCall<'_>,
@@ -1207,10 +1151,7 @@ impl MetalContext {
     /// Runs one per-row mean collapse dispatch and waits for completion.
     #[cfg_attr(
         not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
+        allow(dead_code, reason = "test helper matching Frame::hc_mean_rows")
     )]
     pub(crate) fn hc_mean_rows(&self, call: HcMeanRowsCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -1221,10 +1162,7 @@ impl MetalContext {
     /// Runs one 4-stream mixed hyper-connection read dispatch and waits for completion.
     #[cfg_attr(
         not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
+        allow(dead_code, reason = "test helper matching Frame::hc_read_rows")
     )]
     pub(crate) fn hc_read_rows(&self, call: HcReadCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -1246,10 +1184,7 @@ impl MetalContext {
     /// Runs one elementwise gated multiplication dispatch and waits for completion.
     #[cfg_attr(
         not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
+        allow(dead_code, reason = "test helper matching Frame::gated_mul")
     )]
     pub(crate) fn gated_mul(&self, call: GatedMulCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -1260,10 +1195,7 @@ impl MetalContext {
     /// Runs one channel-decay RDA pack dispatch and waits for completion.
     #[cfg_attr(
         not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
+        allow(dead_code, reason = "test helper matching Frame::rda_pack_rows")
     )]
     pub(crate) fn rda_pack_rows(&self, call: RdaPackCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -1367,13 +1299,6 @@ impl Frame {
     }
 
     /// Encodes one per-row mean collapse dispatch into the frame.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
-    )]
     pub(crate) fn hc_mean_rows(&mut self, call: HcMeanRowsCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let (bindings, params) = plan_hc_mean_rows(shared, &call)?;
@@ -1383,13 +1308,6 @@ impl Frame {
     }
 
     /// Encodes one 4-stream mixed hyper-connection read dispatch into the frame.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
-    )]
     pub(crate) fn hc_read_rows(&mut self, call: HcReadCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let (bindings, params) = plan_hc_read(shared, &call)?;
@@ -1408,13 +1326,6 @@ impl Frame {
     }
 
     /// Encodes one elementwise gated multiplication dispatch into the frame.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
-    )]
     pub(crate) fn gated_mul(&mut self, call: GatedMulCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let (bindings, params) = plan_gated_mul(shared, &call)?;
@@ -1424,13 +1335,6 @@ impl Frame {
     }
 
     /// Encodes one channel-decay RDA pack dispatch into the frame.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
-        )
-    )]
     pub(crate) fn rda_pack_rows(&mut self, call: RdaPackCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let (bindings, params) = plan_rda_pack_rows(shared, &call)?;
