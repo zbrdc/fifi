@@ -914,6 +914,11 @@ mod tests {
                 a.table = 0x200_0002;
                 a.table_bytes = IQ1S_TABLE_BYTES;
             }),
+            ("wrong table size on IQ1_M", |a| {
+                a.ty = 29;
+                a.table = 0x200_0000;
+                a.table_bytes = IQ1S_TABLE_BYTES - 4;
+            }),
             ("non-null table on IQ4_XS", |a| {
                 a.ty = 23;
                 a.table = 0x200_0000;

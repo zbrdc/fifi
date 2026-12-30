@@ -3746,11 +3746,11 @@ fn verify_default_off_inhouse_plain_and_glu(
     ctx: &CudaContext,
     stream: &DeviceStream,
     ty: QuantType,
+    (k, rows, stride): (usize, usize, usize),
     seed_base: u32,
 ) {
     use crate::kernels::cuda::resident::matvec_gguf_f32::tests::fixture;
     assert_eq!(ExpertKernel::of(ty), ExpertKernel::Window);
-    let (k, rows, stride) = (512_usize, 65_usize, 88_usize);
     let (w_bytes, _) = fixture(ty, rows * N_EXPERT, k, 0, seed_base);
     let (g_bytes, _) = fixture(ty, rows * N_EXPERT, k, 0, seed_base + 0x100);
     let w_stack = testkit::upload_bytes(ctx, &w_bytes);
@@ -3797,7 +3797,7 @@ fn verify_default_off_inhouse_plain_and_glu(
             },
             ExpertKernel::InHouse,
         )
-        .unwrap_or_else(|err| panic!("default-off {ty:?} {tag}: {err:?}"));
+        .unwrap_or_else(|err| panic!("default-off {ty:?} k={k} {tag}: {err:?}"));
         stream.synchronize().expect("drain");
         let ours = testkit::read_bytes(ctx, &y, y_total);
         for slot in 0..N_USED {
@@ -3805,7 +3805,7 @@ fn verify_default_off_inhouse_plain_and_glu(
                 ours[slot * stride * 4 + rows * 4..(slot + 1) * stride * 4]
                     .iter()
                     .all(|&b| b == fill),
-                "default-off {ty:?} {tag} slot {slot}: gap modified"
+                "default-off {ty:?} k={k} {tag} slot {slot}: gap modified"
             );
         }
         let want = host_expert_reference(
@@ -3820,7 +3820,7 @@ fn verify_default_off_inhouse_plain_and_glu(
             stride,
         );
         check_rel_rms(
-            &format!("default-off {ty:?} {tag}"),
+            &format!("default-off {ty:?} k={k} {tag}"),
             &bytes_to_f32(&ours),
             &want,
             stride,
@@ -3841,7 +3841,17 @@ fn inhouse_expert_matvec_matches_reference_for_q3k_and_iq1m() {
         .expect("pre-warm IQ lookup tables before capture");
     for (ti, ty) in [QuantType::Q3K, QuantType::Iq1M].into_iter().enumerate() {
         let seed_base = 0xE800 + (ti as u32) * 0x1000;
-        verify_default_off_inhouse_plain_and_glu(&ctx, &stream, ty, seed_base);
+        verify_default_off_inhouse_plain_and_glu(&ctx, &stream, ty, (512, 65, 88), seed_base);
         verify_candidate_scatter_padded_and_graph(&ctx, &stream, ty, seed_base);
     }
+    // Q3_K LanesPerRow=8 (odd n_sb=3, row_bytes=330, 2-byte-only row starts) and LanesPerRow=32
+    // (n_sb=8, total_rows=264 <= 4096).
+    verify_default_off_inhouse_plain_and_glu(&ctx, &stream, QuantType::Q3K, (768, 33, 40), 0x10800);
+    verify_default_off_inhouse_plain_and_glu(
+        &ctx,
+        &stream,
+        QuantType::Q3K,
+        (2048, 33, 40),
+        0x10C00,
+    );
 }
