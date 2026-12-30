@@ -4370,3 +4370,235 @@ fn gemm_q_q2k_dense_and_mmid_match_fp64() {
         assert!(err < 5e-4, "q2k mmid k={k}: NMSE {err:.3e} >= 5e-4");
     }
 }
+
+fn make_q2k_edge_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let n_blk = k / 256;
+    let mut out = Vec::with_capacity(n * n_blk * 84);
+    let scale_edges: [u8; 8] = [0x00, 0x0f, 0xf0, 0xff, 0x1e, 0xe1, 0x73, 0x37];
+    let code_edges: [u8; 4] = [0x00, 0x55, 0xaa, 0xff];
+    for row in 0..n {
+        for b in 0..n_blk {
+            let pat = (row * n_blk + b) % 6;
+            let (d_bits, dmin_bits): (u16, u16) = match pat {
+                0 => (0x0000, 0x3800), // d = 0.0, dmin = 0.5 (pure min-offset path)
+                1 => (0x3800, 0x0000), // d = 0.5, dmin = 0.0 (zero min-offset path)
+                2 => (0x0000, 0x0000), // all-zero block
+                3 => (0x0001, 0x0200), // FP16 subnormal d and dmin
+                4 => (0x4000, 0x3c00), // larger FP16 d = 2.0, dmin = 1.0
+                _ => (0x2800, 0x3400), // small d = 0.03125, larger dmin = 0.25
+            };
+            for s in 0..16 {
+                let byte = if s < 8 {
+                    scale_edges[(s + pat) & 7]
+                } else {
+                    (rng.next_u64() & 0xff) as u8
+                };
+                out.push(byte);
+            }
+            for q in 0..64 {
+                let byte = if q < 16 {
+                    code_edges[(q + pat) & 3]
+                } else {
+                    (rng.next_u64() & 0xff) as u8
+                };
+                out.push(byte);
+            }
+            out.extend_from_slice(&d_bits.to_le_bytes());
+            out.extend_from_slice(&dmin_bits.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn make_negative_activations(m: usize, k: usize, row_stride: usize, seed: u64) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    let mut x = vec![0.0f32; m * row_stride];
+    for j in 0..m {
+        for i in 0..k {
+            x[j * row_stride + i] = -(0.1 + 0.9 * rng.normal().abs()) as f32;
+        }
+        for i in k..row_stride {
+            x[j * row_stride + i] = f32::NAN;
+        }
+    }
+    x
+}
+
+fn check_q2k_edge_output(
+    bytes: &[u8],
+    cols: usize,
+    n: usize,
+    ld: usize,
+    col_off: usize,
+    want: &[f64],
+    label: &str,
+) {
+    let total = cols * ld * 4;
+    assert!(bytes[total..].iter().all(|&b| b == POISON));
+    let vals = testkit::floats(&bytes[..total]);
+    let mut got = Vec::with_capacity(cols * n);
+    for c in 0..cols {
+        for r in 0..ld {
+            let v = vals[c * ld + r];
+            if (col_off..col_off + n).contains(&r) {
+                assert!(v.is_finite(), "{label}: non-finite output");
+                got.push(f64::from(v));
+            } else {
+                assert_eq!(v.to_bits(), 0xffff_ffff);
+            }
+        }
+    }
+    let err = energy_nmse(&got, want);
+    assert!(err < 5e-4, "{label}: NMSE {err:.3e} >= 5e-4");
+}
+
+#[test]
+fn gemm_q_q2k_edge_scales_and_negative_x_match_fp64() {
+    let Some((ctx, stream, fixup, fixup_bytes, _nsm)) =
+        open_ampere("gemm_q_q2k_edge_scales_and_negative_x_match_fp64")
+    else {
+        return;
+    };
+    let (k, n, m, col_off) = (512usize, 71usize, 17usize, 3usize);
+    let (row_stride, ld) = (k + 4, n + 9);
+    let x_d = make_negative_activations(m, k, row_stride, 0x9100_0001);
+    let x_d_buf = testkit::upload_f32(&ctx, &x_d);
+    let y_d_need = gemm_q_act_bytes(k, m).expect("q2k edge act_bytes");
+    let y_d_buf = testkit::upload_filled(&ctx, POISON, y_d_need + CANARY);
+    ctx.gemm_q_quantize(
+        &stream,
+        GemmQQuantizeCall {
+            k,
+            row_stride,
+            m,
+            x: x_d_buf.range(0, x_d_buf.bytes()).expect("x"),
+            y: y_d_buf.range(0, y_d_need).expect("y"),
+        },
+    )
+    .expect("q2k edge dense quantize");
+
+    let w_d = make_q2k_edge_weights(n, k, 0x9200_0001);
+    let w_d_buf = testkit::upload_bytes(&ctx, &w_d);
+    let dst_d_total = m * ld * 4;
+    let dst_d_buf = testkit::upload_filled(&ctx, POISON, dst_d_total + CANARY);
+    fixup
+        .write_at(&stream, 0, &vec![POISON; fixup_bytes])
+        .expect("poison fixup");
+    ctx.gemm_q_dense(
+        &stream,
+        GemmQDenseCall {
+            ty: GemmQType::Q2K,
+            k,
+            n,
+            m,
+            ld,
+            col_off,
+            w: w_d_buf.range(0, w_d.len()).expect("w"),
+            y: y_d_buf.range(0, y_d_need).expect("y"),
+            dst: dst_d_buf.range(0, dst_d_total).expect("dst"),
+            fixup: fixup.range(0, fixup_bytes).expect("fixup"),
+            y_scale: None,
+        },
+    )
+    .expect("q2k edge dense");
+    stream.synchronize().expect("sync");
+    let want_d = reference_fp64(GemmQType::Q2K, &w_d, &x_d, row_stride, n, k, m, None);
+    let got_d = testkit::read_bytes(&ctx, &dst_d_buf, dst_d_total + CANARY);
+    check_q2k_edge_output(&got_d, m, n, ld, col_off, &want_d, "q2k edge dense");
+
+    // Routed MMID covering edge d/dmin + strictly negative activations.
+    // With n=131, n_experts=6, m=80, top_k=2 -> tc=160 in (24*ne=144, 96*ne=576], dispatching
+    // to compact 128x64 on sm_86 (and legacy 64x32 when compact is disabled).
+    let (n_m, m_m, n_experts, top_k) = (131usize, 80usize, 6usize, 2usize);
+    let ld_m = n_m + 9;
+    let shape = GemmQIdsShape {
+        n_experts,
+        m: m_m,
+        top_k,
+    };
+    let tc = shape.total_cols();
+    let ids_host = make_skewed_router_ids(shape, 0x9300_0001);
+    let ids_buf = testkit::upload_bytes(&ctx, &le_i32(&ids_host));
+    let ids_g_buf = ctx.allocate(tc * 4).expect("ids_g");
+    let ids_src1_buf = ctx.allocate(tc * 4).expect("ids_src1");
+    let ids_dst_buf = ctx.allocate(tc * 4).expect("ids_dst");
+    let bounds_buf = ctx.allocate((n_experts + 1) * 4).expect("bounds");
+    let built = ctx
+        .gemm_q_build_ids(
+            &stream,
+            GemmQBuildIdsCall {
+                shape,
+                ids: ids_buf.range(0, tc * 4).expect("ids"),
+                ids_g: ids_g_buf.range(0, tc * 4).expect("ids_g"),
+                ids_src1: ids_src1_buf.range(0, tc * 4).expect("ids_src1"),
+                ids_dst: ids_dst_buf.range(0, tc * 4).expect("ids_dst"),
+                expert_bounds: bounds_buf.range(0, (n_experts + 1) * 4).expect("bounds"),
+                status: None,
+            },
+        )
+        .expect("q2k edge build_ids");
+
+    let x_m = make_negative_activations(tc, k, row_stride, 0x9400_0001);
+    let x_m_buf = testkit::upload_f32(&ctx, &x_m);
+    let y_m_need = gemm_q_grouped_act_bytes(k, tc).expect("q2k edge grouped act");
+    let y_m_buf = testkit::upload_filled(&ctx, POISON, y_m_need + CANARY);
+    ctx.gemm_q_quantize_gather(
+        &stream,
+        &built,
+        GemmQQuantizeGatherCall {
+            k,
+            row_stride,
+            x_div: 1,
+            src_rows: tc,
+            x: x_m_buf.range(0, x_m_buf.bytes()).expect("x"),
+            y: y_m_buf.range(0, y_m_need).expect("y"),
+        },
+    )
+    .expect("q2k edge quantize_gather");
+
+    let one_e = GemmQType::Q2K.weight_bytes(n_m, k).expect("one expert");
+    let expert_stride = one_e.next_multiple_of(16) + 32;
+    let mut w_stack = vec![0u8; (n_experts - 1) * expert_stride + one_e];
+    for e in 0..n_experts {
+        let w_e = make_q2k_edge_weights(n_m, k, 0x9500_0001 + e as u64 * 17);
+        let off = e * expert_stride;
+        w_stack[off..off + one_e].copy_from_slice(&w_e);
+    }
+    let w_m_buf = testkit::upload_bytes(&ctx, &w_stack);
+    let dst_m_total = tc * ld_m * 4;
+    let dst_m_buf = testkit::upload_filled(&ctx, POISON, dst_m_total + CANARY);
+    ctx.gemm_q_mmid(
+        &stream,
+        &built,
+        GemmQMmidCall {
+            ty: GemmQType::Q2K,
+            k,
+            n: n_m,
+            expert_stride,
+            ld: ld_m,
+            col_off,
+            w: w_m_buf.range(0, w_stack.len()).expect("w"),
+            y: y_m_buf.range(0, y_m_need).expect("y"),
+            dst: dst_m_buf.range(0, dst_m_total).expect("dst"),
+            y_scale: None,
+        },
+    )
+    .expect("q2k edge mmid");
+    stream.synchronize().expect("sync");
+    let want_m = reference_mmid_fp64(
+        GemmQType::Q2K,
+        &w_stack,
+        expert_stride,
+        &x_m,
+        row_stride,
+        1,
+        &ids_host,
+        n_m,
+        k,
+        n_experts,
+        None,
+    );
+    let got_m = testkit::read_bytes(&ctx, &dst_m_buf, dst_m_total + CANARY);
+    check_q2k_edge_output(&got_m, tc, n_m, ld_m, col_off, &want_m, "q2k edge mmid");
+}

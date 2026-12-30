@@ -112,12 +112,17 @@ __host__ __device__ constexpr size_t cb_smem_bytes() {
     return (main_b > epi_b) ? main_b : epi_b;
 }
 
-/* Compact 2-CTA/SM grouped codebook tiles (<= 49,168 B dynamic + ~268 B static + 1,024 B CUDA
- * reserved -> <= 50,560 B allocated <= 51,200 B = 100 KiB / 2, fitting 2 co-resident CTAs per SM
- * on sm_86/sm_89/sm_120 and sm_80/sm_87/sm_90):
+/* Compact 2-CTA/SM grouped codebook tiles (<= 49,168 B dynamic + 384 B static on 128x64
+ * [268 B padded to 128 B alignment; 256 B on 128x32] + 1,024 B CUDA reserved -> <= 50,576 B
+ * allocated <= 51,200 B = 100 KiB / 2, fitting 2 co-resident CTAs per SM on sm_86/sm_89/sm_120
+ * and sm_80/sm_87/sm_90):
  *   - K=128 types (Q4_0, IQ4_NL, Q2_0, MXFP4): 1 raw + 2 X buffers for both 128x64 and 128x32.
- *   - K=256 types with <= 4 KiB LUT (Q3_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS):
+ *   - K=256 types with <= 4 KiB LUT (Q2_K [46,096 B dynamic -> 47,504 B / 47,376 B total],
+ *     Q3_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS):
  *     1 raw + 1 X buffer for 128x64, 1 raw + 2 X buffers for 128x32.
+ *     Note: mmid<Q2K, 128x64> schedules to the full 128-reg __launch_bounds__(256, 2) ceiling
+ *     with 0 B stack/spills on sm_86/sm_89 (matching Q3_K and IQ2_XS 128x64); narrowing c0/c1
+ *     and reloading wsc inside the mi loop did not reduce ptxas reg count below 128.
  *   - Large-LUT types (IQ2_S 8 KiB, IQ1_S/IQ1_M 16 KiB) stay on legacy tiles (1 CTA/SM otherwise). */
 template <class T>
 __host__ __device__ constexpr int cb_compact_x_bufs_64() {
