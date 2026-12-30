@@ -28,8 +28,7 @@ use crate::tokenizer::DecodeBatch;
 
 type Result<T, E = EngError> = std::result::Result<T, E>;
 
-/// Environment switch opting into multi-session [`PooledSessions`] on shared Metal runners.
-pub(crate) const METAL_POOLED_SESSIONS_ENV: &str = "FIFI_METAL_POOLED_SESSIONS";
+pub(crate) use super::metal_serve::METAL_POOLED_SESSIONS_ENV;
 
 /// Parses `FIFI_METAL_POOLED_SESSIONS` (`0`/unset/empty => off, `1` => `Some(2)`, integer `N >= 2`
 /// => `Some(N)`).
@@ -60,14 +59,6 @@ pub(crate) fn metal_pooled_sessions_from_env() -> Result<Option<usize>, EngError
             "{METAL_POOLED_SESSIONS_ENV} must be valid UTF-8"
         ))),
     }
-}
-
-/// Returns the pooled session cap for `env_cap` and `requested_max_seqs`.
-pub(crate) fn resolve_metal_pooled_max_seqs(
-    env_cap: Option<usize>,
-    requested_max_seqs: usize,
-) -> Option<usize> {
-    env_cap.map(|cap| requested_max_seqs.max(cap).max(2))
 }
 
 /// One sequence's carried device state on a shared [`MetalStepRunner`].
@@ -1269,6 +1260,7 @@ mod tests {
         write_synthetic_mellum_gguf_with_arch_and_ctx, write_synthetic_mixed_latent_gguf,
         write_synthetic_muse_gguf_with_ctx, write_synthetic_qwen35moe_gguf_with_ctx,
     };
+    use crate::family::step::metal_serve::resolve_metal_pooled_max_seqs;
     use crate::tokenizer::{IncrementalDecoder, Tokenizer};
 
     fn test_tokenizer(vocab: usize) -> Tokenizer {

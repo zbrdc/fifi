@@ -108,6 +108,43 @@ pub(crate) const METAL_MAX_PREFILL_CHUNK: usize = 1024;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 const GGUF_MAX_HEADER_BYTES: u64 = 128 << 20;
 
+/// Opt-in environment switch for multi-session [`crate::family::pooled_sessions::PooledSessions`] on shared Metal runners.
+pub(crate) const METAL_POOLED_SESSIONS_ENV: &str = "FIFI_METAL_POOLED_SESSIONS";
+
+/// Returns the pooled session cap for `env_cap` and `requested_max_seqs`.
+pub(crate) fn resolve_metal_pooled_max_seqs(
+    env_cap: Option<usize>,
+    requested_max_seqs: usize,
+) -> Option<usize> {
+    env_cap.map(|cap| requested_max_seqs.max(cap).max(2))
+}
+
+/// Resolves the pooled Metal session cap and refuses multi-session starts with DFlash2.
+pub(crate) fn resolve_metal_pooled_dflash2_policy(
+    label: &str,
+    pooled_cap: Option<usize>,
+    requested_max_seqs: usize,
+    dflash2_active: bool,
+) -> Result<Option<usize>, EngError> {
+    if dflash2_active {
+        if pooled_cap.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{label}: {METAL_POOLED_SESSIONS_ENV} cannot be combined with FIFI_DFLASH2_GGUF"
+            )));
+        }
+        if requested_max_seqs > 1 {
+            return Err(EngError::BadRequest(format!(
+                "{label}: max_seqs={requested_max_seqs} cannot be combined with FIFI_DFLASH2_GGUF"
+            )));
+        }
+        return Ok(None);
+    }
+    Ok(resolve_metal_pooled_max_seqs(
+        pooled_cap,
+        requested_max_seqs,
+    ))
+}
+
 /// Parses an opt-in boolean environment variable (`0`/unset/empty => false, `1` => true).
 pub(crate) fn parse_opt_in_flag(name: &str, raw: Option<&str>) -> Result<bool, EngError> {
     match raw.map(str::trim) {
@@ -386,8 +423,7 @@ where
     use crate::family::executor::ExecutorOps;
     use crate::family::session::DecodeSession;
     use crate::family::step::metal_pooled::{
-        METAL_POOLED_SESSIONS_ENV, MetalPartHost, metal_pooled_sessions_from_env,
-        open_metal_pooled_sessions, resolve_metal_pooled_max_seqs,
+        MetalPartHost, metal_pooled_sessions_from_env, open_metal_pooled_sessions,
     };
     use std::sync::Arc;
 
@@ -410,13 +446,9 @@ where
         ready_note,
     } = spec;
     let pooled_cap = metal_pooled_sessions_from_env()?;
-    let pooled_max_seqs = resolve_metal_pooled_max_seqs(pooled_cap, max_seqs);
     let dflash2 = super::tapped_spec::Dflash2ServeOptions::from_env()?;
-    if dflash2.is_some() && pooled_cap.is_some() {
-        return Err(EngError::BadRequest(format!(
-            "{label}: {METAL_POOLED_SESSIONS_ENV} cannot be combined with FIFI_DFLASH2_GGUF"
-        )));
-    }
+    let pooled_max_seqs =
+        resolve_metal_pooled_dflash2_policy(label, pooled_cap, max_seqs, dflash2.is_some())?;
     let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
@@ -780,6 +812,65 @@ mod tests {
         assert_eq!(
             metal_numeric_path_with_kv("metal;prefill=1024;kv=int8-g32", "int8-g32"),
             "metal;prefill=1024;kv=int8-g32"
+        );
+    }
+
+    #[test]
+    fn metal_pooled_dflash2_policy_refuses_multi_session_and_resolves_caps() {
+        let err_env = resolve_metal_pooled_dflash2_policy("q36 metal", Some(2), 1, true)
+            .expect_err("dflash2 + pooled env must fail");
+        assert!(matches!(err_env, EngError::BadRequest(_)), "{err_env:?}");
+        let msg_env = err_env.describe();
+        assert!(msg_env.contains("q36 metal"), "{msg_env}");
+        assert!(msg_env.contains(METAL_POOLED_SESSIONS_ENV), "{msg_env}");
+        assert!(msg_env.contains("FIFI_DFLASH2_GGUF"), "{msg_env}");
+
+        let err_both = resolve_metal_pooled_dflash2_policy("q36 metal", Some(4), 8, true)
+            .expect_err("dflash2 + pooled env + max_seqs>1 must fail");
+        assert!(matches!(err_both, EngError::BadRequest(_)), "{err_both:?}");
+        let msg_both = err_both.describe();
+        assert!(msg_both.contains(METAL_POOLED_SESSIONS_ENV), "{msg_both}");
+        assert!(msg_both.contains("FIFI_DFLASH2_GGUF"), "{msg_both}");
+
+        let err_seqs = resolve_metal_pooled_dflash2_policy("q36 metal", None, 4, true)
+            .expect_err("dflash2 + max_seqs>1 must fail");
+        assert!(matches!(err_seqs, EngError::BadRequest(_)), "{err_seqs:?}");
+        let msg_seqs = err_seqs.describe();
+        assert!(msg_seqs.contains("q36 metal"), "{msg_seqs}");
+        assert!(msg_seqs.contains("max_seqs=4"), "{msg_seqs}");
+        assert!(msg_seqs.contains("FIFI_DFLASH2_GGUF"), "{msg_seqs}");
+
+        assert_eq!(
+            resolve_metal_pooled_dflash2_policy("q36 metal", None, 1, true).expect("solo"),
+            None
+        );
+        assert_eq!(
+            resolve_metal_pooled_dflash2_policy("q36 metal", None, 0, true).expect("zero"),
+            None
+        );
+        assert_eq!(
+            resolve_metal_pooled_dflash2_policy("q36 metal", None, 1, false).expect("off solo"),
+            None
+        );
+        assert_eq!(
+            resolve_metal_pooled_dflash2_policy("q36 metal", None, 4, false).expect("env unset"),
+            None
+        );
+        assert_eq!(
+            resolve_metal_pooled_dflash2_policy("q36 metal", Some(2), 1, false).expect("env 2"),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_metal_pooled_dflash2_policy("q36 metal", Some(2), 6, false).expect("max 6"),
+            Some(6)
+        );
+        assert_eq!(
+            resolve_metal_pooled_dflash2_policy("q36 metal", Some(4), 2, false).expect("max 4"),
+            Some(4)
+        );
+        assert_eq!(
+            resolve_metal_pooled_dflash2_policy("q36 metal", Some(1), 1, false).expect("floor 2"),
+            Some(2)
         );
     }
 }
