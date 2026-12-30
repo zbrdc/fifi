@@ -23,7 +23,7 @@ const KERNEL_NORM_GATE: &str = "gdn_norm_gate";
 const KERNEL_CHANNELS_TILED: &str = "gdn_delta_channels_tiled";
 const KERNEL_NORM_GATE_CHANNELS: &str = "gdn_norm_gate_channels";
 
-fn gdn_tiled_enabled() -> bool {
+pub(crate) fn gdn_tiled_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("FIFI_METAL_GDN_TILED").as_deref() != Ok("0"))
 }

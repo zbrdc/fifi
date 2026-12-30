@@ -65,7 +65,7 @@ pub(crate) fn moe_bounds_u32_len(n_expert: usize, n_slots: usize) -> Result<usiz
         .ok_or_else(|| EngError::BadRequest("Metal GGUF MoE bounds length overflow".to_owned()))
 }
 
-fn prefill_mma_enabled() -> bool {
+pub(crate) fn prefill_mma_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_PREFILL_MMA").ok().as_deref() != Some("0"))
 }
@@ -84,7 +84,7 @@ pub(crate) enum MatvecDecodeMode {
 }
 
 impl MatvecDecodeMode {
-    fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         static MODE: OnceLock<MatvecDecodeMode> = OnceLock::new();
         *MODE.get_or_init(
             || match std::env::var("FIFI_METAL_MATVEC_MODE").as_deref() {
