@@ -1,10 +1,10 @@
-//! GGUF model opener for Raon-1-mini-preview (`general.architecture` = `raon1`).
+//! GGUF model opener for Raon-1 (`general.architecture` = `raon1`).
 //!
-//! The open is strict, like the Qwen3.6 one. A tensor of any type the role does not allow fails
-//! and names the tensor or key. An extra or missing tensor, or a wrong shape, does the same. There
-//! is no skip mode. It builds the full 731-tensor inventory of the published Q4_K_M file.
-//! Both the host reference (`reference.rs`) and the CUDA serving device (`cuda.rs`) read through
-//! this opener.
+//! The open is strict, like the Qwen3.6 one. Geometry and layer layout are derived from the GGUF
+//! header. A tensor of any type the role does not allow fails and names the tensor or key. An
+//! extra or missing tensor, or a wrong shape, does the same. There is no skip mode.
+//! Both the host reference (`reference.rs`) and the serving device (`cuda.rs` / `serve.rs`) read
+//! through this opener.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,8 +31,8 @@ pub enum RaonKind {
 }
 
 /// Geometry of one raon1 checkpoint. All dims in GGUF order: `dims[0]` is the row length.
-/// `RAON_1_MINI_PREVIEW` holds the published model. Tests build tiny members.
-#[derive(Debug, Clone, Copy)]
+/// Production opens derive this dynamically via [`Raon1Spec::from_header`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Raon1Spec {
     pub layers: usize,
     /// Dense feed-forward layers at the start of the stack (leading dense block).
@@ -51,10 +51,10 @@ pub struct Raon1Spec {
     /// MLA compressed key/value latent width (attn_kv_a_mqa row length).
     pub kv_latent: u64,
     /// The `attn_kv_a_mqa` output width: the key/value latent plus the rope dims
-    /// (512 + 64 on the model).
+    /// (512 + 64 on Raon-1-mini).
     pub kv_a_width: u64,
-    /// MLA per-head key width after `attn_k_b`. On the model this is `key_length_mla` minus the
-    /// rope part (192 - 64).
+    /// MLA per-head key width after `attn_k_b`. Equal to `key_length_mla` minus the
+    /// rope part (192 - 64 on Raon-1-mini).
     pub k_head: u64,
     /// MLA per-head value width after `attn_v_b`.
     pub v_head: u64,
@@ -67,38 +67,163 @@ pub struct Raon1Spec {
     pub dense_inter: u64,
     /// Raon-mHC residual streams (`hyper_connection.count`).
     pub streams: u64,
-    pub mla_layers: &'static [usize],
-    /// The MoE layers whose down experts are Q5_0 in the published Q4_K_M file. Every other MoE
-    /// layer's down experts are Q8_0.
-    pub down_q5_0_layers: &'static [usize],
+    pub mla_layers: Vec<usize>,
 }
 
-pub const RAON_1_MINI_PREVIEW: Raon1Spec = Raon1Spec {
-    layers: 25,
-    leading_dense: 1,
-    hidden: 2560,
-    vocab: 259_840,
-    heads: 40,
-    head_dim: 128,
-    q_lora: 576,
-    key_mla: 192,
-    kv_latent: 512,
-    kv_a_width: 576,
-    k_head: 128,
-    v_head: 128,
-    time_step_rank: 128,
-    conv_kernel: 4,
-    experts: 128,
-    experts_used: 6,
-    moe_inter: 1088,
-    dense_inter: 12_032,
-    streams: 4,
-    mla_layers: &[3, 7, 11, 15, 19, 23, 24],
-    down_q5_0_layers: &[3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19],
-};
+/// Constructs the published Raon-1-mini-preview geometry for tests.
+#[cfg(test)]
+pub(crate) fn raon_1_mini_preview() -> Raon1Spec {
+    Raon1Spec {
+        layers: 25,
+        leading_dense: 1,
+        hidden: 2560,
+        vocab: 259_840,
+        heads: 40,
+        head_dim: 128,
+        q_lora: 576,
+        key_mla: 192,
+        kv_latent: 512,
+        kv_a_width: 576,
+        k_head: 128,
+        v_head: 128,
+        time_step_rank: 128,
+        conv_kernel: 4,
+        experts: 128,
+        experts_used: 6,
+        moe_inter: 1088,
+        dense_inter: 12_032,
+        streams: 4,
+        mla_layers: vec![3, 7, 11, 15, 19, 23, 24],
+    }
+}
+
+fn read_u64_key(header: &GgufHeader, key: &str) -> Result<u64, EngError> {
+    header.meta_u64(key).ok_or_else(|| {
+        let why = if header.meta(key).is_none() {
+            "is missing"
+        } else {
+            "is not a u32 or u64 integer"
+        };
+        reject(format!("metadata key {key} {why}"))
+    })
+}
+
+fn scan_mla_layers(header: &GgufHeader, layers: usize) -> Result<Vec<usize>, EngError> {
+    let mut mla_layers = Vec::new();
+    for layer in 0..layers {
+        let mla = header
+            .tensor(&format!("blk.{layer}.attn_kv_a_mqa.weight"))
+            .is_some();
+        let rda = header
+            .tensor(&format!("blk.{layer}.ssm_rda.weight"))
+            .is_some();
+        if mla == rda {
+            let state = if mla { "both" } else { "neither" };
+            return Err(reject(format!(
+                "layer {layer} has {state} attn_kv_a_mqa.weight and ssm_rda.weight"
+            )));
+        }
+        if mla {
+            mla_layers.push(layer);
+        }
+    }
+    Ok(mla_layers)
+}
+
+fn check_geom_invariants(spec: &Raon1Spec, value_len: u64, shared: u64) -> Result<(), EngError> {
+    let rope = spec.kv_a_width.saturating_sub(spec.kv_latent);
+    for (ok, msg) in [
+        (
+            spec.leading_dense <= spec.layers,
+            "leading_dense_block_count exceeds block_count",
+        ),
+        (
+            value_len == spec.kv_latent,
+            "attention.value_length disagrees with kv_lora_rank",
+        ),
+        (
+            spec.experts_used <= spec.experts,
+            "expert_used_count exceeds expert_count",
+        ),
+        (shared == 1, "expert_shared_count expected 1"),
+        (
+            spec.v_head == spec.head_dim,
+            "attention.value_length_mla must equal kda.head_dim",
+        ),
+        (
+            spec.kv_a_width > spec.kv_latent,
+            "attention.key_length must exceed kv_lora_rank",
+        ),
+        (
+            spec.key_mla > rope,
+            "attention.key_length_mla must exceed rope width",
+        ),
+    ] {
+        if !ok {
+            return Err(reject(format!("raon1.{msg}")));
+        }
+    }
+    spec.heads
+        .checked_mul(spec.head_dim)
+        .and_then(|_| spec.heads.checked_mul(spec.key_mla))
+        .and_then(|_| spec.streams.checked_mul(spec.hidden))
+        .and_then(|_| spec.streams.checked_mul(spec.streams)?.checked_add(1))
+        .ok_or_else(|| reject("raon1 geometry dimensions overflow u64"))?;
+    Ok(())
+}
 
 impl Raon1Spec {
-    fn kind(self, layer: usize) -> RaonKind {
+    /// Derives checkpoint geometry and MLA layer indices from a GGUF header.
+    pub(crate) fn from_header(header: &GgufHeader) -> Result<Self, EngError> {
+        crate::family::gguf_model::expect_architecture(header, "raon1", reject)?;
+        let nz = |k| {
+            read_u64_key(header, k).and_then(|v| {
+                (v != 0)
+                    .then_some(v)
+                    .ok_or_else(|| reject(format!("metadata key {k} must be non-zero")))
+            })
+        };
+        let layers = usize::try_from(nz("raon1.block_count")?)
+            .map_err(|_| reject("raon1.block_count exceeds usize"))?;
+        let leading_dense =
+            usize::try_from(read_u64_key(header, "raon1.leading_dense_block_count")?)
+                .map_err(|_| reject("raon1.leading_dense_block_count exceeds usize"))?;
+        let (kv_latent, kv_a_width, key_mla) = (
+            nz("raon1.attention.kv_lora_rank")?,
+            nz("raon1.attention.key_length")?,
+            nz("raon1.attention.key_length_mla")?,
+        );
+        let spec = Self {
+            layers,
+            leading_dense,
+            hidden: nz("raon1.embedding_length")?,
+            vocab: nz("raon1.vocab_size")?,
+            heads: nz("raon1.attention.head_count")?,
+            head_dim: nz("raon1.kda.head_dim")?,
+            q_lora: nz("raon1.attention.q_lora_rank")?,
+            key_mla,
+            kv_latent,
+            kv_a_width,
+            k_head: key_mla.saturating_sub(kv_a_width.saturating_sub(kv_latent)),
+            v_head: nz("raon1.attention.value_length_mla")?,
+            time_step_rank: nz("raon1.ssm.time_step_rank")?,
+            conv_kernel: nz("raon1.ssm.conv_kernel")?,
+            experts: nz("raon1.expert_count")?,
+            experts_used: nz("raon1.expert_used_count")?,
+            moe_inter: nz("raon1.expert_feed_forward_length")?,
+            dense_inter: nz("raon1.feed_forward_length")?,
+            streams: nz("raon1.hyper_connection.count")?,
+            mla_layers: scan_mla_layers(header, layers)?,
+        };
+        check_geom_invariants(
+            &spec,
+            nz("raon1.attention.value_length")?,
+            read_u64_key(header, "raon1.expert_shared_count")?,
+        )?;
+        Ok(spec)
+    }
+
+    fn kind(&self, layer: usize) -> RaonKind {
         if self.mla_layers.contains(&layer) {
             RaonKind::Mla
         } else {
@@ -106,28 +231,27 @@ impl Raon1Spec {
         }
     }
 
-    fn moe(self, layer: usize) -> bool {
+    fn moe(&self, layer: usize) -> bool {
         layer >= self.leading_dense
     }
 
-    /// The shared RDA/MLA projection width: `heads * head_dim` (5,120 on the model).
-    fn proj_width(self) -> u64 {
+    /// The shared RDA/MLA projection width: `heads * head_dim` (5,120 on Raon-1-mini).
+    fn proj_width(&self) -> u64 {
         self.heads * self.head_dim
     }
 
-    /// The mHC mix matrix row count: `streams * streams + 1` (17 on the model).
-    fn mix_count(self) -> u64 {
+    /// The mHC mix matrix row count: `streams * streams + 1` (17 on Raon-1-mini).
+    fn mix_count(&self) -> u64 {
         self.streams * self.streams + 1
     }
 
-    /// The expected tensors of one checkpoint, in layer order. 731 entries for
-    /// `RAON_1_MINI_PREVIEW` on the published Q4_K_M file.
-    pub fn inventory(self) -> Vec<Expected> {
+    /// The expected tensors of one checkpoint, in layer order.
+    pub fn inventory(&self) -> Vec<Expected> {
         self.inventory_with_effort(&[])
     }
 
     /// Expected tensors including `ffn_effort_steer.weight` for each declared `effort_layers` entry.
-    pub fn inventory_with_effort(self, effort_layers: &[usize]) -> Vec<Expected> {
+    pub fn inventory_with_effort(&self, effort_layers: &[usize]) -> Vec<Expected> {
         let mut out = vec![self.expected(
             "token_embd.weight",
             GgufType::Q4K,
@@ -152,7 +276,7 @@ impl Raon1Spec {
 
     /// Every tensor of one layer, in file order: the norm and mHC group, the mixer,
     /// then the feed-forward group.
-    fn layer_suffixes(self, layer: usize) -> Vec<Suffix> {
+    fn layer_suffixes(&self, layer: usize) -> Vec<Suffix> {
         let mut out = vec![
             Suffix::AttnNorm,
             Suffix::FfnNorm,
@@ -210,9 +334,9 @@ impl Raon1Spec {
         out
     }
 
-    fn layer_tensor(self, layer: usize, suffix: &Suffix) -> Expected {
+    fn layer_tensor(&self, layer: usize, suffix: &Suffix) -> Expected {
         let name = format!("blk.{layer}.{}", suffix.name());
-        let (ty, dims) = self.shape(layer, *suffix);
+        let (ty, dims) = self.shape(*suffix);
         Expected {
             name,
             ty,
@@ -220,7 +344,7 @@ impl Raon1Spec {
         }
     }
 
-    fn expected(self, name: &str, ty: GgufType, dims: &[u64]) -> Expected {
+    fn expected(&self, name: &str, ty: GgufType, dims: &[u64]) -> Expected {
         Expected {
             name: name.to_owned(),
             ty,
@@ -228,28 +352,18 @@ impl Raon1Spec {
         }
     }
 
-    /// The published down-expert type of one MoE layer.
-    fn down_type(self, layer: usize) -> GgufType {
-        if self.down_q5_0_layers.contains(&layer) {
-            GgufType::Q50
-        } else {
-            GgufType::Q80
-        }
-    }
-
-    /// Type and dims of one suffix. Every role pins the exact Q4_K_M type it was
-    /// converted to, the down experts included, per layer.
+    /// Type and dims of one suffix. Quantized 2D and MoE roles accept any tiled block quant.
     ///
     /// The two helpers partition all `Suffix` variants. The golden role-table test
     /// checks every emitted variant and its shape.
-    fn shape(self, layer: usize, suffix: Suffix) -> (GgufType, Vec<u64>) {
+    fn shape(&self, suffix: Suffix) -> (GgufType, Vec<u64>) {
         self.shape_core_and_ssm(suffix)
-            .or_else(|| self.shape_mla_and_ffn(layer, suffix))
+            .or_else(|| self.shape_mla_and_ffn(suffix))
             .unwrap_or_else(|| unreachable!("unhandled suffix {suffix:?}"))
     }
 
     /// Type and dims for norm, mHC, RDA, shared attention, and SSM tensors.
-    fn shape_core_and_ssm(self, suffix: Suffix) -> Option<(GgufType, Vec<u64>)> {
+    fn shape_core_and_ssm(&self, suffix: Suffix) -> Option<(GgufType, Vec<u64>)> {
         use GgufType::{F16, F32, Q6K, Q80};
         let (h, w, mix) = (self.hidden, self.proj_width(), self.mix_count());
         Some(match suffix {
@@ -274,7 +388,7 @@ impl Raon1Spec {
     }
 
     /// Type and dims for MLA, MoE FFN, and dense FFN tensors.
-    fn shape_mla_and_ffn(self, layer: usize, suffix: Suffix) -> Option<(GgufType, Vec<u64>)> {
+    fn shape_mla_and_ffn(&self, suffix: Suffix) -> Option<(GgufType, Vec<u64>)> {
         use GgufType::{F32, Q4K, Q6K, Q80};
         let h = self.hidden;
         Some(match suffix {
@@ -287,7 +401,7 @@ impl Raon1Spec {
             Suffix::AttnVB => (Q6K, vec![self.kv_latent, self.v_head, self.heads]),
             Suffix::FfnGateInp => (F32, vec![h, self.experts]),
             Suffix::FfnGateExps | Suffix::FfnUpExps => (Q4K, vec![h, self.moe_inter, self.experts]),
-            Suffix::FfnDownExps => (self.down_type(layer), vec![self.moe_inter, h, self.experts]),
+            Suffix::FfnDownExps => (Q80, vec![self.moe_inter, h, self.experts]),
             Suffix::FfnGateShexp | Suffix::FfnUpShexp => (Q6K, vec![h, self.moe_inter]),
             Suffix::FfnDownShexp => (Q80, vec![self.moe_inter, h]),
             Suffix::ExpProbsB => (F32, vec![self.experts]),
@@ -471,8 +585,8 @@ pub struct Raon1Model {
 }
 
 impl Raon1Model {
-    pub fn spec(&self) -> Raon1Spec {
-        self.spec
+    pub fn spec(&self) -> &Raon1Spec {
+        &self.spec
     }
 
     pub fn effort(&self) -> Option<&EffortSteering> {
@@ -553,13 +667,20 @@ pub fn protocol_for_gguf(path: &Path) -> Result<crate::tokenizer::ChatProtocol, 
     })
 }
 
-/// Opens the published Raon-1-mini-preview Q4_K_M GGUF strictly: architecture,
-/// pinned geometry keys, then the full tensor set, types and dims.
+/// Opens a Raon-1 GGUF file strictly, deriving geometry and MLA layer layout from its header.
+pub fn open_raon1(path: &Path, header_sha256: Option<&str>) -> Result<Raon1Model, EngError> {
+    let weights = GgufWeights::open_any_type(path, LIMITS, header_sha256)?;
+    weights.require_single_file("the Raon engine")?;
+    let spec = Raon1Spec::from_header(weights.header())?;
+    finish_open(weights, spec, path)
+}
+
+/// Thin compatibility wrapper calling [`open_raon1`].
 pub fn open_raon_1_mini_preview(
     path: &Path,
     header_sha256: Option<&str>,
 ) -> Result<Raon1Model, EngError> {
-    open_with_spec(path, header_sha256, RAON_1_MINI_PREVIEW)
+    open_raon1(path, header_sha256)
 }
 
 const NATIVE_BF16_SUFFIXES: [&str; 6] = [
@@ -578,18 +699,14 @@ fn allows_native_bf16(name: &str) -> bool {
     })
 }
 
-fn open_with_spec(
-    path: &Path,
-    header_sha256: Option<&str>,
+fn finish_open(
+    #[cfg_attr(not(feature = "native-cuda"), allow(unused_mut))] mut weights: GgufWeights,
     spec: Raon1Spec,
+    path: &Path,
 ) -> Result<Raon1Model, EngError> {
-    #[cfg_attr(not(feature = "native-cuda"), allow(unused_mut))]
-    let mut weights = GgufWeights::open_any_type(path, LIMITS, header_sha256)?;
-    weights.require_single_file("the Raon engine")?;
-    check_metadata(weights.header(), spec)?;
-    let effort = parse_effort_steering(&weights, spec)?;
+    let effort = parse_effort_steering(&weights, &spec)?;
     let effort_layers = effort.as_ref().map_or(&[][..], |e| e.layers.as_slice());
-    check_tensors(weights.header(), spec, effort_layers)?;
+    check_tensors(weights.header(), &spec, effort_layers)?;
     #[cfg(feature = "native-cuda")]
     {
         let bf16: Vec<String> = weights
@@ -611,7 +728,7 @@ fn open_with_spec(
 
 fn parse_effort_steering(
     weights: &GgufWeights,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
 ) -> Result<Option<EffortSteering>, EngError> {
     const MAX_EFFORTS: usize = 16;
     const MAX_EFFORT_NAME_BYTES: usize = 63;
@@ -705,18 +822,29 @@ fn parse_effort_steering(
     }))
 }
 
+pub(crate) fn validate_loop_core(spec: &Raon1Spec, passes: usize) -> Result<(), EngError> {
+    if passes > 1 && LOOP_CORE.1 >= spec.layers {
+        return Err(reject(format!(
+            "FIFI_RAON_LOOP_PASSES={passes} requires layers > {} for loop core {}..={}",
+            LOOP_CORE.1, LOOP_CORE.0, LOOP_CORE.1
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 pub(crate) fn forward_steer_for_passes(
     effort: Option<&EffortSteering>,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     passes: usize,
 ) -> Result<Option<crate::family::step::recipe::ForwardSteerConfig>, EngError> {
     let Some(effort) = effort else {
         return Ok(None);
     };
+    validate_loop_core(spec, passes)?;
     let visits =
         crate::family::step::recipe::looped_visits(spec.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)?;
     let tensors = visits
@@ -746,61 +874,9 @@ fn reject(message: impl Into<String>) -> EngError {
     EngError::Checkpoint(format!("raon1 model: {}", message.into()))
 }
 
-/// The geometry keys the inventory is generated from. Hyperparameters (situ betas,
-/// epsilons, gating function) are read by the host reference's `hyper()`, not
-/// pinned here.
-fn check_metadata(header: &GgufHeader, spec: Raon1Spec) -> Result<(), EngError> {
-    crate::family::gguf_model::expect_architecture(header, "raon1", reject)?;
-    let pinned: [(&str, u64); 20] = [
-        ("raon1.block_count", spec.layers as u64),
-        ("raon1.embedding_length", spec.hidden),
-        ("raon1.vocab_size", spec.vocab),
-        ("raon1.attention.head_count", spec.heads),
-        ("raon1.attention.q_lora_rank", spec.q_lora),
-        ("raon1.attention.kv_lora_rank", spec.kv_latent),
-        ("raon1.attention.key_length", spec.kv_a_width),
-        ("raon1.attention.key_length_mla", spec.key_mla),
-        ("raon1.attention.value_length", spec.kv_latent),
-        ("raon1.attention.value_length_mla", spec.v_head),
-        ("raon1.kda.head_dim", spec.head_dim),
-        ("raon1.ssm.conv_kernel", spec.conv_kernel),
-        ("raon1.ssm.time_step_rank", spec.time_step_rank),
-        ("raon1.expert_count", spec.experts),
-        ("raon1.expert_used_count", spec.experts_used),
-        ("raon1.expert_shared_count", 1),
-        ("raon1.expert_feed_forward_length", spec.moe_inter),
-        ("raon1.feed_forward_length", spec.dense_inter),
-        ("raon1.leading_dense_block_count", spec.leading_dense as u64),
-        ("raon1.hyper_connection.count", spec.streams),
-    ];
-    for (key, want) in pinned {
-        match header.meta(key) {
-            Some(MetaValue::U32(found)) if u64::from(*found) == want => {}
-            Some(MetaValue::U64(found)) if *found == want => {}
-            Some(MetaValue::U32(found)) => {
-                return Err(reject(format!(
-                    "metadata key {key} is {found}, expected {want}"
-                )));
-            }
-            Some(MetaValue::U64(found)) => {
-                return Err(reject(format!(
-                    "metadata key {key} is {found}, expected {want}"
-                )));
-            }
-            Some(_) => {
-                return Err(reject(format!(
-                    "metadata key {key} is not a u32 or u64 integer"
-                )));
-            }
-            None => return Err(reject(format!("metadata key {key} is missing"))),
-        }
-    }
-    Ok(())
-}
-
 fn check_tensors(
     header: &GgufHeader,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     effort_layers: &[usize],
 ) -> Result<(), EngError> {
     use crate::family::gguf_inventory::{check_tensors_with, type_accepted};

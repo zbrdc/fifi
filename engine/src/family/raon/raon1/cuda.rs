@@ -9,12 +9,9 @@
 use std::path::Path;
 use std::rc::Rc;
 
-use super::recipe::{CONV, CONVS, TIME_RANK, build_loop_layers};
+use super::recipe::{CONV, CONVS, build_loop_layers};
 use super::reference::{Hyper, hyper};
-use super::{
-    LOOP_CORE, RAON_1_MINI_PREVIEW, Raon1Model, Raon1Spec, open_raon_1_mini_preview,
-    planned_loop_passes,
-};
+use super::{LOOP_CORE, Raon1Model, Raon1Spec, open_raon1, planned_loop_passes};
 use crate::EngError;
 use crate::family::kv_disk::RecurrenceDescriptor;
 use crate::family::mem::DEVICE;
@@ -44,47 +41,33 @@ use crate::weights::{GgufHeader, GgufType};
 /// Token rows per chunk for the shared `LoopArena` scratch.
 pub(crate) const CHUNK: usize = 1024;
 
-const SPEC: Raon1Spec = RAON_1_MINI_PREVIEW;
-const HIDDEN: usize = SPEC.hidden as usize;
-const STREAMS: usize = SPEC.streams as usize;
-const HEADS: usize = SPEC.heads as usize;
-const HEAD_DIM: usize = SPEC.head_dim as usize;
-const WIDTH: usize = HEADS * HEAD_DIM;
-const RANK: usize = SPEC.kv_latent as usize;
-const ROPE: usize = (SPEC.kv_a_width - SPEC.kv_latent) as usize;
-const MLA_ROW: usize = RANK + ROPE;
-const Q_NOPE: usize = SPEC.k_head as usize;
-const Q_LORA: usize = SPEC.q_lora as usize;
-const EXPERTS: usize = SPEC.experts as usize;
-const USED: usize = SPEC.experts_used as usize;
-const MOE_INTER: usize = SPEC.moe_inter as usize;
-const DENSE_INTER: usize = SPEC.dense_inter as usize;
-const CONV_TAPS: usize = SPEC.conv_kernel as usize - 1;
-const _: () = assert!(
-    HEAD_DIM == 128
-        && RANK == 512
-        && ROPE == 64
-        && Q_NOPE == 128
-        && STREAMS == 4
-        && HEADS.is_multiple_of(8)
-);
+fn check_cuda_geometry(spec: &Raon1Spec) -> Result<(), EngError> {
+    let rope = spec.kv_a_width.checked_sub(spec.kv_latent).unwrap_or(0);
+    if spec.head_dim == 128
+        && spec.v_head == 128
+        && spec.kv_latent == 512
+        && rope == 64
+        && spec.k_head == 128
+        && spec.streams == 4
+        && spec.heads.is_multiple_of(8)
+    {
+        return Ok(());
+    }
+    Err(EngError::Checkpoint(format!(
+        "raon1 cuda: unsupported kernel geometry (head_dim={}, v_head={}, kv_latent={}, rope={rope}, k_head={}, streams={}, heads={})",
+        spec.head_dim, spec.v_head, spec.kv_latent, spec.k_head, spec.streams, spec.heads
+    )))
+}
 
-const DELTA: delta::Dims = delta::Dims {
-    key_heads: HEADS,
-    key_dim: HEAD_DIM,
-    value_heads: HEADS,
-    value_dim: HEAD_DIM,
-    conv_kernel: SPEC.conv_kernel as usize,
-    conv_dim: 3 * WIDTH,
-};
-
-const MOE: moe::Dims = moe::Dims {
-    hidden: HIDDEN,
-    inner: MOE_INTER,
-    experts: EXPERTS,
-    used: USED,
-    gated_shared: false,
-};
+fn spec_moe_dims(spec: &Raon1Spec) -> moe::Dims {
+    moe::Dims {
+        hidden: spec.hidden as usize,
+        inner: spec.moe_inter as usize,
+        experts: spec.experts as usize,
+        used: spec.experts_used as usize,
+        gated_shared: false,
+    }
+}
 
 const MIN_CONTEXT: usize = 2048;
 const MAX_CONTEXT: usize = 262_144;
@@ -109,12 +92,12 @@ pub(crate) struct OpenedRaon1Card {
     pub(crate) device_load_ms: f64,
 }
 
-fn kv_bytes_per_position(layers: &[Layer]) -> u64 {
+fn kv_bytes_per_position(spec: &Raon1Spec, layers: &[Layer]) -> u64 {
     layers
         .iter()
         .filter(|layer| matches!(layer.mixer, Mixer::Attend { .. }))
         .count() as u64
-        * MLA_ROW as u64
+        * spec.kv_a_width
         * 2
 }
 
@@ -146,7 +129,14 @@ fn raon_position_encoding(hy: &Hyper) -> PositionEncoding {
     PositionEncoding::rotary(hy.rope_dim, 10_000.0, 1.0, 0, [0, 0, 0], None)
 }
 
-fn raon_plan_spec(layers: &[Layer], hy: &Hyper) -> Result<StepPlanSpec, EngError> {
+fn raon_plan_spec(
+    spec: &Raon1Spec,
+    layers: &[Layer],
+    hy: &Hyper,
+) -> Result<StepPlanSpec, EngError> {
+    let (heads, head_dim) = (spec.heads as usize, spec.head_dim as usize);
+    let width = heads * head_dim;
+    let conv_taps = (spec.conv_kernel as usize).saturating_sub(1);
     let delta_slots = layers
         .iter()
         .filter(|l| matches!(l.mixer, Mixer::Delta { .. }))
@@ -159,11 +149,11 @@ fn raon_plan_spec(layers: &[Layer], hy: &Hyper) -> Result<StepPlanSpec, EngError
         "raon1",
         [
             delta_slots,
-            3 * CONV_TAPS * WIDTH,
-            HEADS * HEAD_DIM * HEAD_DIM,
+            3 * conv_taps * width,
+            heads * head_dim * head_dim,
             attend_slots,
         ],
-        [HEADS, 1, MLA_ROW],
+        [heads, 1, spec.kv_a_width as usize],
         false,
         (hy.rope_dim, [0, 0, 0, 0], 10_000.0, 1.0, 0),
     )
@@ -171,50 +161,54 @@ fn raon_plan_spec(layers: &[Layer], hy: &Hyper) -> Result<StepPlanSpec, EngError
     .with_layers_of(layers)
 }
 
-fn raon_scratch_spec(vocab: usize, fixup_bytes: usize) -> LoopStepScratchSpec {
+fn raon_scratch_spec(spec: &Raon1Spec, fixup_bytes: usize) -> LoopStepScratchSpec {
+    let heads = spec.heads as usize;
+    let width = (spec.heads * spec.head_dim) as usize;
+    let rope = (spec.kv_a_width - spec.kv_latent) as usize;
     LoopStepScratchSpec {
         rows: CHUNK,
-        hidden: HIDDEN,
-        streams: STREAMS,
-        ff: DENSE_INTER.max(MOE_INTER),
+        hidden: spec.hidden as usize,
+        streams: spec.streams as usize,
+        ff: (spec.dense_inter as usize).max(spec.moe_inter as usize),
         // Match `LoopStep`'s `open_rows_and_moe` formula (`qkvz_row(shape) + 2 * value_heads`).
-        proj_width: 4 * WIDTH + 2 * HEADS,
-        conv_width: 3 * WIDTH,
-        value_width: WIDTH,
+        proj_width: 4 * width + 2 * heads,
+        conv_width: 3 * width,
+        value_width: width,
         q_width: 0,
-        kv_width: MLA_ROW,
-        vocab,
+        kv_width: spec.kv_a_width as usize,
+        vocab: spec.vocab as usize,
         fixup: fixup_bytes,
         q8_kv: false,
         mixed_site: true,
         channel_delta: Some(ChannelDeltaScratchSpec {
-            time_step_rank: TIME_RANK,
-            heads: HEADS,
-            width: WIDTH,
+            time_step_rank: spec.time_step_rank as usize,
+            heads,
+            width,
         }),
         latent: Some(crate::family::step::scratch::LatentScratchSpec {
-            heads: HEADS,
-            head_dim: HEAD_DIM,
-            key_dim: Q_NOPE,
-            rank: RANK,
-            rot_dims: ROPE,
-            query_rank: Q_LORA,
+            heads,
+            head_dim: spec.v_head as usize,
+            key_dim: spec.k_head as usize,
+            rank: spec.kv_latent as usize,
+            rot_dims: rope,
+            query_rank: spec.q_lora as usize,
         }),
         indexer: None,
         dsa: None,
-        moe: Some(MOE),
+        moe: Some(spec_moe_dims(spec)),
         gated: None,
         ngram: None,
         ungated_moe: None,
     }
 }
 
-fn carried_state_bytes(layers: &[Layer], hy: &Hyper) -> Result<u64, EngError> {
-    let layout = raon_plan_spec(layers, hy)?.state_layout(0, false)?;
+fn carried_state_bytes(spec: &Raon1Spec, layers: &[Layer], hy: &Hyper) -> Result<u64, EngError> {
+    let layout = raon_plan_spec(spec, layers, hy)?.state_layout(0, false)?;
     let plan = crate::family::step::scratch::Count::default();
     crate::family::step::state::State::from_layout(&plan, &layout)?;
-    let delta_layers = SPEC.layers - SPEC.mla_layers.len();
-    let taps = delta_layers * 3 * WIDTH * SPEC.conv_kernel as usize * 4;
+    let delta_layers = spec.layers - spec.mla_layers.len();
+    let taps =
+        delta_layers * 3 * (spec.heads * spec.head_dim) as usize * spec.conv_kernel as usize * 4;
     Ok(plan.total() + taps as u64)
 }
 
@@ -222,25 +216,27 @@ fn carried_state_bytes(layers: &[Layer], hy: &Hyper) -> Result<u64, EngError> {
 /// startup and server admission using the shared `LoopStep` scratch and state layout formulas.
 #[allow(clippy::type_complexity)]
 pub(crate) fn plan_demand_summary(
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     fixup_bytes: usize,
 ) -> Result<(usize, Vec<Layer>, Vec<usize>, [u64; 3]), EngError> {
+    check_cuda_geometry(spec)?;
     let passes = planned_loop_passes()?;
     let (layers, mla_of_slot) = build_loop_layers(spec, hy, passes)?;
-    let kv = kv_bytes_per_position(&layers);
-    let mla = (spec.mla_layers.len() * 2 * HEADS * RANK * HEAD_DIM * 4) as u64;
+    let kv = kv_bytes_per_position(spec, &layers);
+    let mla =
+        (spec.mla_layers.len() * 2 * (spec.heads * spec.kv_latent * spec.head_dim) as usize * 4)
+            as u64;
     let scratch_bytes = crate::family::step::scratch::plan_loop_step_scratch_bytes(
-        &raon_scratch_spec(spec.vocab as usize, fixup_bytes),
+        &raon_scratch_spec(spec, fixup_bytes),
     )?;
-    let work = mla + scratch_bytes + carried_state_bytes(&layers, hy)?;
+    let work = mla + scratch_bytes + carried_state_bytes(spec, &layers, hy)?;
     Ok((passes, layers, mla_of_slot, [kv, work, scratch_bytes]))
 }
 
 struct PreparedRaon1Load {
     ctx: Rc<CudaContext>,
     model: Raon1Model,
-    spec: Raon1Spec,
     hy: Hyper,
     layers: Vec<Layer>,
     recurrence: RecurrenceDescriptor,
@@ -263,10 +259,10 @@ struct PreparedRaon1Load {
 fn upload_mla_and_conv(
     ctx: &CudaContext,
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
 ) -> Result<(Vec<latent::LatentFactors>, CudaWeights), EngError> {
     let mut factors = Vec::with_capacity(spec.mla_layers.len());
-    for &layer in spec.mla_layers {
+    for &layer in &spec.mla_layers {
         let upload = |name: &str| -> Result<DeviceBuffer, EngError> {
             ctx.upload(&f32_bytes(&model.read_f32(&format!("blk.{layer}.{name}"))?))
         };
@@ -277,8 +273,9 @@ fn upload_mla_and_conv(
     }
     crate::family::mem::alloc_sampler::sample("raon1_mla_factors");
     let mut conv = Vec::new();
+    let width = (spec.heads * spec.head_dim) as usize;
     for layer in (0..spec.layers).filter(|layer| !spec.mla_layers.contains(layer)) {
-        let mut taps = Vec::with_capacity(3 * WIDTH * SPEC.conv_kernel as usize);
+        let mut taps = Vec::with_capacity(3 * width * spec.conv_kernel as usize);
         for name in CONVS {
             taps.extend(model.read_f32(&format!("blk.{layer}.{name}.weight"))?);
         }
@@ -301,8 +298,9 @@ fn load_raon1_parts(
     let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
     let t_start = std::time::Instant::now();
     let t_open = std::time::Instant::now();
-    let model = open_raon_1_mini_preview(path, None)?;
+    let model = open_raon1(path, None)?;
     let spec = model.spec();
+    check_cuda_geometry(spec)?;
     let hy = hyper(&model, spec)?;
     if !hy.weights_norm {
         return Err(EngError::Checkpoint(
@@ -435,7 +433,7 @@ fn load_raon1_parts(
             model.weights_arc(),
             Some(path),
             &layers,
-            MOE,
+            spec_moe_dims(spec),
             situ_join,
             CHUNK,
             kv_per_position,
@@ -455,7 +453,7 @@ fn load_raon1_parts(
         &ctx,
         "raon1",
         ceiling,
-        carried_state_bytes(&layers, &hy)?,
+        carried_state_bytes(spec, &layers, &hy)?,
         kv_per_position,
         crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES as u64,
         DEVICE.raon_headroom.saturating_add(scratch_bytes),
@@ -480,7 +478,6 @@ fn load_raon1_parts(
     Ok(PreparedRaon1Load {
         ctx,
         model,
-        spec,
         hy,
         layers,
         recurrence,
@@ -507,8 +504,22 @@ fn build_raon1_card(
     let t_step = std::time::Instant::now();
     let ctx_for_binding = Rc::clone(&parts.ctx);
     let _binding = crate::family::mem::alloc_sampler::bind_context(&ctx_for_binding);
-    let vocab = parts.spec.vocab as usize;
-    let plan_spec = raon_plan_spec(&parts.layers, &parts.hy)?;
+    let spec = parts.model.spec();
+    let (hidden, heads, head_dim) = (
+        spec.hidden as usize,
+        spec.heads as usize,
+        spec.head_dim as usize,
+    );
+    let (width, rope) = (
+        heads * head_dim,
+        (spec.kv_a_width - spec.kv_latent) as usize,
+    );
+    let (kv_a_width, moe_inter, vocab) = (
+        spec.kv_a_width as usize,
+        spec.moe_inter as usize,
+        spec.vocab as usize,
+    );
+    let plan_spec = raon_plan_spec(spec, &parts.layers, &parts.hy)?;
     let tier_plan = plan_device_kv_tier_for_store(
         &parts.ctx,
         "raon1",
@@ -518,26 +529,26 @@ fn build_raon1_card(
         parts.expert_store.as_ref(),
     )?;
     let latent_dims = latent::Dims {
-        heads: HEADS,
-        head_dim: HEAD_DIM,
-        key_dim: Q_NOPE,
-        rank: RANK,
-        rot_dims: ROPE,
-        query_rank: Q_LORA,
-        scale: 1.0 / (parts.spec.key_mla as f32).sqrt(),
+        heads,
+        head_dim: spec.v_head as usize,
+        key_dim: spec.k_head as usize,
+        rank: spec.kv_latent as usize,
+        rot_dims: rope,
+        query_rank: spec.q_lora as usize,
+        scale: 1.0 / ((spec.k_head as usize + rope) as f32).sqrt(),
         eps: parts.hy.latent_eps,
     };
     let shape = LoopShape {
-        hidden: HIDDEN,
-        feed_forward: MOE_INTER,
-        heads_q: HEADS,
+        hidden,
+        feed_forward: moe_inter,
+        heads_q: heads,
         heads_kv: 1,
-        head_dim: MLA_ROW,
-        delta_key_heads: HEADS,
-        delta_key_dim: HEAD_DIM,
-        delta_value_heads: HEADS,
-        delta_value_dim: HEAD_DIM,
-        conv_kernel: SPEC.conv_kernel as usize,
+        head_dim: kv_a_width,
+        delta_key_heads: heads,
+        delta_key_dim: head_dim,
+        delta_value_heads: heads,
+        delta_value_dim: head_dim,
+        conv_kernel: spec.conv_kernel as usize,
         vocab,
         context: parts.trained_ceiling,
         eps: parts.hy.norm_eps,
@@ -547,19 +558,26 @@ fn build_raon1_card(
         shape,
         routing: Routing::PLAIN,
         layers: parts.layers,
-        experts: Some((EXPERTS, USED)),
+        experts: Some((spec.experts as usize, spec.experts_used as usize)),
         gated_shared: false,
-        dense_ff: DENSE_INTER,
-        shared_ff: MOE_INTER,
+        dense_ff: spec.dense_inter as usize,
+        shared_ff: moe_inter,
         has_gate: false,
-        delta_dims: DELTA,
+        delta_dims: delta::Dims {
+            key_heads: heads,
+            key_dim: head_dim,
+            value_heads: heads,
+            value_dim: head_dim,
+            conv_kernel: spec.conv_kernel as usize,
+            conv_dim: 3 * width,
+        },
         attn_dims: crate::family::step::attend::Dims {
-            heads: HEADS,
+            heads,
             kv_heads: 1,
-            head_dim: MLA_ROW,
+            head_dim: kv_a_width,
             scale: latent_dims.scale,
             eps: parts.hy.latent_eps,
-            rot_dims: ROPE,
+            rot_dims: rope,
             freq_base: 10_000.0,
             row_splits: 1,
         },
@@ -571,7 +589,7 @@ fn build_raon1_card(
         mamba_dims: None,
         ungated_moe_rule: None,
         extensions: StepExtensions {
-            streams: STREAMS,
+            streams: spec.streams as usize,
             mixed_site: Some(MixedSiteConfig {
                 eps: parts.hy.hc_eps,
                 magnitude: parts.hy.hc_magnitude,
@@ -582,13 +600,13 @@ fn build_raon1_card(
             },
             forward_steer: crate::family::raon::raon1::forward_steer_for_passes(
                 parts.model.effort(),
-                parts.spec,
+                spec,
                 parts.recurrence.passes,
             )?,
             channel_delta: Some(ChannelDeltaScratchSpec {
-                time_step_rank: TIME_RANK,
-                heads: HEADS,
-                width: WIDTH,
+                time_step_rank: spec.time_step_rank as usize,
+                heads,
+                width,
             }),
             latent: Some(latent::LatentExtension {
                 dims: latent_dims,
@@ -596,7 +614,7 @@ fn build_raon1_card(
                 slot_to_factor: parts.mla_of_slot,
             }),
             derived_weights: Some(parts.derived),
-            recurrence: Some((parts.recurrence, parts.spec.layers)),
+            recurrence: Some((parts.recurrence, spec.layers)),
             ..StepExtensions::default()
         },
         plan_spec,
@@ -624,7 +642,7 @@ fn build_raon1_card(
         parts.auto_park_qualified,
         DEVICE.raon_headroom,
     );
-    let card = CardDevice::new_for_shape(step, &parts.model.weights_arc(), vocab, HIDDEN, 0)?;
+    let card = CardDevice::new_for_shape(step, &parts.model.weights_arc(), vocab, hidden, 0)?;
     let total_ms = parts.t_start.elapsed().as_secs_f64() * 1e3;
     if parts.profile_on {
         let r = |v: f64| (v * 10.0).round() / 10.0;
@@ -710,11 +728,12 @@ mod test_harness {
     pub(crate) type Stage = (String, Vec<f32>);
 
     pub(crate) fn visit_layers(passes: usize) -> Vec<Layer> {
+        let spec = super::super::raon_1_mini_preview();
         let hy = Hyper::default();
-        let mut layers: Vec<Layer> = looped_visits(SPEC.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)
+        let mut layers: Vec<Layer> = looped_visits(spec.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)
             .expect("visits")
             .into_iter()
-            .map(|visit| super::super::recipe::layer_recipe(SPEC, &hy, visit.layer))
+            .map(|visit| super::super::recipe::layer_recipe(&spec, &hy, visit.layer))
             .collect();
         number_slots(&mut layers);
         layers
@@ -724,7 +743,8 @@ mod test_harness {
         layers: &[Layer],
         cells: usize,
     ) -> Result<StepStateLayout, EngError> {
-        raon_plan_spec(layers, &Hyper::default())?.state_layout(cells, false)
+        let spec = super::super::raon_1_mini_preview();
+        raon_plan_spec(&spec, layers, &Hyper::default())?.state_layout(cells, false)
     }
 
     /// Test-only owning wrapper over [`CardDevice`] (`LoopStep` owns `Rc<CudaWeights>` directly).
@@ -1260,12 +1280,16 @@ mod tests {
     use crate::family::step::moe_heat_gpu::routed_visit_map_and_expert_bytes;
     use crate::family::step::recipe::layer_visit_report;
 
-    fn pass_state_layout(layers: &[Layer], cells: usize) -> Result<StepStateLayout, EngError> {
+    fn pass_state_layout(
+        spec: &Raon1Spec,
+        layers: &[Layer],
+        cells: usize,
+    ) -> Result<StepStateLayout, EngError> {
         let mla = AttentionSpec::single_plane(
             KvFormat::F16,
             KvRowShape {
                 heads_kv: 1,
-                head_dim: MLA_ROW as u64,
+                head_dim: spec.kv_a_width,
             },
             None,
         );
@@ -1274,8 +1298,9 @@ mod tests {
             layers,
             Some((
                 RecurrentKind::DeltaNet,
-                3 * CONV_TAPS * WIDTH,
-                HEADS * HEAD_DIM * HEAD_DIM,
+                3 * (spec.conv_kernel as usize).saturating_sub(1)
+                    * (spec.heads * spec.head_dim) as usize,
+                (spec.heads * spec.head_dim * spec.head_dim) as usize,
             )),
             |_, _: &Scoring| Ok(mla),
         )
@@ -1299,14 +1324,58 @@ mod tests {
     }
 
     #[test]
+    fn check_cuda_geometry_rejects_unsupported_shapes() {
+        let ok = super::super::raon_1_mini_preview();
+        assert!(check_cuda_geometry(&ok).is_ok());
+
+        let mut bad_head = ok.clone();
+        bad_head.head_dim = 64;
+        assert!(matches!(
+            check_cuda_geometry(&bad_head),
+            Err(EngError::Checkpoint(_))
+        ));
+        let mut bad_latent = ok.clone();
+        bad_latent.kv_latent = 256;
+        assert!(matches!(
+            check_cuda_geometry(&bad_latent),
+            Err(EngError::Checkpoint(_))
+        ));
+        let mut bad_rope = ok.clone();
+        bad_rope.kv_a_width = 544;
+        assert!(matches!(
+            check_cuda_geometry(&bad_rope),
+            Err(EngError::Checkpoint(_))
+        ));
+        let mut bad_k = ok.clone();
+        bad_k.k_head = 64;
+        assert!(matches!(
+            check_cuda_geometry(&bad_k),
+            Err(EngError::Checkpoint(_))
+        ));
+        let mut bad_streams = ok.clone();
+        bad_streams.streams = 2;
+        assert!(matches!(
+            check_cuda_geometry(&bad_streams),
+            Err(EngError::Checkpoint(_))
+        ));
+        let mut bad_heads = ok;
+        bad_heads.heads = 30;
+        assert!(matches!(
+            check_cuda_geometry(&bad_heads),
+            Err(EngError::Checkpoint(_))
+        ));
+    }
+
+    #[test]
     fn context_budget_refuses_6gb_card_cleanly_and_admits_24gb_card() {
         use crate::family::engine_announce::{ContextBudget, plan_context};
 
+        let spec = super::super::raon_1_mini_preview();
         let fixed_q4_km = (20_300u64) << 20;
         let budget = |free: u64, requested: Option<usize>| ContextBudget {
             free,
             fixed: fixed_q4_km,
-            per_position: kv_bytes_per_position(&visit_layers(1)),
+            per_position: kv_bytes_per_position(&spec, &visit_layers(1)),
             trained: MAX_CONTEXT,
             requested,
             floor: MIN_CONTEXT,
@@ -1318,7 +1387,7 @@ mod tests {
         let full = plan_context("raon1", budget(24_200 << 20, None)).unwrap();
         assert_eq!(full, MAX_CONTEXT);
 
-        let tight_free = fixed_q4_km + (6_000 * kv_bytes_per_position(&visit_layers(1)));
+        let tight_free = fixed_q4_km + (6_000 * kv_bytes_per_position(&spec, &visit_layers(1)));
         let scaled = plan_context("raon1", budget(tight_free, None)).unwrap();
         assert_eq!(scaled, 5_888);
     }
@@ -1345,8 +1414,10 @@ mod tests {
         assert_eq!(looped[12], looped[23]);
         assert_ne!(looped[12], looped[13]);
         assert_eq!(looped[35], stock[24]);
+        let spec = super::super::raon_1_mini_preview();
         let (map, routed, _) =
-            routed_visit_map_and_expert_bytes(&visit_layers(2), EXPERTS, |_| Ok(1)).unwrap();
+            routed_visit_map_and_expert_bytes(&visit_layers(2), spec.experts as usize, |_| Ok(1))
+                .unwrap();
         assert_eq!(routed, stock_entries.len());
         assert_eq!(map, looped);
     }
@@ -1385,56 +1456,58 @@ mod tests {
 
     #[test]
     fn stock_walk_layout_equals_the_physical_layer_layout() {
+        let spec = super::super::raon_1_mini_preview();
         let mla = AttentionSpec::single_plane(
             KvFormat::F16,
             KvRowShape {
                 heads_kv: 1,
-                head_dim: MLA_ROW as u64,
+                head_dim: spec.kv_a_width,
             },
             None,
         );
         let former = {
             let mut b = StepStateLayout::builder(64).recurrent(
-                SPEC.layers - SPEC.mla_layers.len(),
-                3 * CONV_TAPS * WIDTH,
-                HEADS * HEAD_DIM * HEAD_DIM,
+                spec.layers - spec.mla_layers.len(),
+                3 * spec_conv_taps(&spec) * spec_width(&spec),
+                (spec.heads * spec.head_dim * spec.head_dim) as usize,
             );
-            for _ in 0..SPEC.mla_layers.len() {
+            for _ in 0..spec.mla_layers.len() {
                 b = b.push_attention(mla);
             }
             b.finalize().unwrap()
         };
         assert_eq!(state_layout(&visit_layers(1), 64).unwrap(), former);
         assert_eq!(
-            kv_bytes_per_position(&visit_layers(1)),
-            SPEC.mla_layers.len() as u64 * MLA_ROW as u64 * 2
+            kv_bytes_per_position(&spec, &visit_layers(1)),
+            spec.mla_layers.len() as u64 * spec.kv_a_width * 2
         );
     }
 
     #[test]
     fn two_passes_carry_one_state_slot_per_visit_over_shared_layers() {
+        let spec = super::super::raon_1_mini_preview();
         let core = LOOP_CORE.1 - LOOP_CORE.0 + 1;
-        let core_mla = SPEC
+        let core_mla = spec
             .mla_layers
             .iter()
             .filter(|layer| (LOOP_CORE.0..=LOOP_CORE.1).contains(*layer))
             .count();
         let stock = state_layout(&visit_layers(1), 64).unwrap();
         let looped = state_layout(&visit_layers(2), 64).unwrap();
-        assert_eq!(visit_layers(2).len(), SPEC.layers + core);
+        assert_eq!(visit_layers(2).len(), spec.layers + core);
         assert_eq!(looped.attention().len(), stock.attention().len() + core_mla);
         assert_eq!(
             looped.recurrent().slots,
             stock.recurrent().slots + core - core_mla
         );
         assert_eq!(
-            kv_bytes_per_position(&visit_layers(2)),
-            kv_bytes_per_position(&visit_layers(1)) + core_mla as u64 * MLA_ROW as u64 * 2
+            kv_bytes_per_position(&spec, &visit_layers(2)),
+            kv_bytes_per_position(&spec, &visit_layers(1)) + core_mla as u64 * spec.kv_a_width * 2
         );
         let per_slot = stock.recurrent().record_slot_bytes + stock.recurrent().ring_slot_bytes;
         assert_eq!(per_slot, 2_621_440 + 184_320);
-        let grown = carried_state_bytes(&visit_layers(2), &Hyper::default()).unwrap()
-            - carried_state_bytes(&visit_layers(1), &Hyper::default()).unwrap();
+        let grown = carried_state_bytes(&spec, &visit_layers(2), &Hyper::default()).unwrap()
+            - carried_state_bytes(&spec, &visit_layers(1), &Hyper::default()).unwrap();
         assert_eq!(grown, 9 * per_slot as u64);
         let slots: Vec<_> = visit_layers(2)
             .iter()
@@ -1453,6 +1526,7 @@ mod tests {
 
     #[test]
     fn the_loop_account_measures_each_pass_of_the_numbered_walk() {
+        let spec = super::super::raon_1_mini_preview();
         let layers = visit_layers(2);
         let recurrence = RecurrenceDescriptor {
             passes: 2,
@@ -1460,7 +1534,7 @@ mod tests {
             adapter: String::new(),
         };
         let core = LOOP_CORE.1 - LOOP_CORE.0 + 1;
-        let core_mla = SPEC
+        let core_mla = spec
             .mla_layers
             .iter()
             .filter(|layer| (LOOP_CORE.0..=LOOP_CORE.1).contains(*layer))
@@ -1470,10 +1544,14 @@ mod tests {
             layer_visit_report(
                 layers,
                 recurrence,
-                SPEC.layers,
+                spec.layers,
                 cells,
-                MLA_ROW as u64 * 2,
-                |visits| pass_state_layout(visits, 0).and_then(carried_bytes).ok(),
+                spec.kv_a_width * 2,
+                |visits| {
+                    pass_state_layout(&spec, visits, 0)
+                        .and_then(carried_bytes)
+                        .ok()
+                },
             )
         };
         let report = account(&layers, &recurrence).expect("the looped walk reports its account");
@@ -1484,7 +1562,7 @@ mod tests {
         assert_eq!(
             report.replay_state_bytes,
             (core - core_mla) as u64 * per_slot as u64
-                + core_mla as u64 * cells as u64 * MLA_ROW as u64 * 2
+                + core_mla as u64 * cells as u64 * spec.kv_a_width * 2
         );
         assert!(account(&visit_layers(1), &RecurrenceDescriptor::stock()).is_none());
     }

@@ -141,8 +141,8 @@ pub use metal_device::start_raon1_engine;
 mod metal_device {
     use super::*;
     use crate::family::executor::KEPT_LIMITS;
-    use crate::family::raon::raon1::recipe::{CONV, CONVS, TIME_RANK, build_loop_layers};
-    use crate::family::raon::raon1::{open_raon_1_mini_preview, planned_loop_passes, reference};
+    use crate::family::raon::raon1::recipe::{CONV, CONVS, build_loop_layers};
+    use crate::family::raon::raon1::{open_raon1, planned_loop_passes, reference};
     use crate::family::step::layout::PositionEncoding;
     use crate::family::step::metal_runner::{MetalStepRunner, MixedLatentMetalSpec};
     use crate::family::step::metal_serve::{
@@ -235,7 +235,7 @@ mod metal_device {
         _cache_rows: usize,
         _max_chunk: usize,
     ) -> Result<MixedLatentMetalSpec, EngError> {
-        let model = open_raon_1_mini_preview(path, None)?;
+        let model = open_raon1(path, None)?;
         let spec = model.spec();
         let hy = reference::hyper(&model, spec)?;
         if !hy.weights_norm {
@@ -265,7 +265,7 @@ mod metal_device {
         }
 
         let mut factors = Vec::with_capacity(spec.mla_layers.len());
-        for &layer in spec.mla_layers {
+        for &layer in &spec.mla_layers {
             let wk_b = ctx.upload(&f32_bytes(
                 &model.read_f32(&format!("blk.{layer}.attn_k_b.weight"))?,
             ))?;
@@ -302,7 +302,7 @@ mod metal_device {
                 conv_kernel,
                 conv_dim: 3 * width,
             },
-            channel_time_rank: TIME_RANK,
+            channel_time_rank: spec.time_step_rank as usize,
             latent_dims: latent::Dims {
                 heads,
                 head_dim: spec.v_head as usize,
@@ -579,16 +579,17 @@ mod tests {
     #[test]
     fn raon_metal_mla_slot_factors_match_recipe_indices() {
         use crate::family::raon::raon1::{
-            RAON_1_MINI_PREVIEW, recipe::build_loop_layers, reference::Hyper,
+            raon_1_mini_preview, recipe::build_loop_layers, reference::Hyper,
         };
         use crate::family::step::recipe::Mixer;
 
+        let spec = raon_1_mini_preview();
         let hy = Hyper::default();
-        let factor_count = RAON_1_MINI_PREVIEW.mla_layers.len();
+        let factor_count = spec.mla_layers.len();
         assert_eq!(factor_count, 7);
-        assert!(!RAON_1_MINI_PREVIEW.mla_layers.contains(&0));
+        assert!(!spec.mla_layers.contains(&0));
 
-        let (one_layers, one_pass) = build_loop_layers(RAON_1_MINI_PREVIEW, &hy, 1).unwrap();
+        let (one_layers, one_pass) = build_loop_layers(&spec, &hy, 1).unwrap();
         let one_attend = one_layers
             .iter()
             .filter(|layer| matches!(layer.mixer, Mixer::Attend { .. }))
@@ -600,7 +601,7 @@ mod tests {
             one_pass
         );
 
-        let (two_layers, two_pass) = build_loop_layers(RAON_1_MINI_PREVIEW, &hy, 2).unwrap();
+        let (two_layers, two_pass) = build_loop_layers(&spec, &hy, 2).unwrap();
         let two_attend = two_layers
             .iter()
             .filter(|layer| matches!(layer.mixer, Mixer::Attend { .. }))

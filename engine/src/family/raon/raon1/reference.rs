@@ -69,7 +69,7 @@ fn meta_bool(model: &Raon1Model, key: &str) -> Result<bool, EngError> {
 
 /// Reads the Raon-1 hyperparameters the reference needs, rejecting values the
 /// reference does not implement (gating func 2 = sigmoid, weight scale 1.0).
-pub fn hyper(model: &Raon1Model, spec: Raon1Spec) -> Result<Hyper, EngError> {
+pub fn hyper(model: &Raon1Model, spec: &Raon1Spec) -> Result<Hyper, EngError> {
     if meta_u32(model, "raon1.expert_gating_func")? != 2 {
         return Err(reject("expert_gating_func is not 2 (sigmoid)"));
     }
@@ -404,7 +404,7 @@ struct HcSite {
 #[allow(clippy::too_many_arguments)]
 fn hc_site(
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     inp: &[f32],
     layer: usize,
@@ -533,7 +533,7 @@ fn hc_post_apply(
     branch: &[f32],
     site: &HcSite,
     hy: &Hyper,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
 ) -> Vec<f32> {
     let h = spec.hidden as usize;
     let hc = hy.streams;
@@ -559,7 +559,7 @@ fn hc_post_apply(
 /// and updates the channel-major `[d_inner, conv_kernel - 1]` ring in place.
 fn rda_conv(
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     layer: usize,
     third: &str,
     x: &[f32],
@@ -615,7 +615,7 @@ fn rda_conv(
 #[allow(clippy::too_many_arguments)]
 fn rda_layer(
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     cur: &[f32],
     layer: usize,
@@ -816,7 +816,7 @@ fn rda_layer(
 #[allow(clippy::too_many_arguments)]
 fn mla_layer(
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     cur: &[f32],
     layer: usize,
@@ -973,7 +973,7 @@ fn shexp_ffn(
     model: &Raon1Model,
     cur: &[f32],
     layer: usize,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     emit: &mut dyn FnMut(&str, &[f32]),
 ) -> Result<Vec<f32>, EngError> {
@@ -1017,7 +1017,7 @@ fn shexp_ffn(
 #[allow(clippy::too_many_arguments)]
 fn moe_layer(
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     cur: &[f32],
     layer: usize,
@@ -1144,7 +1144,7 @@ fn dense_ffn(
     model: &Raon1Model,
     cur: &[f32],
     layer: usize,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     emit: &mut dyn FnMut(&str, &[f32]),
 ) -> Result<Vec<f32>, EngError> {
@@ -1180,7 +1180,7 @@ fn dense_ffn(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attn_half(
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     inp: &[f32],
     layer: usize,
@@ -1192,7 +1192,7 @@ pub(crate) fn attn_half(
 #[allow(clippy::too_many_arguments)]
 fn attn_half_state(
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     inp: &[f32],
     layer: usize,
@@ -1240,7 +1240,7 @@ fn attn_half_state(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ffn_half(
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     inp: &[f32],
     layer: usize,
@@ -1262,7 +1262,7 @@ pub(crate) fn ffn_half(
 #[allow(clippy::too_many_arguments)]
 fn ffn_half_with_alpha(
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     inp: &[f32],
     layer: usize,
@@ -1301,7 +1301,7 @@ fn ffn_half_with_alpha(
 /// `inp` is the final `l_out` residual (`[hidden, streams, nt]`).
 pub(crate) fn head(
     model: &Raon1Model,
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     inp: &[f32],
     nt: usize,
@@ -1335,7 +1335,7 @@ pub(crate) fn head(
 /// MLA latent caches).
 #[cfg(test)]
 pub(crate) fn canonical_cpu_state_layout(
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     capacity: usize,
 ) -> Result<crate::family::step::layout::StepStateLayout, EngError> {
     let din = (spec.heads * spec.head_dim) as usize;

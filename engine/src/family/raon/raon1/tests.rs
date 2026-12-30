@@ -34,8 +34,7 @@ fn tiny_spec() -> Raon1Spec {
         moe_inter: 352,
         dense_inter: 1024,
         streams: 4,
-        mla_layers: &[2],
-        down_q5_0_layers: &[1],
+        mla_layers: vec![2],
     }
 }
 
@@ -70,7 +69,7 @@ fn kv_u32(key: &str, value: u32) -> Vec<u8> {
 }
 
 /// The pinned metadata of one spec, as the converter writes it (u32 keys).
-fn metadata(spec: Raon1Spec, architecture: &str) -> Vec<Vec<u8>> {
+fn metadata(spec: &Raon1Spec, architecture: &str) -> Vec<Vec<u8>> {
     let mut kvs = vec![kv_string("general.architecture", architecture)];
     let pairs: [(&str, u64); 20] = [
         ("raon1.block_count", spec.layers as u64),
@@ -137,15 +136,22 @@ impl FileTensor {
     }
 }
 
-/// The file tensors of a spec, in inventory order, down-expert types read from
-/// the spec's own layer table.
-fn file_tensors(spec: Raon1Spec) -> Vec<FileTensor> {
+/// The file tensors of a spec, in inventory order. Layer 1's `ffn_down_exps.weight` uses Q5_0 so
+/// tests cover both Q5_0 and Q8_0 down experts under relaxed tiled-block-quant acceptance.
+fn file_tensors(spec: &Raon1Spec) -> Vec<FileTensor> {
     spec.inventory()
         .into_iter()
-        .map(|expected| FileTensor {
-            name: expected.name,
-            ty: expected.ty,
-            dims: expected.dims,
+        .map(|expected| {
+            let ty = if expected.name == "blk.1.ffn_down_exps.weight" {
+                GgufType::Q50
+            } else {
+                expected.ty
+            };
+            FileTensor {
+                name: expected.name,
+                ty,
+                dims: expected.dims,
+            }
         })
         .collect()
 }
@@ -195,7 +201,53 @@ fn gguf_file(kvs: &[Vec<u8>], tensors: &[FileTensor]) -> Vec<u8> {
     out
 }
 
-fn open(kvs: &[Vec<u8>], tensors: &[FileTensor], spec: Raon1Spec) -> Result<(), EngError> {
+fn check_metadata(header: &GgufHeader, spec: &Raon1Spec) -> Result<(), EngError> {
+    crate::family::gguf_model::expect_architecture(header, "raon1", reject)?;
+    let pinned: [(&str, u64); 20] = [
+        ("raon1.block_count", spec.layers as u64),
+        ("raon1.embedding_length", spec.hidden),
+        ("raon1.vocab_size", spec.vocab),
+        ("raon1.attention.head_count", spec.heads),
+        ("raon1.attention.q_lora_rank", spec.q_lora),
+        ("raon1.attention.kv_lora_rank", spec.kv_latent),
+        ("raon1.attention.key_length", spec.kv_a_width),
+        ("raon1.attention.key_length_mla", spec.key_mla),
+        ("raon1.attention.value_length", spec.kv_latent),
+        ("raon1.attention.value_length_mla", spec.v_head),
+        ("raon1.kda.head_dim", spec.head_dim),
+        ("raon1.ssm.conv_kernel", spec.conv_kernel),
+        ("raon1.ssm.time_step_rank", spec.time_step_rank),
+        ("raon1.expert_count", spec.experts),
+        ("raon1.expert_used_count", spec.experts_used),
+        ("raon1.expert_shared_count", 1),
+        ("raon1.expert_feed_forward_length", spec.moe_inter),
+        ("raon1.feed_forward_length", spec.dense_inter),
+        ("raon1.leading_dense_block_count", spec.leading_dense as u64),
+        ("raon1.hyper_connection.count", spec.streams),
+    ];
+    for (key, want) in pinned {
+        let found = read_u64_key(header, key)?;
+        if found != want {
+            return Err(reject(format!(
+                "metadata key {key} is {found}, expected {want}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn open_with_spec(
+    path: &Path,
+    header_sha256: Option<&str>,
+    spec: &Raon1Spec,
+) -> Result<Raon1Model, EngError> {
+    let weights = GgufWeights::open_any_type(path, LIMITS, header_sha256)?;
+    weights.require_single_file("the Raon engine")?;
+    check_metadata(weights.header(), spec)?;
+    finish_open(weights, spec.clone(), path)
+}
+
+fn open(kvs: &[Vec<u8>], tensors: &[FileTensor], spec: &Raon1Spec) -> Result<(), EngError> {
     let path = temp_path("open");
     std::fs::write(&path, gguf_file(kvs, tensors)).unwrap();
     let result = open_with_spec(&path, None, spec).map(|model| {
@@ -226,16 +278,16 @@ fn replace(tensors: &mut [FileTensor], name: &str, ty: GgufType, dims: Vec<u64>)
 #[test]
 fn the_tiny_spec_opens() {
     let spec = tiny_spec();
-    open(&metadata(spec, "raon1"), &file_tensors(spec), spec).unwrap();
+    open(&metadata(&spec, "raon1"), &file_tensors(&spec), &spec).unwrap();
 }
 
 #[test]
 fn a_truncated_file_fails() {
     let spec = tiny_spec();
-    let file = gguf_file(&metadata(spec, "raon1"), &file_tensors(spec));
+    let file = gguf_file(&metadata(&spec, "raon1"), &file_tensors(&spec));
     let path = temp_path("truncated");
     std::fs::write(&path, &file[..file.len() / 2]).unwrap();
-    let error = match open_with_spec(&path, None, spec) {
+    let error = match open_with_spec(&path, None, &spec) {
         Ok(_) => panic!("a truncated file must fail"),
         Err(EngError::Checkpoint(text)) => text,
         Err(other) => panic!("expected a Checkpoint rejection, got {other:?}"),
@@ -250,10 +302,10 @@ fn a_truncated_file_fails() {
 #[test]
 fn a_duplicate_tensor_name_fails_naming_it() {
     let spec = tiny_spec();
-    let mut tensors = file_tensors(spec);
+    let mut tensors = file_tensors(&spec);
     let first = tensors[1].clone();
     tensors.insert(1, first);
-    let error = rejection(open(&metadata(spec, "raon1"), &tensors, spec));
+    let error = rejection(open(&metadata(&spec, "raon1"), &tensors, &spec));
     assert!(error.contains("duplicate tensor name"), "{error}");
     assert!(error.contains(&tensors[1].name), "{error}");
 }
@@ -261,16 +313,16 @@ fn a_duplicate_tensor_name_fails_naming_it() {
 #[test]
 fn a_missing_architecture_key_fails() {
     let spec = tiny_spec();
-    let mut kvs = metadata(spec, "raon1");
+    let mut kvs = metadata(&spec, "raon1");
     kvs.remove(0);
-    let error = rejection(open(&kvs, &file_tensors(spec), spec));
+    let error = rejection(open(&kvs, &file_tensors(&spec), &spec));
     assert!(error.contains("architecture"), "{error}");
 }
 
 #[test]
 fn a_wrong_architecture_fails_naming_both() {
     let spec = tiny_spec();
-    let error = rejection(open(&metadata(spec, "llama"), &file_tensors(spec), spec));
+    let error = rejection(open(&metadata(&spec, "llama"), &file_tensors(&spec), &spec));
     assert!(error.contains("llama"), "{error}");
     assert!(error.contains("raon1"), "{error}");
 }
@@ -278,23 +330,23 @@ fn a_wrong_architecture_fails_naming_both() {
 #[test]
 fn every_pinned_key_is_required_with_its_value() {
     let spec = tiny_spec();
-    let tensors = file_tensors(spec);
+    let tensors = file_tensors(&spec);
     for key in PINNED_KEYS {
-        let mut kvs = metadata(spec, "raon1");
+        let mut kvs = metadata(&spec, "raon1");
         let pos = kvs
             .iter()
             .position(|kv| kv.starts_with(&string(key)))
             .unwrap_or_else(|| panic!("key {key} not written by the builder"));
         let old = kvs.remove(pos);
         // missing: named as missing
-        let error = rejection(open(&kvs, &tensors, spec));
+        let error = rejection(open(&kvs, &tensors, &spec));
         assert!(
             error.contains(key) && error.contains("missing"),
             "{key}: {error}"
         );
         // wrong value: named with both values
         kvs.insert(pos, corrupt_u32(&old));
-        let error = rejection(open(&kvs, &tensors, spec));
+        let error = rejection(open(&kvs, &tensors, &spec));
         assert!(error.contains(key), "{key}: {error}");
         assert!(error.contains("expected"), "{key}: {error}");
         kvs.remove(pos);
@@ -314,7 +366,7 @@ fn corrupt_u32(kv: &[u8]) -> Vec<u8> {
 #[test]
 fn a_non_integer_pinned_key_fails() {
     let spec = tiny_spec();
-    let mut kvs = metadata(spec, "raon1");
+    let mut kvs = metadata(&spec, "raon1");
     let pos = kvs
         .iter()
         .position(|kv| kv.starts_with(&string("raon1.block_count")))
@@ -325,7 +377,7 @@ fn a_non_integer_pinned_key_fails() {
     out.extend_from_slice(&8u32.to_le_bytes()); // string
     out.extend_from_slice(&string(value));
     kvs.insert(pos, out);
-    let error = rejection(open(&kvs, &file_tensors(spec), spec));
+    let error = rejection(open(&kvs, &file_tensors(&spec), &spec));
     assert!(
         error.contains("raon1.block_count") && error.contains("not a u32 or u64 integer"),
         "{error}"
@@ -336,23 +388,23 @@ fn a_non_integer_pinned_key_fails() {
 #[test]
 fn a_missing_tensor_fails_naming_it() {
     let spec = tiny_spec();
-    let mut tensors = file_tensors(spec);
+    let mut tensors = file_tensors(&spec);
     let name = "blk.2.attn_v_b.weight";
     tensors.retain(|tensor| tensor.name != name);
-    let error = rejection(open(&metadata(spec, "raon1"), &tensors, spec));
+    let error = rejection(open(&metadata(&spec, "raon1"), &tensors, &spec));
     assert!(error.contains(name) && error.contains("missing"), "{error}");
 }
 
 #[test]
 fn an_extra_tensor_fails_naming_it() {
     let spec = tiny_spec();
-    let mut tensors = file_tensors(spec);
+    let mut tensors = file_tensors(&spec);
     tensors.push(FileTensor {
         name: "blk.0.attn_k_b.weight".to_owned(), // MLA tensor on an RDA layer
         ty: GgufType::Q80,
         dims: vec![spec.k_head, spec.kv_latent, spec.heads],
     });
-    let error = rejection(open(&metadata(spec, "raon1"), &tensors, spec));
+    let error = rejection(open(&metadata(&spec, "raon1"), &tensors, &spec));
     assert!(
         error.contains("blk.0.attn_k_b.weight") && error.contains("not in the raon1 inventory"),
         "{error}"
@@ -362,14 +414,14 @@ fn an_extra_tensor_fails_naming_it() {
 #[test]
 fn a_wrong_type_fails_naming_the_tensor_and_both_types() {
     let spec = tiny_spec();
-    let mut tensors = file_tensors(spec);
+    let mut tensors = file_tensors(&spec);
     replace(
         &mut tensors,
         "token_embd.weight",
         GgufType::F16,
         vec![spec.hidden, spec.vocab],
     );
-    let error = rejection(open(&metadata(spec, "raon1"), &tensors, spec));
+    let error = rejection(open(&metadata(&spec, "raon1"), &tensors, &spec));
     assert!(error.contains("token_embd.weight"), "{error}");
     assert!(error.contains("F16"), "{error}");
     assert!(error.contains("no kernel route"), "{error}");
@@ -378,7 +430,7 @@ fn a_wrong_type_fails_naming_the_tensor_and_both_types() {
 #[test]
 fn a_swapped_dim_pair_fails_naming_both_shapes() {
     let spec = tiny_spec();
-    let mut tensors = file_tensors(spec);
+    let mut tensors = file_tensors(&spec);
     // attn_q_b is not square on the tiny spec (288 x 384), so the swap changes dims
     replace(
         &mut tensors,
@@ -386,7 +438,7 @@ fn a_swapped_dim_pair_fails_naming_both_shapes() {
         GgufType::Q80,
         vec![spec.heads * spec.key_mla, spec.q_lora],
     );
-    let error = rejection(open(&metadata(spec, "raon1"), &tensors, spec));
+    let error = rejection(open(&metadata(&spec, "raon1"), &tensors, &spec));
     assert!(error.contains("blk.2.attn_q_b.weight"), "{error}");
     assert!(error.contains("has dims"), "{error}");
     assert!(error.contains("expected"), "{error}");
@@ -395,8 +447,8 @@ fn a_swapped_dim_pair_fails_naming_both_shapes() {
 #[test]
 fn a_down_expert_type_other_than_the_published_one_opens_when_a_kernel_reads_it() {
     let spec = tiny_spec();
-    // layer 1 is Q5_0 in the spec's table; Q8_0 there opens, and so does Q5_0 on a Q8_0 layer.
-    let mut tensors = file_tensors(spec);
+    // layer 1 is Q5_0 in file_tensors; Q8_0 there opens, and so does Q5_0 on a Q8_0 layer.
+    let mut tensors = file_tensors(&spec);
     replace(
         &mut tensors,
         "blk.1.ffn_down_exps.weight",
@@ -409,16 +461,16 @@ fn a_down_expert_type_other_than_the_published_one_opens_when_a_kernel_reads_it(
         GgufType::Q50,
         vec![spec.moe_inter, spec.hidden, spec.experts],
     );
-    open(&metadata(spec, "raon1"), &tensors, spec).expect("kernel-readable types open");
+    open(&metadata(&spec, "raon1"), &tensors, &spec).expect("kernel-readable types open");
     // A type no kernel reads is refused by name.
-    let mut tensors = file_tensors(spec);
+    let mut tensors = file_tensors(&spec);
     replace(
         &mut tensors,
         "blk.1.ffn_down_exps.weight",
         GgufType::F16,
         vec![spec.moe_inter, spec.hidden, spec.experts],
     );
-    let error = rejection(open(&metadata(spec, "raon1"), &tensors, spec));
+    let error = rejection(open(&metadata(&spec, "raon1"), &tensors, &spec));
     assert!(
         error.contains("blk.1.ffn_down_exps.weight") && error.contains("F16"),
         "{error}"
@@ -431,10 +483,10 @@ fn read_f32_of_an_unknown_name_fails() {
     let path = temp_path("read-unknown");
     std::fs::write(
         &path,
-        gguf_file(&metadata(spec, "raon1"), &file_tensors(spec)),
+        gguf_file(&metadata(&spec, "raon1"), &file_tensors(&spec)),
     )
     .unwrap();
-    let model = open_with_spec(&path, None, spec).unwrap();
+    let model = open_with_spec(&path, None, &spec).unwrap();
     let _ = std::fs::remove_file(&path);
     let error = match model.read_f32("blk.9.attn_norm.weight") {
         Ok(values) => panic!(
@@ -453,10 +505,10 @@ fn read_f32_dequantizes_every_quantized_type_of_the_file() {
     let path = temp_path("read-types");
     std::fs::write(
         &path,
-        gguf_file(&metadata(spec, "raon1"), &file_tensors(spec)),
+        gguf_file(&metadata(&spec, "raon1"), &file_tensors(&spec)),
     )
     .unwrap();
-    let model = open_with_spec(&path, None, spec).unwrap();
+    let model = open_with_spec(&path, None, &spec).unwrap();
     let _ = std::fs::remove_file(&path);
     let cases: [(&str, GgufType, u64); 6] = [
         ("blk.0.attn_norm.weight", GgufType::F32, spec.hidden),
@@ -501,7 +553,7 @@ fn read_f32_dequantizes_every_quantized_type_of_the_file() {
 #[test]
 fn the_tiny_spec_pins_hand_written_dims_for_the_aliasing_roles() {
     let spec = tiny_spec();
-    let tensors = file_tensors(spec);
+    let tensors = file_tensors(&spec);
     let oracle: &[(&str, GgufType, &[u64])] = &[
         ("blk.1.ssm_norm.weight", GgufType::F32, &[96]),
         ("blk.1.ssm_f_a.weight", GgufType::F16, &[512, 208]),
@@ -529,7 +581,7 @@ fn the_tiny_spec_pins_hand_written_dims_for_the_aliasing_roles() {
 #[test]
 fn the_tiny_spec_source_bytes_total_12_073_968() {
     let spec = tiny_spec();
-    let total: u64 = file_tensors(spec)
+    let total: u64 = file_tensors(&spec)
         .iter()
         .map(|tensor| tensor.byte_len() as u64)
         .sum();
@@ -550,8 +602,20 @@ fn layer_of(name: &str) -> usize {
 /// here, not only in the env-gated test.
 #[test]
 fn the_real_spec_matches_the_published_q4_k_m_role_table() {
-    let spec = RAON_1_MINI_PREVIEW;
-    let inventory = spec.inventory();
+    const PUBLISHED_DOWN_Q5_0_LAYERS: &[usize] = &[3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19];
+    let spec = raon_1_mini_preview();
+    let inventory: Vec<Expected> = spec
+        .inventory()
+        .into_iter()
+        .map(|mut expected| {
+            if expected.name.ends_with(".ffn_down_exps.weight")
+                && PUBLISHED_DOWN_Q5_0_LAYERS.contains(&layer_of(&expected.name))
+            {
+                expected.ty = GgufType::Q50;
+            }
+            expected
+        })
+        .collect();
     assert_eq!(inventory.len(), 731);
 
     let h = 2560u64;
@@ -710,8 +774,12 @@ fn the_real_spec_matches_the_published_q4_k_m_role_table() {
     assert_eq!(covered, inventory.len(), "every tensor is covered by a row");
 
     // the two down-expert layer lists, exactly
-    let q5_0: Vec<usize> = (1..spec.layers)
-        .filter(|&layer| spec.down_type(layer) == GgufType::Q50)
+    let q5_0: Vec<usize> = inventory
+        .iter()
+        .filter(|tensor| {
+            tensor.name.ends_with(".ffn_down_exps.weight") && tensor.ty == GgufType::Q50
+        })
+        .map(|tensor| layer_of(&tensor.name))
         .collect();
     assert_eq!(q5_0, vec![3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19]);
     let mla: Vec<usize> = (0..spec.layers)
@@ -1404,7 +1472,7 @@ fn the_dense_ffn_gate_element_pins_the_quantized_dot() {
     );
 }
 
-fn forward_metadata(spec: Raon1Spec) -> Vec<Vec<u8>> {
+fn forward_metadata(spec: &Raon1Spec) -> Vec<Vec<u8>> {
     fn kv_f32(key: &str, value: f32) -> Vec<u8> {
         let mut out = string(key);
         out.extend_from_slice(&6u32.to_le_bytes()); // f32
@@ -1451,10 +1519,10 @@ fn stateful_cpu_reference_and_snapshot_roundtrip_match_full_forward_bit_for_bit(
     use crate::family::step::host_state::HostStepState;
 
     let spec = stateful_tiny_spec();
-    let kvs = forward_metadata(spec);
+    let kvs = forward_metadata(&spec);
     let path = temp_path("stateful-ref");
-    std::fs::write(&path, gguf_file(&kvs, &file_tensors(spec))).unwrap();
-    let model = open_with_spec(&path, None, spec).expect("open tiny raon1");
+    std::fs::write(&path, gguf_file(&kvs, &file_tensors(&spec))).unwrap();
+    let model = open_with_spec(&path, None, &spec).expect("open tiny raon1");
     let _ = std::fs::remove_file(&path);
 
     let seq = [1u32, 7, 13, 29, 41, 53];
@@ -1467,7 +1535,7 @@ fn stateful_cpu_reference_and_snapshot_roundtrip_match_full_forward_bit_for_bit(
     .expect("full forward");
     assert_eq!(full_logits.len(), spec.vocab as usize);
 
-    let layout = reference::canonical_cpu_state_layout(spec, 16).expect("cpu layout");
+    let layout = reference::canonical_cpu_state_layout(&spec, 16).expect("cpu layout");
     assert_eq!(layout.recurrent().slots, 2);
     assert_eq!(layout.attention().len(), 1);
     assert!(layout.attention()[0].is_single_plane());
@@ -1497,8 +1565,8 @@ fn stateful_cpu_reference_and_snapshot_roundtrip_match_full_forward_bit_for_bit(
 #[test]
 fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_rejected() {
     let spec = stateful_tiny_spec();
-    let kvs = forward_metadata(spec);
-    let mut tensors = file_tensors(spec);
+    let kvs = forward_metadata(&spec);
+    let mut tensors = file_tensors(&spec);
     let bf16_suffixes = [
         "hc_attn_fn.weight",
         "hc_ffn_fn.weight",
@@ -1518,7 +1586,7 @@ fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_reje
 
     let path = temp_path("bf16-half-roles");
     std::fs::write(&path, gguf_file(&kvs, &tensors)).unwrap();
-    let model = open_with_spec(&path, None, spec).expect("BF16 half roles open");
+    let model = open_with_spec(&path, None, &spec).expect("BF16 half roles open");
     let _ = std::fs::remove_file(&path);
     let (vals, ty) = model
         .read_f32_typed("blk.0.ssm_f_a.weight")
@@ -1536,7 +1604,7 @@ fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_reje
         GgufType::Bf16,
         vec![spec.hidden],
     );
-    let err = rejection(open(&kvs, &bad_norm, spec));
+    let err = rejection(open(&kvs, &bad_norm, &spec));
     assert!(
         err.contains("blk.0.attn_norm.weight") && err.contains("BF16"),
         "{err}"
@@ -1550,7 +1618,7 @@ fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_reje
         GgufType::Bf16,
         vec![spec.moe_inter, spec.hidden, spec.experts],
     );
-    let err = rejection(open(&kvs, &bad_moe, spec));
+    let err = rejection(open(&kvs, &bad_moe, &spec));
     assert!(
         err.contains("blk.1.ffn_down_exps.weight") && err.contains("BF16"),
         "{err}"
@@ -1563,7 +1631,7 @@ fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_reje
         ty: GgufType::F32,
         dims: vec![spec.hidden],
     });
-    let err = rejection(open(&kvs, &with_steer, spec));
+    let err = rejection(open(&kvs, &with_steer, &spec));
     assert!(err.contains("blk.1.ffn_effort_steer.weight"), "{err}");
 }
 
@@ -1635,8 +1703,8 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
     };
 
     let spec = stateful_tiny_spec();
-    let base_kvs = forward_metadata(spec);
-    let base_tensors = file_tensors(spec);
+    let base_kvs = forward_metadata(&spec);
+    let base_tensors = file_tensors(&spec);
     let mut with_steer = base_tensors.clone();
     with_steer.push(FileTensor {
         name: "blk.1.ffn_effort_steer.weight".to_owned(),
@@ -1650,7 +1718,7 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
     default_names_kvs.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
     let p_def = temp_path("effort-default-names");
     std::fs::write(&p_def, gguf_file(&default_names_kvs, &with_steer)).unwrap();
-    let m_def = open_with_spec(&p_def, None, spec).expect("default effort names");
+    let m_def = open_with_spec(&p_def, None, &spec).expect("default effort names");
     let _ = std::fs::remove_file(&p_def);
     let eff = m_def.effort().expect("effort present");
     assert_eq!(eff.names, vec!["low", "medium", "high"]);
@@ -1662,7 +1730,7 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
     let open_and_logits = |kvs: &[Vec<u8>], tensors: &[FileTensor], tag: &str| -> Vec<f32> {
         let path = temp_path(tag);
         std::fs::write(&path, gguf_file(kvs, tensors)).unwrap();
-        let model = open_with_spec(&path, None, spec).expect(tag);
+        let model = open_with_spec(&path, None, &spec).expect(tag);
         let _ = std::fs::remove_file(&path);
         let mut logits = Vec::new();
         reference::forward(&model, &[0, 1], &mut |name, data| {
@@ -1692,7 +1760,7 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
     let p_pos = temp_path("effort-pos");
     // Patch blk.1.ffn_effort_steer.weight payload in place (all F32 1.5f32).
     std::fs::write(&p_pos, &raw).unwrap();
-    let header_only = open_with_spec(&p_pos, None, spec).expect("open pos");
+    let header_only = open_with_spec(&p_pos, None, &spec).expect("open pos");
     let t_info = header_only
         .header()
         .tensor("blk.1.ffn_effort_steer.weight")
@@ -1703,7 +1771,7 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
         *chunk = 1.5f32.to_le_bytes();
     }
     std::fs::write(&p_pos, &raw).unwrap();
-    let m_pos = open_with_spec(&p_pos, None, spec).expect("reopen pos");
+    let m_pos = open_with_spec(&p_pos, None, &spec).expect("reopen pos");
     let _ = std::fs::remove_file(&p_pos);
     let mut pos_logits = Vec::new();
     reference::forward(&m_pos, &[0, 1], &mut |name, data| {
@@ -1726,7 +1794,7 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
     let mut stray = base_kvs.clone();
     stray.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
     assert!(
-        rejection(open(&stray, &base_tensors, spec))
+        rejection(open(&stray, &base_tensors, &spec))
             .contains("without raon1.reasoning_effort.alpha")
     );
 
@@ -1734,56 +1802,58 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
     neg_a.push(f32_arr("raon1.reasoning_effort.alpha", &[-0.1]));
     neg_a.push(str_arr("raon1.reasoning_effort.names", &["low"]));
     neg_a.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
-    assert!(rejection(open(&neg_a, &with_steer, spec)).contains("non-negative"));
+    assert!(rejection(open(&neg_a, &with_steer, &spec)).contains("non-negative"));
 
     let mut nan_a = base_kvs.clone();
     nan_a.push(f32_arr("raon1.reasoning_effort.alpha", &[f32::NAN]));
     nan_a.push(str_arr("raon1.reasoning_effort.names", &["low"]));
     nan_a.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
-    assert!(rejection(open(&nan_a, &with_steer, spec)).contains("finite"));
+    assert!(rejection(open(&nan_a, &with_steer, &spec)).contains("finite"));
 
     let mut dense_l = base_kvs.clone();
     dense_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
     dense_l.push(str_arr("raon1.reasoning_effort.names", &["low"]));
     dense_l.push(u32_arr("raon1.reasoning_effort.layers", &[0]));
-    assert!(rejection(open(&dense_l, &with_steer, spec)).contains("not a MoE layer"));
+    assert!(rejection(open(&dense_l, &with_steer, &spec)).contains("not a MoE layer"));
 
     let mut dup_l = base_kvs.clone();
     dup_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
     dup_l.push(str_arr("raon1.reasoning_effort.names", &["low"]));
     dup_l.push(u32_arr("raon1.reasoning_effort.layers", &[1, 1]));
-    assert!(rejection(open(&dup_l, &with_steer, spec)).contains("duplicate"));
+    assert!(rejection(open(&dup_l, &with_steer, &spec)).contains("duplicate"));
 
     let mut inf_a = base_kvs.clone();
     inf_a.push(f32_arr("raon1.reasoning_effort.alpha", &[f32::INFINITY]));
     inf_a.push(str_arr("raon1.reasoning_effort.names", &["low"]));
     inf_a.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
-    assert!(rejection(open(&inf_a, &with_steer, spec)).contains("finite"));
+    assert!(rejection(open(&inf_a, &with_steer, &spec)).contains("finite"));
 
     let mut dup_n = base_kvs.clone();
     dup_n.push(f32_arr("raon1.reasoning_effort.alpha", &[0.2, 0.0]));
     dup_n.push(str_arr("raon1.reasoning_effort.names", &["low", "low"]));
     dup_n.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
-    assert!(rejection(open(&dup_n, &with_steer, spec)).contains("duplicate"));
+    assert!(rejection(open(&dup_n, &with_steer, &spec)).contains("duplicate"));
 
     let mut bad_def = base_kvs.clone();
     bad_def.push(f32_arr("raon1.reasoning_effort.alpha", &[0.2, 0.0]));
     bad_def.push(str_arr("raon1.reasoning_effort.names", &["low", "max"]));
     bad_def.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
     bad_def.push(kv_s("raon1.reasoning_effort.default", "high"));
-    assert!(rejection(open(&bad_def, &with_steer, spec)).contains("not in"));
+    assert!(rejection(open(&bad_def, &with_steer, &spec)).contains("not in"));
 
     let mut empty_l = base_kvs.clone();
     empty_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
     empty_l.push(str_arr("raon1.reasoning_effort.names", &["low"]));
     empty_l.push(u32_arr("raon1.reasoning_effort.layers", &[]));
-    assert!(rejection(open(&empty_l, &with_steer, spec)).contains("must not be empty"));
+    assert!(rejection(open(&empty_l, &with_steer, &spec)).contains("must not be empty"));
 
     let mut empty_n = base_kvs.clone();
     empty_n.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
     empty_n.push(str_arr("raon1.reasoning_effort.names", &[""]));
     empty_n.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
-    assert!(rejection(open(&empty_n, &with_steer, spec)).contains("invalid reasoning effort name"));
+    assert!(
+        rejection(open(&empty_n, &with_steer, &spec)).contains("invalid reasoning effort name")
+    );
 
     let mut oob_l = base_kvs.clone();
     oob_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
@@ -1792,9 +1862,9 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
         "raon1.reasoning_effort.layers",
         &[spec.layers as u32],
     ));
-    assert!(rejection(open(&oob_l, &with_steer, spec)).contains("not a MoE layer"));
+    assert!(rejection(open(&oob_l, &with_steer, &spec)).contains("not a MoE layer"));
 
-    assert!(rejection(open(&pos_kvs, &base_tensors, spec)).contains("ffn_effort_steer.weight"));
+    assert!(rejection(open(&pos_kvs, &base_tensors, &spec)).contains("ffn_effort_steer.weight"));
 
     // Per-request CPU reference effort selection: Low != High != Max, None == Max (alpha=0.0).
     let mut multi_kvs = base_kvs.clone();
@@ -1808,7 +1878,7 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
     let mut raw_multi = gguf_file(&multi_kvs, &with_steer);
     let p_multi = temp_path("effort-multi");
     std::fs::write(&p_multi, &raw_multi).unwrap();
-    let header_multi = open_with_spec(&p_multi, None, spec).expect("open multi");
+    let header_multi = open_with_spec(&p_multi, None, &spec).expect("open multi");
     let t_multi = header_multi
         .header()
         .tensor("blk.1.ffn_effort_steer.weight")
@@ -1835,7 +1905,7 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
         lmh_proto.thinking,
         crate::family::RAON1_EFFORT_LMH_PROTOCOL.thinking
     );
-    let m_multi = open_with_spec(&p_multi, None, spec).expect("reopen multi");
+    let m_multi = open_with_spec(&p_multi, None, &spec).expect("reopen multi");
     let _ = std::fs::remove_file(&p_multi);
     let run_eff = |eff| {
         reference::forward_with_effort(&m_multi, &[0, 1], eff, &mut |_, _| {}).expect("eff forward")
@@ -1893,7 +1963,7 @@ fn the_full_release_q4_k_m_file_opens_strictly() {
         return;
     };
     let path = PathBuf::from(path);
-    let model = open_raon_1_mini_preview(&path, None)
+    let model = open_raon1(&path, None)
         .unwrap_or_else(|error| panic!("full release Raon-1 file must open: {error:?}"));
     assert_eq!(model.weights.header().tensors().len(), 736);
     assert_eq!(
@@ -1921,5 +1991,169 @@ fn the_full_release_q4_k_m_file_opens_strictly() {
         assert_eq!(ty, GgufType::F32);
         assert_eq!(vals.len(), 2560);
         assert!(vals.iter().all(|v| v.is_finite()));
+    }
+}
+
+fn kv_u64(key: &str, value: u64) -> Vec<u8> {
+    let mut out = string(key);
+    out.extend_from_slice(&10u32.to_le_bytes()); // u64
+    out.extend_from_slice(&value.to_le_bytes());
+    out
+}
+
+fn dynamic_non_preview_spec() -> Raon1Spec {
+    Raon1Spec {
+        layers: 4,
+        leading_dense: 1,
+        hidden: 512,
+        vocab: 512,
+        heads: 4,
+        head_dim: 64,
+        q_lora: 256,
+        key_mla: 128,
+        kv_latent: 256,
+        kv_a_width: 320,
+        k_head: 64,
+        v_head: 64,
+        time_step_rank: 64,
+        conv_kernel: 4,
+        experts: 4,
+        experts_used: 2,
+        moe_inter: 256,
+        dense_inter: 512,
+        streams: 4,
+        mla_layers: vec![1, 3],
+    }
+}
+
+fn open_dynamic(kvs: &[Vec<u8>], tensors: &[FileTensor]) -> Result<Raon1Model, EngError> {
+    let path = temp_path("dynamic");
+    std::fs::write(&path, gguf_file(kvs, tensors)).unwrap();
+    let result = open_raon1(&path, None);
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+#[test]
+fn dynamic_from_header_opens_non_preview_geometry_and_swapped_down_quants() {
+    let spec = dynamic_non_preview_spec();
+    let mut kvs = metadata(&spec, "raon1");
+    // Replace expert_used_count with u64 and matching spec.experts_used (2).
+    let pos = kvs
+        .iter()
+        .position(|kv| kv.starts_with(&string("raon1.expert_used_count")))
+        .unwrap();
+    kvs[pos] = kv_u64("raon1.expert_used_count", spec.experts_used);
+
+    let mut tensors = file_tensors(&spec);
+    // Swap Q5_0 and Q8_0 down-expert types across MoE layers.
+    replace(
+        &mut tensors,
+        "blk.1.ffn_down_exps.weight",
+        GgufType::Q50,
+        vec![spec.moe_inter, spec.hidden, spec.experts],
+    );
+    replace(
+        &mut tensors,
+        "blk.2.ffn_down_exps.weight",
+        GgufType::Q80,
+        vec![spec.moe_inter, spec.hidden, spec.experts],
+    );
+    replace(
+        &mut tensors,
+        "blk.3.ffn_down_exps.weight",
+        GgufType::Q50,
+        vec![spec.moe_inter, spec.hidden, spec.experts],
+    );
+    let model = open_dynamic(&kvs, &tensors).expect("non-preview geometry must open");
+    assert_eq!(model.spec(), &spec);
+    assert_eq!(model.spec().mla_layers, vec![1, 3]);
+    assert_eq!(model.spec().k_head, 64);
+    assert!(validate_loop_core(model.spec(), 1).is_ok());
+    assert!(validate_loop_core(model.spec(), 2).is_err());
+}
+
+#[test]
+fn dynamic_from_header_rejects_ambiguous_or_missing_layer_mixer_tensors() {
+    let spec = dynamic_non_preview_spec();
+    let mut kvs = metadata(&spec, "raon1");
+    let pos = kvs
+        .iter()
+        .position(|kv| kv.starts_with(&string("raon1.expert_used_count")))
+        .unwrap();
+    kvs[pos] = kv_u32("raon1.expert_used_count", spec.experts_used as u32);
+
+    // Layer 1 has both attn_kv_a_mqa.weight and ssm_rda.weight.
+    let mut both = file_tensors(&spec);
+    both.push(FileTensor {
+        name: "blk.1.ssm_rda.weight".to_owned(),
+        ty: GgufType::F16,
+        dims: vec![spec.hidden, spec.heads],
+    });
+    let err = rejection(open_dynamic(&kvs, &both).map(|_| ()));
+    assert!(
+        err.contains("layer 1") && err.contains("both"),
+        "expected both-mixer rejection, got {err}"
+    );
+
+    // Layer 0 has neither ssm_rda.weight nor attn_kv_a_mqa.weight.
+    let mut neither = file_tensors(&spec);
+    neither.retain(|t| t.name != "blk.0.ssm_rda.weight");
+    let err = rejection(open_dynamic(&kvs, &neither).map(|_| ()));
+    assert!(
+        err.contains("layer 0") && err.contains("neither"),
+        "expected neither-mixer rejection, got {err}"
+    );
+}
+
+#[test]
+fn dynamic_from_header_rejects_invalid_geometry_invariants() {
+    let spec = dynamic_non_preview_spec();
+    let tensors = file_tensors(&spec);
+    let set_key = |kvs: &mut Vec<Vec<u8>>, key: &str, val: u32| {
+        let pos = kvs
+            .iter()
+            .position(|kv| kv.starts_with(&string(key)))
+            .unwrap();
+        kvs[pos] = kv_u32(key, val);
+    };
+    let base = || {
+        let mut kvs = metadata(&spec, "raon1");
+        set_key(
+            &mut kvs,
+            "raon1.expert_used_count",
+            spec.experts_used as u32,
+        );
+        kvs
+    };
+    let cases: [(&str, u32, &str); 7] = [
+        ("raon1.leading_dense_block_count", 5, "exceeds block_count"),
+        (
+            "raon1.attention.key_length",
+            256,
+            "must exceed kv_lora_rank",
+        ),
+        ("raon1.attention.key_length_mla", 64, "must exceed rope"),
+        (
+            "raon1.attention.value_length_mla",
+            128,
+            "must equal kda.head_dim",
+        ),
+        ("raon1.hyper_connection.count", 0, "non-zero"),
+        (
+            "raon1.attention.value_length",
+            128,
+            "disagrees with kv_lora_rank",
+        ),
+        ("raon1.expert_shared_count", 2, "expected 1"),
+    ];
+    for (key, bad, want) in cases {
+        let mut kvs = base();
+        set_key(&mut kvs, key, bad);
+        let err = rejection(open_dynamic(&kvs, &tensors).map(|_| ()));
+        assert!(
+            err.contains(want),
+            "{key}={bad}: expected {want:?}, got {err}"
+        );
     }
 }

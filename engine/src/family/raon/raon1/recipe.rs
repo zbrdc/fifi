@@ -1,7 +1,7 @@
 //! Shared Raon-1 [`Layer`] recipe builder consumed by both CUDA (`LoopStep`/`CardDevice`) and
 //! Apple Silicon Metal (`MetalStepRunner`).
 
-use super::{LOOP_CORE, RAON_1_MINI_PREVIEW, Raon1Spec, reference::Hyper};
+use super::{LOOP_CORE, Raon1Spec, reference::Hyper, validate_loop_core};
 use crate::EngError;
 use crate::family::step::recipe::{
     Forward, Layer, Mixer, Scoring, Site, attention_slots, looped_visits, number_slots,
@@ -11,10 +11,9 @@ use crate::family::step::{attend::latent, delta, moe};
 /// The three convolutions of a delta-rule layer in column order, and the joined derived name.
 pub(crate) const CONVS: [&str; 3] = ["ssm_conv1d_q", "ssm_conv1d_k", "ssm_conv1d_v"];
 pub(crate) const CONV: &str = "ssm_conv1d.weight";
-pub(crate) const TIME_RANK: usize = RAON_1_MINI_PREVIEW.time_step_rank as usize;
 
 /// Builds the shared [`Layer`] descriptor for physical Raon-1 layer `layer`.
-pub(crate) fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
+pub(crate) fn layer_recipe(spec: &Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
     let latent = spec.mla_layers.contains(&layer);
     let ordinal = (0..layer)
         .filter(|l| spec.mla_layers.contains(l) == latent)
@@ -45,7 +44,7 @@ pub(crate) fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
                         .map(|t| n(&format!("{t}.weight"))),
                     decay_a: n("ssm_f_a.weight"),
                     decay_b: n("ssm_f_b.weight"),
-                    rank: TIME_RANK,
+                    rank: spec.time_step_rank as usize,
                     beta: n("ssm_beta.weight"),
                     delta: n("ssm_rda.weight"),
                     lower_bound: hy.gate_lower_bound,
@@ -85,12 +84,13 @@ pub(crate) fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
 /// Expands Raon-1's looped-depth core for `passes` and assigns unique slot ordinals.
 /// Returns `(layers, mla_of_slot)`.
 pub(crate) fn build_loop_layers(
-    spec: Raon1Spec,
+    spec: &Raon1Spec,
     hy: &Hyper,
     passes: usize,
 ) -> Result<(Vec<Layer>, Vec<usize>), EngError> {
+    validate_loop_core(spec, passes)?;
     let visits = looped_visits(spec.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)?;
-    let mla_of_slot = attention_slots(&visits, spec.mla_layers);
+    let mla_of_slot = attention_slots(&visits, &spec.mla_layers);
     let mut layers: Vec<Layer> = visits
         .into_iter()
         .map(|v| layer_recipe(spec, hy, v.layer))

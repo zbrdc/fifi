@@ -104,8 +104,6 @@ const NGRAM_EMBEDDING_FILE: &str = "ngram_embedding.safetensors";
 const MIB: u64 = 1024 * 1024;
 const RAON_ASYNC_STAGE_BYTES: u64 = 2 * 16 * MIB;
 const RAON_STEP_PARAMS_BYTES: u64 = 4096;
-#[cfg(not(feature = "native-cuda"))]
-const RAON_KV_BYTES_PER_POSITION: u64 = 7 * 576 * 2;
 const Q36_MAX_CONTEXT_FLOOR: u32 = INITIAL_CELLS as u32;
 
 /// Discrete or unified memory domain of a worker.
@@ -541,8 +539,7 @@ fn plan_raon1_demand(
     let selected = files
         .first()
         .ok_or_else(|| refuse_plan(engine, "no valid Raon-1 GGUF checkpoint resolved"))?;
-    let model = raon1::open_raon_1_mini_preview(&selected.path, None)
-        .map_err(|e| map_eng_err(engine, e))?;
+    let model = raon1::open_raon1(&selected.path, None).map_err(|e| map_eng_err(engine, e))?;
     let resolved = resolve_referenced_files(&[model.path().to_path_buf()])
         .map_err(|e| map_eng_err(engine, e))?;
     require_nonempty_files(engine, &resolved)?;
@@ -628,6 +625,7 @@ fn plan_raon1_demand(
     #[cfg(not(feature = "native-cuda"))]
     let (kv_bytes, fixed_state, scratch_bytes, headroom_base, extra_expansion) = {
         let passes = raon1::planned_loop_passes().map_err(|e| map_eng_err(engine, e))?;
+        raon1::validate_loop_core(spec, passes).map_err(|e| map_eng_err(engine, e))?;
         let extra = (passes.saturating_sub(1)) as u64;
         let loop_mla = spec
             .mla_layers
@@ -648,9 +646,7 @@ fn plan_raon1_demand(
         let taps = base_rda.saturating_mul(3 * width * spec.conv_kernel * 4);
         let rec_per_visit = spec.heads * spec.head_dim * spec.head_dim * 4
             + 3 * width * spec.conv_kernel.saturating_sub(1) * 4;
-        let kv_per_pos = total_mla
-            .saturating_mul(RAON_KV_BYTES_PER_POSITION)
-            .saturating_div(base_mla.max(1));
+        let kv_per_pos = total_mla.saturating_mul(spec.kv_a_width).saturating_mul(2);
         let chunk = 64u64;
         let ws = (chunk * spec.hidden * 8
             + chunk * 3 * width * 3
@@ -3164,7 +3160,7 @@ mod tests {
     }
 
     fn write_sparse_raon1_gguf(path: &Path) {
-        let spec = raon1::RAON_1_MINI_PREVIEW;
+        let spec = raon1::raon_1_mini_preview();
         let expected = spec.inventory();
         let mut out = b"GGUF".to_vec();
         out.extend_from_slice(&3u32.to_le_bytes());
