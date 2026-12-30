@@ -228,6 +228,10 @@ impl ExecutorOps for MetalPartHost {
         Ok(())
     }
 
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.serial.moe_heat_counts()
+    }
+
     fn boundary(&mut self, st: &mut Self::Session) {
         self.serial.boundary(st);
     }
@@ -541,6 +545,10 @@ impl TokenStepper for MetalPartHost {
 
     fn kv_dtype_label(&self) -> Option<String> {
         self.serial.step().kv_dtype_label()
+    }
+
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.serial.step().moe_heat_counts()
     }
 
     fn apply_cassette_op(
@@ -1131,6 +1139,10 @@ impl<S: SerialPartStepper> TokenStepper for SerialPartHost<S> {
 
     fn kv_dtype_label(&self) -> Option<String> {
         self.serial.step().kv_dtype_label()
+    }
+
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.serial.step().moe_heat_counts()
     }
 }
 

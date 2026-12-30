@@ -301,6 +301,7 @@ pub(crate) struct MetalHybridStep {
     generation: u64,
     ctx: MetalContext,
     weights: MetalWeights,
+    moe_heat: Option<super::metal_moe_heat::MetalMoeHeat>,
     derived: HashMap<String, DeviceBuffer>,
     tail: TailScratch,
     blocks: Vec<BlockRuntime>,
@@ -735,6 +736,15 @@ impl MetalHybridStep {
                 idx_keys: alloc_f32(&ctx, "dsa_idx_keys", limit, spec.dsa_head_dim)?,
             });
         }
+        let (block_to_routed, layer_map) = hybrid_moe_block_map(&spec.blocks);
+        let moe_heat = super::metal_moe_heat::MetalMoeHeat::from_env_for_blocks(
+            &ctx,
+            block_to_routed,
+            layer_map,
+            spec.experts,
+            spec.top_k,
+            max_piece,
+        )?;
         Ok(Self {
             spec,
             limit,
@@ -743,6 +753,7 @@ impl MetalHybridStep {
             generation: 1,
             ctx,
             weights,
+            moe_heat,
             derived,
             tail,
             blocks,
@@ -751,6 +762,35 @@ impl MetalHybridStep {
             sparse_caches,
             sc,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn weights(&self) -> &MetalWeights {
+        &self.weights
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_moe_heat_for_test(
+        &mut self,
+        cfg: crate::family::mem::moe_heat::MoeHeatConfig,
+    ) -> Result<(), EngError> {
+        let (block_to_routed, layer_map) = hybrid_moe_block_map(
+            &self
+                .blocks
+                .iter()
+                .map(|b| b.spec.clone())
+                .collect::<Vec<_>>(),
+        );
+        self.moe_heat = super::metal_moe_heat::MetalMoeHeat::from_block_map_with_config(
+            &self.ctx,
+            block_to_routed,
+            layer_map,
+            self.spec.experts,
+            self.spec.top_k,
+            self.max_piece,
+            cfg,
+        )?;
+        Ok(())
     }
 
     fn embed_tokens(&self, frame: &mut Frame, tokens: &[u32], cur: usize) -> Result<(), EngError> {
@@ -1146,6 +1186,7 @@ impl MetalHybridStep {
     fn run_moe_ffn(
         &self,
         frame: &mut Frame,
+        block_idx: usize,
         names: &LatentMoeNames,
         derived: &DerivedNames,
         cur: usize,
@@ -1187,6 +1228,14 @@ impl MetalHybridStep {
             out_ids: raw_range(&self.sc.router_ids, n * s.top_k * I32)?,
             out_weights: raw_range(&self.sc.router_weights, n * s.top_k * F32)?,
         })?;
+        if let Some(heat) = &self.moe_heat {
+            heat.record_visit(
+                frame,
+                block_idx,
+                n,
+                self.sc.router_ids.range(0, n * s.top_k * I32)?,
+            )?;
+        }
         project_matrix(
             frame,
             &self.weights,
@@ -1377,8 +1426,11 @@ impl MetalHybridStep {
         let mut frame = self.ctx.frame();
         let mut cur = 0usize;
         self.embed_tokens(&mut frame, tokens, cur)?;
+        if let Some(heat) = &self.moe_heat {
+            heat.begin_step();
+        }
         let s = &self.spec;
-        for block in &self.blocks {
+        for (block_idx, block) in self.blocks.iter().enumerate() {
             frame.hc_static_read_rows(HcStaticReadCall {
                 rows: n,
                 hyper: s.hyper,
@@ -1422,7 +1474,7 @@ impl MetalHybridStep {
                     self.run_dense_ffn(&mut frame, d, &block.derived, cur, n)?
                 }
                 HybridFfnSpec::LatentMoe(m) => {
-                    self.run_moe_ffn(&mut frame, m, &block.derived, cur, n)?
+                    self.run_moe_ffn(&mut frame, block_idx, m, &block.derived, cur, n)?
                 }
             };
         }
@@ -1450,6 +1502,9 @@ impl MetalHybridStep {
             )?;
         }
         frame.drain()?;
+        if let Some(heat) = &self.moe_heat {
+            heat.harvest_step(!want_logits || n > 1)?;
+        }
         self.pos = end_pos;
         Ok(())
     }
@@ -1534,6 +1589,20 @@ fn allocate_scratch(
         exp_slot_out: alloc_f32(ctx, "exp_slot_out", spec.top_k, spec.latent)?,
         logits: alloc_f32(ctx, "logits", 1, spec.vocab)?,
     })
+}
+
+fn hybrid_moe_block_map(blocks: &[HybridBlockSpec]) -> (Vec<Option<usize>>, Vec<usize>) {
+    let mut block_to_routed = Vec::with_capacity(blocks.len());
+    let mut layer_map = Vec::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        if matches!(block.ffn, HybridFfnSpec::LatentMoe(_)) {
+            block_to_routed.push(Some(layer_map.len()));
+            layer_map.push(idx);
+        } else {
+            block_to_routed.push(None);
+        }
+    }
+    (block_to_routed, layer_map)
 }
 
 impl TokenStepper for MetalHybridStep {
@@ -1714,5 +1783,34 @@ impl TokenStepper for MetalHybridStep {
 
     fn kept_generation(&self) -> u64 {
         self.generation
+    }
+
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.moe_heat
+            .as_ref()
+            .and_then(super::metal_moe_heat::MetalMoeHeat::counts_snapshot)
+    }
+
+    fn apply_cassette_op(
+        &mut self,
+        op: &super::cassette::CassetteSelectOp,
+    ) -> super::cassette::CassetteApplyOutcome {
+        let has_moe = self
+            .blocks
+            .iter()
+            .any(|b| matches!(b.spec.ffn, HybridFfnSpec::LatentMoe(_)));
+        if !has_moe {
+            return super::cassette::unsupported_outcome();
+        }
+        let outcome = super::metal_moe_heat::apply_metal_weights_cassette(
+            &self.ctx,
+            &mut self.weights,
+            self.spec.experts,
+            op,
+        );
+        if outcome.invalidated {
+            self.generation = self.generation.saturating_add(1);
+        }
+        outcome
     }
 }

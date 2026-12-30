@@ -236,6 +236,12 @@ pub(crate) mod metal_hybrid_step;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 #[allow(
     dead_code,
+    reason = "shared Metal cassette swap and opt-in moe-heat collector used by MetalStepRunner and MetalHybridStep"
+)]
+pub(crate) mod metal_moe_heat;
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[allow(
+    dead_code,
     reason = "shared Metal PooledSessions adapter staged behind opt-in FIFI_METAL_POOLED_SESSIONS"
 )]
 pub(crate) mod metal_pooled;

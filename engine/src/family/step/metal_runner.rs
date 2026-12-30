@@ -766,6 +766,7 @@ pub(crate) struct MetalStepRunner {
     attn_slot_window: Vec<Option<usize>>,
     attn_slot_swa: Vec<bool>,
     moe: Option<(moe::Dims, moe::Scratch<MetalBuffer>)>,
+    moe_heat: Option<super::metal_moe_heat::MetalMoeHeat>,
     dense_ff: Option<usize>,
     shared_ff: Option<usize>,
     ffn_scratch: Option<(MetalBuffer, MetalBuffer, MetalBuffer)>,
@@ -1260,6 +1261,19 @@ impl MetalStepRunner {
             attn_slot_window: Vec::new(),
             attn_slot_swa: Vec::new(),
             moe,
+            moe_heat: moe
+                .as_ref()
+                .map(|(dims, _)| {
+                    super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
+                        &ctx,
+                        &layers,
+                        dims.experts,
+                        dims.used,
+                        max_chunk,
+                    )
+                })
+                .transpose()?
+                .flatten(),
             dense_ff: None,
             shared_ff,
             ffn_scratch,
@@ -1470,6 +1484,19 @@ impl MetalStepRunner {
             attn_slot_window: Vec::new(),
             attn_slot_swa: Vec::new(),
             moe,
+            moe_heat: moe
+                .as_ref()
+                .map(|(dims, _)| {
+                    super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
+                        &ctx,
+                        &spec.layers,
+                        dims.experts,
+                        dims.used,
+                        max_chunk,
+                    )
+                })
+                .transpose()?
+                .flatten(),
             dense_ff: None,
             shared_ff,
             ffn_scratch,
@@ -1682,6 +1709,19 @@ impl MetalStepRunner {
             attn_slot_window: spec.attn_slot_window,
             attn_slot_swa: spec.attn_slot_swa,
             moe,
+            moe_heat: moe
+                .as_ref()
+                .map(|(dims, _)| {
+                    super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
+                        &ctx,
+                        &spec.layers,
+                        dims.experts,
+                        dims.used,
+                        max_chunk,
+                    )
+                })
+                .transpose()?
+                .flatten(),
             dense_ff: spec.dense_ff,
             shared_ff: spec.shared_ff,
             ffn_scratch,
@@ -1914,6 +1954,19 @@ impl MetalStepRunner {
             attn_slot_window: Vec::new(),
             attn_slot_swa: Vec::new(),
             moe,
+            moe_heat: moe
+                .as_ref()
+                .map(|(dims, _)| {
+                    super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
+                        &ctx,
+                        &spec.layers,
+                        dims.experts,
+                        dims.used,
+                        max_chunk,
+                    )
+                })
+                .transpose()?
+                .flatten(),
             dense_ff: spec.dense_ff,
             shared_ff: spec.shared_ff,
             ffn_scratch,
@@ -2272,6 +2325,13 @@ impl MetalStepRunner {
             attn_slot_window,
             attn_slot_swa: is_swa,
             moe: Some((moe_dims, moe_scratch)),
+            moe_heat: super::metal_moe_heat::MetalMoeHeat::from_env_for_layers(
+                &ctx,
+                &layers,
+                moe_dims.experts,
+                moe_dims.used,
+                max_chunk,
+            )?,
             dense_ff: None,
             shared_ff: None,
             ffn_scratch: None,
@@ -2407,33 +2467,39 @@ impl MetalStepRunner {
                     .to_owned(),
             ));
         };
-        let working_set = match self.ctx.recommended_max_working_set_size() {
-            Ok(bytes) => bytes as u64,
-            Err(err) => return err_outcome(err),
-        };
-        let copy_budget = if working_set == 0 {
-            u64::MAX
-        } else {
-            let margin = crate::family::mem::DEVICE.admission_margin;
-            working_set
-                .saturating_sub(margin)
-                .saturating_sub(self.ctx.live_bytes() as u64)
-        };
-        let target = super::cassette::CassetteTargetMetadata {
-            arch: weights.header_arch().map(str::to_owned),
-            expert_count: Some(expert_count),
-            source_file_size: weights.single_shard_file_size(),
-        };
         if let Err(err) = self.frame.drain() {
             return err_outcome(err);
         }
-        crate::kernels::metal::execute_metal_cassette_op(
+        super::metal_moe_heat::apply_metal_weights_cassette(&self.ctx, weights, expert_count, op)
+    }
+
+    pub(crate) fn moe_heat_counts(
+        &self,
+    ) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.moe_heat
+            .as_ref()
+            .and_then(super::metal_moe_heat::MetalMoeHeat::counts_snapshot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_moe_heat_for_test(
+        &mut self,
+        cfg: crate::family::mem::moe_heat::MoeHeatConfig,
+    ) -> Result<(), EngError> {
+        let Some((dims, _)) = self.moe.as_ref() else {
+            return Err(EngError::BadRequest(
+                "test runner has no routed MoE layer".to_owned(),
+            ));
+        };
+        self.moe_heat = super::metal_moe_heat::MetalMoeHeat::from_layers_with_config(
             &self.ctx,
-            weights,
-            target,
-            copy_budget,
-            op,
-        )
+            &self.layers,
+            dims.experts,
+            dims.used,
+            self.max_chunk,
+            cfg,
+        )?;
+        Ok(())
     }
 
     pub(crate) fn cache_rows(&self) -> usize {
@@ -2877,6 +2943,9 @@ impl MetalStepRunner {
         } else {
             None
         };
+        if let Some(heat) = &self.moe_heat {
+            heat.begin_step();
+        }
         let walk_res = {
             let ring_bufs: Option<Vec<&MetalBuffer>> = ngrams
                 .as_deref()
@@ -2896,6 +2965,9 @@ impl MetalStepRunner {
                 return Err(err);
             }
             self.drain_and_check()?;
+            if let Some(heat) = &self.moe_heat {
+                heat.harvest_step(false)?;
+            }
             let logits_buf = self
                 .tail
                 .batch_logits()
@@ -3801,10 +3873,16 @@ impl MetalStepRunner {
                 .write(0, &((pos + 1) as i32).to_le_bytes())?;
         }
         let _drv = self.derived.scope();
+        if let Some(heat) = &self.moe_heat {
+            heat.begin_step();
+        }
         self.run_chunk_walk(n, pos)?;
         drop(_drv);
         self.frame.drain()?;
         self.check_status_words()?;
+        if let Some(heat) = &self.moe_heat {
+            heat.harvest_step(true)?;
+        }
         self.derived.capture_sinks_if_needed(&self.state, pos, n)?;
         self.derived.fold_captured_q_grams()?;
         self.derived.seal_available(&self.ctx, &self.state, pos + n)
@@ -4029,6 +4107,9 @@ impl MetalStepRunner {
         let encode_res = (|| -> Result<(), EngError> {
             self.write_input_rows(embed_rows, n)?;
             let _drv = self.derived.scope();
+            if let Some(heat) = &self.moe_heat {
+                heat.begin_step();
+            }
             if let Some(ref s) = spec {
                 Walk(self).begin(n)?;
                 let total = self.layers.len();
@@ -4061,6 +4142,9 @@ impl MetalStepRunner {
             return Err(err);
         }
         self.drain_and_check()?;
+        if let Some(heat) = &self.moe_heat {
+            heat.harvest_step(n > 1)?;
+        }
         self.derived.capture_sinks_if_needed(&self.state, pos, n)?;
         self.derived.fold_captured_q_grams()?;
         self.derived
@@ -4233,6 +4317,9 @@ impl MetalStepRunner {
         self.kv_len_buf
             .write(0, &((pos + 1) as i32).to_le_bytes())?;
         let _drv = self.derived.scope();
+        if let Some(heat) = &self.moe_heat {
+            heat.begin_step();
+        }
         self.run_chunk_walk(1, pos)?;
         drop(_drv);
         let io = self.io(false);
@@ -4285,6 +4372,9 @@ impl MetalStepRunner {
     pub(crate) fn decode_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
         self.enqueue_decode_to_logits(token, pos)?;
         self.drain_and_check()?;
+        if let Some(heat) = &self.moe_heat {
+            heat.harvest_step(false)?;
+        }
         self.derived.capture_sinks_if_needed(&self.state, pos, 1)?;
         self.derived
             .seal_available(&self.ctx, &self.state, pos + 1)?;
@@ -4343,6 +4433,9 @@ impl MetalStepRunner {
             return Err(err);
         }
         self.drain_and_check()?;
+        if let Some(heat) = &self.moe_heat {
+            heat.harvest_step(false)?;
+        }
         self.derived.capture_sinks_if_needed(&self.state, pos, 1)?;
         self.derived.seal_available(&self.ctx, &self.state, pos + 1)
     }
@@ -4929,6 +5022,15 @@ impl Model<Metal> for MetalStepRunner {
         Ok((self.ffn_join, self.make_ffn_scratch(inner, n, "dense FFN")?))
     }
 
+    fn observe_routed(&self, visit: usize, n: usize) -> Result<(), EngError> {
+        let (Some(heat), Some((dims, scratch))) = (&self.moe_heat, &self.moe) else {
+            return Ok(());
+        };
+        let ids = scratch.ids.range(0, n * dims.used * 4)?;
+        let mut frame = self.frame.borrow_mut();
+        heat.record_visit(&mut frame, visit, n, ids)
+    }
+
     fn routed_opt(
         &self,
         n: usize,
@@ -5347,6 +5449,10 @@ impl TokenStepper for MetalTokenStepper {
 
     fn kv_dtype_label(&self) -> Option<String> {
         Some(self.runner.kv_format_tag().to_owned())
+    }
+
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.runner.moe_heat_counts()
     }
 
     fn apply_cassette_op(
@@ -10744,5 +10850,34 @@ pub(super) mod tests {
             base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             "revert must restore exact logits bit-for-bit"
         );
+    }
+
+    #[test]
+    fn metal_step_runner_moe_heat_counts_track_prefill_and_decode_and_stay_off_by_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-mixed-latent-heat.gguf");
+        write_synthetic_mixed_latent_gguf(&path);
+        let mut runner = open_synthetic_mixed_latent_runner(&path, 16, 4).expect("open runner");
+        assert!(runner.moe_heat_counts().is_none());
+
+        runner
+            .enable_moe_heat_for_test(crate::family::mem::moe_heat::MoeHeatConfig::default())
+            .expect("enable moe heat");
+        let prefill_tokens = [1u32, 2, 3];
+        runner.feed_tokens(&prefill_tokens, 0).expect("prefill");
+        let _ = runner.decode_logits(4, 3).expect("decode 1");
+        let _ = runner.decode_logits(5, 4).expect("decode 2");
+
+        let snap = runner.moe_heat_counts().expect("moe heat snapshot");
+        assert_eq!(snap.layer_map, vec![1]);
+        assert_eq!(snap.experts_per_layer, 4);
+        assert_eq!(snap.prefill_counts.iter().sum::<u64>(), 6);
+        assert_eq!(snap.decode_counts.iter().sum::<u64>(), 4);
+
+        let stepper = MetalTokenStepper::new(runner);
+        let forwarded = TokenStepper::moe_heat_counts(&stepper).expect("stepper snapshot");
+        assert_eq!(forwarded.layer_map, snap.layer_map);
+        assert_eq!(forwarded.prefill_counts, snap.prefill_counts);
+        assert_eq!(forwarded.decode_counts, snap.decode_counts);
     }
 }

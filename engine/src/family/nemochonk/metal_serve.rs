@@ -626,5 +626,157 @@ mod tests {
                 "NEMOCHONK_METAL_HYBRID_PARITY_OK worst_diff={worst:.6e} chunk_diff={chunk_diff:.6e}"
             );
         }
+
+        #[test]
+        fn metal_hybrid_nemochonk_cassette_swaps_reverts_bit_exact_and_records_moe_heat() {
+            use crate::family::mem::moe_heat::MoeHeatConfig;
+            use crate::family::step::cassette;
+            use sha2::{Digest, Sha256};
+            use std::sync::Mutex;
+
+            let sha_hex = |data: &[u8]| -> String {
+                Sha256::digest(data)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("synth-nemochonk-cassette.gguf");
+            write_synth_gguf(&path);
+            let file_bytes = std::fs::read(&path).expect("read synth gguf");
+            let mut cur = std::io::Cursor::new(&file_bytes);
+            let hdr = crate::weights::GgufHeader::parse(
+                &mut cur,
+                file_bytes.len() as u64,
+                LIMITS.max_header_bytes,
+            )
+            .expect("parse header");
+            let tensor_name = "blk.0.ffn_down_exps.weight";
+            let meta = hdr.tensor(tensor_name).expect("down exps meta");
+            let experts = 4usize;
+            let slot_len = (meta.byte_len() as usize) / experts;
+            assert_eq!(slot_len * experts, meta.byte_len() as usize);
+            assert_eq!(slot_len % 17, 0, "MXFP4 block stride");
+
+            let gguf =
+                Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).expect("open gguf"));
+            let weights = Weights::open(gguf).expect("open weights");
+            let geometry = weights.geometry().clone();
+            let spec = hybrid_spec_for(&geometry);
+            let mut metal = MetalHybridStep::open_gguf(&path, LIMITS.max_header_bytes, spec, 16, 4)
+                .expect("open metal hybrid");
+            assert!(metal.moe_heat_counts().is_none());
+            metal
+                .enable_moe_heat_for_test(MoeHeatConfig::default())
+                .expect("enable moe heat");
+
+            metal.feed_rows(&[1, 2, 3]).expect("prefill");
+            let _ = metal.logits(4).expect("decode 1");
+            let _ = metal.logits(5).expect("decode 2");
+            let snap = metal.moe_heat_counts().expect("moe heat snapshot");
+            assert_eq!(snap.layer_map, vec![0]);
+            assert_eq!(snap.experts_per_layer, experts);
+            assert_eq!(snap.prefill_counts.iter().sum::<u64>(), 6);
+            assert_eq!(snap.decode_counts.iter().sum::<u64>(), 4);
+
+            metal.reset().expect("reset before baseline");
+            let base_logits = metal.logits(3).expect("baseline logits");
+            let gen0 = metal.kept_generation();
+            assert_eq!(metal.weights().cassette_copy_bytes(), 0);
+
+            let w = metal
+                .weights()
+                .native(FAMILY, tensor_name)
+                .expect("native down exps");
+            let orig_all = metal
+                .weights()
+                .weight_range(w)
+                .expect("weight range")
+                .read()
+                .expect("read original weights");
+            let mut payload = Vec::new();
+            let mut entries = Vec::with_capacity(experts);
+            for slot in 0..experts {
+                let orig = &orig_all[slot * slot_len..(slot + 1) * slot_len];
+                let mut patched = orig.to_vec();
+                for blk in patched.as_chunks_mut::<17>().0 {
+                    for b in &mut blk[1..17] {
+                        *b ^= 0xff;
+                    }
+                }
+                let orig_off = payload.len() as u64;
+                payload.extend_from_slice(orig);
+                let new_off = payload.len() as u64;
+                payload.extend_from_slice(&patched);
+                entries.push(cassette::CassetteEntry {
+                    layer: 0,
+                    slot,
+                    tensor: tensor_name.to_owned(),
+                    tensor_type: "MXFP4".to_owned(),
+                    abs_offset: meta.abs_offset() + (slot * slot_len) as u64,
+                    byte_len: slot_len,
+                    orig_sha256: sha_hex(orig),
+                    new_sha256: sha_hex(&patched),
+                    orig_payload_offset: orig_off,
+                    new_payload_offset: new_off,
+                });
+            }
+            let manifest = cassette::CassetteManifest {
+                schema: 1,
+                kind: "patch".to_owned(),
+                arch: FAMILY.to_owned(),
+                source_file_size: file_bytes.len() as u64,
+                expert_count: experts,
+                payload_file: "p.bin".to_owned(),
+                payload_bytes: payload.len() as u64,
+                entries,
+            };
+            let bundle = cassette::CassetteBundle::from_parts(manifest, payload).expect("bundle");
+            let reg = Arc::new(Mutex::new(cassette::CassetteRegistry::default()));
+            reg.lock()
+                .unwrap()
+                .register("c1", bundle)
+                .expect("register");
+
+            let select = cassette::CassetteSelectOp {
+                registry: Arc::clone(&reg),
+                target_id: Some("c1".to_owned()),
+            };
+            let applied = metal.apply_cassette_op(&select);
+            assert!(applied.result.is_ok(), "apply failed: {:?}", applied.result);
+            assert!(applied.invalidated && applied.active_after);
+            assert!(metal.kept_generation() > gen0);
+            let gen1 = metal.kept_generation();
+            assert_eq!(metal.weights().cassette_copy_bytes(), meta.byte_len());
+            metal.reset().expect("reset swapped");
+            let swapped_logits = metal.logits(3).expect("swapped logits");
+            assert!(swapped_logits.iter().all(|v| v.is_finite()));
+            let diff = max_abs_diff(&base_logits, &swapped_logits);
+            assert!(diff > 1e-4, "expected MXFP4 swap divergence, got {diff}");
+
+            let revert = cassette::CassetteSelectOp {
+                registry: Arc::clone(&reg),
+                target_id: None,
+            };
+            let reverted = metal.apply_cassette_op(&revert);
+            assert!(
+                reverted.result.is_ok(),
+                "revert failed: {:?}",
+                reverted.result
+            );
+            assert!(reverted.invalidated && !reverted.active_after);
+            assert!(metal.kept_generation() > gen1);
+            assert_eq!(metal.weights().cassette_copy_bytes(), 0);
+            metal.reset().expect("reset reverted");
+            let reverted_logits = metal.logits(3).expect("reverted logits");
+            assert_eq!(
+                reverted_logits
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "revert must restore exact logits bit-for-bit"
+            );
+        }
     }
 }
