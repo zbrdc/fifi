@@ -106,17 +106,19 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// True for the thirteen GGUF types implemented by `matvec_expert_q.cu`.
+/// True for the fifteen GGUF types implemented by `matvec_expert_q.cu`.
 pub(in crate::kernels::cuda) fn supports(ty: QuantType) -> bool {
     matches!(
         ty,
-        QuantType::Q4K
+        QuantType::Q3K
+            | QuantType::Q4K
             | QuantType::Q50
             | QuantType::Q6K
             | QuantType::Q80
             | QuantType::Iq4Nl
             | QuantType::Q20
             | QuantType::Iq1S
+            | QuantType::Iq1M
             | QuantType::Iq2Xxs
             | QuantType::Iq2Xs
             | QuantType::Iq2S
@@ -127,10 +129,10 @@ pub(in crate::kernels::cuda) fn supports(ty: QuantType) -> bool {
 }
 
 /// Byte `(offset, len, align)` of `ty`'s read-only lookup table inside the shared device buffer,
-/// or `None` for the seven formats that require no device table.
+/// or `None` for the eight formats that require no device table.
 pub(in crate::kernels::cuda) fn table_layout(ty: QuantType) -> Option<(usize, usize, usize)> {
     match ty {
-        QuantType::Iq1S => Some((IQ1S_TABLE_OFFSET, IQ1S_TABLE_BYTES, 4)),
+        QuantType::Iq1S | QuantType::Iq1M => Some((IQ1S_TABLE_OFFSET, IQ1S_TABLE_BYTES, 4)),
         QuantType::Iq2Xxs => Some((IQ2XXS_TABLE_OFFSET, IQ2XXS_TABLE_BYTES, 8)),
         QuantType::Iq2Xs => Some((IQ2XS_TABLE_OFFSET, IQ2XS_TABLE_BYTES, 8)),
         QuantType::Iq2S => Some((IQ2S_TABLE_OFFSET, IQ2S_TABLE_BYTES, 8)),
@@ -574,9 +576,20 @@ mod tests {
         iq4xs.w_stack.1 = 16 * 65 * 3 * 136;
         assert_eq!(verdict(&device, &iq4xs), Ok(()));
 
+        let mut q3k = VALID;
+        q3k.ty = QuantType::Q3K;
+        q3k.w_stack.1 = 16 * 65 * 3 * 110;
+        assert_eq!(verdict(&device, &q3k), Ok(()));
+
+        let mut iq1m = VALID;
+        iq1m.ty = QuantType::Iq1M;
+        iq1m.w_stack.1 = 16 * 65 * 3 * 56;
+        iq1m.table = Some((4 << 20, IQ1S_TABLE_BYTES));
+        assert_eq!(verdict(&device, &iq1m), Ok(()));
+
         type Case = (&'static str, fn(&mut Layout));
         let cases: &[Case] = &[
-            ("unsupported type", |l| l.ty = QuantType::Q3K),
+            ("unsupported type", |l| l.ty = QuantType::Q5K),
             ("k 0", |l| l.k = 0),
             ("k off block grid", |l| l.k = 700),
             ("rows 0", |l| l.rows = 0),
@@ -626,6 +639,16 @@ mod tests {
                 l.ty = QuantType::Iq3S;
                 l.w_stack.1 = 16 * 65 * 3 * 110;
                 l.table = None;
+            }),
+            ("missing table on IQ1_M", |l| {
+                l.ty = QuantType::Iq1M;
+                l.w_stack.1 = 16 * 65 * 3 * 56;
+                l.table = None;
+            }),
+            ("unexpected table on Q3_K", |l| {
+                l.ty = QuantType::Q3K;
+                l.w_stack.1 = 16 * 65 * 3 * 110;
+                l.table = Some((4 << 20, IQ1S_TABLE_BYTES));
             }),
             ("unexpected table on IQ4_XS", |l| {
                 l.ty = QuantType::Iq4Xs;
@@ -787,7 +810,7 @@ mod tests {
             ("NULL stream", |a| a.stream = 0),
             ("reserved non-zero", |a| a.reserved = 1),
             ("unknown type", |a| a.ty = 99),
-            ("unsupported type Q3_K", |a| a.ty = 11),
+            ("unsupported type Q5_K", |a| a.ty = 13),
             ("k 0", |a| a.k = 0),
             ("negative k", |a| a.k = -256),
             ("Q6_K k off 256 grid", |a| {
@@ -865,6 +888,31 @@ mod tests {
                 a.ty = 18;
                 a.table = 0x200_0002;
                 a.table_bytes = IQ3XXS_TABLE_BYTES;
+            }),
+            ("Q3_K k off 256 grid", |a| {
+                a.ty = 11;
+                a.k = 384;
+            }),
+            ("IQ1_M k off 256 grid", |a| {
+                a.ty = 29;
+                a.k = 384;
+                a.table = 0x200_0000;
+                a.table_bytes = IQ1S_TABLE_BYTES;
+            }),
+            ("non-null table on Q3_K", |a| {
+                a.ty = 11;
+                a.table = 0x200_0000;
+                a.table_bytes = IQ1S_TABLE_BYTES;
+            }),
+            ("null table on IQ1_M", |a| {
+                a.ty = 29;
+                a.table = 0;
+                a.table_bytes = IQ1S_TABLE_BYTES;
+            }),
+            ("misaligned table on IQ1_M", |a| {
+                a.ty = 29;
+                a.table = 0x200_0002;
+                a.table_bytes = IQ1S_TABLE_BYTES;
             }),
             ("non-null table on IQ4_XS", |a| {
                 a.ty = 23;
