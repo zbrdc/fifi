@@ -108,7 +108,9 @@ pub(crate) use resident::row_add::RowAddCall;
 pub(crate) use resident::short_conv::{ShortConvBatchCall, ShortConvCall};
 pub(crate) use resident::softcap::SoftcapCall;
 pub(crate) use resident::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
-pub(crate) use weights::{MetalWeight, MetalWeightEncoding, MetalWeights, WeightMap};
+pub(crate) use weights::{
+    MetalWeight, MetalWeightEncoding, MetalWeights, WeightMap, execute_metal_cassette_op,
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

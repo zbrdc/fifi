@@ -177,6 +177,19 @@ impl ExecutorOps for MetalPartHost {
         }
     }
 
+    fn apply_cassette(
+        &mut self,
+        op: &super::cassette::CassetteSelectOp,
+    ) -> super::cassette::CassetteApplyOutcome {
+        let outcome = ExecutorOps::apply_cassette(&mut self.serial, op);
+        if outcome.invalidated
+            && let Some(reuse) = self.reuse.as_mut()
+        {
+            reuse.on_cassette_swap(outcome.active_after);
+        }
+        outcome
+    }
+
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
         self.serial.prefill(st, toks)
     }
@@ -537,6 +550,13 @@ impl TokenStepper for MetalPartHost {
 
     fn kv_dtype_label(&self) -> Option<String> {
         self.serial.step().kv_dtype_label()
+    }
+
+    fn apply_cassette_op(
+        &mut self,
+        op: &super::cassette::CassetteSelectOp,
+    ) -> super::cassette::CassetteApplyOutcome {
+        self.serial.step_mut().apply_cassette_op(op)
     }
 }
 

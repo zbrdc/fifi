@@ -3342,6 +3342,21 @@ impl HostSnapshotReuse {
         bind_step_tenant_scope(&mut self.prefix, self.disk.as_mut(), None, scope);
     }
 
+    /// Clears warm prefix snapshots and updates disk-tier cassette state after a weight swap.
+    #[cfg_attr(
+        not(any(
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+            test
+        )),
+        allow(dead_code, reason = "called by MetalPartHost::apply_cassette on macOS")
+    )]
+    pub(crate) fn on_cassette_swap(&mut self, active_after: bool) {
+        self.prefix.clear();
+        if let Some(disk) = self.disk.as_mut() {
+            disk.set_cassette_active(active_after);
+        }
+    }
+
     pub(crate) fn prefix_report(&self) -> Option<PrefixReport> {
         self.has_prefix().then(|| PrefixReport {
             entries: u32::try_from(self.prefix.entries_len() + self.prefix.roots_len())

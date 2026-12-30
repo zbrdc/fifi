@@ -6,8 +6,12 @@ use std::path::Path;
 use super::{DenseDtype, DeviceBuffer, DeviceRange, MetalContext, MetalQuantType};
 use crate::EngError;
 use crate::family::mapped_file::MappedFile;
+use crate::family::step::cassette::{
+    CassetteApplyOutcome, CassetteBackend, CassetteEntry, CassetteManifest, CassetteSelectOp,
+    CassetteTargetMetadata, validate_manifest_against_target, validate_weight_entry,
+};
 use crate::weights::{
-    GgufHeader, GgufLimits, GgufType, GgufWeights,
+    GgufHeader, GgufLimits, GgufType, GgufWeights, MetaValue,
     query_gate::{GateFuse, fused_shape, merge_per_head},
 };
 
@@ -499,6 +503,9 @@ pub(crate) struct MetalWeights {
     dense: HashMap<String, MetalWeight>,
     raw: HashMap<String, DeviceBuffer>,
     raw_types: HashMap<String, GgufType>,
+    saved_mapped: HashMap<String, MetalWeightStorage>,
+    saved_raw_mapped: HashSet<String>,
+    cassette_copy_bytes: u64,
 }
 
 impl MetalWeights {
@@ -565,6 +572,9 @@ impl MetalWeights {
             dense,
             raw: HashMap::new(),
             raw_types: HashMap::new(),
+            saved_mapped: HashMap::new(),
+            saved_raw_mapped: HashSet::new(),
+            cassette_copy_bytes: 0,
         }
     }
 
@@ -949,6 +959,323 @@ impl MetalWeights {
             }
         }
     }
+
+    /// Returns the GGUF `general.architecture` value from a mapped header.
+    pub(crate) fn header_arch(&self) -> Option<&str> {
+        match self.map.as_ref()?.header().meta("general.architecture") {
+            Some(MetaValue::String(arch)) => Some(arch.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the backing file size for a single-shard mapped GGUF file.
+    pub(crate) fn single_shard_file_size(&self) -> Option<u64> {
+        let map = self.map.as_ref()?;
+        if map.shards.len() != 1 {
+            return None;
+        }
+        u64::try_from(map.shards[0].file.as_ref().len()).ok()
+    }
+
+    /// Returns total bytes currently held in copy-on-swap cassette buffers.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "inspected by Metal cassette tests")
+    )]
+    pub(crate) fn cassette_copy_bytes(&self) -> u64 {
+        self.cassette_copy_bytes
+    }
+
+    /// Restores every copy-on-swap tensor back to its read-only mapped backing and frees copies.
+    pub(crate) fn release_cassette_copies(&mut self) {
+        for (name, orig) in self.saved_mapped.drain() {
+            if let Some(weight) = self.dense.get_mut(&name) {
+                weight.storage = orig;
+            }
+        }
+        for name in self.saved_raw_mapped.drain() {
+            self.raw.remove(&name);
+        }
+        self.cassette_copy_bytes = 0;
+    }
+
+    fn encoding_dtype_name(encoding: MetalWeightEncoding) -> &'static str {
+        match encoding {
+            MetalWeightEncoding::Dense(DenseDtype::F16) => "F16",
+            MetalWeightEncoding::Dense(DenseDtype::Bf16) => "BF16",
+            MetalWeightEncoding::Quant(q) => q.gguf().name(),
+        }
+    }
+
+    fn validate_cassette_slice(
+        entry: &CassetteEntry,
+        dtype_name: &str,
+        buf_bytes: usize,
+        expected_experts: Option<usize>,
+    ) -> Result<usize, EngError> {
+        if entry.byte_len == 0 {
+            return Err(EngError::BadRequest(format!(
+                "cassette slice {} has zero length",
+                entry.tensor
+            )));
+        }
+        validate_weight_entry(entry, dtype_name, buf_bytes, expected_experts)?;
+        let offset = entry
+            .slot
+            .checked_mul(entry.byte_len)
+            .ok_or_else(|| EngError::BadRequest("cassette slot offset overflow".to_owned()))?;
+        let end = offset
+            .checked_add(entry.byte_len)
+            .ok_or_else(|| EngError::BadRequest("cassette slice end overflow".to_owned()))?;
+        if end > buf_bytes {
+            return Err(EngError::BadRequest(format!(
+                "cassette slice {}[{}] ({offset}..{end}) exceeds buffer length {buf_bytes}",
+                entry.tensor, entry.slot
+            )));
+        }
+        Ok(offset)
+    }
+
+    fn read_mapped_storage(
+        map: &WeightMap,
+        storage: &MetalWeightStorage,
+        offset: usize,
+        len: usize,
+    ) -> Result<Vec<u8>, EngError> {
+        let MetalWeightStorage::Mapped {
+            shard_index,
+            slice_index,
+            offset_in_slice,
+            bytes,
+            cut_index,
+        } = storage
+        else {
+            return Err(EngError::BadRequest(
+                "expected mapped Metal weight storage".to_owned(),
+            ));
+        };
+        let end = offset.checked_add(len).ok_or_else(|| {
+            EngError::BadRequest("cassette mapped read range overflow".to_owned())
+        })?;
+        if end > *bytes {
+            return Err(EngError::BadRequest(format!(
+                "cassette mapped read ({offset}..{end}) exceeds tensor length {bytes}"
+            )));
+        }
+        let shard = &map.shards[*shard_index];
+        if let Some(index) = *cut_index {
+            return shard.cut[index].1.read(offset, len);
+        }
+        let read_off = offset_in_slice.checked_add(offset).ok_or_else(|| {
+            EngError::BadRequest("cassette mapped slice offset overflow".to_owned())
+        })?;
+        shard.pages[*slice_index].buffer.read(read_off, len)
+    }
+
+    fn raw_tensor_type(&self, name: &str) -> Result<GgufType, EngError> {
+        if let Some(&ty) = self.raw_types.get(name) {
+            return Ok(ty);
+        }
+        if let Some(map) = self.map.as_ref()
+            && let Some(tensor) = map.header().tensor(name)
+        {
+            return Ok(tensor.ggml_type());
+        }
+        Err(EngError::BadRequest(format!(
+            "cassette raw tensor {name} has no recorded GGUF type"
+        )))
+    }
+
+    fn read_cassette_slice(
+        &self,
+        entry: &CassetteEntry,
+        out: &mut [u8],
+        expected_experts: Option<usize>,
+    ) -> Result<(), EngError> {
+        if out.len() != entry.byte_len {
+            return Err(EngError::BadRequest(format!(
+                "cassette read buffer length {} does not match entry byte_len {}",
+                out.len(),
+                entry.byte_len
+            )));
+        }
+        if let Some(weight) = self.dense.get(&entry.tensor) {
+            let dtype = Self::encoding_dtype_name(weight.encoding);
+            let buf_bytes = match &weight.storage {
+                MetalWeightStorage::Owned(buf) => buf.bytes(),
+                MetalWeightStorage::Mapped { bytes, .. } => *bytes,
+            };
+            let offset = Self::validate_cassette_slice(entry, dtype, buf_bytes, expected_experts)?;
+            let data = match &weight.storage {
+                MetalWeightStorage::Owned(buf) => buf.read(offset, entry.byte_len)?,
+                mapped => {
+                    let map = self.map.as_ref().ok_or_else(|| {
+                        EngError::BadRequest(
+                            "mapped Metal weight used without its backing WeightMap".to_owned(),
+                        )
+                    })?;
+                    Self::read_mapped_storage(map, mapped, offset, entry.byte_len)?
+                }
+            };
+            out.copy_from_slice(&data);
+            return Ok(());
+        }
+        let ty = self.raw_tensor_type(&entry.tensor)?;
+        let data = if let Some(buf) = self.raw.get(&entry.tensor) {
+            let offset =
+                Self::validate_cassette_slice(entry, ty.name(), buf.bytes(), expected_experts)?;
+            buf.read(offset, entry.byte_len)?
+        } else if let Some(map) = self.map.as_ref() {
+            let range = map.range(&entry.tensor)?;
+            let offset =
+                Self::validate_cassette_slice(entry, ty.name(), range.bytes(), expected_experts)?;
+            range.slice(offset, entry.byte_len)?.read()?
+        } else {
+            return Err(EngError::BadRequest(format!(
+                "cassette tensor {} not loaded on this Metal engine",
+                entry.tensor
+            )));
+        };
+        out.copy_from_slice(&data);
+        Ok(())
+    }
+
+    fn write_cassette_slice(
+        &mut self,
+        ctx: &MetalContext,
+        entry: &CassetteEntry,
+        data: &[u8],
+        expected_experts: Option<usize>,
+        copy_budget: &mut u64,
+    ) -> Result<(), EngError> {
+        if data.len() != entry.byte_len {
+            return Err(EngError::BadRequest(format!(
+                "cassette write length {} does not match entry byte_len {}",
+                data.len(),
+                entry.byte_len
+            )));
+        }
+        if let Some(weight) = self.dense.get_mut(&entry.tensor) {
+            let dtype = Self::encoding_dtype_name(weight.encoding);
+            let buf_bytes = match &weight.storage {
+                MetalWeightStorage::Owned(buf) => buf.bytes(),
+                MetalWeightStorage::Mapped { bytes, .. } => *bytes,
+            };
+            let offset = Self::validate_cassette_slice(entry, dtype, buf_bytes, expected_experts)?;
+            if let MetalWeightStorage::Owned(buf) = &mut weight.storage {
+                return buf.write(offset, data);
+            }
+            let need = buf_bytes as u64;
+            if need > *copy_budget {
+                return Err(EngError::MemoryPlan(format!(
+                    "cassette copy-on-swap for {} requires {need} bytes, exceeding remaining Metal budget {} bytes",
+                    entry.tensor, *copy_budget
+                )));
+            }
+            let map = self.map.as_ref().ok_or_else(|| {
+                EngError::BadRequest(
+                    "mapped Metal weight used without its backing WeightMap".to_owned(),
+                )
+            })?;
+            let mut full = Self::read_mapped_storage(map, &weight.storage, 0, buf_bytes)?;
+            full[offset..offset + data.len()].copy_from_slice(data);
+            let owned = ctx.upload(&full)?;
+            let old = std::mem::replace(&mut weight.storage, MetalWeightStorage::Owned(owned));
+            self.saved_mapped.entry(entry.tensor.clone()).or_insert(old);
+            self.cassette_copy_bytes = self.cassette_copy_bytes.saturating_add(need);
+            *copy_budget = copy_budget.saturating_sub(need);
+            return Ok(());
+        }
+        let ty = self.raw_tensor_type(&entry.tensor)?;
+        if let Some(buf) = self.raw.get_mut(&entry.tensor) {
+            let offset =
+                Self::validate_cassette_slice(entry, ty.name(), buf.bytes(), expected_experts)?;
+            return buf.write(offset, data);
+        }
+        let Some(map) = self.map.as_ref() else {
+            return Err(EngError::BadRequest(format!(
+                "cassette tensor {} not loaded on this Metal engine",
+                entry.tensor
+            )));
+        };
+        let range = map.range(&entry.tensor)?;
+        let buf_bytes = range.bytes();
+        let offset = Self::validate_cassette_slice(entry, ty.name(), buf_bytes, expected_experts)?;
+        let need = buf_bytes as u64;
+        if need > *copy_budget {
+            return Err(EngError::MemoryPlan(format!(
+                "cassette copy-on-swap for {} requires {need} bytes, exceeding remaining Metal budget {} bytes",
+                entry.tensor, *copy_budget
+            )));
+        }
+        let mut full = range.read()?;
+        full[offset..offset + data.len()].copy_from_slice(data);
+        let owned = ctx.upload(&full)?;
+        self.raw.insert(entry.tensor.clone(), owned);
+        self.saved_raw_mapped.insert(entry.tensor.clone());
+        self.cassette_copy_bytes = self.cassette_copy_bytes.saturating_add(need);
+        *copy_budget = copy_budget.saturating_sub(need);
+        Ok(())
+    }
+}
+
+/// Shared Metal [`CassetteBackend`] using bounded copy-on-swap over mapped GGUF tensors.
+pub(crate) struct MetalCassetteBackend<'a> {
+    ctx: &'a MetalContext,
+    weights: &'a mut MetalWeights,
+    target: CassetteTargetMetadata,
+    copy_budget: u64,
+    invalidated: &'a mut bool,
+}
+
+impl CassetteBackend for MetalCassetteBackend<'_> {
+    fn validate_manifest(&self, manifest: &CassetteManifest) -> Result<(), EngError> {
+        validate_manifest_against_target(manifest, &self.target)
+    }
+
+    fn read_slice(&mut self, entry: &CassetteEntry, out: &mut [u8]) -> Result<(), EngError> {
+        self.weights
+            .read_cassette_slice(entry, out, self.target.expert_count)
+    }
+
+    fn write_slice(&mut self, entry: &CassetteEntry, data: &[u8]) -> Result<(), EngError> {
+        self.weights.write_cassette_slice(
+            self.ctx,
+            entry,
+            data,
+            self.target.expert_count,
+            &mut self.copy_budget,
+        )
+    }
+
+    fn invalidate_after_swap(&mut self) {
+        *self.invalidated = true;
+    }
+}
+
+/// Runs a step-boundary MoE cassette selection against [`MetalWeights`].
+/// Restores original mapped storage after a clean revert back to base weights.
+pub(crate) fn execute_metal_cassette_op(
+    ctx: &MetalContext,
+    weights: &mut MetalWeights,
+    target: CassetteTargetMetadata,
+    copy_budget: u64,
+    op: &CassetteSelectOp,
+) -> CassetteApplyOutcome {
+    let mut invalidated = false;
+    let mut backend = MetalCassetteBackend {
+        ctx,
+        weights,
+        target,
+        copy_budget,
+        invalidated: &mut invalidated,
+    };
+    let mut outcome = op.execute_outcome(&mut backend);
+    outcome.invalidated |= invalidated;
+    if !outcome.active_after {
+        weights.release_cassette_copies();
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -1596,5 +1923,193 @@ mod tests {
         let weights = super::MetalWeights::from_map(map);
         assert!(!weights.has_raw("per_layer_token_embd.weight"));
         assert!(weights.has_raw("blk.0.weight"));
+    }
+
+    #[test]
+    fn metal_cassette_cow_swaps_enforces_cap_and_restores_mapped_on_revert() {
+        use crate::family::step::cassette::{
+            CassetteBundle, CassetteEntry, CassetteManifest, CassetteRegistry, CassetteSelectOp,
+            CassetteTargetMetadata,
+        };
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, Mutex};
+
+        let sha_hex = |data: &[u8]| -> String {
+            Sha256::digest(data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+
+        // Two experts in BF16 [4, 2, 2] = 32 bytes each (64 B total) plus F32 bias [2] (8 B).
+        let bytes = gguf_file(&[
+            ("blk.0.ffn_down_exps.weight", GgufType::Bf16, &[4, 2, 2]),
+            ("blk.0.exp_probs_b.bias", GgufType::F32, &[2]),
+            ("pad", GgufType::F32, &[4096]),
+        ]);
+        let file = written(&bytes);
+        let rig = Rig::new();
+        let map = WeightMap::open(&rig.ctx, file.path(), 1 << 20).expect("open map");
+        let orig_dense = map
+            .tensor_bytes("blk.0.ffn_down_exps.weight")
+            .expect("dense bytes")
+            .to_vec();
+        let orig_bias = map
+            .tensor_bytes("blk.0.exp_probs_b.bias")
+            .expect("bias bytes")
+            .to_vec();
+        let dense_abs = map
+            .header()
+            .tensor("blk.0.ffn_down_exps.weight")
+            .expect("dense meta")
+            .abs_offset();
+        let bias_abs = map
+            .header()
+            .tensor("blk.0.exp_probs_b.bias")
+            .expect("bias meta")
+            .abs_offset();
+        let orig_slot = orig_dense[..16].to_vec();
+        let new_slot: Vec<u8> = (0..16).map(|i| 0x5au8.wrapping_add(i)).collect();
+        let orig_b0 = orig_bias[..4].to_vec();
+        let new_b0 = 3.5f32.to_le_bytes().to_vec();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&orig_slot);
+        payload.extend_from_slice(&new_slot);
+        payload.extend_from_slice(&orig_b0);
+        payload.extend_from_slice(&new_b0);
+        let manifest = CassetteManifest {
+            schema: 1,
+            kind: "patch".to_owned(),
+            arch: "test".to_owned(),
+            source_file_size: bytes.len() as u64,
+            expert_count: 2,
+            payload_file: "p.bin".to_owned(),
+            payload_bytes: payload.len() as u64,
+            entries: vec![
+                CassetteEntry {
+                    layer: 0,
+                    slot: 0,
+                    tensor: "blk.0.ffn_down_exps.weight".to_owned(),
+                    tensor_type: "BF16".to_owned(),
+                    abs_offset: dense_abs,
+                    byte_len: 16,
+                    orig_sha256: sha_hex(&orig_slot),
+                    new_sha256: sha_hex(&new_slot),
+                    orig_payload_offset: 0,
+                    new_payload_offset: 16,
+                },
+                CassetteEntry {
+                    layer: 0,
+                    slot: 0,
+                    tensor: "blk.0.exp_probs_b.bias".to_owned(),
+                    tensor_type: "F32".to_owned(),
+                    abs_offset: bias_abs,
+                    byte_len: 4,
+                    orig_sha256: sha_hex(&orig_b0),
+                    new_sha256: sha_hex(&new_b0),
+                    orig_payload_offset: 32,
+                    new_payload_offset: 36,
+                },
+            ],
+        };
+        let bundle = CassetteBundle::from_parts(manifest, payload).expect("bundle");
+        let reg = Arc::new(Mutex::new(CassetteRegistry::default()));
+        reg.lock().unwrap().insert("c1", bundle).expect("insert");
+        let mut weights = super::MetalWeights::from_map(map);
+        let target = CassetteTargetMetadata {
+            arch: None,
+            expert_count: Some(2),
+            source_file_size: Some(bytes.len() as u64),
+        };
+        let select = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("c1".to_owned()),
+        };
+
+        // Budget below tensor size refuses without allocating a copy.
+        let refused =
+            super::execute_metal_cassette_op(&rig.ctx, &mut weights, target.clone(), 16, &select);
+        assert!(refused.result.is_err());
+        assert!(!refused.active_after);
+        assert_eq!(weights.cassette_copy_bytes(), 0);
+
+        // Partial budget (32 B dense copies, 8 B bias exceeds remaining budget) rolls back
+        // tensor 1 and releases its owned copy back to mapped storage.
+        let partial =
+            super::execute_metal_cassette_op(&rig.ctx, &mut weights, target.clone(), 32, &select);
+        assert!(partial.result.is_err());
+        assert!(!partial.active_after);
+        assert_eq!(weights.cassette_copy_bytes(), 0);
+        let w_rb = weights
+            .native("test", "blk.0.ffn_down_exps.weight")
+            .expect("w_rb");
+        assert_eq!(
+            weights
+                .weight_range(w_rb)
+                .expect("r_rb")
+                .read()
+                .expect("rd_rb"),
+            orig_dense
+        );
+
+        // Apply copies only the two patched tensors into owned storage and leaves file bytes intact.
+        let applied =
+            super::execute_metal_cassette_op(&rig.ctx, &mut weights, target.clone(), 1024, &select);
+        assert!(applied.result.is_ok(), "apply failed: {:?}", applied.result);
+        assert!(applied.invalidated);
+        assert!(applied.active_after);
+        assert_eq!(weights.cassette_copy_bytes(), 32 + 8);
+        let w = weights
+            .native("test", "blk.0.ffn_down_exps.weight")
+            .expect("w");
+        let got_dense = weights
+            .weight_range(w)
+            .expect("range")
+            .read()
+            .expect("read");
+        assert_eq!(&got_dense[..16], new_slot.as_slice());
+        assert_eq!(&got_dense[16..], &orig_dense[16..]);
+        let got_bias = weights
+            .raw("test", "blk.0.exp_probs_b.bias")
+            .expect("raw")
+            .read()
+            .expect("read");
+        assert_eq!(&got_bias[..4], new_b0.as_slice());
+        assert_eq!(
+            std::fs::read(file.path()).expect("read disk"),
+            bytes,
+            "backing GGUF file must stay unmodified"
+        );
+
+        // Revert restores mapped storage and reclaims 100% of copied bytes.
+        let revert = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: None,
+        };
+        let reverted =
+            super::execute_metal_cassette_op(&rig.ctx, &mut weights, target, 1024, &revert);
+        assert!(
+            reverted.result.is_ok(),
+            "revert failed: {:?}",
+            reverted.result
+        );
+        assert!(reverted.invalidated);
+        assert!(!reverted.active_after);
+        assert_eq!(weights.cassette_copy_bytes(), 0);
+        let w2 = weights
+            .native("test", "blk.0.ffn_down_exps.weight")
+            .expect("w2");
+        assert_eq!(
+            weights.weight_range(w2).expect("r2").read().expect("rd2"),
+            orig_dense
+        );
+        assert_eq!(
+            weights
+                .raw("test", "blk.0.exp_probs_b.bias")
+                .expect("b2")
+                .read()
+                .expect("brd2"),
+            orig_bias
+        );
     }
 }

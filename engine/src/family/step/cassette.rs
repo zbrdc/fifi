@@ -94,7 +94,11 @@ pub struct CassetteTargetMetadata {
 impl CassetteTargetMetadata {
     /// Builds target metadata from optional arch and expert count values.
     #[cfg_attr(
-        not(all(feature = "native-cuda", target_os = "linux")),
+        not(any(
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+            test
+        )),
         allow(dead_code)
     )]
     pub fn new(arch: Option<&str>, expert_count: Option<usize>) -> Self {
@@ -132,7 +136,12 @@ pub(crate) struct CassetteApplyOutcome {
     pub(crate) invalidated: bool,
     pub(crate) active_after: bool,
     #[cfg_attr(
-        not(any(feature = "server", feature = "native-cuda", test)),
+        not(any(
+            feature = "server",
+            feature = "native-cuda",
+            feature = "native-metal",
+            test
+        )),
         allow(dead_code)
     )]
     pub(crate) generation_after: u64,
@@ -152,7 +161,10 @@ pub(crate) fn unsupported_outcome() -> CassetteApplyOutcome {
 
 /// Cross-layer step-boundary cassette selection request sent from HTTP handlers to the worker.
 #[derive(Clone)]
-#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "native-cuda", feature = "native-metal", test)),
+    allow(dead_code)
+)]
 pub(crate) struct CassetteSelectOp {
     pub(crate) registry: Arc<Mutex<CassetteRegistry>>,
     pub(crate) target_id: Option<String>,
@@ -161,7 +173,10 @@ pub(crate) struct CassetteSelectOp {
 impl CassetteSelectOp {
     /// Locks the shared [`CassetteRegistry`] and applies `target_id` through `backend`.
     /// Reports cache and graph invalidation for every weight change, including `Err` results.
-    #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "native-cuda", feature = "native-metal", test)),
+        allow(dead_code)
+    )]
     pub(crate) fn execute_outcome<B: CassetteBackend>(
         &self,
         backend: &mut B,
@@ -223,10 +238,14 @@ pub(crate) fn execute_cuda_cassette_op(
 
 /// Validates a cassette entry against resolved weight dtype and buffer size.
 #[cfg_attr(
-    not(any(all(feature = "native-cuda", target_os = "linux"), test)),
+    not(any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        test
+    )),
     allow(dead_code)
 )]
-fn validate_weight_entry(
+pub(crate) fn validate_weight_entry(
     entry: &CassetteEntry,
     weight_type_name: &str,
     buf_bytes: usize,
@@ -255,10 +274,14 @@ fn validate_weight_entry(
 
 /// Validates manifest fields against optional engine target facts.
 #[cfg_attr(
-    not(any(all(feature = "native-cuda", target_os = "linux"), test)),
+    not(any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        test
+    )),
     allow(dead_code)
 )]
-fn validate_manifest_against_target(
+pub(crate) fn validate_manifest_against_target(
     manifest: &CassetteManifest,
     target: &CassetteTargetMetadata,
 ) -> Result<(), EngError> {

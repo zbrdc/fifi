@@ -2378,6 +2378,68 @@ impl MetalStepRunner {
         )
     }
 
+    /// Applies a step-boundary MoE cassette selection through [`MetalWeights`] copy-on-swap.
+    /// Drains queued Metal commands before weight changes and refuses dense or shared-head runs.
+    pub(crate) fn apply_cassette_op(
+        &mut self,
+        op: &super::cassette::CassetteSelectOp,
+    ) -> super::cassette::CassetteApplyOutcome {
+        let Some((moe_dims, _)) = self.moe.as_ref() else {
+            return super::cassette::unsupported_outcome();
+        };
+        let expert_count = moe_dims.experts;
+        let working_set = self.ctx.recommended_max_working_set_size().unwrap_or(0) as u64;
+        let copy_budget = if working_set == 0 {
+            u64::MAX
+        } else {
+            let margin = crate::family::mem::DEVICE.admission_margin;
+            working_set
+                .saturating_sub(margin)
+                .saturating_sub(self.ctx.live_bytes() as u64)
+        };
+        let Some(weights) = Rc::get_mut(&mut self.weights) else {
+            let (active_after, generation_after) = op
+                .registry
+                .lock()
+                .map(|r| (r.active_id().is_some() || r.is_dirty(), r.generation()))
+                .unwrap_or((false, 0));
+            return super::cassette::CassetteApplyOutcome {
+                result: Err(EngError::BadRequest(
+                    "cassette switching is unavailable while a speculative draft head shares Metal weights"
+                        .to_owned(),
+                )),
+                invalidated: false,
+                active_after,
+                generation_after,
+            };
+        };
+        let target = super::cassette::CassetteTargetMetadata {
+            arch: weights.header_arch().map(str::to_owned),
+            expert_count: Some(expert_count),
+            source_file_size: weights.single_shard_file_size(),
+        };
+        if let Err(err) = self.frame.drain() {
+            let (active_after, generation_after) = op
+                .registry
+                .lock()
+                .map(|r| (r.active_id().is_some() || r.is_dirty(), r.generation()))
+                .unwrap_or((false, 0));
+            return super::cassette::CassetteApplyOutcome {
+                result: Err(err),
+                invalidated: false,
+                active_after,
+                generation_after,
+            };
+        }
+        crate::kernels::metal::execute_metal_cassette_op(
+            &self.ctx,
+            weights,
+            target,
+            copy_budget,
+            op,
+        )
+    }
+
     pub(crate) fn cache_rows(&self) -> usize {
         self.cache_rows
     }
@@ -5260,6 +5322,17 @@ impl TokenStepper for MetalTokenStepper {
 
     fn kv_dtype_label(&self) -> Option<String> {
         Some(self.runner.kv_format_tag().to_owned())
+    }
+
+    fn apply_cassette_op(
+        &mut self,
+        op: &super::cassette::CassetteSelectOp,
+    ) -> super::cassette::CassetteApplyOutcome {
+        let outcome = self.runner.apply_cassette_op(op);
+        if outcome.invalidated {
+            self.generation = self.generation.saturating_add(1);
+        }
+        outcome
     }
 
     fn abort_streaming_restore(&mut self) {
@@ -10221,6 +10294,136 @@ pub(super) mod tests {
         assert!(
             prefill_diff <= 2e-3,
             "prefill+decode vs sequential decode max_abs={prefill_diff} > 2e-3"
+        );
+    }
+
+    #[test]
+    fn metal_runner_cassette_swap_diverges_logits_and_reverts_bit_exact() {
+        use crate::family::step::cassette;
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, Mutex};
+
+        let sha_hex = |data: &[u8]| -> String {
+            Sha256::digest(data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-mixed-latent-cassette.gguf");
+        write_synthetic_mixed_latent_gguf(&path);
+        let file_bytes = std::fs::read(&path).expect("read synthetic gguf");
+        let mut cur = std::io::Cursor::new(&file_bytes);
+        let hdr = crate::weights::GgufHeader::parse(&mut cur, file_bytes.len() as u64, 1 << 20)
+            .expect("parse header");
+        let tensor_name = "blk.1.ffn_down_exps.weight";
+        let meta = hdr.tensor(tensor_name).expect("down exps meta");
+        let experts = 4usize;
+        let slot_len = (meta.byte_len() as usize) / experts;
+        assert_eq!(slot_len * experts, meta.byte_len() as usize);
+        assert_eq!(slot_len % 22, 0, "Q5_0 block stride");
+
+        let mut runner = open_synthetic_mixed_latent_runner(&path, 16, 4).expect("open runner");
+        let base_logits = runner.decode_logits(3, 0).expect("base logits");
+        assert_eq!(runner.weights.cassette_copy_bytes(), 0);
+
+        let w = runner
+            .weights
+            .native("mixed_latent_test", tensor_name)
+            .expect("native down exps");
+        let orig_all = runner
+            .weights
+            .weight_range(w)
+            .expect("range")
+            .read()
+            .expect("read");
+        let mut payload = Vec::new();
+        let mut entries = Vec::with_capacity(experts);
+        for slot in 0..experts {
+            let orig = &orig_all[slot * slot_len..(slot + 1) * slot_len];
+            let mut patched = orig.to_vec();
+            for blk in patched.chunks_exact_mut(22) {
+                for b in &mut blk[6..22] {
+                    *b ^= 0xff;
+                }
+            }
+            let orig_off = payload.len() as u64;
+            payload.extend_from_slice(orig);
+            let new_off = payload.len() as u64;
+            payload.extend_from_slice(&patched);
+            entries.push(cassette::CassetteEntry {
+                layer: 1,
+                slot,
+                tensor: tensor_name.to_owned(),
+                tensor_type: "Q5_0".to_owned(),
+                abs_offset: meta.abs_offset() + (slot * slot_len) as u64,
+                byte_len: slot_len,
+                orig_sha256: sha_hex(orig),
+                new_sha256: sha_hex(&patched),
+                orig_payload_offset: orig_off,
+                new_payload_offset: new_off,
+            });
+        }
+        let manifest = cassette::CassetteManifest {
+            schema: 1,
+            kind: "patch".to_owned(),
+            arch: "mixed_latent_test".to_owned(),
+            source_file_size: file_bytes.len() as u64,
+            expert_count: experts,
+            payload_file: "p.bin".to_owned(),
+            payload_bytes: payload.len() as u64,
+            entries,
+        };
+        let bundle = cassette::CassetteBundle::from_parts(manifest, payload).expect("bundle");
+        let reg = Arc::new(Mutex::new(cassette::CassetteRegistry::default()));
+        reg.lock().unwrap().insert("c1", bundle).expect("insert");
+
+        let select = cassette::CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("c1".to_owned()),
+        };
+        let applied = runner.apply_cassette_op(&select);
+        assert!(applied.result.is_ok(), "apply failed: {:?}", applied.result);
+        assert!(applied.invalidated && applied.active_after);
+        assert_eq!(
+            runner.weights.cassette_copy_bytes(),
+            meta.byte_len(),
+            "only patched tensor copied"
+        );
+        runner.reset().expect("reset swapped");
+        let swapped_logits = runner.decode_logits(3, 0).expect("swapped logits");
+        assert!(swapped_logits.iter().all(|v| v.is_finite()));
+        let max_swap_diff = swapped_logits
+            .iter()
+            .zip(&base_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_swap_diff > 1e-4,
+            "expected quantized MoE swap divergence, got {max_swap_diff}"
+        );
+
+        let revert = cassette::CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: None,
+        };
+        let reverted = runner.apply_cassette_op(&revert);
+        assert!(
+            reverted.result.is_ok(),
+            "revert failed: {:?}",
+            reverted.result
+        );
+        assert!(reverted.invalidated && !reverted.active_after);
+        assert_eq!(runner.weights.cassette_copy_bytes(), 0);
+        runner.reset().expect("reset reverted");
+        let reverted_logits = runner.decode_logits(3, 0).expect("reverted logits");
+        assert_eq!(
+            reverted_logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "revert must restore exact logits bit-for-bit"
         );
     }
 }
