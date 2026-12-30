@@ -41,6 +41,20 @@ const DEFAULT_POOLED_MAX_SEQS: usize = crate::family::seq_plan::GLOBAL_SESSION_T
 #[cfg(any(test, feature = "native-cuda"))]
 const MAX_POOLED_SEQS: usize = crate::family::seq_plan::GLOBAL_SESSION_TARGET;
 
+/// The start line of the pooled path. `max_seqs` is a session target: the sentinel prints as
+/// `unbounded`, as in the session-count messages of the other families.
+#[cfg(any(test, feature = "native-cuda"))]
+fn pooled_start_line(
+    max_seqs: usize,
+    ceiling: impl std::fmt::Display,
+    prefix_reuse: bool,
+) -> String {
+    format!(
+        "raon1 cuda: pooled sessions active (max_seqs={}, ceiling={ceiling} cells, prefix_reuse={prefix_reuse})",
+        crate::family::seq_plan::format_session_target(max_seqs, "unbounded")
+    )
+}
+
 #[cfg(feature = "native-cuda")]
 fn raon_pool_preference_from_env() -> Result<crate::family::session_park::PoolPreference, EngError>
 {
@@ -426,11 +440,8 @@ mod device {
             EngError::Checkpoint("raon1 serve: the vocabulary exceeds usize".into())
         })?;
         let wanted = context_limit.map(|limit| limit as usize);
-        let (engine, context) = spawn_planned_either(
-            CHUNK,
-            ready_note,
-            "raon1",
-            move |_, announce| {
+        let (engine, context) =
+            spawn_planned_either(CHUNK, ready_note, "raon1", move |_, announce| {
                 let t_all = std::time::Instant::now();
                 let opened = open_raon1_card(&path, wanted, load_mode, &mut |_| {})?;
                 validate_vocab(opened.card.step.vocab(), &eos, vocab)?;
@@ -467,9 +478,7 @@ mod device {
                         &pos_enc,
                         numeric,
                     )?;
-                    eprintln!(
-                        "raon1 cuda: pooled sessions active (max_seqs={max_seqs}, ceiling={ceiling} cells, prefix_reuse={prefix_reuse})"
-                    );
+                    eprintln!("{}", pooled_start_line(max_seqs, ceiling, prefix_reuse));
                     BuiltExecutor::Second(pooled, session)
                 } else {
                     let (serial, session) = serial_reuse_gguf_disk(
@@ -505,8 +514,7 @@ mod device {
                     );
                 }
                 Ok(built)
-            },
-        )?;
+            })?;
         Ok(StartedEngine {
             engine,
             bundle,
@@ -535,6 +543,18 @@ mod tests {
         };
         assert_eq!(parse(None), PoolPreference::Auto(DEFAULT_POOLED_MAX_SEQS));
         assert_eq!(parse(Some("0")), PoolPreference::ForceSerial);
+    }
+
+    #[test]
+    fn raon_pooled_start_line_names_the_session_target() {
+        assert_eq!(
+            pooled_start_line(DEFAULT_POOLED_MAX_SEQS, 4096, true),
+            "raon1 cuda: pooled sessions active (max_seqs=unbounded, ceiling=4096 cells, prefix_reuse=true)"
+        );
+        assert_eq!(
+            pooled_start_line(8, 4096, false),
+            "raon1 cuda: pooled sessions active (max_seqs=8, ceiling=4096 cells, prefix_reuse=false)"
+        );
     }
 
     #[test]

@@ -1647,7 +1647,8 @@ pub(crate) fn parse_pool_preference(
             })?;
             if !(1..=max_limit).contains(&n) {
                 return Err(EngError::BadRequest(format!(
-                    "{max_seqs_var}={n} must be in 1..={max_limit}"
+                    "{max_seqs_var}={n} must be in 1..={}",
+                    crate::family::seq_plan::format_session_target(max_limit, "unbounded")
                 )));
             }
             n
@@ -19660,6 +19661,23 @@ mod tests {
             )
             .is_err()
         );
+        // The ceiling of the range prints the sentinel as `unbounded`, a finite limit as its number.
+        let range_error = |max_limit: usize| match parse_pool_preference(
+            "FIFI_RAON_POOLED_SESSIONS",
+            None,
+            "FIFI_RAON_MAX_SEQS",
+            Some("0"),
+            4,
+            max_limit,
+        ) {
+            Err(EngError::BadRequest(message)) => message,
+            other => panic!("expected a BadRequest, got {other:?}"),
+        };
+        assert_eq!(
+            range_error(usize::MAX),
+            "FIFI_RAON_MAX_SEQS=0 must be in 1..=unbounded"
+        );
+        assert_eq!(range_error(16), "FIFI_RAON_MAX_SEQS=0 must be in 1..=16");
 
         // 2. Hardware + post-weight VRAM admission check (not SM80+ alone).
         let rtx3090 = ScopedAutoPoolInput {
