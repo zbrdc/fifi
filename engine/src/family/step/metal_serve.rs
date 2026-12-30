@@ -121,19 +121,19 @@ pub(crate) fn parse_metal_batched_window(raw: Option<&str>) -> Result<bool, EngE
     parse_opt_in_flag(METAL_BATCHED_WINDOW_ENV, raw)
 }
 
-fn read_metal_batched_window_env() -> Result<Option<String>, EngError> {
-    match std::env::var(METAL_BATCHED_WINDOW_ENV) {
-        Ok(val) => Ok(Some(val)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(EngError::BadRequest(format!(
-            "{METAL_BATCHED_WINDOW_ENV} must be valid UTF-8"
-        ))),
-    }
+/// Reads [`METAL_BATCHED_WINDOW_ENV`] through the shared reader. The value is a parameter, so a
+/// value that is not Unicode has a test.
+fn read_metal_batched_window_env(
+    value: Result<String, std::env::VarError>,
+) -> Result<Option<String>, EngError> {
+    crate::env_switch::read_env_opt(METAL_BATCHED_WINDOW_ENV, value).map_err(EngError::BadRequest)
 }
 
 /// Reads `FIFI_METAL_BATCHED_WINDOW` from the process environment.
 pub(crate) fn metal_batched_window_from_env() -> Result<bool, EngError> {
-    parse_metal_batched_window(read_metal_batched_window_env()?.as_deref())
+    parse_metal_batched_window(
+        read_metal_batched_window_env(std::env::var(METAL_BATCHED_WINDOW_ENV))?.as_deref(),
+    )
 }
 
 /// Validates `FIFI_METAL_BATCHED_WINDOW` before weight load and emits a notice for `=1` without an active pool.
@@ -159,7 +159,7 @@ pub(crate) fn resolve_metal_batched_window_from_env(
     label: &str,
     pooled_active: bool,
 ) -> Result<bool, EngError> {
-    let raw = read_metal_batched_window_env()?;
+    let raw = read_metal_batched_window_env(std::env::var(METAL_BATCHED_WINDOW_ENV))?;
     let (enabled, notice) =
         resolve_metal_batched_window_policy(label, raw.as_deref(), pooled_active)?;
     if let Some(line) = notice {
@@ -843,6 +843,25 @@ pub(crate) fn select_gguf_for_arch(
 mod tests {
     use super::*;
     use crate::family::step::metal_profile::match_qualified_metal_profile;
+
+    #[test]
+    fn metal_batched_window_env_refuses_a_value_that_is_not_unicode() {
+        use std::env::VarError;
+        let error = read_metal_batched_window_env(Err(VarError::NotUnicode("invalid".into())))
+            .expect_err("a value that is not Unicode is refused");
+        let EngError::BadRequest(message) = error else {
+            panic!("expected BadRequest, got {error:?}");
+        };
+        assert!(message.contains(METAL_BATCHED_WINDOW_ENV), "{message}");
+        assert_eq!(
+            read_metal_batched_window_env(Ok("1".into())),
+            Ok(Some("1".into()))
+        );
+        assert_eq!(
+            read_metal_batched_window_env(Err(VarError::NotPresent)),
+            Ok(None)
+        );
+    }
 
     #[test]
     fn opt_in_flag_defaults_off_and_rejects_invalid_values() {

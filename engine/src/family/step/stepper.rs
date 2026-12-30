@@ -477,14 +477,12 @@ pub(crate) fn resolve_score_head_policy(
     }
 }
 
-fn read_score_head_env() -> Result<Option<String>, EngError> {
-    match std::env::var(SCORE_HEAD_PRECISION_ENV) {
-        Ok(val) => Ok(Some(val)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(EngError::BadRequest(format!(
-            "{SCORE_HEAD_PRECISION_ENV}: value is not valid UTF-8"
-        ))),
-    }
+/// Reads [`SCORE_HEAD_PRECISION_ENV`] through the shared reader. The value is a parameter, so a
+/// value that is not Unicode has a test.
+fn read_score_head_env(
+    value: Result<String, std::env::VarError>,
+) -> Result<Option<String>, EngError> {
+    crate::env_switch::read_env_opt(SCORE_HEAD_PRECISION_ENV, value).map_err(EngError::BadRequest)
 }
 
 /// Returns the `GET /v1/system` [`EffectiveSetting`] row (`score_head_precision`) for the shared
@@ -494,7 +492,7 @@ pub(crate) fn effective_score_head_setting(
     has_cuda_backend: bool,
 ) -> Result<crate::capability::effective::EffectiveSetting, EngError> {
     use crate::capability::effective::{EffectiveSetting, Origin};
-    let env = read_score_head_env()?;
+    let env = read_score_head_env(std::env::var(SCORE_HEAD_PRECISION_ENV))?;
     if !has_cuda_backend {
         if let Some(raw) = env.as_deref() {
             let _ = resolve_score_head_policy(Some(raw), None)?;
@@ -646,7 +644,7 @@ pub(crate) fn apply_softcap_batched(
 pub(crate) fn score_native_head_rows_batched<W: crate::kernels::cuda::NativeBlocks + ?Sized>(
     args: BatchedNativeHead<'_, W>,
 ) -> Result<Option<Vec<CompactRow>>, EngError> {
-    let env = read_score_head_env()?;
+    let env = read_score_head_env(std::env::var(SCORE_HEAD_PRECISION_ENV))?;
     let cc = args
         .ctx
         .device_attributes_cached()
@@ -2830,6 +2828,22 @@ mod tests {
     use super::*;
     use crate::family::mem::resource_ledger::ResourceCategory;
     use crate::family::sampler::{Sampler, SamplingParams};
+
+    #[test]
+    fn score_head_env_refuses_a_value_that_is_not_unicode() {
+        use std::env::VarError;
+        let error = read_score_head_env(Err(VarError::NotUnicode("invalid".into())))
+            .expect_err("a value that is not Unicode is refused");
+        let EngError::BadRequest(message) = error else {
+            panic!("expected BadRequest, got {error:?}");
+        };
+        assert!(message.contains(SCORE_HEAD_PRECISION_ENV), "{message}");
+        assert_eq!(
+            read_score_head_env(Ok("f16".into())),
+            Ok(Some("f16".into()))
+        );
+        assert_eq!(read_score_head_env(Err(VarError::NotPresent)), Ok(None));
+    }
 
     #[derive(Default)]
     struct FakeDevice {

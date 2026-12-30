@@ -753,6 +753,18 @@ impl<'a, D: Device> Attend<'a, D> {
 /// Re-export of the single authoritative [`crate::family::kv_format::KV_HADAMARD_VAR`] definition.
 pub(crate) use crate::family::kv_format::KV_HADAMARD_VAR;
 
+/// Reads [`KV_HADAMARD_VAR`] through the shared reader. The value is a parameter, so a value that
+/// is not Unicode has a test.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "called by CUDA LoopStep::open_model_with_config")
+)]
+fn kv_hadamard_from_env(
+    value: Result<String, std::env::VarError>,
+) -> Result<Option<String>, EngError> {
+    crate::env_switch::read_env_opt(KV_HADAMARD_VAR, value).map_err(EngError::BadRequest)
+}
+
 /// The automatic step KV transform for an unset or `auto` [`KV_HADAMARD_VAR`] on shared [`LoopStep`].
 /// The arguments describe the device and the geometry: hardware class, KV storage, attention kind,
 /// dormant recall, head counts and `head_dim`.
@@ -917,15 +929,7 @@ pub(crate) fn step_kv_transform_from_env(
     has_indexer: bool,
     dormant_on: bool,
 ) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
-    let raw = match std::env::var(KV_HADAMARD_VAR) {
-        Ok(val) => Some(val),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(EngError::BadRequest(format!(
-                "{KV_HADAMARD_VAR} is not valid UTF-8"
-            )));
-        }
-    };
+    let raw = kv_hadamard_from_env(std::env::var(KV_HADAMARD_VAR))?;
     resolve_step_kv_transform(
         raw.as_deref(),
         discrete_ampere_or_newer,
@@ -1041,15 +1045,7 @@ pub(crate) fn resolve_step_kv_transform_for_pair(
     let tx = match explicit {
         Some(tx) => tx,
         None => {
-            let raw = match std::env::var(KV_HADAMARD_VAR) {
-                Ok(val) => Some(val),
-                Err(std::env::VarError::NotPresent) => None,
-                Err(std::env::VarError::NotUnicode(_)) => {
-                    return Err(EngError::BadRequest(format!(
-                        "{KV_HADAMARD_VAR} is not valid UTF-8"
-                    )));
-                }
-            };
+            let raw = kv_hadamard_from_env(std::env::var(KV_HADAMARD_VAR))?;
             match raw.as_deref().map(str::trim) {
                 None | Some("") | Some("auto") => kv_pair.transform,
                 Some(s)
@@ -1872,6 +1868,19 @@ pub(crate) fn mix_sparse_parts<'a, D: Device>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_hadamard_env_refuses_a_value_that_is_not_unicode() {
+        use std::env::VarError;
+        let error = kv_hadamard_from_env(Err(VarError::NotUnicode("invalid".into())))
+            .expect_err("a value that is not Unicode is refused");
+        let EngError::BadRequest(message) = error else {
+            panic!("expected BadRequest, got {error:?}");
+        };
+        assert!(message.contains(KV_HADAMARD_VAR), "{message}");
+        assert_eq!(kv_hadamard_from_env(Ok("1".into())), Ok(Some("1".into())));
+        assert_eq!(kv_hadamard_from_env(Err(VarError::NotPresent)), Ok(None));
+    }
 
     #[test]
     fn scoring_tensors_cover_rotary_latent_and_relative() {

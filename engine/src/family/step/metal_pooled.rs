@@ -53,12 +53,19 @@ pub(crate) fn parse_metal_pooled_sessions(raw: Option<&str>) -> Result<Option<us
 
 /// Reads `FIFI_METAL_POOLED_SESSIONS` from the process environment.
 pub(crate) fn metal_pooled_sessions_from_env() -> Result<Option<usize>, EngError> {
-    match std::env::var(METAL_POOLED_SESSIONS_ENV) {
-        Ok(val) => parse_metal_pooled_sessions(Some(&val)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(EngError::BadRequest(format!(
-            "{METAL_POOLED_SESSIONS_ENV} must be valid UTF-8"
-        ))),
+    metal_pooled_sessions_env(std::env::var(METAL_POOLED_SESSIONS_ENV))
+}
+
+/// The environment read of `METAL_POOLED_SESSIONS_ENV`. The value is a parameter, so a value that
+/// is not Unicode has a test.
+fn metal_pooled_sessions_env(
+    value: Result<String, std::env::VarError>,
+) -> Result<Option<usize>, EngError> {
+    let read = crate::env_switch::read_env_opt(METAL_POOLED_SESSIONS_ENV, value)
+        .map_err(EngError::BadRequest)?;
+    match read {
+        Some(val) => parse_metal_pooled_sessions(Some(&val)),
+        None => Ok(None),
     }
 }
 
@@ -1670,6 +1677,22 @@ mod tests {
     };
     use crate::family::step::metal_serve::resolve_metal_pooled_max_seqs;
     use crate::tokenizer::{IncrementalDecoder, Tokenizer};
+
+    #[test]
+    fn pooled_sessions_env_refuses_a_value_that_is_not_unicode() {
+        use std::env::VarError;
+        let error = metal_pooled_sessions_env(Err(VarError::NotUnicode("invalid".into())))
+            .expect_err("a value that is not Unicode is refused");
+        let EngError::BadRequest(message) = error else {
+            panic!("expected BadRequest, got {error:?}");
+        };
+        assert!(message.contains(METAL_POOLED_SESSIONS_ENV), "{message}");
+        assert_eq!(metal_pooled_sessions_env(Ok("1".into())), Ok(Some(2)));
+        assert_eq!(
+            metal_pooled_sessions_env(Err(VarError::NotPresent)),
+            Ok(None)
+        );
+    }
 
     fn test_tokenizer(vocab: usize) -> Tokenizer {
         let entries: Vec<String> = (0..vocab).map(|id| format!("\"t{id}\":{id}")).collect();
