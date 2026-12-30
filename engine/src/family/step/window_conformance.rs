@@ -19,16 +19,25 @@ pub(crate) enum WindowPath {
     Gemma4BoltWindow,
     /// `Q36Executor` -> `step_rows` -> `decode_rows` -> `run_rows` (Qwen3.6 MLX resident).
     Q36MlxWindow,
+    /// `FlintExecutor` -> `step_rows` -> `decode_rows` (Flint MLX resident).
+    FlintMlxWindow,
+    /// `MetalPartHost` -> `MetalStepRunner::step_window_logits` (shared Metal pooled).
+    MetalStepWindow,
+    /// `SerialPartHost` -> `decode_metal_parts_resident` (Inkling-2 Mini Metal).
+    InklingMetalWindow,
 }
 
 impl WindowPath {
-    pub(crate) const ALL: [WindowPath; 6] = [
+    pub(crate) const ALL: [WindowPath; 9] = [
         WindowPath::LoopStepCard,
         WindowPath::Q36ResidentWindow,
         WindowPath::FlashNextPooled,
         WindowPath::Nemotron35ExactBatch,
         WindowPath::Gemma4BoltWindow,
         WindowPath::Q36MlxWindow,
+        WindowPath::FlintMlxWindow,
+        WindowPath::MetalStepWindow,
+        WindowPath::InklingMetalWindow,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -39,6 +48,9 @@ impl WindowPath {
             WindowPath::Nemotron35ExactBatch => "nemotron35_exact_batch",
             WindowPath::Gemma4BoltWindow => "gemma4_bolt_window",
             WindowPath::Q36MlxWindow => "q36_mlx_window",
+            WindowPath::FlintMlxWindow => "flint_mlx_window",
+            WindowPath::MetalStepWindow => "metal_step_window",
+            WindowPath::InklingMetalWindow => "inkling_metal_window",
         }
     }
 }
@@ -71,7 +83,7 @@ pub(crate) enum WindowConformance {
 /// dense-fixture `Exact` never upgrades the served pooled window.
 ///
 /// Width 1 is the one-row decode, the parity reference every probe compares against, hence
-/// `Exact` on all six paths. Widths 2..=8 are `Unverified` everywhere: the landed pooled measurement on the
+/// `Exact` on all nine paths. Widths 2..=8 are `Unverified` everywhere: the landed pooled measurement on the
 /// routed Qwen3.6-35B-A3B-Q4_K_M checkpoint (RTX 3090, 2026-12-17;
 /// `doc/reference/window-parity-sweep.md` pooled section and the `EXACT_BATCH_ROWS` doc in
 /// `step/mod.rs`) found 5 to 8 of 8 rows differing per session, max absolute logit difference
@@ -83,9 +95,11 @@ pub(crate) enum WindowConformance {
 /// `#172`) matched single-row decode bit-exact (`greedy_flips=0`, `max_abs_diff=0.000000`),
 /// replacing the 2026-12-20 2-of-4 greedy mismatch. `LoopStepCard` remains `Unverified` above
 /// width 1 because routed Qwen3.6 still lacks a qualified bound under the weakest-class rule.
-/// The resident `run_window_body`, Flash-Next, Nemotron35, Gemma4 Bolt and Qwen3.6 MLX pooled
-/// routes have no landed receipt at all.
-const TABLE: [(WindowPath, [WindowConformance; EXACT_BATCH_ROWS]); 6] = [
+/// The resident `run_window_body`, Flash-Next, Nemotron35, and Gemma4 Bolt routes have no landed
+/// receipt. Live Apple silicon Mac receipts exist for `Q36MlxWindow` (short prompt),
+/// `FlintMlxWindow` (`M=4`), and `MetalStepWindow` (`4`-peer `F16`/`Q8`). `InklingMetalWindow` has
+/// synthetic parity only. All nine paths stay `Unverified` above width 1 pending qualified bounds.
+const TABLE: [(WindowPath, [WindowConformance; EXACT_BATCH_ROWS]); 9] = [
     (
         WindowPath::LoopStepCard,
         unverified_above_one_row("pooled measured non-exact on routed Qwen3.6; no qualified bound"),
@@ -108,7 +122,25 @@ const TABLE: [(WindowPath, [WindowConformance; EXACT_BATCH_ROWS]); 6] = [
     ),
     (
         WindowPath::Q36MlxWindow,
-        unverified_above_one_row("no pooled receipt for the Qwen3.6 MLX resident window"),
+        unverified_above_one_row(
+            "live short-prompt receipt only; no qualified tolerance bound across depths",
+        ),
+    ),
+    (
+        WindowPath::FlintMlxWindow,
+        unverified_above_one_row(
+            "opt-in; live M=4 parity receipt only; no qualified tolerance bound",
+        ),
+    ),
+    (
+        WindowPath::MetalStepWindow,
+        unverified_above_one_row(
+            "opt-in; live 4-peer F16/Q8 receipts only; no qualified tolerance bound",
+        ),
+    ),
+    (
+        WindowPath::InklingMetalWindow,
+        unverified_above_one_row("opt-in; synthetic parity only; no live pooled receipt"),
     ),
 ];
 
@@ -251,7 +283,10 @@ mod tests {
     #[test]
     fn the_summary_names_every_path_and_pins_the_record() {
         let summary = window_conformance_summary();
+        let mut seen = std::collections::HashSet::new();
         for path in WindowPath::ALL {
+            assert!(!path.name().is_empty());
+            assert!(seen.insert(path.name()), "duplicate name {}", path.name());
             assert!(summary.contains(path.name()), "{summary}");
         }
         assert_eq!(
@@ -261,7 +296,10 @@ mod tests {
              flash_next_pooled: w1 exact; w2..=8 unverified (no pooled receipt)\n\
              nemotron35_exact_batch: w1 exact; w2..=8 unverified (no pooled receipt)\n\
              gemma4_bolt_window: w1 exact; w2..=8 unverified (no pooled receipt for the Gemma4 Bolt window)\n\
-             q36_mlx_window: w1 exact; w2..=8 unverified (no pooled receipt for the Qwen3.6 MLX resident window)"
+             q36_mlx_window: w1 exact; w2..=8 unverified (live short-prompt receipt only; no qualified tolerance bound across depths)\n\
+             flint_mlx_window: w1 exact; w2..=8 unverified (opt-in; live M=4 parity receipt only; no qualified tolerance bound)\n\
+             metal_step_window: w1 exact; w2..=8 unverified (opt-in; live 4-peer F16/Q8 receipts only; no qualified tolerance bound)\n\
+             inkling_metal_window: w1 exact; w2..=8 unverified (opt-in; synthetic parity only; no live pooled receipt)"
         );
     }
 }
