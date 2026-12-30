@@ -4072,8 +4072,9 @@ mod tests {
     }
 
     /// The acceptance case: request 1, then request 2 = request 1, its completion and a new
-    /// turn. Request 2 starts from the state kept at the last block boundary below request 1's
-    /// tip, feeds only the rows above it, and runs the chunks its cold start runs.
+    /// turn. Request 2 starts from the state kept at the last piece boundary below the last
+    /// message of request 1. It feeds only the rows above it and runs the chunks of its cold
+    /// start.
     #[test]
     fn a_reused_request_runs_the_chunks_of_its_cold_start_with_the_same_boundary_mark() {
         let served = Served::start(Some(PIECE));
@@ -4084,25 +4085,26 @@ mod tests {
         second.extend(&completion);
         second.extend(ids(300, 2));
         let (warm, warm_tokens, reused) = served.request(&second);
-        // The tip of request 1 is 2,596 tokens: its block spacing is 1,024, its cut 2,048.
-        assert_eq!(reused, 2_048);
+        // The last message of request 1 ends at 2,596 tokens: ten pieces fit below it.
+        assert_eq!(reused, 2_560);
         let (cold, cold_tokens) = Served::cold(Some(PIECE), &second);
-        assert_the_chunks_of_the_cold_start(&warm, &cold, 2_048);
+        assert_the_chunks_of_the_cold_start(&warm, &cold, 2_560);
         assert_eq!(warm_tokens, cold_tokens);
-        // A third turn starts from the cut request 2 left, wherever it is.
+        // A third turn starts from the cut request 2 left: 2,899 tokens, eleven pieces.
         let mut third = second.clone();
         third.extend(&warm_tokens);
         third.extend(ids(1_500, 3));
         let (warm, _, reused) = served.request(&third);
-        assert_eq!(reused, 2_048, "request 2 cut where request 1 had");
+        assert_eq!(reused, 2_816, "request 2 cut below its last message");
         let (cold, _) = Served::cold(Some(PIECE), &third);
-        assert_the_chunks_of_the_cold_start(&warm, &cold, 2_048);
+        assert_the_chunks_of_the_cold_start(&warm, &cold, 2_816);
         let mut fourth = third.clone();
         fourth.extend(ids(40, 4));
+        // The last message of request 3 ends at 4,402 tokens: seventeen pieces.
         let (warm, _, reused) = served.request(&fourth);
-        assert_eq!(reused, 4_096, "request 3 cut one block further");
+        assert_eq!(reused, 4_352, "request 3 cut below its last message");
         let (cold, _) = Served::cold(Some(PIECE), &fourth);
-        assert_the_chunks_of_the_cold_start(&warm, &cold, 4_096);
+        assert_the_chunks_of_the_cold_start(&warm, &cold, 4_352);
     }
 
     /// The model of these tests can see a wrong cut: an executor that keeps the state at the
@@ -4130,12 +4132,15 @@ mod tests {
         let first = ids(2_600, 1);
         served.request(&first);
         let (warm, _, reused) = served.request(&first);
-        assert_eq!(reused, 2_048);
+        // The last message of the repeated request ends at 2,596 tokens: ten pieces, 2,560.
+        assert_eq!(reused, 2_560);
         let (cold, _) = Served::cold(Some(PIECE), &first);
-        assert_the_chunks_of_the_cold_start(&warm, &cold, 2_048);
+        assert_the_chunks_of_the_cold_start(&warm, &cold, 2_560);
         let mut fork = first[..2_300].to_vec();
         fork.extend(ids(900, 5));
         let (warm, _, reused) = served.request(&fork);
+        // The fork shares 2,300 tokens with request 1: the piece at 2,560 is not its prefix.
+        // The block cut at 2,048 is the one stored key under the shared head.
         assert_eq!(reused, 2_048);
         let (cold, _) = Served::cold(Some(PIECE), &fork);
         assert_the_chunks_of_the_cold_start(&warm, &cold, 2_048);
