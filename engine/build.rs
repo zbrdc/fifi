@@ -445,6 +445,7 @@ const CUDA_HEADERS: &[&str] = &[
     "vendor/xavier-qwen/src/repack.h",
     "src/kernels/cuda/native/resident/attn_decode_gemma.h",
     "src/kernels/cuda/native/resident/attn_decode_loop.h",
+    "src/kernels/cuda/native/resident/attn_decode_mma.cuh",
     "src/kernels/cuda/native/resident/mhc_route.h",
     "src/kernels/cuda/native/resident/gelu_ffn.h",
     "src/kernels/cuda/native/resident/rope_gemma.h",
