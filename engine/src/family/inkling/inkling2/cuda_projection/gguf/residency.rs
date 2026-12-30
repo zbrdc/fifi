@@ -900,6 +900,96 @@ impl ResidentExperts {
         ]))
     }
 
+    fn cassette_original_bank(
+        &self,
+        id: ExpertId,
+        part: usize,
+        experts: u32,
+        slice_len: usize,
+    ) -> Result<Option<(&DeviceBuffer, usize)>, EngError> {
+        let Some(bank) = self
+            .banks
+            .get(&id.layer)
+            .and_then(|parts| parts.get(part))
+            .and_then(Option::as_ref)
+        else {
+            return Ok(None);
+        };
+        let raw = match bank {
+            Bank::Original(buf) => buf,
+            Bank::Converted(_) => {
+                return Err(bad(
+                    "Inkling cassette does not support converted NVFP4 resident banks",
+                ));
+            }
+        };
+        if self.placement.placement(id) != Placement::Gpu {
+            return Ok(None);
+        }
+        let n = experts as usize;
+        let stride = if let Some(meta) = self.part_meta.get(&id.layer) {
+            meta.strides[part]
+        } else if n > 0 && raw.bytes().is_multiple_of(n) {
+            raw.bytes() / n
+        } else {
+            return Err(bad(
+                "Inkling cassette bank size is not divisible by expert count",
+            ));
+        };
+        if slice_len != stride {
+            return Err(bad(format!(
+                "Inkling cassette slice length {slice_len} does not match bank stride {stride}"
+            )));
+        }
+        let slot = self.slot_of(id)?;
+        let offset = slot
+            .checked_mul(stride)
+            .ok_or_else(|| bad("Inkling cassette bank offset overflow"))?;
+        if offset.saturating_add(stride) > raw.bytes() {
+            return Err(bad("Inkling cassette offset exceeds resident bank bounds"));
+        }
+        Ok(Some((raw, offset)))
+    }
+
+    /// Reads one resident expert slice from an original packed GPU bank into `out`.
+    /// Returns `Ok(false)` for a cold (`Nvme`) expert.
+    pub(super) fn read_cassette_slice(
+        &self,
+        ctx: &CudaContext,
+        id: ExpertId,
+        part: usize,
+        experts: u32,
+        sync: impl FnOnce() -> Result<(), EngError>,
+        out: &mut [u8],
+    ) -> Result<bool, EngError> {
+        let Some((raw, offset)) = self.cassette_original_bank(id, part, experts, out.len())? else {
+            return Ok(false);
+        };
+        sync()?;
+        ctx.download_range(raw.range(offset, out.len())?, out)?;
+        Ok(true)
+    }
+
+    /// Writes one expert slice into an original packed GPU bank for a resident expert.
+    /// Returns `Ok(false)` for a cold (`Nvme`) expert.
+    pub(super) fn write_cassette_slice(
+        &self,
+        ctx: &CudaContext,
+        id: ExpertId,
+        part: usize,
+        experts: u32,
+        sync: impl FnOnce() -> Result<(), EngError>,
+        data: &[u8],
+    ) -> Result<bool, EngError> {
+        let Some((raw, offset)) = self.cassette_original_bank(id, part, experts, data.len())?
+        else {
+            return Ok(false);
+        };
+        sync()?;
+        ctx.upload_at(raw, offset, data)?;
+        Ok(true)
+    }
+
     /// Device bytes currently held by `layer`'s resident expert stacks (`0` if not resident).
     pub(super) fn layer_vram_bytes(&self, layer: u32) -> u64 {
         self.banks

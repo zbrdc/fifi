@@ -471,6 +471,17 @@ mod cuda {
         ) {
             self.forward.bind_resource_ledger(ledger, true);
         }
+
+        fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+            <CpuForward as TokenStepper>::moe_heat_counts(&self.forward)
+        }
+
+        fn apply_cassette_op(
+            &mut self,
+            op: &crate::family::step::cassette::CassetteSelectOp,
+        ) -> crate::family::step::cassette::CassetteApplyOutcome {
+            <CpuForward as TokenStepper>::apply_cassette_op(&mut self.forward, op)
+        }
     }
 
     impl PooledDeviceStep for InklingPooledStep {

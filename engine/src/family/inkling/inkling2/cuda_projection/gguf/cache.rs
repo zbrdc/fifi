@@ -90,6 +90,14 @@ impl LayerCache {
         self.slots.iter().position(|s| s.expert == Some(expert))
     }
 
+    pub(super) fn invalidate_expert(&mut self, expert: u32) {
+        for slot in &mut self.slots {
+            if slot.expert == Some(expert) {
+                slot.ready = None;
+            }
+        }
+    }
+
     pub(super) fn hit(&self, expert: u32) -> Option<usize> {
         self.assigned(expert)
             .filter(|&slot| self.slots[slot].ready.is_some())

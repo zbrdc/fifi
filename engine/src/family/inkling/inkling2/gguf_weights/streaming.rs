@@ -15,6 +15,7 @@ struct Source<'a> {
     layer: u32,
     parts: [(&'a Tensor, &'a [u8]); 2],
     scales: [Option<&'a [u8]>; 2],
+    overrides: &'a std::collections::BTreeMap<(u32, usize, usize), Vec<u8>>,
 }
 
 impl Source<'_> {
@@ -29,8 +30,13 @@ impl Source<'_> {
         }
         let stride = raw.len() / tensor.planes;
         let tensor_scale = super::expert_scale(self.scales[index], expert)?;
+        let data = self
+            .overrides
+            .get(&(id.layer, index, expert))
+            .map(Vec::as_slice)
+            .unwrap_or(&raw[expert * stride..][..stride]);
         Ok(ExpertPayloadView {
-            data: &raw[expert * stride..][..stride],
+            data,
             scales: &[],
             tensor_scale,
             shape: [tensor.rows as u32, tensor.columns as u32],
@@ -83,6 +89,7 @@ impl GgufTextWeights {
             layer,
             parts,
             scales: [self.scale_bytes(names[0])?, self.scale_bytes(names[1])?],
+            overrides: &self.cassette_overrides,
         };
         Ok(Some((source, [gate, down])))
     }
@@ -291,7 +298,17 @@ impl GgufTextWeights {
         }
         let s0 = gate_raw.len() / gate_t.planes;
         let s1 = down_raw.len() / down_t.planes;
-        Ok([&gate_raw[e * s0..][..s0], &down_raw[e * s1..][..s1]])
+        let g_slice = self
+            .cassette_overrides
+            .get(&(layer, 0, e))
+            .map(Vec::as_slice)
+            .unwrap_or(&gate_raw[e * s0..][..s0]);
+        let d_slice = self
+            .cassette_overrides
+            .get(&(layer, 1, e))
+            .map(Vec::as_slice)
+            .unwrap_or(&down_raw[e * s1..][..s1]);
+        Ok([g_slice, d_slice])
     }
 
     fn maybe_rebalance_compacted(&self, is_prefill: bool) -> Result<(), EngError> {
@@ -380,6 +397,12 @@ impl GgufTextWeights {
         self.cuda.as_ref()?.moe_heat_report()
     }
 
+    pub(in crate::family::inkling::inkling2) fn moe_heat_counts(
+        &self,
+    ) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.cuda.as_ref()?.moe_heat_counts()
+    }
+
     pub(in crate::family::inkling::inkling2) fn moe_evict_report(
         &self,
     ) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
@@ -408,6 +431,9 @@ impl GgufTextWeights {
         deficit_bytes: u64,
         prefill_active: bool,
     ) -> Result<(usize, u64), EngError> {
+        if !self.cassette_overrides.is_empty() {
+            return Ok((0, 0));
+        }
         let Some(cuda) = self.cuda.as_ref() else {
             return Ok((0, 0));
         };
@@ -421,6 +447,9 @@ impl GgufTextWeights {
         slack_bytes: u64,
         prefill_active: bool,
     ) -> Result<(usize, u64), EngError> {
+        if !self.cassette_overrides.is_empty() {
+            return Ok((0, 0));
+        }
         let Some(cuda) = self.cuda.as_ref() else {
             return Ok((0, 0));
         };
@@ -435,6 +464,9 @@ impl GgufTextWeights {
         needed_tokens: usize,
         total_fresh_prefill_tokens: usize,
     ) -> Result<bool, EngError> {
+        if !self.cassette_overrides.is_empty() {
+            return Ok(false);
+        }
         let Some(cuda) = self.cuda.as_ref() else {
             return Ok(false);
         };
@@ -453,6 +485,9 @@ impl GgufTextWeights {
         spec: &super::TextSpec,
         expected_decode_tokens: usize,
     ) -> Result<bool, EngError> {
+        if !self.cassette_overrides.is_empty() {
+            return Ok(false);
+        }
         let Some(cuda) = self.cuda.as_ref() else {
             return Ok(false);
         };

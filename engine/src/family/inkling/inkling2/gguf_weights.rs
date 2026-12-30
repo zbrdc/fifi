@@ -33,6 +33,7 @@ use super::{
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use crate::kernels::cuda::resident::dense_gemv::DenseDtype;
 
+mod cassette;
 mod host_cache;
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -617,6 +618,9 @@ impl GgufPlan {
         let mut weights = GgufTextWeights {
             mapping,
             tensors,
+            arch: self.layout.architecture(),
+            expert_count: self.spec.n_routed_experts as usize,
+            cassette_overrides: BTreeMap::new(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             cuda: None,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -637,6 +641,9 @@ impl GgufPlan {
 pub(super) struct GgufTextWeights {
     mapping: MappedFile,
     tensors: Tensors,
+    arch: &'static str,
+    expert_count: usize,
+    cassette_overrides: BTreeMap<(u32, usize, usize), Vec<u8>>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     cuda: Option<GgufCuda>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -1086,15 +1093,20 @@ impl GgufTextWeights {
             return Err(bad(format!("bad GGUF expert {index} shape for {name}")));
         }
         let plane = bytes.len() / tensor.planes;
-        let payload = &bytes[index * plane..][..plane];
-        let factor = expert_scale(self.scale_bytes(name)?, index)?;
         let gate_up = name.ends_with(".w13_weight");
+        let part = usize::from(!gate_up);
+        let payload = self
+            .cassette_overrides
+            .get(&(id.layer, part, index))
+            .map(Vec::as_slice)
+            .unwrap_or(&bytes[index * plane..][..plane]);
+        let factor = expert_scale(self.scale_bytes(name)?, index)?;
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         let cuda_output = self.cuda.as_ref().and_then(|cuda| {
             cuda.expert(
                 &ExpertView {
                     id,
-                    part: usize::from(!gate_up),
+                    part,
                     kind: tensor.kind,
                     shape: [tensor.rows, tensor.columns],
                     bytes: payload,

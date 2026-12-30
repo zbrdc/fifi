@@ -2445,6 +2445,72 @@ impl GgufCuda {
         self.moe_heat.as_ref().map(StepMoeHeat::report)
     }
 
+    pub(in crate::family::inkling::inkling2) fn moe_heat_counts(
+        &self,
+    ) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        let heat = self.moe_heat.as_ref()?;
+        let attn = self.resident_attention.as_ref()?;
+        let layer_map: Vec<usize> = (0..self.routed_layers).collect();
+        crate::family::step::moe_heat_gpu::moe_heat_counts_from_map(
+            Some(heat),
+            &self.context,
+            attn.stream(),
+            &layer_map,
+        )
+    }
+
+    fn sync_for_cassette(&self, synced: &mut bool) -> Result<(), EngError> {
+        if !*synced {
+            if let Some(attn) = self.resident_attention.as_ref() {
+                attn.stream().synchronize()?;
+            }
+            crate::kernels::cuda::device_synchronize().map_err(|err| EngError::Backend {
+                operation: "inkling2_cassette_sync",
+                message: format!("CUDA synchronize failed for cassette swap: {err:?}"),
+            })?;
+            *synced = true;
+        }
+        Ok(())
+    }
+
+    pub(in crate::family::inkling::inkling2) fn read_cassette_slice(
+        &self,
+        id: ExpertId,
+        part: usize,
+        synced: &mut bool,
+        out: &mut [u8],
+    ) -> Result<bool, EngError> {
+        self.resident.borrow().read_cassette_slice(
+            &self.context,
+            id,
+            part,
+            self.experts_per_layer,
+            || self.sync_for_cassette(synced),
+            out,
+        )
+    }
+
+    pub(in crate::family::inkling::inkling2) fn write_cassette_slice(
+        &self,
+        id: ExpertId,
+        part: usize,
+        synced: &mut bool,
+        data: &[u8],
+    ) -> Result<bool, EngError> {
+        let wrote = self.resident.borrow().write_cassette_slice(
+            &self.context,
+            id,
+            part,
+            self.experts_per_layer,
+            || self.sync_for_cassette(synced),
+            data,
+        )?;
+        if let Some(bank) = self.cache.borrow_mut().get_mut(&id.layer) {
+            bank.invalidate_expert(id.expert);
+        }
+        Ok(wrote)
+    }
+
     pub(in crate::family::inkling::inkling2) fn moe_evict_report(&self) -> Option<MoeEvictReport> {
         self.moe_evict.as_ref().map(|ctrl| ctrl.borrow().report())
     }

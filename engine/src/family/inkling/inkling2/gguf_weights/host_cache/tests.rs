@@ -40,6 +40,9 @@ fn host_weight_cache_preserves_vector_order_and_row_contract() {
                 )
             })
             .collect(),
+        arch: "inkling2_loop",
+        expert_count: 1,
+        cassette_overrides: std::collections::BTreeMap::new(),
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         cuda: None,
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]

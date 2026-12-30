@@ -950,6 +950,34 @@ impl TokenStepper for CpuForward {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        match &self.weights {
+            super::cpu_weights::Weights::Gguf(weights) => weights.moe_heat_counts(),
+            _ => None,
+        }
+    }
+
+    fn apply_cassette_op(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        let outcome = match &mut self.weights {
+            super::cpu_weights::Weights::Gguf(weights) => weights.apply_cassette_op(op),
+            _ => crate::family::step::cassette::unsupported_outcome(),
+        };
+        if outcome.invalidated {
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            if let Some(token) = self.resident_token.as_mut() {
+                token.invalidate_graphs();
+            }
+            if let Some(s) = self.serve.as_mut() {
+                s.generation = s.generation.wrapping_add(1);
+            }
+        }
+        outcome
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         match &self.weights {
             super::cpu_weights::Weights::Gguf(weights) => weights.moe_evict_report(),
