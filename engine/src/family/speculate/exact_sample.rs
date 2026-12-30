@@ -1,14 +1,15 @@
 //! Counter-hash deterministic exact speculative rejection sampling.
 //!
 //! Random draws are pure functions of `(seed, abs_pos, case)` using SplitMix64 mixing of `seed`
-//! and `3 * abs_pos + case`, making every acceptance decision and residual draw invariant to
-//! batch size, row ordering, speculation depth, and prefix cache hits.
+//! and `3 * abs_pos + case`. Thus every acceptance decision and residual draw is invariant to batch
+//! size, row ordering, speculation depth, and prefix cache hits.
 //!
-//! Given target distribution `q` and draft distribution `p`, a proposed token `d` is accepted
-//! with probability `min(1, q(d) / p(d))` evaluated in log space. On the first rejection, a
-//! corrected token is sampled from the normalized residual distribution `max(q - alpha * p, 0)`
-//! with `alpha = exp(-5e-5)` (falling back to `q` if the residual mass is negligible), and any
-//! remaining draft positions after an end-of-sequence token are zeroed out.
+//! Given target distribution `q` and draft distribution `p`, the verifier accepts proposed token
+//! `d` with probability `min(1, q(d) / p(d))`. It evaluates that probability in log space. On the
+//! first rejection, it samples a corrected token from the normalized residual distribution
+//! `max(q - alpha * p, 0)`. That residual uses `alpha = exp(-5e-5)`. For negligible residual mass,
+//! the verifier falls back to `q`. The verifier sets any remaining draft positions after an
+//! end-of-sequence token to zero.
 
 use super::accept::Accepted;
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
     family::sampler::{SamplingParams, truncation_keep},
 };
 
-/// Residual damping factor `exp(-5e-5)` preventing total cancellation when `q` and `p` match.
+/// Residual damping factor `exp(-5e-5)` preventing total cancellation for equal `q` and `p`.
 const RESIDUAL_LOG_ALPHA: f64 = -5e-5;
 /// Minimum total residual mass before falling back cleanly to the target distribution `q`.
 const RESIDUAL_MIN_SUM: f64 = 1e-12;
@@ -62,9 +63,9 @@ pub(crate) enum DraftProb<'a> {
 /// Verdict of exact speculative rejection sampling on one draft row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RowVerdict {
-    /// True when the proposed draft token was accepted.
+    /// True for an accepted proposed draft token.
     pub(crate) accepted: bool,
-    /// Committed token: `draft` when accepted, or the residual draw when rejected.
+    /// Committed token: `draft` on acceptance, or the residual draw on rejection.
     pub(crate) token: u32,
     /// Acceptance probability `min(1, q(draft) / p(draft))` in `[0, 1]`.
     pub(crate) accept_prob: f64,
@@ -79,7 +80,7 @@ pub(crate) struct ChainVerdict {
     pub(crate) accepted_drafts: usize,
     /// Committed tokens in order: accepted drafts followed by the corrected or bonus token.
     pub(crate) tokens: Vec<u32>,
-    /// True when the last committed token triggered the caller's EOS predicate.
+    /// True for a last committed token triggering the caller's EOS predicate.
     pub(crate) stopped: bool,
     /// Per-row calibration metric `1 - sum(residual)` for each draft position (0.0 after EOS).
     pub(crate) row_overlaps: Vec<f64>,
@@ -265,8 +266,8 @@ pub(crate) fn verify_speculative_row(
     }
 }
 
-/// Builds the exact chain verdict from the device OneHot verifier's `(token, accepted)` rows.
-/// Row `i < drafts.len()` is a draft row; the last row is the bonus row. The rule stops at the
+/// Builds the exact chain verdict from the device OneHot verifier's `(token, accepted)` rows. Row
+/// `i < drafts.len()` is a draft row, and the last row is the bonus row. The rule stops at the
 /// first rejection, EOS, or output limit, exactly as [`verify_speculative_chain`] does.
 pub(crate) fn assemble_onehot_chain(
     rows: &[(u32, i32)],

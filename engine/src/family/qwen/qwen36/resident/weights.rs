@@ -2,10 +2,10 @@
 //!
 //! Non-expert matrices, plain norms, split convolutions, and the F32 router and shared gate become
 //! residents with `layers + 2` synchronizations. The 80 expert stacks (the gate and up projections
-//! stacked into one operand each, plus `down`) are read once with
-//! positioned reads into page-aligned anonymous pages and wrapped without a copy. They need no
-//! synchronization and no page pool, because every expert stays resident for the life of the
-//! engine. The embedding table stays in the checkpoint; the token start reads one row per token.
+//! stacked into one operand each, plus `down`) are read once with positioned reads. They go into
+//! page-aligned anonymous pages and are wrapped without a copy. They need no synchronization and no
+//! page pool, because every expert stays resident for the life of the engine. The embedding table
+//! stays in the checkpoint. The token start reads one row per token.
 
 use super::super::settings::{Activation, scale_pairing_error};
 use super::dense_stage::DenseStage;
@@ -120,7 +120,7 @@ impl Imported {
     fn plain(&mut self) -> Result<ExecutionTensor, EngError> {
         self.plain.next().ok_or_else(short_import)
     }
-    /// Fails when a queued tensor was not taken: the queue and take orders differ.
+    /// Fails for a queued tensor that was not taken: the queue and take orders differ.
     fn finish(mut self) -> Result<(), EngError> {
         if self.packed.next().is_some() || self.plain.next().is_some() {
             return Err(short_import());
@@ -314,7 +314,7 @@ pub(super) struct ExpertPages {
 pub(super) struct ExpertSlices {
     stacks: [SlicedWeight; 3],
     f32_scales: bool,
-    /// The staging reads of this engine, set once its placement is known.
+    /// The staging reads of this engine, set after its placement is known.
     staging: StagingReads,
 }
 
@@ -617,10 +617,10 @@ pub(super) struct ResidentWeights {
     pub(super) final_norm: ExecutionTensor,
     pub(super) layers: Vec<RLayer>,
     pub(super) consts: Consts,
-    /// The form of the attention KV cache: `F32` at import; the decoder
-    /// constructor sets `Q8` for a Q8 engine after the head-dimension check, and nothing mutates
-    /// it afterwards. `ResidentState::zero_with` reads it for every cache, and `check_step`
-    /// refuses a cache of another form.
+    /// The form of the attention KV cache is `F32` at import. The decoder constructor sets `Q8` for
+    /// a Q8 engine after the head-dimension check, and nothing mutates it afterwards.
+    /// `ResidentState::zero_with` reads it for every cache, and `check_step` refuses a cache of
+    /// another form.
     pub(super) kv: crate::family::qwen::qwen36::settings::KvDtype,
 }
 
@@ -835,12 +835,13 @@ impl ResidentWeights {
             .try_fold(0, |peak, slices| Ok(peak.max(slices.bytes(ckpt, count)?)))
     }
 
-    /// Converts the layer norms to `dtype` and evaluates them once: the input
-    /// and post-attention norm of every layer and the query and key norm of every attention layer
-    /// (100 tensors on the real model). One synchronization. The checkpoint stores these weights
-    /// in BF16, so the conversion from the F32 copies loses nothing. The final norm, the DeltaNet
-    /// weights, the router, and the shared gate stay F32. On error the weights may hold a mix, and
-    /// the caller drops the decoder.
+    /// Converts the layer norms to `dtype` and evaluates them once. This covers the input
+    /// and post-attention norm of every layer. It also covers the query and key norm of every
+    /// attention layer. On the real model, this is 100 tensors in total. One synchronization. The
+    /// checkpoint stores
+    /// these weights in BF16, so the conversion from the F32 copies loses nothing. The final norm,
+    /// the DeltaNet weights, the router, and the shared gate stay F32. On error the weights may
+    /// hold a mix, and the caller drops the decoder.
     pub(super) fn convert_norms(
         &mut self,
         kernels: &mut MlxKernels,
@@ -867,10 +868,10 @@ impl ResidentWeights {
         Ok(())
     }
 
-    /// Checks the scale pairing of the activation lever: every scale and bias of every packed
-    /// weight must have the dtype that matches `activation` (862 parts over 431 packed weights on
-    /// the real model). `settings::scale_pairing_error` owns the rule; a mismatched pair returns
-    /// `BadRequest` before the constructor changes anything else.
+    /// Checks the scale pairing of the activation lever. Every scale and bias of every packed
+    /// weight must have the dtype that matches `activation`. On the real model, this is 862 parts
+    /// over 431 packed weights. `settings::scale_pairing_error` owns the rule. A mismatched pair
+    /// returns `BadRequest` before the constructor changes anything else.
     pub(super) fn ensure_scale_pairing(&self, activation: Activation) -> Result<(), EngError> {
         let census = self.scale_census();
         match scale_pairing_error(
@@ -968,7 +969,7 @@ pub(super) struct ExpertDevicePlan {
     pub(super) device: DeviceBudget,
     pub(super) reserve: u64,
     pub(super) max_seqs: usize,
-    /// Stream the routed experts even when they fit (`FIFI_Q36_MLX_DISK_EXPERTS=1`).
+    /// Stream the routed experts whether or not they fit (`FIFI_Q36_MLX_DISK_EXPERTS=1`).
     pub(super) force_stream: bool,
 }
 

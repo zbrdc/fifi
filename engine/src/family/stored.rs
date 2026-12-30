@@ -831,8 +831,9 @@ pub(crate) fn widen_bf16_in_place(region: &mut [u8]) -> Result<(), EngError> {
     Ok(())
 }
 
-/// The stacked byte range of one role (`weight`, `scales`, or `biases`): the gate bytes then the
-/// up bytes of one expert slice, as ONE wrapped operand of both projections requires.
+/// The stacked byte range of one role (`weight`, `scales`, or `biases`). It holds the gate bytes
+/// then the up bytes of one expert slice. ONE wrapped operand of both projections requires
+/// that order.
 fn stacked_role(gate: &RoleRange, up: &RoleRange, offset: usize) -> Result<RoleRange, EngError> {
     if gate.dtype != up.dtype || gate.shape.get(2..) != up.shape.get(2..) {
         return Err(EngError::BadRequest(
@@ -857,9 +858,9 @@ fn stacked_role(gate: &RoleRange, up: &RoleRange, offset: usize) -> Result<RoleR
     })
 }
 
-/// Places the stacked gate/up stack of two layouts of the SAME expert count and quantization
-/// from `base`, a page multiple: every slice slot of every role holds the gate bytes then the up
-/// bytes of one expert, so the wrapped operand `[experts, rows_g + rows_u, cols]` serves both
+/// Places the stacked gate/up stack of two layouts of the SAME expert count and quantization from
+/// `base`, a page multiple. Every slice slot of every role holds the gate bytes then the up bytes
+/// of one expert. Thus the wrapped operand `[experts, rows_g + rows_u, cols]` serves both
 /// projections of one `gather_qmm` call.
 pub(crate) fn stacked_layout(
     gate: &StackLayout,
@@ -932,19 +933,19 @@ pub(crate) fn stacked_layout(
     })
 }
 
-/// The layouts of one stacked gate/up import: the two narrow stacks (the stored slice sizes)
-/// and the stacked target (the joined slots, optionally the widened form).
+/// The layouts of one stacked gate/up import. This struct holds the two narrow stacks (the stored
+/// slice sizes) and the stacked target (the joined slots, optionally the widened form).
 pub(crate) struct StackedLayouts<'a> {
     pub(crate) gate: &'a StackLayout,
     pub(crate) up: &'a StackLayout,
     pub(crate) stacked: &'a StackLayout,
 }
 
-/// Reads the gate and up expert slices of one layer into the slots of `wide` (a stacked layout of
-/// the two stacks, optionally the widened form). Every slice slot of every role holds the gate
-/// bytes then the up bytes of one expert. With `f32_scales` the scales and biases slots hold F32
-/// values: the narrow pair reads into the upper half of each slot and widens in place, which
-/// keeps the gate values before the up values.
+/// Reads the gate and up expert slices of one layer into the slots of `wide`. That target is a
+/// stacked layout of the two stacks, optionally in the widened form. Every slice slot of every role
+/// holds the gate bytes then the up bytes of one expert. With `f32_scales`, the scales and biases
+/// slots hold F32 values. The narrow pair reads into the upper half of each slot and widens in
+/// place. This keeps the gate values before the up values.
 pub(crate) fn read_stacked_into(
     ckpt: &StreamedCheckpoint,
     gate: &SlicedWeight,

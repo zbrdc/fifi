@@ -101,34 +101,35 @@ impl Bytes {
 pub(super) struct Consts {
     /// 0, the second operand of `logaddexp` (softplus).
     pub(super) zero: ExecutionTensor,
-    /// `key_dim * 1e-6`: the epsilon of the DeltaNet query and key norm against the sum of
-    /// squares. The chunked prefill keeps the square/sum/divide rule and reads this; the decode
-    /// step's fused form is the pair below.
+    /// `key_dim * 1e-6`: the epsilon of the DeltaNet query and key norm against the sum of squares.
+    /// The chunked prefill keeps the square/sum/divide rule and reads this value. The decode step's
+    /// fused form is the pair below.
     pub(super) qk_eps: ExecutionTensor,
     /// `sqrt(key_dim)`: the extra divisor of the DeltaNet query in the prefill rule.
     pub(super) sqrt_kd: ExecutionTensor,
     /// The query norm weight `[key_dim]` of the DeltaNet DECODE head norm: `1 / key_dim` per
     /// channel. `rms_norm(q, q_norm_w, 1e-6)` equals the host rule
-    /// `q / (sqrt(sum(q * q) + key_dim * 1e-6) * sqrt(key_dim))` exactly over the reals, in ONE
-    /// fused kernel instead of the square/sum/divide chain (the decode step is dispatch-bound,
-    /// so the chain's extra kernel launches cost more than the math they do).
+    /// `q / (sqrt(sum(q * q) + key_dim * 1e-6) * sqrt(key_dim))` exactly over the reals in ONE
+    /// fused kernel instead of the square/sum/divide chain. The decode step is dispatch-bound,
+    /// so the chain's extra kernel launches cost more than the math they do.
     pub(super) q_norm_w: ExecutionTensor,
     /// The key norm weight `[key_dim]` of the decode head norm: `1 / sqrt(key_dim)` per channel,
     /// so `rms_norm(k, k_norm_w, 1e-6)` equals `k / sqrt(sum(k * k) + key_dim * 1e-6)`.
     pub(super) k_norm_w: ExecutionTensor,
-    /// The dtype of the decode activations: the hidden state between blocks,
-    /// the inputs of the quantized matmuls, and the converted layer norms. `F32` at import; the
-    /// decoder constructor sets `Bf16` for a BF16 engine, and nothing mutates it afterwards.
+    /// The dtype of the decode activations: the hidden state between blocks, the inputs of the
+    /// quantized matmuls, and the converted layer norms. It is `F32` at import. The decoder
+    /// constructor sets `Bf16` for a BF16 engine, and nothing mutates it afterwards.
     pub(super) act: Dtype,
 }
 
 impl Consts {
-    /// The three trailing slots of the compiled delta closure: the softplus zero, then either
-    /// the `[kd]` norm weights (unfused) or the `qk_eps` and `sqrt_kd` scalars
-    /// (`Q36_FUSED_DECODE=1` with three taps, when the ONE `delta_middle` kernel replaces the
-    /// op sequence and the empty shape marks the mode for the key and the traced body). Both
-    /// arg builders (`compiled::delta_args`, `compile_gate::delta_seam_args`) must agree with
-    /// `delta::step_projected`, so the rule lives here once.
+    /// The three trailing slots of the compiled delta closure hold the softplus zero first. They
+    /// then hold either the `[kd]` norm weights (unfused) or the `qk_eps` and `sqrt_kd` scalars.
+    /// The scalar form applies to `Q36_FUSED_DECODE=1` with three taps. In that mode, the ONE
+    /// `delta_middle` kernel replaces the op sequence. The empty shape marks the mode for the key
+    /// and the traced body. Both arg builders (`compiled::delta_args`,
+    /// `compile_gate::delta_seam_args`) must agree with `delta::step_projected`, so the rule lives
+    /// here once.
     pub(super) fn middle_consts(&self, fused: bool) -> [&ExecutionTensor; 3] {
         if fused {
             [&self.zero, &self.qk_eps, &self.sqrt_kd]
@@ -179,15 +180,15 @@ impl Consts {
 }
 
 pub(in super::super) struct Ctx<'k> {
-    /// `kernels` is read by the sibling trace module's Mac-gated readback (the only field it
-    /// borrows), so it carries the module-group scope; `consts` and `compile` stay resident-only.
+    /// The sibling trace module's Mac-gated readback reads `kernels`, the only field it borrows.
+    /// Thus this field carries the module-group scope. `consts` and `compile` stay resident-only.
     pub(in super::super) kernels: &'k mut MlxKernels,
     pub(super) consts: &'k Consts,
-    /// `mlx_compile` on the DeltaNet and device-routed MoE decode steps:
-    /// the decoder's `qwen36.compile` setting, copied by `step::run`. `delta::step` and
-    /// `moe::step_device` run their compiled closure when it is true; every other block — the
-    /// attention layers, the head, the embedding, and every chunk of the chunked prefill, whose
-    /// shapes vary — ignores it and never compiles.
+    /// `mlx_compile` on the DeltaNet and device-routed MoE decode steps: the decoder's
+    /// `qwen36.compile` setting, copied by `step::run`. With this setting true, `delta::step`
+    /// and `moe::step_device` run their compiled closure. Every other block ignores the setting
+    /// and never compiles. This covers the attention layers, the head, the embedding, and every
+    /// chunk of the chunked prefill, whose shapes vary.
     pub(super) compile: bool,
 }
 

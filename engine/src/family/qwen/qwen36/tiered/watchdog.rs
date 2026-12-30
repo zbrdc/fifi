@@ -1,24 +1,20 @@
 //! The watchdog clamp of the tiered mailbox wait.
 //!
-//! WHAT: pure arithmetic that turns a requested CPU-server timeout into the
-//! pair (server timeout, device deadline) the tiered step runs with, clamped
-//! strictly below an assumed display-watchdog limit when the device reports
-//! one. WHY: a graph-captured `tiered_wait_add` kernel spins on host-mapped
-//! memory until the CPU server answers, and on a device whose display watchdog
-//! is on, a kernel that outruns the driver's unnamed limit is killed with the
-//! whole context — terminal — while the CUDA runtime exposes only the on/off
-//! boolean. So the device deadline is held a margin below the assumed limit,
-//! the server's own timeout fires first by a second margin, and where the
-//! arithmetic leaves no room the caller refuses the in-graph wait and falls
-//! back to the path without it. Both of our GPUs report no watchdog; the clamp
-//! ships anyway. Deterministic: no clock read, no device query — `watchdog_on`
-//! arrives as a parameter. This module is staged for the CUDA adapter of the
-//! mailbox.
+//! WHAT: pure arithmetic that turns a requested CPU-server timeout into the pair (server timeout,
+//! device deadline) that the tiered step runs with. For a device that reports a display watchdog,
+//! the arithmetic clamps the pair strictly below an assumed watchdog limit. WHY: a graph-captured
+//! `tiered_wait_add` kernel spins on host-mapped memory until the CPU server answers. On a device
+//! with its display watchdog on, the driver kills a kernel that outruns the unnamed limit.
+//! That kill ends the whole context (terminal), yet the CUDA runtime exposes only the on/off
+//! boolean. Thus the clamp holds the device deadline a margin below the assumed limit.
+//! The server's own timeout fires first by a second margin. Where the arithmetic leaves no room,
+//! the caller refuses the in-graph wait and falls back to the path without it. Both of our GPUs
+//! report no watchdog. The clamp ships anyway. Deterministic: no clock read and no device query —
+//! `watchdog_on` arrives as a parameter. This module is staged for the CUDA adapter of the mailbox.
 
-/// Longest time a kernel may run before the display watchdog kills it, ASSUMED
-/// when the watchdog is on (the runtime only says on or off). Milliseconds.
-/// WHY: the driver publishes no number, so a conservative guess below typical
-/// display limits is the only safe ceiling.
+/// Longest time a kernel may run before the display watchdog kills it, ASSUMED for an active
+/// watchdog (the runtime only says on or off). Milliseconds. WHY: the driver publishes no number,
+/// so a conservative guess below typical display limits is the only safe ceiling.
 pub const ASSUMED_WATCHDOG_MS: u64 = 2000;
 
 /// Distance kept below that limit, in milliseconds. WHY: the assumption can be
@@ -31,18 +27,17 @@ pub const WATCHDOG_MARGIN_MS: u64 = 500;
 /// last line of defence.
 pub const WAIT_MARGIN_MS: u64 = 1000;
 
-/// The smallest server-timeout CAP worth running with, in milliseconds. WHY: when
-/// the assumed watchdog limit leaves less than this for the server's timeout, the
-/// in-graph wait is refused ([`Refusal::NoRoom`]) and the caller falls back to
-/// the path without it. It applies to the cap, not to a request: a request below
-/// it is kept as asked, because the caller asked for it.
+/// The smallest server-timeout CAP worth running with, in milliseconds. WHY: for an assumed
+/// watchdog limit that leaves less than this for the server's timeout, the clamp refuses the
+/// in-graph wait ([`Refusal::NoRoom`]). The caller then falls back to the path without it. This
+/// minimum applies to the cap, not to a request. The clamp keeps a request below this minimum
+/// as asked, because the caller asked for it.
 pub const MIN_SERVER_TIMEOUT_MS: u64 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timeouts {
-    /// The CPU server's own timeout in milliseconds; it fires at least
-    /// `wait_margin_ms` before the device deadline, so the server's typed error
-    /// usually wins the race.
+    /// The CPU server's own timeout in milliseconds. It fires at least `wait_margin_ms` before the
+    /// device deadline, so the server's typed error usually wins the race.
     pub server_ms: u64,
     /// The `tiered_wait_add` deadline in milliseconds: how long the kernel
     /// spins before it sets `WAIT_TIMEOUT` and NaNs the row.
@@ -61,10 +56,9 @@ pub enum Refusal {
     },
 }
 
-/// WHY: attach-time code knows only the watchdog boolean and the requested
-/// server timeout, and this function turns them into the deadline pair without
-/// touching the device or the clock, so it can be reasoned about and tested on
-/// any host.
+/// WHY: attach-time code knows only the watchdog boolean and the requested server timeout. This
+/// function turns those inputs into the deadline pair without touching the device or the clock.
+/// As a result, it can be reasoned about and tested on any host.
 pub fn clamp_timeouts(requested_server_ms: u64, watchdog_on: bool) -> Result<Timeouts, Refusal> {
     clamp_with(Limits::DEFAULT, requested_server_ms, watchdog_on)
 }

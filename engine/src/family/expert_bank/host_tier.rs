@@ -1,21 +1,18 @@
 //! The host tier above the bank: an O_DIRECT ring and the LRU that governs
 //! the resident spare places.
 //!
-//! The bank's [`ReplaceOnMissLru`](policy::ReplaceOnMissLru) decides which
-//! expert a device SLOT holds; this module is the second, host-side level:
-//! which expert each resident host PLACE holds (the LRU here), and how a
-//! miss that no host place holds reaches RAM at all (the ring). The ring
-//! stages aligned spans of the pack straight into pinned host memory, so
-//! the kernel page cache never holds a second copy of expert bytes and the
-//! admission budget stays honest.
+//! The bank's [`ReplaceOnMissLru`](policy::ReplaceOnMissLru) decides which expert a device SLOT
+//! holds. This module is the second, host-side level. The LRU tracks which expert each resident
+//! host PLACE holds. The ring moves a miss that no host place holds into RAM. The ring stages
+//! aligned spans of the pack straight into pinned host memory. Thus the kernel page cache never
+//! holds a second copy of expert bytes, and the admission budget stays honest.
 //!
-//! The ring never allocates: the caller hands it the pinned slot memory
-//! (`cudaHostAlloc` on the CUDA path, leaked for the process lifetime like
-//! every other bank owner), because a plain-`alloc` buffer is neither
-//! pinned nor registered and an async H2D from it would not be truly
-//! async. Records are read as ALIGNED SPANS — offset rounded down, end
-//! rounded up to the sector — so files are never required to pad records;
-//! the exact bytes are then placed where the record layout wants them.
+//! The ring never allocates. The caller hands the ring the pinned slot memory (`cudaHostAlloc` on
+//! the CUDA path, leaked for the process lifetime like every other bank owner). The reason is
+//! that a plain-`alloc` buffer is neither pinned nor registered, so an async H2D from it would not
+//! be truly async. Records are read as ALIGNED SPANS, offset rounded down and end rounded up to
+//! the sector, so files are never required to pad records. The exact bytes are then placed
+//! where the record layout wants them.
 
 use std::cell::Cell;
 use std::fs::File;
@@ -32,15 +29,14 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-/// The alignment every direct read here is measured against: 4096, the
-/// atomic write unit of modern drives and the interface alignment NVMe and
-/// ext4 both accept.
+/// The alignment every direct read here is measured against is 4096. This value is the atomic write
+/// unit of modern drives and the interface alignment NVMe and ext4 both accept.
 pub(crate) const SECTOR: u64 = 4096;
 
-/// Environment switch for experimental opt-in `O_DIRECT` / `F_NOCACHE` on mutable Honeycomb and
-/// dormant-stage NVMe spill slabs (`0`/`false`/`off`/`no` explicit rollback, `1`/`true`/`on`/`yes`
-/// opt-in with runtime alignment discovery and structured buffered fallback, unset/`auto`
-/// default-off experimental).
+/// Environment switch for experimental opt-in `O_DIRECT` / `F_NOCACHE` on mutable Honeycomb
+/// and dormant-stage NVMe spill slabs. Values `0`/`false`/`off`/`no` select explicit rollback.
+/// Values `1`/`true`/`on`/`yes` opt in with runtime alignment discovery and structured buffered
+/// fallback. Unset or `auto` keeps the switch default-off and experimental.
 pub(crate) const HONEYCOMB_NVME_DIRECT_IO_VAR: &str = "FIFI_HONEYCOMB_NVME_DIRECT_IO";
 
 /// Linux `STATX_DIO_READ_ALIGN` mask bit (Linux 6.14+, `<linux/stat.h>`).
@@ -59,9 +55,9 @@ pub(crate) enum DirectIoEnvOverride {
 /// selection (`env_override.unwrap_or(qualified_default)`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HoneycombDirectIoPolicyInput {
-    /// True when executing on verified discrete-GPU Linux local-NVMe hardware (`!integrated`).
+    /// True on checked discrete-GPU Linux local-NVMe hardware (`!integrated`).
     pub(crate) hardware_qualified: bool,
-    /// True when `TierPlan` / `StepKvTierPlan` / host admission indicates active host-RAM pressure
+    /// True for `TierPlan` / `StepKvTierPlan` / host admission indicating active host-RAM pressure
     /// or non-trivial NVMe cold-tier spill where OS page-cache double-buffering harms headroom.
     pub(crate) host_pressure_or_nvme_spill: bool,
     /// Conservative automatic qualification gate (remains `false` until cold-page-cache A/B + C5
@@ -82,8 +78,8 @@ pub(crate) enum DirectIoRequest {
     /// Unset or `auto`: remains default-off experimental until independently qualified.
     #[default]
     DefaultOff,
-    /// Explicit opt-in (`1`/`true`/`on`/`yes`): probe filesystem direct-I/O alignment and fall
-    /// back cleanly to buffered I/O with a structured reason if unsupported.
+    /// Explicit opt-in (`1`/`true`/`on`/`yes`): probe filesystem direct-I/O alignment. On an
+    /// unsupported filesystem, fall back cleanly to buffered I/O with a structured reason.
     OptIn,
     /// Explicit rollback (`0`/`false`/`off`/`no`): force buffered I/O.
     ForceBuffered,
@@ -155,8 +151,9 @@ pub(crate) fn direct_io_request_from_raw(
 pub(crate) struct DirectIoAlignment {
     /// Required memory-buffer pointer alignment in bytes (`stx_dio_mem_align` or probed).
     pub(crate) mem_align_bytes: usize,
-    /// Required file-offset and transfer-length alignment for direct reads (`stx_dio_read_offset_align`
-    /// when reported by Linux 6.14+, otherwise `stx_dio_offset_align` or probed).
+    /// Required file-offset and transfer-length alignment for direct reads. Uses
+    /// `stx_dio_read_offset_align` as reported by Linux 6.14+, or else `stx_dio_offset_align` or a
+    /// probed value.
     pub(crate) read_offset_align_bytes: u64,
     /// Required file-offset and transfer-length alignment for direct writes (`stx_dio_offset_align`
     /// or probed).
@@ -216,9 +213,9 @@ pub(crate) fn align_up_checked_usize(n: usize, align: u64) -> Option<usize> {
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DirectIoAlignSource {
-    /// Reported directly by Linux `statx(STATX_DIOALIGN)` (and `STATX_DIO_READ_ALIGN` when set).
+    /// Reported directly by Linux `statx(STATX_DIOALIGN)` (and `STATX_DIO_READ_ALIGN` where set).
     StatxDioAlign,
-    /// Verified empirically via aligned probe write/read when `STATX_DIOALIGN` was unavailable.
+    /// Checked empirically via aligned probe write/read for unavailable `STATX_DIOALIGN`.
     ProbeVerified,
     /// Apple `F_NOCACHE` uncached descriptor (no strict Linux `O_DIRECT` alignment constraint).
     AppleNoCache,
@@ -274,8 +271,8 @@ impl DirectIoFallbackReason {
 
 /// Runtime direct-I/O capability and fallback report for a spill slab.
 ///
-/// `O_DIRECT` / `F_NOCACHE` bypasses the OS page cache only and **never** establishes durability;
-/// durable metadata/object commits still require explicit `sync_data` / `fsync_dir`.
+/// `O_DIRECT` / `F_NOCACHE` bypasses the OS page cache only and **never** establishes durability.
+/// Durable metadata/object commits still require explicit `sync_data` / `fsync_dir`.
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DirectIoProbeReport {
@@ -304,9 +301,9 @@ impl DirectIoProbeReport {
         }
     }
 
-    /// Emits a bounded, allowlist-compliant lifecycle trace event (and a single operator banner
-    /// line when `FIFI_HONEYCOMB_NVME_DIRECT_IO` was explicitly opted into) describing the active
-    /// or fallback NVMe spill I/O mode.
+    /// Emits a bounded, allowlist-compliant lifecycle trace event describing the active or fallback
+    /// NVMe spill I/O mode. For explicit opt-in via `FIFI_HONEYCOMB_NVME_DIRECT_IO`, also emits a
+    /// single operator banner line.
     pub(crate) fn emit_open_trace(
         &self,
         resource: &'static str,
@@ -444,8 +441,8 @@ impl AlignedIoBuffer {
         self.align
     }
 
-    /// Returns a `bytes`-long mutable slice whose start pointer is a multiple of `self.align`,
-    /// growing `self.raw` only when needed.
+    /// Returns a `bytes`-long mutable slice whose start pointer is a multiple of `self.align`.
+    /// Grows `self.raw` only as needed.
     pub(crate) fn window_mut(&mut self, bytes: usize) -> &mut [u8] {
         let align = self.align.max(1);
         let need = bytes.saturating_add(align.saturating_sub(1));
@@ -498,8 +495,9 @@ pub(crate) fn write_all_at_retry(file: &File, mut offset: u64, mut bytes: &[u8])
 /// Reads at least `min_bytes` (up to `buf.len()`) starting at `offset` via `pread`, retrying on
 /// `EINTR`.
 ///
-/// For direct I/O (`O_DIRECT`), callers supply an aligned buffer of length `>= min_bytes` and stop
-/// once `done >= min_bytes` so a short trailing file never loops into past-EOF unaligned reads.
+/// For direct I/O (`O_DIRECT`), callers supply an aligned buffer of length `>= min_bytes`.
+/// They stop after `done >= min_bytes` so a short trailing file never loops into past-EOF
+/// unaligned reads.
 #[cfg(unix)]
 pub(crate) fn read_at_least_retry(
     file: &File,
@@ -609,9 +607,9 @@ fn probe_direct_rw_candidate(
     matched && truncated_ok
 }
 
-/// Opens a direct-I/O handle on a freshly created, empty mutable spill slab at `path` when
-/// `request == DirectIoRequest::OptIn`, dynamically querying kernel alignment constraints and
-/// verifying them with a live write/readback probe before truncating back to 0.
+/// Opens a direct-I/O handle on a freshly created, empty mutable spill slab at `path` for
+/// `request == DirectIoRequest::OptIn`. Dynamically queries kernel alignment constraints. Checks
+/// those constraints with a live write/readback probe before truncating back to 0.
 ///
 /// Enforces fail-closed invariants before any write-probe:
 /// - `existing_fd` must be a regular file of length `0` (immutable checkpoints and populated slabs
@@ -619,7 +617,7 @@ fn probe_direct_rw_candidate(
 /// - The reopened `O_DIRECT` / `F_NOCACHE` descriptor must match `existing_fd`'s `(st_dev, st_ino)`
 ///   identity, closing path-swap TOCTOU races.
 ///
-/// Immutable checkpoint weight shards must never pass through this write-probe path; they use
+/// Immutable checkpoint weight shards must never pass through this write-probe path. They use
 /// read-only [`open_direct`].
 #[cfg(unix)]
 pub(crate) fn open_slab_direct_rw(
@@ -795,17 +793,15 @@ pub(crate) fn open_slab_direct_rw(
     }
 }
 
-/// The direct-read open flag comes from rustix's per-target tables:
-/// the numeric `O_DIRECT` value differs between Linux archs (x86_64
-/// 0o040000, aarch64 0o200000), so no literal is written here. The
-/// engine's CUDA paths are Linux-only, and this alias exists only for
-/// them.
+/// The direct-read open flag comes from rustix's per-target tables. The numeric `O_DIRECT` value
+/// differs between Linux archs (x86_64 0o040000, aarch64 0o200000), so no literal is written here.
+/// The engine's CUDA paths are Linux-only, and this alias exists only for them.
 #[cfg(target_os = "linux")]
 use rustix::fs::OFlags;
 
-/// The filesystem type holding `path`, by longest mount-point prefix of
-/// `/proc/self/mounts` — the name the refusal carries so an O_DIRECT
-/// rejection on tmpfs says tmpfs instead of a bare errno.
+/// The filesystem type holding `path`, found by longest mount-point prefix of
+/// `/proc/self/mounts`. The refusal carries this name so an O_DIRECT rejection on tmpfs says
+/// tmpfs instead of a bare errno.
 pub(crate) fn filesystem_of(path: &Path) -> Option<String> {
     let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
     let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -824,12 +820,11 @@ pub(crate) fn filesystem_of(path: &Path) -> Option<String> {
     best.map(|(_, fs_type)| fs_type)
 }
 
-/// Opens a pack file for direct reads and PROBES it with one aligned
-/// sector read, so a filesystem that silently refuses O_DIRECT (tmpfs
-/// answers EINVAL) is caught here, at open, with the path and the
-/// filesystem named — never mid-decode. Refusing is the only failure
-/// mode: the caller's plan falls to the next valid tier or stops, it
-/// never routes expert bytes through the page cache by accident.
+/// Opens a pack file for direct reads and PROBES it with one aligned sector read. Thus a filesystem
+/// that silently refuses O_DIRECT (tmpfs answers EINVAL) is caught here, at open, never mid-decode.
+/// The refusal names the path and the filesystem. Refusing is the only failure mode. The caller's
+/// plan falls to the next valid tier or stops. It never routes expert bytes through the page cache
+/// by accident.
 pub(crate) fn open_direct(path: &Path) -> io::Result<File> {
     #[cfg(target_os = "linux")]
     {
@@ -890,23 +885,21 @@ pub(crate) fn aligned_span(offset: u64, len: u64) -> (u64, u64) {
     (start, align_up_sector(offset + len) - start)
 }
 
-/// A pinned slot handle. Freed by [`ODirectRing::release`], which only the
-/// completion of the slot's recorded copy fence may call; never outlives
-/// the ring because it is only handed out by the ring's free list.
+/// A pinned slot handle. Freed by [`ODirectRing::release`], which only the completion of the slot's
+/// recorded copy fence may call. The handle never outlives the ring because only the ring's free
+/// list hands it out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Slot(pub(crate) usize);
 
-/// The copy-completion fence recorded at `begin_copy`. The ring stays
-/// CUDA-free: it only asks whether the copy has completed, so no caller
-/// promise can free a slot the device is still writing — the CUDA side
-/// implements this with an event query.
+/// The copy-completion fence recorded at `begin_copy`. The ring stays CUDA-free. It only asks
+/// whether the copy has completed, so no caller promise can free a slot the device is still
+/// writing. The CUDA side implements this with an event query.
 pub(crate) trait CopyFence: Send + Sync {
     fn is_complete(&self) -> bool;
 }
 
-/// The already-complete fence for the synchronous copy path in TESTS:
-/// production records a real fence (the CUDA event query); a
-/// always-complete default in shipped code would defeat the fence.
+/// The already-complete fence for the synchronous copy path in TESTS. Production records a real
+/// fence (the CUDA event query). An always-complete default in shipped code would defeat the fence.
 #[cfg(test)]
 pub(crate) struct ImmediateFence;
 #[cfg(test)]
@@ -920,27 +913,24 @@ impl CopyFence for ImmediateFence {
 enum SlotState {
     /// On the free list.
     Free,
-    /// Acquired; spans may be staged and the record assembled.
+    /// Acquired. Spans may be staged and the record assembled.
     Reading,
-    /// The record is complete and the H2D copy is in flight; the slot
-    /// returns to the free list only when the copy's event completes.
+    /// The record is complete and the H2D copy is in flight. The slot returns to the free list only
+    /// after the copy's event completes.
     Copying,
 }
 
-/// The O_DIRECT ring: `slots` slots of `slot_span` bytes each inside
-/// caller-pinned memory. A slot walks Free → Reading → Copying → Free with
-/// checked transitions: acquire hands out Free slots only, `stage_span`
-/// and `place` are refused outside Reading, `begin_copy` arms the H2D
-/// phase and records the slot's [`CopyFence`], and `release` frees the
-/// slot only when that fence reports completion — queried inside release,
-/// not promised by the caller. `abandon` returns a slot whose read failed,
-/// before anything was armed. Nothing here knows about layers, experts or
-/// record layouts; the pack reader owns that mapping.
+/// The O_DIRECT ring: `slots` slots of `slot_span` bytes each inside caller-pinned memory. A slot
+/// walks Free → Reading → Copying → Free with checked transitions. Acquire hands out Free slots
+/// only. `stage_span` and `place` are refused outside Reading. `begin_copy` arms the H2D phase
+/// and records the slot's [`CopyFence`]. `release` frees the slot only after that fence reports
+/// completion, queried inside release, not promised by the caller. `abandon` returns a slot
+/// whose read failed, before anything was armed. Nothing here knows about layers, experts,
+/// or record layouts. The pack reader owns that mapping.
 pub(crate) struct ODirectRing {
-    /// One sector-aligned span per slot, split at construction. `None`
-    /// while the span is ON LOAN to a read pool's outside-the-lock read
-    /// ([`Self::loan_span`]): the Option, not the type system, enforces the
-    /// one-reader-per-slot rule, so a double loan is a runtime error, never
+    /// One sector-aligned span per slot, split at construction. `None` while the span is ON LOAN to
+    /// a read pool's outside-the-lock read ([`Self::loan_span`]). The Option, not the type system,
+    /// enforces the one-reader-per-slot rule. Thus a double loan is a runtime error, never
     /// undefined behavior.
     slots_mem: Vec<Option<&'static mut [u8]>>,
     slot_span: NonZeroU64,
@@ -967,10 +957,9 @@ impl ODirectRing {
         self.slots_mem.into_iter().flatten().collect()
     }
 
-    /// Wraps `mem` — pinned by the caller — as `slots` slots of exactly
-    /// `slot_span` bytes. `slot_span` must cover the worst-case record plus
-    /// the worst-case staging spans the pack reader will issue (the reader
-    /// sizes it); records are never required to be padded.
+    /// Wraps `mem`, pinned by the caller, as `slots` slots of exactly `slot_span` bytes.
+    /// `slot_span` must cover the worst-case record plus the worst-case staging spans the pack
+    /// reader will issue. The reader sizes the span. Records are never required to be padded.
     pub(crate) fn new(
         slots: NonZeroUsize,
         slot_span: NonZeroU64,
@@ -1047,8 +1036,8 @@ impl ODirectRing {
         Ok(self.states[slot.0].get())
     }
 
-    /// Acquires the next free slot, in stream order; `None` when every
-    /// slot is in flight and the caller must wait for a copy completion.
+    /// Acquires the next free slot in stream order. Returns `None` with every slot in flight,
+    /// so the caller must wait for a copy completion.
     pub(crate) fn acquire(&mut self) -> Option<Slot> {
         let slot = Slot(self.free.pop()?);
         self.states[slot.0].set(SlotState::Reading);
@@ -1076,10 +1065,9 @@ impl ODirectRing {
         }
     }
 
-    /// Returns a slot to the free list — only the recorded fence's
-    /// completion frees it: `release` queries the fence itself, so a
-    /// caller's bare promise that the copy finished is not enough. An
-    /// incomplete fence leaves the slot in `Copying` for a later release.
+    /// Returns a slot to the free list. Only the recorded fence's completion frees the slot.
+    /// `release` queries the fence itself, so a caller's bare promise that the copy finished is not
+    /// enough. An incomplete fence leaves the slot in `Copying` for a later release.
     pub(crate) fn release(&mut self, slot: Slot) -> Result<(), String> {
         match self.state(slot) {
             Ok(SlotState::Copying) => {
@@ -1146,12 +1134,11 @@ impl ODirectRing {
         Ok(offset as usize..end as usize)
     }
 
-    /// Stages one aligned span of the file into the slot at `stage_offset`,
-    /// which must itself be sector-aligned so the buffer address matches
-    /// the read's alignment. `file_offset` and `len` are the EXACT wanted
-    /// bytes; the read covers their aligned span. Returns the offset of
-    /// the wanted bytes inside the staged span (`file_offset - span start`)
-    /// so the caller can `place` them without recomputing.
+    /// Stages one aligned span of the file into the slot at `stage_offset`, which must itself be
+    /// sector-aligned so the buffer address matches the read's alignment. `file_offset` and `len`
+    /// are the EXACT wanted bytes. The read covers their aligned span. Returns the offset of the
+    /// wanted bytes inside the staged span (`file_offset - span start`) so the caller can `place`
+    /// them without recomputing.
     pub(crate) fn stage_span(
         &mut self,
         file: &File,
@@ -1212,13 +1199,11 @@ impl ODirectRing {
         Ok(())
     }
 
-    /// The slot's span, exclusively, for a read issued OUTSIDE the ring
-    /// lock by a read pool. The slice is `'static` (the pinned memory is
-    /// process-static) and disjoint from every other slot by construction;
-    /// the loan makes the slot's span invisible to the ring's own methods
-    /// until [`Self::return_span`] puts it back, so a loaned span cannot
-    /// race the in-ring paths. Sound only while the caller owns the slot
-    /// (acquired, not yet released or abandoned).
+    /// The slot's span, exclusively, for a read issued OUTSIDE the ring lock by a read pool. The
+    /// slice is `'static` (the pinned memory is process-static) and disjoint from every other slot
+    /// by construction. The loan makes the slot's span invisible to the ring's own methods
+    /// until [`Self::return_span`] puts it back. Thus a loaned span cannot race the in-ring paths.
+    /// Sound only while the caller owns the slot (acquired, not yet released or abandoned).
     pub(crate) fn loan_span(&mut self, slot: Slot) -> Result<&'static mut [u8], String> {
         if self.state(slot)? != SlotState::Reading {
             return Err(format!(
@@ -1232,9 +1217,9 @@ impl ODirectRing {
             .ok_or_else(|| format!("ring: slot {}'s span is already on loan", slot.0))
     }
 
-    /// Puts a loaned span back. The slot's in-ring paths (place, copy,
-    /// window) refuse while the span is out, so the loan discipline is: loan,
-    /// read outside the lock, return, then assemble.
+    /// Puts a loaned span back. The slot's in-ring paths (place, copy, window) refuse
+    /// while the span is out. Thus the loan discipline is: loan, read outside the lock,
+    /// return, then assemble.
     pub(crate) fn return_span(
         &mut self,
         slot: Slot,
@@ -1259,12 +1244,10 @@ impl ODirectRing {
             .ok_or_else(|| format!("ring: slot {}'s span is on loan to an outside read", slot.0))
     }
 
-    /// The exact record bytes at `offset..offset+len` of the slot, for the
-    /// H2D staging copy. Valid in Reading (assembled) and Copying.
-    /// The slot's assembled record, mutable — while READING only. Once the
-    /// copy is armed the buffer feeds DMA, and a writer through `&mut`
-    /// could race it, so the Copying phase gets the read-only view instead
-    /// ([`Self::slot_window`]).
+    /// The exact record bytes at `offset..offset+len` of the slot, for the H2D staging copy. Valid
+    /// in Reading (assembled) and Copying. The slot's assembled record, mutable while READING only.
+    /// After the copy is armed, the buffer feeds DMA, and a writer through `&mut` could race it.
+    /// So the Copying phase gets the read-only view instead ([`Self::slot_window`]).
     pub(crate) fn slot_range(
         &mut self,
         slot: Slot,
@@ -1287,9 +1270,9 @@ impl ODirectRing {
         }
     }
 
-    /// The slot's record as a read-only view, for the Copying phase: the
-    /// H2D enqueue reads the buffer; nothing may write it again until the
-    /// fence completes and the slot returns to the free list.
+    /// The slot's record as a read-only view, for the Copying phase. The H2D enqueue reads the
+    /// buffer. Nothing may write the buffer again until the fence completes and the slot returns to
+    /// the free list.
     pub(crate) fn slot_window(&self, slot: Slot, offset: u64, len: u64) -> Result<&[u8], String> {
         match self.state(slot)? {
             SlotState::Copying => {
@@ -1310,31 +1293,29 @@ impl ODirectRing {
     }
 }
 
-/// Positional read into `buf` (pread semantics: the shared file offset is
-/// never touched), short at EOF: returns how many bytes were read before the
-/// file ended. The wanted-exactness check is the caller's, because only it
-/// knows which part of the aligned span is record and which is padding.
-/// The retry loop itself lives in `weights::expert_store` (shared with the
-/// expert record stores); this is a thin adapter over the shared handle.
+/// Positional read into `buf` (pread semantics: the shared file offset is never touched), short at
+/// EOF. Returns how many bytes were read before the file ended. The wanted-exactness check is the
+/// caller's, because only the caller knows which part of the aligned span is record and which is
+/// padding. The retry loop itself lives in `weights::expert_store` (shared with the expert record
+/// stores). This function is a thin adapter over the shared handle.
 fn pread_at_most(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     crate::weights::expert_store::pread_at_most(file, buf, offset)
 }
 
-/// The host tier's LRU over the resident spare places: per layer, which
-/// expert each host place holds. Stacked ABOVE the bank's
-/// [`ReplaceOnMissLru`](policy::ReplaceOnMissLru) — the same eviction
-/// discipline at the second level; the bank's slot-level LRU stays the
-/// inner one and is untouched.
+/// The host tier's LRU over the resident spare places: per layer, which expert each host place
+/// holds. Stacked ABOVE the bank's [`ReplaceOnMissLru`](policy::ReplaceOnMissLru), using the
+/// same eviction discipline at the second level. The bank's slot-level LRU stays the inner one
+/// and is untouched.
 ///
-/// Per layer, `places` experts are resident (zero places is a valid tier:
-/// every miss streams from disk and nothing is resident). `admit` returns
-/// a typed outcome carrying the freed PLACE; `note` refreshes.
+/// Per layer, `places` experts are resident. Zero places is a valid tier: every miss streams
+/// from disk and nothing is resident. `admit` returns a typed outcome carrying the freed PLACE.
+/// `note` refreshes.
 pub(crate) struct HostTierLru {
     per_layer: Vec<LayerTier>,
 }
 
-/// What an admission did: the expert was already resident, or it took a
-/// place — with that place's index and the expert it evicted, if any.
+/// What an admission did: the expert was already resident, or it took a place with that place's
+/// index and any evicted expert.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AdmitOutcome {
     AlreadyResident,
@@ -1342,8 +1323,8 @@ pub(crate) enum AdmitOutcome {
         place: usize,
         evicted: Option<u32>,
     },
-    /// The tier holds zero places — a valid ring-only tier where every
-    /// miss streams from disk; there is no place to take or evict.
+    /// The tier holds zero places, a valid ring-only tier where every miss streams from disk. There
+    /// is no place to take or evict.
     NoPlaces,
 }
 
@@ -1354,9 +1335,9 @@ struct LayerTier {
 }
 
 impl HostTierLru {
-    /// Fresh from a fill: `resident[layer]` lists the experts of that
-    /// layer's places, oldest first (the fill's popularity order, so the
-    /// head of `recency` is the coldest expert of the layer).
+    /// Fresh from a fill: `resident[layer]` lists the experts of that layer's places, oldest
+    /// first. This is the fill's popularity order, so the head of `recency` is the coldest expert
+    /// of the layer.
     pub(crate) fn from_fill(
         layers: usize,
         places_per_layer: usize,
@@ -1393,8 +1374,8 @@ impl HostTierLru {
         Ok(Self { per_layer })
     }
 
-    /// Refreshes an expert's recency; returns false when the expert is not
-    /// resident (a miss the host tier must stream through the ring).
+    /// Refreshes an expert's recency. Returns false for a non-resident expert (a miss the host tier
+    /// must stream through the ring).
     pub(crate) fn note(&mut self, layer: usize, expert: u32) -> bool {
         let Some(tier) = self.per_layer.get_mut(layer) else {
             return false;
@@ -1407,10 +1388,9 @@ impl HostTierLru {
         true
     }
 
-    /// Admits an expert to the layer. The outcome names what happened: an
-    /// already-resident expert is a no-op, and an admission carries the
-    /// freed place's index and the evicted expert, so the caller retires
-    /// the victim's bytes from the pinned store before the copy lands.
+    /// Admits an expert to the layer. The outcome names what happened. An already-resident expert
+    /// is a no-op. An admission carries the freed place's index and the evicted expert. Thus the
+    /// caller retires the victim's bytes from the pinned store before the copy lands.
     pub(crate) fn admit(&mut self, layer: usize, expert: u32) -> Result<AdmitOutcome, String> {
         let tier = self
             .per_layer

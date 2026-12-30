@@ -1,19 +1,19 @@
-//! The Mac gate tests of the compiled decode blocks: the warm-up, the compile scope, the program
-//! limit, the teardown clear, the tiny-model numerics of BOTH blocks, the seam wiring, and the
-//! operand refusals run with the plain suite; the real-checkpoint numerics, determinism,
-//! trace-count, snapshot-interop, and memory tests are `#[ignore]`d like their siblings.
+//! The Mac gate tests cover the compiled decode blocks. The plain suite runs warm-up, compile
+//! scope, program limit, teardown clear, tiny-model numerics of BOTH blocks, seam wiring,
+//! and operand refusals. The real-checkpoint numerics, determinism, trace-count, snapshot-interop,
+//! and memory tests are `#[ignore]`d like their siblings.
 //!
-//! Every test that introduces compiled programs zeroes the compile counters first (under the
-//! native test lock, which serializes the native tests of one process), which also zeroes the
-//! NATIVE closure-body counts: the traces a test reads are its own. The program registry needs
-//! no reset — it lives in each adapter context and dies with it.
+//! Every test that introduces compiled programs zeroes the compile counters first under the native
+//! test lock. That lock serializes the native tests of one process. Zeroing also clears the NATIVE
+//! closure-body counts, so the traces a test reads are its own. The program registry needs no reset
+//! — it lives in each adapter context and dies with it.
 //!
 //! | Variable | Meaning | Default |
 //! | --- | --- | --- |
 //! | `Q36_CKPT_DIR` | the pinned checkpoint directory (ignored tests) | required there |
 //! | `IDS_FILE` | the fifi render dump with the 919 prompt ids (ignored tests) | required there |
 //! | `REF_JSON` | the reference with the 3 `suffix_ids` and the token counts | required there |
-//! | `Q36_OUT_DIR` | the output directory; must not exist, created at the run | required there |
+//! | `Q36_OUT_DIR` | the output directory (must not exist, created at the run) | required there |
 //! | `Q36_ACTIVATION` | the decode activation dtype (`f32` or `bf16`) | `f32` |
 //!
 //! The exact Mac commands (placeholders only), one process per run, a fresh `Q36_OUT_DIR` each:
@@ -24,23 +24,22 @@
 //!   family::qwen::qwen36::resident::compile_gate -- --ignored --nocapture
 //! ```
 //!
-//! The fault-hook tests need `native-fault-qualification` and run each fault in a child process
-//! (a native failure is sticky for the whole process); the plain suite runs them through the
-//! feature set of the Mac mirror.
+//! The fault-hook tests need `native-fault-qualification` and run each fault in a child process. A
+//! native failure is sticky for the whole process. The plain suite runs them through the feature
+//! set of the Mac mirror.
 //!
-//! Mutation mapping: the warm-up patch is killed by
-//! `the_warm_up_traces_both_blocks_once_before_the_first_token`; the settings-ignored patch by
-//! `the_chunked_prefill_never_compiles_and_a_one_token_step_does`; the executor-ignores-rules patch
-//! by `rules_with_compile_true_warm_the_decoder_at_open`; the start-passes-false patch by the
-//! `start` rules test; the limit patch by
+//! Mutation mapping. `the_warm_up_traces_both_blocks_once_before_the_first_token` kills the warm-up
+//! patch. `the_chunked_prefill_never_compiles_and_a_one_token_step_does` kills the settings-ignored
+//! patch. `rules_with_compile_true_warm_the_decoder_at_open` kills the executor-ignores-rules
+//! patch. The `start` rules test kills the start-passes-false patch.
 //! `the_sixth_distinct_compiled_program_is_refused_before_any_native_call` and the Linux registry
-//! test; the teardown-clear patch by `dropping_the_adapter_clears_the_compile_cache`; the eps patch
-//! and the seam `eps_bits: 0` patch by `compiled_and_uncompiled_deltanet_blocks_agree_in_f32_tiny`
-//! and `two_eps_values_and_two_activation_dtypes_trace_distinct_programs`; the clamp patch
-//! (`experts - 2`) by the expert-`E-1` case of
-//! `compiled_and_uncompiled_moe_blocks_agree_in_f32_tiny`; the biasless-check patch and the
-//! plan-limit patch by the Linux `compile_plan` tests; the F32-operand patch by
-//! `the_compiled_delta_block_refuses_non_f32_operands`.
+//! test kill the limit patch. `dropping_the_adapter_clears_the_compile_cache` kills the
+//! teardown-clear patch. `compiled_and_uncompiled_deltanet_blocks_agree_in_f32_tiny`
+//! and `two_eps_values_and_two_activation_dtypes_trace_distinct_programs` kill the eps patch
+//! and the seam `eps_bits: 0` patch. The expert-`E-1` case of
+//! `compiled_and_uncompiled_moe_blocks_agree_in_f32_tiny` kills the clamp patch (`experts - 2`).
+//! The Linux `compile_plan` tests kill the biasless-check patch and the plan-limit patch.
+//! `the_compiled_delta_block_refuses_non_f32_operands` kills the F32-operand patch.
 
 use super::compile_logits::compare_logit_rows;
 use super::compiled;
@@ -89,9 +88,9 @@ fn argmax_lowest(row: &[f32]) -> u32 {
     best as u32
 }
 
-/// Zeroes the compile counters, the stored ones and the native closure-body counts. Every test
-/// of this module that introduces compiled programs starts here, under the native test lock;
-/// the program registry needs no reset because it lives in each adapter context.
+/// Zeroes the compile counters: the stored counters and the native closure-body counts. Every test
+/// of this module that introduces compiled programs starts here under the native test lock. The
+/// program registry needs no reset because it lives in each adapter context.
 fn reset_compile_state() {
     compile_stats::reset();
 }
@@ -104,9 +103,9 @@ fn tiny_host() -> (crate::weights::StreamedCheckpoint, HostWeights) {
     (ckpt, host)
 }
 
-/// The zero inputs of one DeltaNet block: `x` `[1, H]` in the activation dtype of `decoder`, the
-/// zero recurrent state, and the zero convolution ring of its first DeltaNet layer, imported
-/// with one synchronization.
+/// The zero inputs of one DeltaNet block, imported with one synchronization. The inputs hold `x`
+/// `[1, H]` in the activation dtype of `decoder` and the zero recurrent state. The inputs also hold
+/// the zero convolution ring of its first DeltaNet layer.
 fn zero_delta_inputs(
     kernels: &mut MlxKernels,
     shape: &HostShape,
@@ -204,9 +203,9 @@ fn first_moe_norm(weights: &super::weights::ResidentWeights) -> Result<&Executio
         .ok_or_else(|| EngError::BadRequest("no layer".into()))
 }
 
-/// The seam arguments of one compiled DeltaNet step on `w`, with an explicit epsilon and
-/// activation dtype: the direct seam calls below drive both fields, which the decoder's own
-/// path always takes from the model shape. `inputs` is the (x, rec, ring) triple.
+/// The seam arguments of one compiled DeltaNet step on `w`, with an explicit epsilon and activation
+/// dtype. The direct seam calls below drive both fields. The decoder's own path always takes both
+/// fields from the model shape. `inputs` is the (x, rec, ring) triple.
 fn delta_seam_args<'a>(
     shape: &HostShape,
     w: &'a RDelta,
@@ -595,8 +594,8 @@ fn compiled_delta_rows_refuse_invalid_operands_before_admission_tiny() {
     reset_compile_state();
 }
 
-/// A one-tap ring may alias the full projection backing. Keep multirow shapes on solo until
-/// a private-allocation operation is qualified; legacy B1 remains supported in both dtypes.
+/// A one-tap ring may alias the full projection backing. Keep multirow shapes on solo until a
+/// private-allocation operation is qualified. Legacy B1 remains supported in both dtypes.
 #[test]
 fn compiled_delta_rows_refuse_one_tap_but_keep_solo_tiny() {
     let _serial = crate::native_test_lock();
@@ -689,11 +688,11 @@ fn compiled_delta_rows_refuse_one_tap_but_keep_solo_tiny() {
     reset_compile_state();
 }
 
-/// The load-time warm-up traces both blocks exactly once, BEFORE the first token: a loaded
-/// decoder with `compile = true` holds one trace per block kind in the production counters, and
-/// the first decode step of a request replays the compiled program instead of tracing one.
-/// Mutation check (the warm-up-skipped patch): with the warm-up removed, both counters read
-/// zero traces here and the test fails.
+/// The load-time warm-up traces both blocks exactly once, BEFORE the first token. A loaded decoder
+/// with `compile = true` holds one trace per block kind in the production counters. The first
+/// decode step of a request replays the compiled program instead of tracing one. Mutation check
+/// (the warm-up-skipped patch): with the warm-up removed, both counters read zero traces here
+/// and the test fails.
 #[test]
 fn the_warm_up_traces_every_block_kind_once_before_the_first_token() {
     let _serial = crate::native_test_lock();
@@ -743,10 +742,10 @@ fn the_warm_up_traces_every_block_kind_once_before_the_first_token() {
     reset_compile_state();
 }
 
-/// The compile scope: a chunked prefill NEVER compiles (the chunk shapes vary), and the one-token
-/// decode step DOES when the setting is on. Mutation check (the settings-ignored patch): with the
-/// flag ignored, the single-token step leaves the counters where the chunk left them and the last
-/// two asserts fail.
+/// The compile scope: a chunked prefill NEVER compiles because chunk shapes vary. With the setting
+/// on, the one-token decode step DOES compile. Mutation check (the settings-ignored patch): with
+/// the flag ignored, the single-token step leaves the counters where the chunk left them. The last
+/// two asserts then fail.
 #[test]
 fn the_chunked_prefill_never_compiles_and_a_one_token_step_does() {
     let _serial = crate::native_test_lock();
@@ -812,14 +811,14 @@ fn the_chunked_prefill_never_compiles_and_a_one_token_step_does() {
     reset_compile_state();
 }
 
-/// The adapter teardown clears the calling thread's MLX compile cache and the test sees the MLX
-/// SIDE of it, not only the Rust counter: after the drop, a second adapter on the same thread runs
-/// the same program key, and if the clear had not emptied the thread-local cache the call would be
-/// a cache HIT — no closure-body entry. The retrace (the native trace count rising again) proves
-/// the cache was emptied. Mutation check (the cache-clear-removed patch): the Rust clear count
-/// stays at zero and the second adapter's first call is a hit, so both asserts fail. The ORDER of
-/// the clear against the stream release is not observable by any test: no query exposes it, and the
-/// teardown order is documented in `kernels/mlx/native.rs` (`Context::drop`).
+/// The adapter teardown clears the calling thread's MLX compile cache. The test sees the MLX SIDE
+/// of the clear, not only the Rust counter. After the drop, a second adapter on the same thread
+/// runs the same program key. An unemptied thread-local cache would turn that call into a cache HIT
+/// with no closure-body entry. The retrace (the native trace count rising again) proves the clear
+/// emptied the cache. Mutation check (the cache-clear-removed patch): the Rust clear count stays at
+/// zero and the second adapter's first call is a hit. Thus both asserts fail. The ORDER of the
+/// clear against the stream release is not observable by any test because no query exposes it.
+/// `kernels/mlx/native.rs` (`Context::drop`) documents the teardown order.
 #[test]
 fn dropping_the_adapter_clears_the_compile_cache() {
     let _serial = crate::native_test_lock();
@@ -870,12 +869,12 @@ fn dropping_the_adapter_clears_the_compile_cache() {
     reset_compile_state();
 }
 
-/// The program limit of one adapter context: eight seam calls with eight distinct epsilon
-/// constants register eight programs of THIS adapter, and a call whose key is a NINTH distinct
-/// one is refused with `BadRequest` BEFORE any native call, so the counters do not move. The
-/// portable registry logic carries its own Linux test; this one runs the refusal through the
-/// real seam. Mutation check (the registry-limit patch): with the limit raised to 9, the
-/// ninth call succeeds and the `unwrap_err` fails.
+/// The program limit of one adapter context holds eight programs. Eight seam calls with eight
+/// distinct epsilon constants register eight programs of THIS adapter. A call with a NINTH distinct
+/// key is refused with `BadRequest` BEFORE any native call, so the counters do not move. The
+/// portable registry logic carries its own Linux test. This test runs the refusal through the real
+/// seam. Mutation check (the registry-limit patch): with the limit raised to 9, the ninth call
+/// succeeds and `unwrap_err` fails.
 #[test]
 fn the_ninth_distinct_compiled_program_is_refused_before_any_native_call() {
     let _serial = crate::native_test_lock();
@@ -940,11 +939,11 @@ fn the_ninth_distinct_compiled_program_is_refused_before_any_native_call() {
     reset_compile_state();
 }
 
-/// Compiled-block numerics on the TINY model, DeltaNet half, plain suite: the compiled and
-/// the uncompiled DeltaNet block on the same random inputs agree to at most 5e-5 in every
-/// output, with equal shapes and dtypes. Mutation check (the eps-baked-wrong patch: the delta
-/// closure reads sqrt_kd where qk_eps belongs, or the seam bakes `eps_bits: 0`): the RMS norm
-/// epsilon of the closure no longer matches the uncompiled step and the 5e-5 bound fails.
+/// Compiled-block numerics on the TINY model, DeltaNet half, plain suite. On the same random
+/// inputs, the compiled and uncompiled DeltaNet blocks agree to at most 5e-5 in every output. Both
+/// blocks produce equal shapes and dtypes. Mutation check (the eps-baked-wrong patch): the delta
+/// closure reads sqrt_kd where qk_eps belongs, or the seam bakes `eps_bits: 0`. The RMS norm
+/// epsilon of the closure then no longer matches the uncompiled step, so the 5e-5 bound fails.
 #[test]
 fn compiled_and_uncompiled_deltanet_blocks_agree_in_f32_tiny() {
     let _serial = crate::native_test_lock();
@@ -974,11 +973,12 @@ fn compiled_and_uncompiled_deltanet_blocks_agree_in_f32_tiny() {
     reset_compile_state();
 }
 
-/// The attention half of the tiny-model gate, plain suite: `attn::step` through the compiled
-/// pre-RoPE closure (the whole compiled path: closure, eager RoPE, shared tail) agrees with the
-/// eager step — the layer output within 5e-5 in F32 at every position of a growing cache — and
-/// the compiled step counts one compiled call per layer. The two arms advance two caches that
-/// share no buffer, so the in-place append of one arm never feeds the other.
+/// The attention half of the tiny-model gate runs in the plain suite. `attn::step` uses the
+/// compiled pre-RoPE closure and agrees with the eager step. The whole compiled path runs the
+/// closure, eager RoPE, and shared tail.
+/// The layer output stays within 5e-5 in F32 at every position of a growing cache. The compiled
+/// step counts one compiled call per layer. The two arms advance two caches that share no buffer,
+/// so the in-place append of one arm never feeds the other.
 #[test]
 fn compiled_and_uncompiled_attention_blocks_agree_in_f32_tiny() {
     let _serial = crate::native_test_lock();
@@ -1062,12 +1062,12 @@ fn compiled_and_uncompiled_attention_blocks_agree_in_f32_tiny() {
     reset_compile_state();
 }
 
-/// The MoE half of the tiny-model gate, plain suite: the compiled and the uncompiled
-/// device-routed MoE block agree — the output within 5e-5, the ids EXACTLY equal, the gates and
-/// the health within 5e-5. Two inputs: a random row, and a row built to route to expert
-/// `E - 1`, the LAST expert, so the ONE clamp of the expert ids is observable: with the clamp
-/// bound at `E - 2` (the mutation) the top id becomes `E - 2`, the ids differ, and the gathered
-/// experts differ, so the id assert and the output bound both fail.
+/// The MoE half of the tiny-model gate runs in the plain suite. The compiled and uncompiled
+/// device-routed MoE blocks agree: output within 5e-5, ids EXACTLY equal, and gates and health
+/// within 5e-5. The test uses two inputs: a random row and a row routed to expert `E - 1`, the LAST
+/// expert. That second row makes the ONE clamp of the expert ids observable. With the clamp bound
+/// at `E - 2` (the mutation), the top id becomes `E - 2`. The ids and gathered experts then differ,
+/// so the id assert and the output bound both fail.
 #[test]
 fn compiled_and_uncompiled_moe_blocks_agree_in_f32_tiny() {
     let _serial = crate::native_test_lock();
@@ -1193,9 +1193,9 @@ fn compiled_and_uncompiled_moe_blocks_agree_in_f32_tiny() {
     reset_compile_state();
 }
 
-/// The rules of the executor carry the setting: `Q36Rules { compile: true }` through the
-/// `from_parts` path of `Q36Executor::open` admits the model and warms exactly one program per
-/// block kind before the first token, and `compile: false` warms nothing. Mutation check (the
+/// The rules of the executor carry the setting. `Q36Rules { compile: true }` through the
+/// `from_parts` path of `Q36Executor::open` admits the model. It warms exactly one program per
+/// block kind before the first token. `compile: false` warms nothing. Mutation check (the
 /// executor-ignores-rules patch): the `true` row warms nothing and the trace asserts fail.
 #[test]
 fn rules_with_compile_true_warm_the_decoder_at_open() {
@@ -1649,12 +1649,12 @@ fn compiled_moe_refuses_unsupported_batches_before_admission_tiny() {
     reset_compile_state();
 }
 
-/// The seam wiring of the cache key: two epsilon values and the two activation dtypes give FOUR
-/// distinct programs — distinct `fun_id`s in the counters and four native closure-body entries
-/// (each new key misses the MLX cache and traces). Mutation checks: with `eps_bits` hard-coded to 0
-/// the two epsilons share one id and the second call is a cache hit, so both the id count and the
-/// native trace count stay at two per dtype; with the activation dtype dropped from the key the F32
-/// and BF16 rows share ids the same way.
+/// The seam wiring of the cache key uses two epsilon values and two activation dtypes to give FOUR
+/// distinct programs. The four programs give distinct `fun_id`s in the counters and four native
+/// closure-body entries. Each new key misses the MLX cache and traces. Mutation checks: with
+/// `eps_bits` hard-coded to 0, the two epsilons share one id and the second call is a cache hit.
+/// Thus both the id count and the native trace count stay at two per dtype. With the activation
+/// dtype dropped from the key, the F32 and BF16 rows share ids the same way.
 #[test]
 fn two_eps_values_and_two_activation_dtypes_trace_distinct_programs() {
     let _serial = crate::native_test_lock();
@@ -1727,12 +1727,12 @@ fn two_eps_values_and_two_activation_dtypes_trace_distinct_programs() {
     reset_compile_state();
 }
 
-/// The operand refusals, through the real seam, all `BadRequest` BEFORE any native call (the
-/// stored call counter stays empty): an activation dtype the adapter does not take, a layer
-/// input that does not carry the activation dtype, and a BF16 recurrent state on an adapter
-/// that allows BF16 — the seam still requires F32 there, like the uncompiled `gated_delta`.
-/// Mutation check (the F32-operand-check patch): the BF16-state row runs without the refusal,
-/// the call counter moves, and the last assert fails.
+/// Through the real seam, three operand refusals return `BadRequest` BEFORE any native call,
+/// leaving the stored call counter empty. The first case is an activation dtype the adapter does
+/// not take. The second case is a layer input without the activation dtype. The third case is a
+/// BF16 recurrent state on an adapter that allows BF16. The seam still requires F32 for that state,
+/// like the uncompiled `gated_delta`. Mutation check (the F32-operand-check patch): the BF16-state
+/// row runs without the refusal, the call counter moves, and the last assert fails.
 #[test]
 fn the_compiled_delta_block_refuses_wrong_operands_before_any_native_call() {
     let _serial = crate::native_test_lock();
@@ -1827,10 +1827,10 @@ fn the_compiled_delta_block_refuses_wrong_operands_before_any_native_call() {
     reset_compile_state();
 }
 
-/// The weight-shape refusals, through the real seam, `BadRequest` before admission: a delta
-/// projection whose logical shape disagrees with the block dimensions, and an expert stack
-/// that does not hold the baked expert count. Mutation check: with the logical-shape checks
-/// removed the calls run and the call counter moves, so the last assert fails.
+/// Through the real seam, two weight-shape refusals return `BadRequest` before admission. The first
+/// is a delta projection whose logical shape disagrees with the block dimensions. The second is an
+/// expert stack that does not hold the baked expert count. Mutation check: with the logical-shape
+/// checks removed, the calls run and the call counter moves. The last assert then fails.
 #[test]
 fn the_compiled_blocks_refuse_inconsistent_weight_shapes_before_admission() {
     let _serial = crate::native_test_lock();
@@ -1923,10 +1923,10 @@ fn the_compiled_blocks_refuse_inconsistent_weight_shapes_before_admission() {
     reset_compile_state();
 }
 
-/// The host-routed decoder: its DeltaNet blocks compile (their step ignores the routing),
-/// its MoE blocks NEVER do — the warm-up plans no MoE program and a one-token step leaves
-/// the MoE counters untouched. Mutation check (a compile branch added to `moe::step`): the
-/// MoE call counter moves after the step and the last assert fails.
+/// In the host-routed decoder, DeltaNet blocks compile because their step ignores the routing. Its
+/// MoE blocks NEVER compile. The warm-up plans no MoE program, and a one-token step leaves the MoE
+/// counters untouched. Mutation check (a compile branch added to `moe::step`): the MoE call counter
+/// moves after the step and the last assert fails.
 #[test]
 fn a_host_routed_decoder_compiles_its_delta_blocks_and_never_its_moe_blocks() {
     let _serial = crate::native_test_lock();
@@ -2008,8 +2008,8 @@ fn out_dir() -> std::path::PathBuf {
 /// The readback rows of one block run: out, rec, and ring.
 type BlockRows = (Vec<f32>, Vec<f32>, Vec<f32>);
 
-/// Runs one DeltaNet block — uncompiled through `delta::step` and compiled through the seam — on
-/// the SAME random inputs and returns the six readback rows (out, rec, ring per run).
+/// Runs one DeltaNet block on the SAME random inputs, uncompiled through `delta::step` and compiled
+/// through the seam. Returns the six readback rows (out, rec, ring per run).
 fn deltanet_block_pair(
     decoder: &mut ResidentDecoder<'_>,
     activation: Activation,
@@ -2135,10 +2135,10 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0f32, f32::max)
 }
 
-/// F32 numerics: the compiled and the uncompiled DeltaNet block on the same random inputs agree to
-/// at most 5e-5 in every output (the measured F32 bound of the measurement runs: the logits of 8
-/// greedy steps differ by at most 4.8e-5), with equal shapes and dtypes. The fusion reorders float
-/// operations; it does not change the math.
+/// F32 numerics: on the same random inputs, the compiled and uncompiled DeltaNet blocks agree to
+/// at most 5e-5 in every output. This limit matches the measured F32 bound of the measurement
+/// runs: the logits of 8 greedy steps differ by at most 4.8e-5. Both blocks produce equal shapes
+/// and dtypes. The fusion reorders float operations. It does not change the math.
 #[test]
 #[ignore = "needs the real checkpoint on the Mac; run with --ignored, Q36_ACTIVATION unset"]
 fn compiled_and_uncompiled_deltanet_blocks_agree_in_f32() {
@@ -2208,18 +2208,19 @@ fn compiled_and_uncompiled_deltanet_blocks_agree_in_f32() {
     reset_compile_state();
 }
 
-/// BF16 numerics: the format-level result, through `compare_logit_rows`. NO elementwise BF16 bound
-/// is claimed on the block output: the out projection sums `vh * vd` (2048 on the real model)
-/// products, so an element that lands near zero by CANCELLATION can differ by many BF16 ulps *of
-/// itself* while both paths are valid roundings of the same F32 value — a `max(|a|, |b|) * 2^-7`
-/// bound on every element is not derived and would false-fail. What the format level guarantees and
-/// this test asserts: the greedy choice is the same (the top-1 entry of the row is equal), and the
-/// probability mass behind it agrees — with every logit within about one BF16 ulp (2^-7 relative)
-/// of its partner, `|ln(p_i/q_i)| <= 2 * max|a - b| <= 2 * 2^-7 * max|row|`, so the per-row KL
-/// divergence stays far below the 2^-2 headroom asserted here (cancelling elements carry only their
-/// own small probability mass). The elementwise maxima of out, rec, and ring are printed as
-/// information, not asserted: the F32 state under BF16 operands carries the same cancellation
-/// caveat, so its bound is stated against the row scale, not the element.
+/// BF16 numerics: the format-level result, through `compare_logit_rows`. This test claims NO
+/// elementwise BF16 bound on the block output. The out projection sums `vh * vd` (2048 on the real
+/// model) products. An element near zero by CANCELLATION can thus differ by many BF16 ulps *of
+/// itself*. Both paths remain valid roundings of the same F32 value. A `max(|a|, |b|) * 2^-7` bound
+/// on every element is not derived and would false-fail. The format level guarantees two properties
+/// that this test asserts. First, the greedy choice is the same (the top-1 entry of the row is
+/// equal). Second, the probability mass behind it agrees: every logit lies within about one BF16
+/// ulp (2^-7 relative) of its partner. That gives
+/// `|ln(p_i/q_i)| <= 2 * max|a - b| <= 2 * 2^-7 * max|row|`. Thus the per-row KL divergence stays
+/// far below the 2^-2 headroom asserted here, because cancelling elements carry only their own
+/// small probability mass. The test prints the elementwise maxima of out, rec, and ring
+/// as information, not assertions. The F32 state under BF16 operands carries the same cancellation
+/// caveat, so its bound is against the row scale, not the element.
 #[test]
 #[ignore = "needs the real checkpoint on the Mac; run with --ignored and Q36_ACTIVATION=bf16"]
 fn compiled_and_uncompiled_deltanet_blocks_agree_at_the_bf16_format_level() {
@@ -2420,10 +2421,10 @@ fn two_compiled_runs_of_the_same_steps_return_identical_logit_bits() {
 }
 
 /// Trace count: 2,000 compiled decode steps add NO trace after the first token. The trace counts
-/// are the NATIVE closure-body counts: a body entry means MLX traced (or returned the uncompiled
-/// function), so a silent retrace under the same Rust key — a shape or dtype drift,
-/// `MLX_DISABLE_COMPILE`, a second thread's own cache — would raise `traces` and fail this test,
-/// not pass vacuously.
+/// are the NATIVE closure-body counts. A body entry means MLX traced or returned the uncompiled
+/// function. Thus a silent retrace under the same Rust key raises `traces` and fails this test
+/// instead of passing vacuously. Causes include a shape or dtype drift, `MLX_DISABLE_COMPILE`, or a
+/// second thread's own cache.
 #[test]
 #[ignore = "needs the real checkpoint on the Mac; run with --ignored (about a minute of decode)"]
 fn two_thousand_compiled_decode_steps_add_no_trace_after_the_first_token() {
@@ -2498,12 +2499,12 @@ fn two_thousand_compiled_decode_steps_add_no_trace_after_the_first_token() {
     reset_compile_state();
 }
 
-/// Snapshot interop: a snapshot taken after compiled steps restores and the decode continues
-/// UNCOMPILED with the same greedy tokens. The ownership rule of the adapter (the arrays of one
-/// owner stay inside that owner's decoder) keeps a cross-adapter restore impossible by design, so
-/// the uncompiled decoder is THIS decoder with the setting off — the honest reading of "an
+/// Snapshot interop: a snapshot taken after compiled steps restores, and decode continues
+/// UNCOMPILED with the same greedy tokens. The adapter ownership rule keeps arrays of one owner
+/// inside that owner's decoder. That rule makes a cross-adapter restore impossible by design.
+/// Thus the uncompiled decoder is THIS decoder with the setting off, the honest reading of "an
 /// UNCOMPILED decoder". A second, fully uncompiled decoder replays the same prefix and continues in
-/// parallel: the two greedy token chains of the 16 suffix steps must be equal.
+/// parallel. The two greedy token chains of the 16 suffix steps must be equal.
 #[test]
 #[ignore = "needs the real checkpoint on the Mac; run with --ignored and Q36_ACTIVATION unset"]
 fn a_snapshot_after_compiled_steps_restores_into_an_uncompiled_decoder() {
@@ -2620,9 +2621,9 @@ fn a_snapshot_after_compiled_steps_restores_into_an_uncompiled_decoder() {
     reset_compile_state();
 }
 
-/// Memory: the `memory_stats` peak with compile on stays within +64 MB of the uncompiled run after
-/// 64 decode steps at depth 16. Both numbers are printed for the report; the compiled programs hold
-/// no weights, so the extra peak is the traced programs and their replay buffers.
+/// Memory: the `memory_stats` peak with compile on stays within +64 MB of the uncompiled run
+/// after 64 decode steps at depth 16. The test prints both numbers for the report. The compiled
+/// programs hold no weights, so the extra peak is the traced programs and their replay buffers.
 #[test]
 #[ignore = "needs the real checkpoint on the Mac; run with --ignored"]
 fn compile_on_peak_stays_within_64mb_of_the_uncompiled_run() {
@@ -2703,7 +2704,7 @@ fn compile_on_peak_stays_within_64mb_of_the_uncompiled_run() {
 }
 
 /// The fault hooks of the qualification build select the two new operations. Each fault kind runs
-/// in its own child process (a native failure is sticky for the whole process), and the child
+/// in its own child process because a native failure is sticky for the whole process. The child
 /// asserts the operation name, so a wrong fault index fails the test instead of passing weakly.
 #[cfg(all(test, feature = "native-fault-qualification"))]
 mod fault_tests {
@@ -3234,9 +3235,10 @@ fn router_lcg(seed: &mut u64) -> u32 {
     (*seed >> 33) as u32
 }
 
-/// The fused router top-k gives every row of a window the ids of the op chain and the bits of its
-/// own one-row call. Its gates differ from the op chain's in the last digits (the kernel sums and
-/// divides in its own order), so those compare within two units in the last place.
+/// The fused router top-k gives every row of a window the ids of the op chain and the bits of
+/// its own one-row call. Its gates differ from the op chain's in the last digits because the
+/// kernel sums and divides in its own order. Those gates therefore compare within two units in
+/// the last place.
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; no model weights"]
 fn the_fused_router_matches_the_op_chain_for_every_row_of_a_window() {

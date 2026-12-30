@@ -79,7 +79,7 @@ impl DeviceBudget {
         test,
         all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
     ))]
-    /// The budget of `memory`, the one value the plan and the load both read: Metal reports the
+    /// The budget of `memory`, the one value the plan and the load both read. Metal reports the
     /// working set and the ceiling field holds the rest of the rule (`MacMemory::budget`).
     pub(crate) fn from_memory(memory: MacMemory) -> Result<Self, EngError> {
         let device = Self::new(memory.metal_bytes.unwrap_or(0))?;
@@ -95,8 +95,8 @@ impl DeviceBudget {
         Self::detect_with_default(false)
     }
 
-    /// Same budget, with a family-supplied default for the opt-in flag: Inkling text
-    /// serving turns automatic sizing on unless the operator sets `FIFI_MLX_AUTO_BUDGET=0`.
+    /// Same budget, with a family-supplied default for the opt-in flag. Inkling text serving turns
+    /// automatic sizing on, except with `FIFI_MLX_AUTO_BUDGET=0` set by the operator.
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn detect_with_default(auto_default: bool) -> Result<Option<Self>, EngError> {
         if !enabled_with_default(auto_default) {
@@ -109,10 +109,10 @@ impl DeviceBudget {
         Self::from_memory(memory).map(Some)
     }
 
-    /// The budget of a start that sets none and whose resident model does not fit the host
-    /// memory: the host budget, which makes the family choose by fit (streaming its routed
-    /// experts) instead of importing everything. `None` when the model fits or the memory is
-    /// unknown, so a start that fits behaves as it always did.
+    /// The budget of a start that sets none and whose resident model does not fit the host memory.
+    /// Returns the host budget, which makes the family choose by fit (streaming its routed experts)
+    /// instead of importing everything. Returns `None` for a fitting model or unknown memory, so a
+    /// start that fits behaves as it always did.
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn detect_or_implied(model_dir: &std::path::Path) -> Result<Option<Self>, EngError> {
         if let Some(device) = Self::detect()? {
@@ -163,9 +163,8 @@ impl DeviceBudget {
         self.bytes().min(configured.unwrap_or(u64::MAX))
     }
 
-    /// Refuse a model when its mandatory packed payloads alone exceed the
-    /// budget left for weights. The loader still charges the full resident
-    /// tensors and staging pages after import.
+    /// Refuse a model whose mandatory packed payloads alone exceed the budget left for weights. The
+    /// loader still charges the full resident tensors and staging pages after import.
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     pub(super) fn check_packed_payload_floor(
         self,
@@ -244,8 +243,8 @@ pub(crate) fn configured_ceiling() -> Result<Option<u64>, EngError> {
     crate::family::mem::ceiling_from_env()
 }
 
-/// The packed `.weight` payload bytes that `is_resident` keeps in memory, read from the
-/// checkpoint headers alone; `None` on overflow.
+/// The packed `.weight` payload bytes that `is_resident` keeps in memory, read from the checkpoint
+/// headers alone. `None` on overflow.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(super) fn packed_payload_floor(
     ckpt: &crate::weights::StreamedCheckpoint,
@@ -263,8 +262,8 @@ pub(crate) fn auto_budget_is_explicit() -> bool {
     std::env::var_os(AUTO_BUDGET).is_some()
 }
 
-/// Derived prefix-retention cap: `MacMemory::budget` minus loaded weights (`None` when host memory
-/// is unknown — callers must fail closed).
+/// Derived prefix-retention cap: `MacMemory::budget` minus loaded weights (`None` for unknown host
+/// memory — callers must fail closed).
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -282,7 +281,7 @@ pub(crate) fn retention_admitted(new_charge: u64, retained: u64, cap: u64) -> bo
     new_charge.saturating_mul(2).saturating_add(retained) <= cap
 }
 
-/// Admission for a single-snapshot disk restore into a freshly reset session: the restored planes
+/// Admission for a single-snapshot disk restore into a freshly reset session. The restored planes
 /// occupy `need` bytes alongside `retained` snapshots without a duplicate live COW buffer during
 /// loading (`need + retained <= cap`).
 #[cfg(any(
@@ -293,8 +292,8 @@ pub(crate) fn disk_restore_admitted(need: u64, retained: u64, cap: u64) -> bool 
     need.saturating_add(retained) <= cap
 }
 
-/// Computes the session prefix-reserve charge in bytes, crediting zero RAM duplicate headroom when
-/// an active NVMe disk tier allows single-copy zero-COW retention.
+/// Computes the session prefix-reserve charge in bytes, crediting zero RAM duplicate headroom
+/// for an active NVMe disk tier allowing single-copy zero-COW retention.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -308,7 +307,7 @@ pub(crate) fn retained_charge_for(state: u64, retention_cap: u64, disk_backed: b
     }
 }
 
-/// Shared unified-memory prefix retention outcome under `cap` once any displaced slot is accounted
+/// Shared unified-memory prefix retention outcome under `cap` after any displaced slot is accounted
 /// for (`retained_after_evict`).
 #[cfg(any(
     test,
@@ -319,9 +318,9 @@ pub(crate) enum RetentionAdmission {
     /// Full 2x COW headroom (`2 * charge + retained_after_evict <= cap`): keep the RAM `Rc`
     /// clone across restores.
     KeepInRam,
-    /// Single-copy headroom (`charge + retained_after_evict <= cap`) with an active NVMe disk
-    /// tier: persist incrementally to NVMe immediately and release the duplicate RAM `Rc` on
-    /// restore so MLX mutates in-place without 2x COW memory blowup.
+    /// Single-copy headroom (`charge + retained_after_evict <= cap`) with an active NVMe disk tier.
+    /// Persist incrementally to NVMe immediately and release the duplicate RAM `Rc` on restore.
+    /// Thus MLX mutates in-place without 2x COW memory blowup.
     DiskBackedZeroCow,
     /// Neither full COW nor single-copy disk-backed retention fits under `cap`.
     Refuse,
@@ -349,8 +348,8 @@ pub(crate) fn prefix_save_admission(
     }
 }
 
-/// Evaluates prefix save admission for `store` under `cap` when in zero-root single-tip mode,
-/// verifying durability, single-session exclusivity, and reader/reference safety through
+/// Evaluates prefix save admission for `store` under `cap`. In zero-root single-tip mode, it
+/// verifies durability, single-session exclusivity, and reader/reference safety through
 /// `ensure_durable_and_unshared` before evicting an existing disk-backed tip from host RAM.
 /// Returns `(admission, retained_bytes_before_evict)`.
 #[cfg(any(
@@ -399,7 +398,7 @@ pub(crate) fn admit_prefix_save_in_store<S, P: PartialEq>(
     (RetentionAdmission::Refuse, retained)
 }
 
-/// Evaluates RAM-only prefix save admission when no disk backing tier is active.
+/// Evaluates RAM-only prefix save admission with no active disk backing tier.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -421,9 +420,10 @@ pub(crate) fn admit_ram_save<S, P: PartialEq>(
     )
 }
 
-/// Releases the restored LRU entry from `store` only when `disk_backed && single_session_exclusive`,
-/// 2x COW does not fit `cap`, `store` is zero-root single-tip, and `ensure_durable_and_unshared`
-/// proves the entry is durably committed on disk with no active readers or extra live references.
+/// Releases the restored LRU entry from `store` only with `disk_backed && single_session_exclusive`
+/// and 2x COW exceeding `cap`. Also requires `store` to be zero-root single-tip. Additionally,
+/// `ensure_durable_and_unshared` must prove the entry is durably committed on disk with no active
+/// readers or extra live references.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -527,7 +527,7 @@ pub(crate) fn parse_context_limit_strict(
 /// [`crate::family::mem::shortfall_text`].
 ///
 /// Returns `Ok((admitted_context_limit, requires_staged_device_budget))` or an explicit refusal
-/// when requested capacity exceeds `min_context..=model_ceiling` or physical unified memory.
+/// for requested capacity exceeding `min_context..=model_ceiling` or physical unified memory.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -600,8 +600,8 @@ pub(crate) fn admit_unified_context_limit(
     Err(EngError::MemoryPlan(reason))
 }
 
-/// Computes the retained prefix-snapshot byte charge, returning `0` when single-session
-/// zero-COW disk mode owns the single tip slot.
+/// Computes the retained prefix-snapshot byte charge, returning `0` while single-session zero-COW
+/// disk mode owns the single tip slot.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn zero_cow_retained_bytes<S, P>(
     prefix: &crate::family::session::PrefixStore<S, P>,
@@ -642,7 +642,7 @@ pub(crate) fn mlx_disk_resident_bytes(
         .map_or(0, |stats| stats.active)
 }
 
-/// Enables single-session disk mode only when `disk` is not coordinated through a shared budget.
+/// Enables single-session disk mode only for a `disk` not coordinated through a shared budget.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn init_single_session_disk_mode(disk: &mut crate::family::kv_disk::HostStoreDisk) {
     if !disk.has_shared_budget() {
@@ -770,7 +770,7 @@ pub(crate) fn build_resident_execution_plan(
 }
 
 /// Resolves an MLX family's unified-memory context limit and device/expert-streaming budget as one
-/// physical capacity domain, failing explicitly when requested capacity exceeds bounds or memory.
+/// physical capacity domain. Fails explicitly for requested capacity exceeding bounds or memory.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn admit_unified_for_session(

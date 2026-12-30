@@ -1,16 +1,16 @@
 //! Cost-curve-aware variable-length verification and exact multi-lane draft-row planning.
 //!
-//! Each speculative verification step feeds `1 + k` rows for a sequence (its pending token plus
-//! `k` drafts) and commits an expected `1 + sum_{j=1..=k} reach[j - 1]` tokens, where `reach[j]`
-//! is the cumulative probability that the first `j + 1` drafts all stand. Given a measured
+//! Each speculative verification step feeds `1 + k` rows for a sequence (its pending token plus `k`
+//! drafts). It commits an expected `1 + sum_{j=1..=k} reach[j - 1]` tokens. Here `reach[j]` is the
+//! cumulative probability that the first `j + 1` drafts all stand. This module takes a measured
 //! verification step cost curve `T(rows)` with optional graph-capture penalties for unheld row
-//! layouts, this module chooses:
+//! layouts. It chooses:
 //!
-//! * single-lane adaptive draft depth `choose_depth`, falling back to `k = 0` (plain one-row
-//!   decode) when low acceptance makes drafting slower than solo decode;
+//! * single-lane adaptive draft depth `choose_depth`. It falls back to `k = 0` (plain one-row
+//!   decode) for low acceptance that makes drafting slower than solo decode.
 //! * multi-lane draft counts `plan_rows` and `choose_rows` via exact Dinkelbach fractional
-//!   programming over dynamic programming, globally maximizing expected committed tokens per
-//!   millisecond subject to the window row cap and held-layout preferences.
+//!   programming over dynamic programming. This globally maximizes expected committed tokens per
+//!   millisecond under the window row cap and held-layout preferences.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -27,9 +27,9 @@ const TIE_EPS: f64 = 1e-12;
 
 /// Fixed-capacity rolling sample window with outlier-resistant median readout.
 ///
-/// [`Self::push_filtered`] requires two consecutive samples above `1.5×` the current median before
-/// accepting a jump so one-shot CUDA graph capture or JIT spikes on a newly warmed bucket cannot
-/// poison its steady-state estimate while real regime shifts still converge in two steps.
+/// [`Self::push_filtered`] requires two consecutive samples above `1.5×` the current median
+/// before accepting a jump. Thus one-shot CUDA graph capture or JIT spikes on a newly warmed bucket
+/// cannot poison the steady-state estimate. Real regime shifts still converge in two steps.
 #[derive(Clone, Debug)]
 struct RollingMedian {
     samples: VecDeque<f64>,
@@ -63,8 +63,8 @@ impl RollingMedian {
     }
 
     /// Pushes `value` with two-sample confirmation for upward spikes (`> 1.5×` current median).
-    /// Returns `true` when `value` was admitted to the rolling window, `false` when deferred as an
-    /// unconfirmed single-step outlier (e.g. first CUDA graph capture).
+    /// Returns `true` after admitting `value` to the rolling window. Returns `false`
+    /// after deferring it as an unconfirmed single-step outlier (e.g. first CUDA graph capture).
     fn push_filtered(&mut self, value: f64) -> bool {
         if !value.is_finite() {
             return false;
@@ -134,9 +134,10 @@ pub(crate) struct LaneOffer {
     /// Cumulative reach curve: `reach[j]` is `P(first j + 1 drafts all stand)`.
     /// Always non-increasing and bounded in `[0.0, 1.0]`.
     reach: Vec<f64>,
-    /// Cost in milliseconds of producing the draft chain when `k > 0` drafts are used.
+    /// Cost in milliseconds of producing the draft chain for `k > 0` drafts.
     pub(crate) draft_call_cost_ms: f64,
-    /// When set and `avail() > 0`, reserves at least one draft row if the row cap permits.
+    /// With this flag set, `avail() > 0`, and room under the row cap, reserves at least one
+    /// draft row.
     pub(crate) explore: bool,
 }
 
@@ -220,17 +221,17 @@ impl LaneOffer {
         &self.reach
     }
 
-    /// Expected committed tokens `E[accepted_tokens + 1]` when verifying `k` drafts.
+    /// Expected committed tokens `E[accepted_tokens + 1]` for verifying `k` drafts.
     pub(crate) fn expected_tokens(&self, k: usize) -> f64 {
         1.0 + self.reach.iter().take(k).sum::<f64>()
     }
 
-    /// Draft-chain call cost paid when `k` drafts are selected (`0.0` for plain solo decode).
+    /// Draft-chain call cost paid for selecting `k` drafts (`0.0` for plain solo decode).
     pub(crate) fn draft_cost(&self, k: usize) -> f64 {
         if k == 0 { 0.0 } else { self.draft_call_cost_ms }
     }
 
-    /// True when the reach curve is non-increasing and bounded in `[0.0, 1.0]`.
+    /// True for a non-increasing reach curve bounded in `[0.0, 1.0]`.
     pub(crate) fn has_monotonic_prefix(&self) -> bool {
         let mut prev = 1.0;
         for &p in &self.reach {
@@ -252,7 +253,7 @@ pub(crate) struct DepthChoice {
     pub(crate) rows: usize,
     /// Expected committed tokens `E[accepted_tokens + 1]`.
     pub(crate) expected_tokens: f64,
-    /// Predicted total step latency in milliseconds (verify + draft + capture penalty if any).
+    /// Predicted total step latency in milliseconds (verify + draft + any capture penalty).
     pub(crate) predicted_ms: f64,
     /// Expected throughput in committed tokens per millisecond.
     pub(crate) tokens_per_ms: f64,
@@ -271,7 +272,7 @@ pub(crate) struct RowPlan {
     pub(crate) predicted_ms: f64,
     /// Objective value `expected_tokens / predicted_ms`.
     pub(crate) tokens_per_ms: f64,
-    /// True when `total_rows` matched a held layout (zero capture penalty).
+    /// True for a `total_rows` matching a held layout (zero capture penalty).
     pub(crate) used_held_layout: bool,
 }
 
@@ -295,7 +296,7 @@ pub(crate) struct VerifyCostModel {
     buckets: BTreeMap<usize, RollingMedian>,
     /// Eager warmup / fallback forward step times used only for row counts without replay data.
     eager_buckets: BTreeMap<usize, RollingMedian>,
-    /// Prior single-row forward latency in milliseconds when row bucket 1 has not been observed.
+    /// Prior single-row forward latency in milliseconds before observing row bucket 1.
     prior_base_ms: f64,
     /// Prior marginal forward slope in milliseconds per extra row.
     prior_slope_ms_per_row: f64,
@@ -393,12 +394,13 @@ impl VerifyCostModel {
         }
     }
 
-    /// True when `rows` has at least one measured forward step observation (replay or eager fallback).
+    /// True for `rows` with at least one measured forward step observation (replay
+    /// or eager fallback).
     pub(crate) fn has_bucket(&self, rows: usize) -> bool {
         self.buckets.contains_key(&rows) || self.eager_buckets.contains_key(&rows)
     }
 
-    /// True when `rows` has at least one steady-state replayed forward observation.
+    /// True for `rows` with at least one steady-state replayed forward observation.
     pub(crate) fn has_replay_bucket(&self, rows: usize) -> bool {
         self.buckets.contains_key(&rows)
     }
@@ -413,8 +415,8 @@ impl VerifyCostModel {
         self.capture_total_ms
     }
 
-    /// Effective one-shot capture overhead in milliseconds: explicit configured penalty if set,
-    /// otherwise the online median of observed incremental capture overhead.
+    /// Effective one-shot capture overhead in milliseconds. Uses the explicit configured penalty,
+    /// or the online median of observed incremental capture overhead with no penalty set.
     pub(crate) fn effective_capture_overhead_ms(&self) -> f64 {
         if self.capture_ms > 0.0 {
             self.capture_ms
@@ -423,7 +425,7 @@ impl VerifyCostModel {
         }
     }
 
-    /// True when `rows` is in the tracked held-layout set.
+    /// True for `rows` in the tracked held-layout set.
     pub(crate) fn is_layout_held(&self, rows: usize) -> bool {
         self.held_layouts.contains(&rows)
     }
@@ -439,8 +441,8 @@ impl VerifyCostModel {
     ///   superseding any earlier eager warmup fallback for `rows`.
     /// - [`VerifyStepKind::Capture`] records capture overhead separately and marks `rows` held
     ///   without contaminating steady-state replay buckets or the slope estimator.
-    /// - [`VerifyStepKind::EagerWarm`] updates an isolated eager fallback bucket only when `rows`
-    ///   has no steady-state replay observations yet.
+    /// - [`VerifyStepKind::EagerWarm`] updates an isolated eager fallback bucket only for `rows`
+    ///   with no steady-state replay observations yet.
     pub(crate) fn record_step_kind(&mut self, rows: usize, forward_ms: f64, kind: VerifyStepKind) {
         if rows == 0 || !forward_ms.is_finite() || forward_ms <= 0.0 {
             return;
@@ -636,7 +638,7 @@ impl VerifyCostModel {
     }
 
     /// Predicted verification step cost `T(rows)` in milliseconds, including sampler overhead
-    /// and the graph-capture penalty when `!held_layout`.
+    /// and the graph-capture penalty for `!held_layout`.
     pub(crate) fn step_cost_ms(&self, rows: usize, held_layout: bool) -> f64 {
         if rows == 0 {
             return 0.0;
@@ -649,15 +651,15 @@ impl VerifyCostModel {
     /// Chooses single-lane adaptive draft depth `k in 0..=offer.avail().min(max_drafts)`
     /// maximizing steady-state `E[accepted_tokens + 1] / (T(1 + k) + draft_cost(k))`.
     ///
-    /// Automatically returns `k = 0` (plain 1-row step) when low acceptance makes drafting slower
-    /// than solo decode. When `offer.explore` is set and `avail.min(max_drafts) >= 1`, probes
+    /// Automatically returns `k = 0` (plain 1-row step) for low acceptance that makes drafting
+    /// slower than solo decode. With `offer.explore` set and `avail.min(max_drafts) >= 1`, probes
     /// with at least `k = 1`.
     pub(crate) fn choose_depth(&self, offer: &LaneOffer, max_drafts: usize) -> DepthChoice {
         self.choose_depth_for_horizon(offer, max_drafts, usize::MAX)
     }
 
-    /// Like [`Self::choose_depth`], additionally amortizing one-time graph capture overhead over
-    /// `remaining_tokens` for unheld row layouts when evaluating short requests.
+    /// Like [`Self::choose_depth`], also amortizing one-time graph capture overhead over
+    /// `remaining_tokens` for unheld row layouts to evaluate short requests.
     pub(crate) fn choose_depth_for_horizon(
         &self,
         offer: &LaneOffer,

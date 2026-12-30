@@ -1,27 +1,27 @@
 //! The decode window driver shared by the executors that step several sessions at once.
 //!
-//! A window is one call of `ExecutorOps::decode_window`: one session per row, one pending token
-//! per session. The policy around the model call is the same for every family, so it lives here
-//! once and a family supplies only what differs: how to split a session into its token side and
-//! its model side, which rows the model refuses, what one more position costs, and one batched
-//! step over rows.
+//! A window is one call of `ExecutorOps::decode_window`: one session per row, one pending token per
+//! session. The policy around the model call is the same for every family, so it lives here once. A
+//! family supplies only what differs: how to split a session into its token side and its model
+//! side, and which rows the model refuses. It also supplies what one more position costs and one
+//! batched step over rows.
 //!
 //! Order of a window:
 //! 1. The shape is checked: equal nonempty slices within `max_seqs`.
 //! 2. A window of one row calls the solo `decode`, so a lone request runs the code it always ran.
-//! 3. Each row is validated (a pending token, the family's `check_row`) and takes its policy
-//!    decision through `DecodeSession::prepare_decode`: cancellation, the output limit and decoder
+//! 3. Each row is checked (a pending token, the family's `check_row`) and takes its policy
+//!    decision through `DecodeSession::prepare_decode`. Cancellation, the output limit, and decoder
 //!    tails finish a row without a model step. A row that fails here, or whose growth cannot be
-//!    reserved (`row_growth`, `reserve_growth`), is refused alone, before its feed: its result is
-//!    its own error and every other row still finishes, cancels or steps.
-//!    Only a `MemoryPlan` refusal before the feed can succeed on a later window (the worker waits
-//!    and asks again); any other refusal is final for that row.
-//! 4. One row left runs the solo `decode`; two or more run `step_rows` once. A failure of that
-//!    step is an outer error: every stepped row is in an unknown state and the worker discards
+//!    reserved (`row_growth`, `reserve_growth`), is refused alone before its feed. Its result is
+//!    its own error, and every other row still finishes, cancels, or steps. Only a `MemoryPlan`
+//!    refusal before the feed can succeed on a later window (the worker waits and asks again).
+//!    Any other refusal is final for that row.
+//! 4. One row left runs the solo `decode`. Two or more run `step_rows` once. A failure of
+//!    that step is an outer error: every stepped row is in an unknown state and the worker discards
 //!    them.
-//! 5. Every consumed input is recorded before any result is checked, then each row is sampled
+//! 5. The driver records every consumed input before checking any result. Then each row is sampled
 //!    with its own sampler and finished with the policy of a solo token. A sampler or finish error
-//!    belongs to that row (its token was consumed, so its session needs a reset); the other rows'
+//!    belongs to that row (its token was consumed, so its session needs a reset). The other rows'
 //!    results stand.
 
 use crate::EngError;
@@ -35,11 +35,11 @@ use std::sync::atomic::Ordering;
 
 type Result<T> = std::result::Result<T, EngError>;
 
-/// Splits `total` concurrent rows into `(start, len)` sub-windows of at most `max_rows`.
-/// The limit is a runtime property of the executor, not a global row count. When `max_rows`
-/// is above one, a trailing one-row chunk is avoided by borrowing one row from the previous
-/// chunk (`9` at limit `8` -> `[(0, 7), (7, 2)]`; `17` at limit `8` ->
-/// `[(0, 8), (8, 7), (15, 2)]`). A limit of one returns one-row ranges.
+/// Splits `total` concurrent rows into `(start, len)` sub-windows of at most `max_rows`. The limit
+/// is a runtime property of the executor, not a global row count. For `max_rows` above one, the
+/// function avoids a trailing one-row chunk by borrowing one row from the previous chunk. Examples:
+/// `9` at limit `8` -> `[(0, 7), (7, 2)]`, and `17` at limit `8` -> `[(0, 8), (8, 7), (15, 2)]`. A
+/// limit of one returns one-row ranges.
 pub(crate) fn window_chunk_ranges(total: usize, max_rows: usize) -> Vec<(usize, usize)> {
     assert!(max_rows > 0, "a decode window limit must be positive");
     if total == 0 {
@@ -67,9 +67,9 @@ pub(crate) fn window_chunk_ranges(total: usize, max_rows: usize) -> Vec<(usize, 
 
 /// What a family supplies to run its windows through [`decode_window`].
 pub(crate) trait WindowRows: ExecutorOps {
-    /// The largest caller window this executor accepts. The default is its runtime,
-    /// memory-funded `max_seqs`; a family with a smaller direct body overrides this and chunks
-    /// larger calls exactly. Zero is refused by [`decode_window`].
+    /// The largest caller window this executor accepts. The default is its runtime, memory-funded
+    /// `max_seqs`. A family with a smaller direct body overrides this and chunks larger calls
+    /// exactly. Zero is refused by [`decode_window`].
     fn window_row_limit(&self) -> usize {
         self.max_seqs()
     }
@@ -92,8 +92,8 @@ pub(crate) trait WindowRows: ExecutorOps {
         Ok(())
     }
 
-    /// Splits one session into its token side, its model side and the executor's limits. The
-    /// driver calls [`Self::activate_row`] for the session first whenever it reads the model side.
+    /// Splits one session into its token side, its model side, and the executor's limits.
+    /// Before reading the model side, the driver calls [`Self::activate_row`] for the session.
     fn split<'a>(
         &'a mut self,
         session: &'a mut Self::Session,
@@ -103,7 +103,7 @@ pub(crate) trait WindowRows: ExecutorOps {
     /// context limit and the token against the embedding table. It changes nothing.
     fn check_row(&self, session: &Self::Session, token: u32) -> Result<()>;
 
-    /// The bytes one more position of this row costs; zero where the cache is preallocated.
+    /// The bytes one more position of this row costs. Zero where the cache is preallocated.
     fn row_growth(&self, session: &Self::Session) -> Result<u64>;
 
     /// Reserves `bytes` of growth. A `MemoryPlan` error refuses the row only.
@@ -119,14 +119,14 @@ pub(crate) trait WindowRows: ExecutorOps {
     ) -> Result<Vec<Vec<f32>>>;
 
     /// Whether this family draws the next token of every row on its own device from the row's
-    /// sampler, so that the logits never leave the card. Such a family runs
-    /// [`Self::step_rows_drawn`] and its `step_rows` is not called.
+    /// sampler. Thus the logits never leave the card. Such a family runs [`Self::step_rows_drawn`]
+    /// and its `step_rows` is not called.
     fn draws_on_device(&self) -> bool {
         false
     }
 
-    /// Whether the executor validates every non-terminating row before mutating any row and
-    /// propagates non-`MemoryPlan` admission, sampling, or finish errors as window-level errors
+    /// Whether the executor checks every non-terminating row before mutating any row. Also whether
+    /// it propagates non-`MemoryPlan` admission, sampling, or finish errors as window-level errors
     /// before publishing partial rows.
     fn atomic_window(&self) -> bool {
         false
@@ -268,7 +268,7 @@ enum Prepared {
     Step(u64),
 }
 
-/// Validates one row and takes its policy decision. A row that cannot step returns its own error.
+/// Checks one row and takes its policy decision. A row that cannot step returns its own error.
 fn prepare_row<F: WindowRows>(
     family: &mut F,
     session: &mut F::Session,
@@ -294,7 +294,7 @@ fn prepare_row<F: WindowRows>(
 }
 
 /// Runs the batched step for the admitted rows and publishes one token for each. A failure of the
-/// step itself is an outer error; a failure to sample or to finish one row belongs to that row
+/// step itself is an outer error. A failure to sample or to finish one row belongs to that row
 /// alone, which the model has already fed.
 fn step_window<F: WindowRows>(
     family: &mut F,

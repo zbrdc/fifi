@@ -1,11 +1,10 @@
 //! The Nemotron glue of the CPU expert tier: the NVFP4 kernel behind the shared
 //! [`CpuExpertKernel`] interface and the expert views over a mapped shard.
 //!
-//! The experts of a CPU-served MoE layer are never copied: the layer's shard file is mapped
-//! read-only by the shared tier (the scoped `MappedFile`; no mlock, no madvise for this tier)
-//! and the NVFP4
+//! The experts of a CPU-served MoE layer are never copied. The shared tier maps the layer's shard
+//! file read-only (the scoped `MappedFile`, with no mlock and no madvise for this tier). The NVFP4
 //! pool kernel reads the packed bytes and group scales straight from the page cache. The pool is
-//! created once per engine and its workers park between tokens.
+//! created once per engine, and its workers park between tokens.
 
 use std::time::Duration;
 
@@ -19,7 +18,7 @@ use crate::{
     },
 };
 
-/// Physical cores of the 7900X; the kernel is bandwidth-bound and 24 SMT threads gain nothing.
+/// Physical cores of the 7900X. The kernel is bandwidth-bound and 24 SMT threads gain nothing.
 pub(crate) const DEFAULT_THREADS: usize = 12;
 /// Workers spin this long after a call so consecutive CPU layers find them hot, then park.
 const SPIN_WINDOW: Duration = Duration::from_micros(500);
@@ -111,8 +110,8 @@ pub(crate) fn new_cpu_experts(threads: usize) -> Result<CpuExperts, EngError> {
     Ok(CpuTier::new(Nvfp4Kernel::new(threads)?))
 }
 
-/// Maps the shard of one layer read-only (through the shared tier, which leaks the mapping for the
-/// life of the model) and builds the zero-copy NVFP4 expert views over it.
+/// Maps the shard of one layer read-only and builds the zero-copy NVFP4 expert views over it. The
+/// shared tier leaks the mapping for the life of the model.
 pub(crate) fn layer_experts_from_mapping(
     mapping: &ExpertLayerMapping,
 ) -> Result<LayerExperts<'static>, EngError> {
@@ -182,11 +181,11 @@ impl CpuLayerTiming {
     }
 }
 
-/// Times the CPU routed experts of `layers` of a real checkpoint, one row and the model's top-k
-/// per call, with random latent rows and random distinct experts. It measures the kernel through
-/// the same mapping and pool the decode uses, without the rest of the stack, so a slow dense path
-/// cannot hide it. Page-cache state is the caller's to set up: the first call of a layer is
-/// reported apart from the warm ones.
+/// Times the CPU routed experts of `layers` of a real checkpoint. Each call runs one row and the
+/// model's top-k, with random latent rows and random distinct experts. It measures the kernel
+/// through the same mapping and pool that decode uses, without the rest of the stack. Thus a slow
+/// dense path cannot hide it. Page-cache state is the caller's to set up: the first call of a layer
+/// is reported apart from the warm ones.
 pub fn time_cpu_experts(
     model_dir: &std::path::Path,
     layers: &[u32],

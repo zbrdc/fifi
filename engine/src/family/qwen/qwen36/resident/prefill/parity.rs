@@ -1,41 +1,44 @@
-//! The chunk gates on the real checkpoint. Ignored tests; they run on the Mac.
+//! The chunk gates on the real checkpoint. These ignored tests run on the Mac.
 //!
 //! 1. `real_checkpoint_chunk_matches_the_host_reference`: the 5-token prompt of the frozen
-//!    host-reference evidence runs as one chunk. The per-layer parity gate applies: the residual
-//!    stream of the last row after each of the 40 layers, the last-row logits and their top 5,
-//!    and 32 greedy tokens (one from the chunk and 31 one-token steps) against the frozen evidence.
-//! 2. `real_checkpoint_chunks_match_the_one_token_path`: the 37 tokens of the prompt and the greedy
-//!    text, repeated to 296 tokens, run in chunks of 128 and as one-token steps. The last-row
-//!    residuals, the logits, and the next 8 greedy tokens must agree. The bounds are the frozen F32
-//!    bounds, not proposals. Each of the 40 last-row layer outputs and the logits need a cosine of
-//!    at least 0.99999 and a relative error `max|got - want| / max|want|` of at most 1e-4. The
-//!    top 5 and the 8 greedy tokens must be equal. The one-token path still runs with
-//!    `Routing::Host` as the parity reference (the chunk follows the decoder's routing,
-//!    `Routing::Device` by default), so the gate compares a device chunk with host steps. Both
-//!    paths select experts from the same F32 probability bits with the same tie rule, so only the
-//!    accumulation of M > 1 against M = 1 differs between the two paths. The report records the
-//!    experts of the stepped last token.
+//!    host-reference evidence runs as one chunk. The per-layer parity gate applies against the
+//!    frozen evidence. It covers the residual stream of the last row after each of the 40 layers.
+//!    It also covers the last-row logits, their top 5, and 32 greedy tokens (one from the chunk
+//!    and 31 one-token steps).
+//! 2. `real_checkpoint_chunks_match_the_one_token_path`: the 37 tokens of the prompt and the
+//!    greedy text, repeated to 296 tokens, run in chunks of 128 and as one-token steps. The
+//!    last-row residuals, the logits, and the next 8 greedy tokens must agree. The bounds are the
+//!    frozen F32 bounds, not proposals. Each of the 40 last-row layer outputs and the logits need
+//!    a cosine of at least 0.99999. They also need a relative error
+//!    `max|got - want| / max|want|` of at most 1e-4. The top 5 and the 8 greedy tokens must be
+//!    equal. The one-token path still runs with `Routing::Host` as the parity reference. The chunk
+//!    follows the decoder's routing (`Routing::Device` by default). Thus the gate compares a device
+//!    chunk with host steps. Both paths select experts from the same F32 probability bits with the
+//!    same tie rule. Thus only the accumulation of M > 1 against M = 1 differs between the two
+//!    paths. The report records the experts of the stepped last token.
 //! 3. `real_checkpoint_prompt_speed`: a 2,048-token prompt in chunks of each size in `Q36_CHUNKS`.
 //!    It reports seconds, tokens per second, memory, and the peak retired bytes of each run. With
-//!    the `native-fault-qualification` feature it also reports synchronizations and forced
-//!    flushes. Without the feature those fields are null. It asserts no speed.
+//!    the `native-fault-qualification` feature it also reports synchronizations and forced flushes.
+//!    Without the feature those fields are null. It asserts no speed.
 //!
 //! The activation dtype: `Q36_ACTIVATION=bf16` runs every test of this file through the product
-//! `activation_dtype` lever (`scale_knob::new_decoder`), and the chunk path is dtype aware, so the
-//! tests run rather than refuse. Unset or `f32` is the F32 control above and its gates are
-//! unchanged. In BF16 the gates follow the within-mode rule (`within_mode::within_mode_passes`):
-//! gate 2 (the chunk against the one-token path of the same decoder) gates the top 5, the 8 greedy
-//! tokens, a finite cosine on every layer row and the logits cosine at the provisional floor 0.98
-//! (a layer cosine fell to 0.716 with the logits at 0.990), reports the layer cosines with the
-//! layer of the minimum and the max relative error, and reads the optional variables Q36_G2_TOKENS
-//! and Q36_G2_CHUNK. The same test also reads Q36_G2_DUMP_DIR (an F32 run writes its last-row
-//! vectors and a `meta.txt` that records the run) and Q36_G2_REF_DIR (a BF16 run reads them and
-//! reports the triangulation: BF16 chunk against F32, BF16 steps against F32, chunk against steps;
-//! the dump is validated before any native object exists — the same tokens and chunk, the `f32`
-//! activation, whole 40-layer files, and one logits row of the vocabulary). Gate 1 (the chunk
-//! against the frozen F32 evidence) keeps the 0.99999 rule report-only and asserts its floor
-//! instead: no NaN cosine, a minimum layer cosine of at least 0.95, and no regression of more
-//! than 0.01 below the anchor 0.9799. The report names the dtype in `activation_dtype`.
+//! `activation_dtype` lever (`scale_knob::new_decoder`). The chunk path is dtype aware, so the
+//! tests run rather than refuse. Unset or `f32` is the F32 control above, and its gates are
+//! unchanged. In BF16, the gates follow the within-mode rule (`within_mode::within_mode_passes`).
+//! Gate 2 compares the chunk against the one-token path of the same decoder. It gates the top
+//! 5, the 8 greedy tokens, and a finite cosine on every layer row. It also gates the logits cosine
+//! at the provisional floor 0.98 (a layer cosine fell to 0.716 with the logits at 0.990). It
+//! reports the layer cosines with the layer of the minimum and the max relative error. It reads the
+//! optional variables Q36_G2_TOKENS and Q36_G2_CHUNK. The same test also reads Q36_G2_DUMP_DIR,
+//! where an F32 run writes its last-row vectors and a `meta.txt` that records the run. It also
+//! reads Q36_G2_REF_DIR, where a BF16 run reads them and reports the triangulation. The
+//! triangulation covers BF16 chunk against F32, BF16 steps against F32, and chunk against steps.
+//! Before any native object exists, the test validates the dump. The dump must hold the same tokens
+//! and chunk, the `f32` activation, whole 40-layer files, and one logits row of the vocabulary.
+//! Gate 1 (the chunk against the frozen F32 evidence) keeps the 0.99999 rule report-only
+//! and asserts its floor instead. That floor requires no NaN cosine, a minimum layer cosine of at
+//! least 0.95, and no regression of more than 0.01 below the anchor 0.9799. The report names the
+//! dtype in `activation_dtype`.
 //!
 //! Run each test alone with its own `Q36_OUT_DIR`, which is required and must not exist yet:
 //!
@@ -73,10 +76,11 @@ const LAYERS: usize = 40;
 const HIDDEN: usize = 2048;
 const VOCAB: usize = 248_320;
 
-/// The largest prompt the one-token-path test accepts: the 1024-token
-/// context that its `decoder_for` call names, minus the 8 greedy tokens the test generates after
-/// the prompt, minus a margin of 16 tokens so the prompt and its greedy tail stay inside the
-/// context. 1024 - 8 - 16 = 1000, the bound the test accepted before the named constant.
+/// The largest prompt the one-token-path test accepts is the 1024-token context that its
+/// `decoder_for` call names, minus two reserves. It subtracts the 8 greedy tokens that the test
+/// generates after the prompt. It also subtracts a margin of 16 tokens, so the prompt and its
+/// greedy tail stay inside the context. 1024 - 8 - 16 = 1000, the bound the test accepted
+/// before the named constant.
 const G2_TOKENS_HIGH: usize = 1024 - 8 - 16;
 
 /// `max|got - want| / max|want|`. A NaN in `got` or `want` gives NaN, so it cannot pass. All-zero
@@ -103,7 +107,7 @@ struct Evidence {
     want_top5: Vec<u32>,
 }
 
-/// Reads and hash-checks the evidence files and the checkpoint identity.
+/// Reads the evidence files and validates their hashes and the checkpoint identity.
 fn evidence(ref_dir: &std::path::Path, ckpt_dir: &std::path::Path) -> Evidence {
     let report_json = read_checked(ref_dir, "host-ref.json", HOST_REF_JSON_SHA256);
     let layers_ref = f32s(&read_checked(ref_dir, "layers.f32", LAYERS_SHA256));
@@ -142,10 +146,9 @@ fn evidence(ref_dir: &std::path::Path, ckpt_dir: &std::path::Path) -> Evidence {
     }
 }
 
-/// Opens the checkpoint, checks `config.json`, and builds a decoder with `context_limit` in the
-/// dtype that `Q36_ACTIVATION` names (`scale_knob::new_decoder` also checks the
-/// scale census and prints the load report). Unset is `f32`, the qualification control of the
-/// frozen gates below.
+/// Opens the checkpoint, validates `config.json`, and builds a decoder with `context_limit` in the
+/// dtype that `Q36_ACTIVATION` names. `scale_knob::new_decoder` also validates the scale census
+/// and prints the load report. Unset is `f32`, the qualification control of the frozen gates below.
 fn decoder_for<'c>(
     real: &'c super::super::real::RealCheckpoint,
     context_limit: u32,
@@ -172,15 +175,15 @@ fn out_dir_must_be_new() -> String {
     out
 }
 
-/// Reads one file of a G2 dump and panics naming the path when it is missing or unreadable.
+/// Reads one file of a G2 dump and panics, naming the path, for a missing or unreadable file.
 fn read_dump(path: &std::path::Path) -> Vec<u8> {
     std::fs::read(path)
         .unwrap_or_else(|_| panic!("the G2 dump file {} is unreadable", path.display()))
 }
 
-/// Reads `meta.txt` of a G2 dump: the three lines `tokens=<n>`,
-/// `chunk=<c>`, and `activation=<f32|bf16>` that the dump run wrote next to its four vector
-/// files. A missing line names the file; a value that is not a number names the line.
+/// Reads `meta.txt` of a G2 dump: the three lines `tokens=<n>`, `chunk=<c>`,
+/// and `activation=<f32|bf16>` that the dump run wrote next to its four vector files. A missing
+/// line names the file. A value that is not a number names the line.
 fn dump_meta(dir: &std::path::Path) -> (usize, usize, String) {
     let path = dir.join("meta.txt");
     let text = std::fs::read_to_string(&path)
@@ -209,11 +212,11 @@ fn dump_meta(dir: &std::path::Path) -> (usize, usize, String) {
 }
 
 /// Validates the F32 dump that `Q36_G2_REF_DIR` names against this run before any native object
-/// exists: `meta.txt` must record this run's `tokens` and `chunk` — a
-/// dump of another shape cannot be compared — and the dump's activation must be `f32`, because
-/// the reference is the F32 run; each layer file must hold a whole number of `LAYERS`-layer rows,
-/// and each logits file must hold exactly one row of `QWEN3_6_35B_A3B.vocab` floats, the length
-/// of the report's `want.logits`. A missing file names its path.
+/// exists. `meta.txt` must record this run's `tokens` and `chunk`, because a dump of another shape
+/// cannot be compared. The dump's activation must be `f32`, because the reference is the F32 run.
+/// Each layer file must hold a whole number of `LAYERS`-layer rows. Each logits file must hold
+/// exactly one row of `QWEN3_6_35B_A3B.vocab` floats, the length of the report's `want.logits`. A
+/// missing file names its path.
 fn check_ref_dump(dir: &std::path::Path, tokens: usize, chunk: usize) {
     let (dump_tokens, dump_chunk, activation) = dump_meta(dir);
     assert_eq!(

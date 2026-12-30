@@ -14,7 +14,7 @@ use crate::{
     tensor::{Dtype, Tensor},
 };
 
-/// Forward-time routing and normalization parameters; expert counts come from router rows.
+/// Forward-time routing and normalization parameters. Expert counts come from router rows.
 #[derive(Clone, Copy, Debug)]
 pub struct MoeConfig {
     /// Reference line 710 uses `n_group`, not Mamba's `n_groups` (8). The model uses 1.
@@ -33,7 +33,7 @@ pub struct MlpWeights<'a> {
     pub down: &'a Tensor,
 }
 
-/// A caller-loaded expert; no unselected expert weights are required.
+/// A caller-loaded expert. No unselected expert weights are required.
 pub struct ExpertWeights<'a> {
     pub index: u32,
     pub weights: MlpWeights<'a>,
@@ -45,9 +45,9 @@ pub struct RoutedExpert {
     pub weight: f32,
 }
 
-/// Route already pre-normalized `[T, hidden]` rows, returning one selection per token.
-/// Weights include scaling. Correction bias changes selection only (reference lines 708, 724, 755).
-/// Results use descending corrected score, breaking ties by index; PyTorch topk does not specify tie order.
+/// Route already pre-normalized `[T, hidden]` rows, returning one selection per token. Weights
+/// include scaling. Correction bias changes selection only (reference lines 708, 724, 755). Results
+/// use descending corrected score, breaking ties by index. PyTorch topk does not specify tie order.
 pub fn route(
     normalized_hidden: &Tensor,
     router_weight: &Tensor,
@@ -174,8 +174,8 @@ pub(crate) fn expert_forward_with_projector<P: Projector<Weight = Tensor>>(
     tensor(&[tokens, width], output)
 }
 
-/// Apply caller-loaded selected experts to latent `[T, latent]` rows.
-/// Selection weights are used as returned by `route`; this function does not normalize them again.
+/// Apply caller-loaded selected experts to latent `[T, latent]` rows. Selection weights are used
+/// as returned by `route`. This function does not normalize them again.
 pub fn apply_routed_experts(
     hidden: &Tensor,
     selection: &[Vec<RoutedExpert>],
@@ -248,10 +248,10 @@ pub(crate) fn apply_routed_experts_with_projector<P: Projector<Weight = Tensor>>
     tensor(&[tokens, width], output)
 }
 
-/// Run pre-norm, routing, latent experts, unweighted shared MLP, and the original residual.
-/// All tensors are host F32, with bias-free `[out, in]` projections.
-/// Call `route` first to load selected weights; this convenience function recomputes that selection.
-/// Latent projections are `[latent, hidden]` and `[hidden, latent]` (reference lines 699-701).
+/// Run pre-norm, routing, latent experts, unweighted shared MLP, and the original residual. All
+/// tensors are host F32, with bias-free `[out, in]` projections. Call `route` first to load
+/// selected weights. This convenience function recomputes that selection. Latent projections are
+/// `[latent, hidden]` and `[hidden, latent]` (reference lines 699-701).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_block_forward(
     norm_weight: &Tensor,
@@ -480,10 +480,9 @@ fn tensor(shape: &[u32], values: Vec<f32>) -> Result<Tensor, EngError> {
 pub(crate) type PackedProjection<'a, P> = dyn FnMut(&mut P, ExpertIndex, ExpertProjection, &[f32], &mut [f32]) -> Result<(), EngError>
     + 'a;
 
-/// Phase-batched packed projection: one call covers every (expert, token)
-/// pair of one phase. `requests.len()` pairs; `inputs` holds the pairs'
-/// input rows concatenated; `outputs` receives the pairs' output rows
-/// concatenated. Results must equal the per-pair `PackedProjection`
+/// Phase-batched packed projection: one call covers every (expert, token) pair of one phase. There
+/// are `requests.len()` pairs. `inputs` holds the pairs' input rows concatenated. `outputs`
+/// receives the pairs' output rows concatenated. Results must equal the per-pair `PackedProjection`
 /// element for element.
 pub(crate) type BatchedPackedProjection<'a, P> = dyn FnMut(&mut P, &[(ExpertIndex, ExpertProjection)], &[f32], &mut [f32]) -> Result<(), EngError>
     + 'a;
@@ -558,10 +557,10 @@ pub(crate) fn apply_routed_experts_packed<P: Projector<Weight = Tensor>>(
     tensor(&[tokens, width], output)
 }
 
-/// Phase-batched routed experts: all up projections in ONE device batch,
-/// host relu2, all down projections in ONE batch, then weight and accumulate
-/// in exactly the sequential loop's pair order, so the result is bit for bit
-/// `apply_routed_experts_packed` when the batch matches single calls.
+/// Runs phase-batched routed experts: all up projections in ONE device batch, host relu2, and all
+/// down projections in ONE batch. Then weights and accumulates in the sequential loop's exact pair
+/// order. Thus, for a batch that matches single calls, the result equals
+/// `apply_routed_experts_packed` bit for bit.
 pub(crate) fn apply_routed_experts_packed_phased<P: Projector<Weight = Tensor>>(
     hidden: &Tensor,
     selection: &[Vec<RoutedExpert>],
@@ -737,13 +736,13 @@ pub(crate) fn moe_apply_selected_packed<P: Projector<Weight = Tensor>>(
 
 /// One decode row of the MoE block with the routed experts supplied as a closure.
 ///
-/// `routed` takes the latent row (the `fc1_latent_proj` output) and the row's selection and returns
-/// the weighted expert sum in latent space, which is what `apply_routed_experts_packed` computes;
-/// the CPU kernel fuses both expert projections, so it cannot go through the per-projection
-/// callbacks of `moe_apply_selected_packed`. The closure runs on its own thread while the caller
-/// computes the shared expert through the projector, so the device work hides the CPU call. The
-/// arithmetic order after the join is the order of `moe_apply_selected_packed`: latent down, then
-/// the shared output, then the residual.
+/// `routed` takes the latent row (the `fc1_latent_proj` output) and the row's selection. It returns
+/// the weighted expert sum in latent space, matching `apply_routed_experts_packed`. The CPU kernel
+/// fuses both expert projections, so it cannot go through the per-projection callbacks of
+/// `moe_apply_selected_packed`. The closure runs on its own thread while the caller computes the
+/// shared expert through the projector, so the device work hides the CPU call. The arithmetic order
+/// after the join is the order of `moe_apply_selected_packed`: latent down, then the shared output,
+/// then the residual.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_apply_selected_routed<P, R>(
     hidden: &Tensor,
@@ -822,11 +821,10 @@ where
     Ok((tensor(&[tokens, width], output)?, timing))
 }
 
-/// The chunked twin of [`moe_apply_selected_routed`]: `rows` tokens through one
-/// MoE layer, routed contributions supplied by a batched callback. The CPU
-/// pool uses ascending expert order; the opt-in device callback uses selection
-/// order and approximate F16-operand projections. Latent projections retain
-/// the sequential per-row `project_rows` calls.
+/// The chunked twin of [`moe_apply_selected_routed`]: `rows` tokens through one MoE layer, routed
+/// contributions supplied by a batched callback. The CPU pool uses ascending expert order. The
+/// opt-in device callback uses selection order and approximate F16-operand projections. Latent
+/// projections retain the sequential per-row `project_rows` calls.
 #[allow(clippy::too_many_arguments, reason = "mirrors the single-row twin")]
 pub(crate) fn moe_apply_selected_routed_batch<P, R>(
     hidden: &Tensor,

@@ -89,8 +89,8 @@ unsafe extern "C" {
         rank: i32,
         dtype: mlx_dtype,
     ) -> i32;
-    /// Wraps `data` as an array that MLX may use in place. MLX calls `dtor(payload)`
-    /// once when it no longer needs the memory.
+    /// Wraps `data` as an array that MLX may use in place. MLX calls `dtor(payload)` once after MLX
+    /// no longer needs the memory.
     #[link_name = "inference_mlx_array_new_data_managed_payload"]
     pub(super) fn mlx_array_new_data_managed_payload(
         result: *mut mlx_array,
@@ -102,7 +102,7 @@ unsafe extern "C" {
         dtor: Option<unsafe extern "C" fn(*mut c_void)>,
         stream: mlx_stream,
     ) -> i32;
-    /// The OS page size in bytes, or 0 when the query fails.
+    /// The OS page size in bytes, or 0 for a failed query.
     #[link_name = "inference_page_size"]
     pub(super) fn inference_page_size() -> usize;
     #[link_name = "inference_mlx_start_memory_pressure"]
@@ -138,9 +138,9 @@ unsafe extern "C" {
     pub(super) fn mlx_set_cache_limit(previous: *mut usize, limit: usize) -> i32;
     #[link_name = "inference_mlx_eval"]
     pub(super) fn mlx_eval(outputs: mlx_vector_array) -> i32;
-    /// Submits the graph of `outputs` without waiting. The submission takes part in no selection
-    /// of the qualification hooks — it fills no output array — so it consumes no operation-fault
-    /// slot; only the un-counted submission fault of the shim applies.
+    /// Submits the graph of `outputs` without waiting. The submission fills no output array.
+    /// Thus the submission takes part in no selection of the qualification hooks and consumes no
+    /// operation-fault slot. Only the un-counted submission fault of the shim applies.
     #[link_name = "inference_mlx_async_eval"]
     pub(super) fn mlx_async_eval(outputs: mlx_vector_array) -> i32;
     #[link_name = "inference_mlx_quantized_matmul"]
@@ -543,9 +543,9 @@ unsafe extern "C" {
         mode: *const c_char,
         stream: mlx_stream,
     ) -> i32;
-    /// Quantized attention over the first `len` positions of quantized capacity buffers: one
-    /// composite shim covers the six prefix views, the reshapes, the two
-    /// `mlx_quantized_matmul` calls, the causal chunk mask, and the F32 softmax.
+    /// Quantized attention over the first `len` positions of quantized capacity buffers. One
+    /// composite shim covers the six prefix views, the reshapes, the two `mlx_quantized_matmul`
+    /// calls, the causal chunk mask, and the F32 softmax.
     #[link_name = "inference_mlx_quantized_attention_prefix"]
     pub(super) fn mlx_quantized_attention_prefix(
         result: *mut mlx_array,
@@ -647,11 +647,11 @@ unsafe extern "C" {
         header: *const c_char,
         stream: mlx_stream,
     ) -> i32;
-    /// The router_topk fused kernel (Q36 decode MoE): the stable top-k selection and
-    /// renormalized gates of one router probability row in ONE launch. `dims` holds
-    /// [rows, experts, top_k, k_max, renorm]; `ids_shape`/`gates_shape` set the output ranks
-    /// (`[k]`/`[k, 1, 1]` eager, `[B, k]`/`[B, k, 1, 1]` compiled). Outputs are lazy: ids U32 in
-    /// rank order, gates F32. Faults strike `ids_out`.
+    /// The router_topk fused kernel (Q36 decode MoE): the stable top-k selection and renormalized
+    /// gates of one router probability row in ONE launch. `dims` holds [rows, experts, top_k,
+    /// k_max, renorm]. `ids_shape`/`gates_shape` set the output ranks (`[k]`/`[k, 1, 1]` eager,
+    /// `[B, k]`/`[B, k, 1, 1]` compiled). Outputs are lazy: ids U32 in rank order, gates F32.
+    /// Faults strike `ids_out`.
     #[link_name = "inference_mlx_router_topk"]
     pub(super) fn mlx_router_topk(
         ids_out: *mut mlx_array,
@@ -690,10 +690,10 @@ unsafe extern "C" {
         source: *const c_char,
         stream: mlx_stream,
     ) -> i32;
-    /// The delta_middle fused kernel (`Q36_FUSED_DECODE=1`): the same six F32 outputs as
-    /// `mlx_gdn_prep` in their decode shapes, over ONE slot - `dims` is [kh, kd, vh, vd, cd],
-    /// the ring has three taps, and `u_in`/`a_in`/`b_in` are the raw activation-dtype
-    /// projection rows of the slot. A non-zero status is a native failure of the adapter.
+    /// The delta_middle fused kernel (`Q36_FUSED_DECODE=1`): the same six F32 outputs
+    /// as `mlx_gdn_prep` in their decode shapes, over ONE slot. `dims` is [kh, kd, vh, vd, cd],
+    /// and the ring has three taps. `u_in`/`a_in`/`b_in` are the raw activation-dtype projection
+    /// rows of the slot. A non-zero status is a native failure of the adapter.
     #[link_name = "inference_mlx_delta_middle"]
     pub(super) fn mlx_delta_middle(
         q_out: *mut mlx_array,
@@ -716,11 +716,10 @@ unsafe extern "C" {
         source: *const c_char,
         stream: mlx_stream,
     ) -> i32;
-    /// The flash-delta gated rule (Q36_FLASH_DELTA=1): the same contract as
-    /// `mlx_gated_delta` above - the same operands, dims, F32 outputs, and NUL-terminated
-    /// `source` - through the `gated_delta_wy` program (the placeholder body is the vendored
-    /// recurrent kernel; the chunked WY-form body lands in its place). Both outputs are lazy.
-    /// Faults strike `y`.
+    /// The flash-delta gated rule (Q36_FLASH_DELTA=1): the same contract as `mlx_gated_delta`
+    /// above, through the `gated_delta_wy` program. The contract keeps the same operands, dims, F32
+    /// outputs, and NUL-terminated `source`. The placeholder body is the vendored recurrent kernel.
+    /// The chunked WY-form body lands in its place. Both outputs are lazy. Faults strike `y`.
     #[link_name = "inference_mlx_flash_delta"]
     pub(super) fn mlx_flash_delta(
         y: *mut mlx_array,
@@ -735,10 +734,9 @@ unsafe extern "C" {
         source: *const c_char,
         stream: mlx_stream,
     ) -> i32;
-    /// The fused 8-bit KV decode attention as two Metal kernels. `dims` holds QH, KVH, D,
-    /// REP, CAP, GSZ; `len` and `nb` are the prefix length and the block count;
-    /// `pass1_source` and `pass2_source` are NUL-terminated. The output is lazy. Faults
-    /// strike `result`.
+    /// The fused 8-bit KV decode attention as two Metal kernels. `dims` holds QH, KVH, D, REP, CAP,
+    /// GSZ. `len` and `nb` are the prefix length and the block count. `pass1_source`
+    /// and `pass2_source` are NUL-terminated. The output is lazy. Faults strike `result`.
     #[link_name = "inference_mlx_quantized_attention_decode"]
     pub(super) fn mlx_quantized_attention_decode(
         result: *mut mlx_array,
@@ -793,10 +791,10 @@ unsafe extern "C" {
         stream: mlx_stream,
     ) -> i32;
 
-    /// Stage 1 of the compile seam: compiles one closure that replays the gated delta kernel
-    /// with the fixed cache key `fun_id` (shapeless false) and applies it once to the six
-    /// operands. Both outputs are lazy. A non-zero status means MLX refused to trace or evaluate
-    /// the custom Metal kernel under compile. Test builds only, like its only caller.
+    /// Stage 1 of the compile seam: compiles one closure that replays the gated delta kernel with
+    /// the fixed cache key `fun_id` (shapeless false). This function applies the closure once to
+    /// the six operands. Both outputs are lazy. A non-zero status means MLX refused to trace
+    /// or evaluate the custom Metal kernel under compile. Test builds only, like its only caller.
     #[cfg(test)]
     #[link_name = "inference_mlx_compile_probe"]
     pub(super) fn mlx_compile_probe(
@@ -813,11 +811,10 @@ unsafe extern "C" {
         fun_id: usize,
         stream: mlx_stream,
     ) -> i32;
-    /// Graph-cache timing probe (test builds only): a fixed-shape rows=1 stand-in for
-    /// one Flint layer's non-attention op chain (13 adapter ops), compiled with the
-    /// fixed cache key `fun_id` (shapeless false) and applied once; the output is
-    /// lazy. `inputs` holds the 10 operands in x, wq, wk, wv, wo, wg, wu, wd,
-    /// gamma1, gamma2 order.
+    /// Graph-cache timing probe (test builds only): a fixed-shape rows=1 stand-in for one Flint
+    /// layer's non-attention op chain (13 adapter ops). This function compiles the stand-in with
+    /// the fixed cache key `fun_id` (shapeless false) and applies it once. The output is lazy.
+    /// `inputs` holds the 10 operands in x, wq, wk, wv, wo, wg, wu, wd, gamma1, gamma2 order.
     #[cfg(all(test, feature = "native-fault-qualification"))]
     #[link_name = "inference_mlx_compile_add_chain_probe"]
     pub(super) fn mlx_compile_add_chain_probe(
@@ -841,12 +838,11 @@ unsafe extern "C" {
         fun_id: usize,
         stream: mlx_stream,
     ) -> i32;
-    /// The Flint decode tail (post-attention residual + RMS + dense SwiGLU) as one
-    /// compiled closure (graph-cache slice 1). `inputs` holds the 12 closure inputs
-    /// x, attended, gamma, then gate/up/down packed triples (payload, scales,
-    /// biases-or-NULL); `group`/`bits`/`mode` hold the quantization of each packed
-    /// weight (mode: 0 affine, 1 mxfp4, 2 mxfp8). The output is lazy; a non-zero
-    /// status is a native failure of the adapter.
+    /// The Flint decode tail (post-attention residual + RMS + dense SwiGLU) as one compiled closure
+    /// (graph-cache slice 1). `inputs` holds the 12 closure inputs x, attended, gamma, then
+    /// gate/up/down packed triples (payload, scales, biases-or-NULL). `group`/`bits`/`mode` hold
+    /// the quantization of each packed weight (mode: 0 affine, 1 mxfp4, 2 mxfp8). The output is
+    /// lazy. A non-zero status is a native failure of the adapter.
     #[link_name = "inference_mlx_compile_flint_tail"]
     pub(super) fn mlx_compile_flint_tail(
         out: *mut mlx_array,
@@ -859,13 +855,13 @@ unsafe extern "C" {
         fun_id: usize,
         stream: mlx_stream,
     ) -> i32;
-    /// The whole-layer DeltaNet chunk closure (B1): one compiled entry for one DELTA-mixer
-    /// layer of the chunk prefill (input norm, projections, fused prep/recurrence/post,
-    /// mixer residual, and the folded device-routed MoE rows sequence). `dims` holds hidden,
-    /// kh, kd, vh, vd, cd, taps, kw, kw2, experts, top_k, renorm; `quant` holds mode, group,
-    /// bits per weight for the ten packed weights; `inputs` holds the 44 caller inputs (the
-    /// wrapper appends the two gather row-index operands itself, per the window's row count).
-    /// The four outputs (out [T,H], rec, ring, health [T]) are lazy. A non-zero status is a
+    /// The whole-layer DeltaNet chunk closure (B1): one compiled entry for one DELTA-mixer layer
+    /// of the chunk prefill. That layer covers input norm, projections, fused
+    /// prep/recurrence/post, mixer residual, and the folded device-routed MoE rows sequence.
+    /// `dims` holds hidden, kh, kd, vh, vd, cd, taps, kw, kw2, experts, top_k, renorm. `quant`
+    /// holds mode, group, bits per weight for the ten packed weights. `inputs` holds the 44 caller
+    /// inputs. The wrapper appends the two gather row-index operands itself, per the window's row
+    /// count. The four outputs (out [T,H], rec, ring, health [T]) are lazy. A non-zero status is a
     /// native failure of the adapter.
     #[link_name = "inference_mlx_compile_delta_layer"]
     pub(super) fn mlx_compile_delta_layer(
@@ -890,12 +886,11 @@ unsafe extern "C" {
     #[cfg(test)]
     #[link_name = "inference_mlx_compile_flint_tail_body_entries"]
     pub(super) fn mlx_compile_flint_tail_body_entries() -> u64;
-    /// The DeltaNet decode block as one compiled closure (behind `qwen36.compile`). `dims`
-    /// holds hidden, kh, kd, vh, vd, cd, taps, kw, kw2; `quant` holds mode, group, bits per
-    /// weight for qkv, z, b, a, out; `inputs` holds the 26 closure inputs of the block input
-    /// order; `activation` is the activation dtype the block casts its output to (`to_act`).
-    /// The three outputs (out, rec, ring) are lazy. A non-zero status is a native failure of
-    /// the adapter.
+    /// The DeltaNet decode block as one compiled closure (behind `qwen36.compile`). `dims` holds
+    /// hidden, kh, kd, vh, vd, cd, taps, kw, kw2. `quant` holds mode, group, bits per weight
+    /// for qkv, z, b, a, out. `inputs` holds the 26 closure inputs of the block input order.
+    /// `activation` is the activation dtype the block casts its output to (`to_act`). The three
+    /// outputs (out, rec, ring) are lazy. A non-zero status is a native failure of the adapter.
     #[link_name = "inference_mlx_compile_delta_block"]
     pub(super) fn mlx_compile_delta_block(
         out: *mut mlx_array,
@@ -930,12 +925,12 @@ unsafe extern "C" {
         fun_id: usize,
         stream: mlx_stream,
     ) -> i32;
-    /// The device-routed MoE decode block as one compiled closure (behind `qwen36.compile`).
-    /// `dims` holds hidden, experts, top_k, renorm (0 or 1); `quant` holds mode, group, bits per
-    /// weight for the shared gate, up, down and the gate, up, down stacks; `inputs` holds the 21
-    /// closure inputs of the block input order; `activation` is the activation dtype the block
-    /// casts its output to. The four outputs (out, ids, gates, health) are lazy. A non-zero
-    /// status is a native failure of the adapter.
+    /// The device-routed MoE decode block as one compiled closure (behind `qwen36.compile`). `dims`
+    /// holds hidden, experts, top_k, renorm (0 or 1). `quant` holds mode, group, bits per weight
+    /// for the shared gate, up, down and the gate, up, down stacks. `inputs` holds the 21 closure
+    /// inputs of the block input order. `activation` is the activation dtype the block casts its
+    /// output to. The four outputs (out, ids, gates, health) are lazy. A non-zero status is a
+    /// native failure of the adapter.
     #[link_name = "inference_mlx_compile_moe_block"]
     pub(super) fn mlx_compile_moe_block(
         out: *mut mlx_array,
@@ -953,12 +948,12 @@ unsafe extern "C" {
         fun_id: usize,
         stream: mlx_stream,
     ) -> i32;
-    /// The attention pre-RoPE block as one compiled closure (behind `qwen36.compile`).
-    /// `dims` holds hidden, heads, kv_heads, width; `quant` holds mode, group, bits per weight
-    /// for the q, k, v projections; `inputs` holds the 13 closure inputs (the raw residual
-    /// stream, then the q, k, v packed triples, then q_norm, k_norm, then the folded input
-    /// norm weight); `eps` is the RMS norm epsilon. The four outputs
-    /// (q, k, v, gate) are lazy. A non-zero status is a native failure of the adapter.
+    /// The attention pre-RoPE block as one compiled closure (behind `qwen36.compile`). `dims` holds
+    /// hidden, heads, kv_heads, width. `quant` holds mode, group, bits per weight for the q, k, v
+    /// projections. `inputs` holds the 13 closure inputs. Those inputs are the raw residual stream,
+    /// then the q, k, v packed triples, then q_norm, k_norm, then the folded input norm weight.
+    /// `eps` is the RMS norm epsilon. The four outputs (q, k, v, gate) are lazy. A non-zero status
+    /// is a native failure of the adapter.
     #[link_name = "inference_mlx_compile_attn_pre_block"]
     pub(super) fn mlx_compile_attn_pre_block(
         q: *mut mlx_array,
@@ -974,13 +969,12 @@ unsafe extern "C" {
         fun_id: usize,
         stream: mlx_stream,
     ) -> i32;
-    /// The attention post-core block as one compiled closure (behind `qwen36.compile`).
-    /// `dims` holds heads, width, hidden; `quant` holds mode, group, bits of the output
-    /// projection weight; `inputs` holds the 6 closure inputs (the attention core output
-    /// `[1, heads, 1, width]`, the gate `[heads, width]`, the packed output weight
-    /// triple, then the raw residual stream `[1, hidden]` of the folded residual add).
-    /// The single output is lazy. A non-zero status is a native failure of the
-    /// adapter.
+    /// The attention post-core block as one compiled closure (behind `qwen36.compile`). `dims`
+    /// holds heads, width, hidden. `quant` holds mode, group, bits of the output projection weight.
+    /// `inputs` holds the 6 closure inputs. First come the attention core output
+    /// `[1, heads, 1, width]` and the gate `[heads, width]`. Next come the packed output weight
+    /// triple and the raw residual stream `[1, hidden]` of the folded residual add. The single
+    /// output is lazy. A non-zero status is a native failure of the adapter.
     #[link_name = "inference_mlx_compile_attn_post_block"]
     pub(super) fn mlx_compile_attn_post_block(
         out: *mut mlx_array,
@@ -993,14 +987,13 @@ unsafe extern "C" {
         stream: mlx_stream,
     ) -> i32;
     /// The attention-layer PRE closure of the chunk prefill as one compiled closure (window
-    /// attention closure, behind the `Q36_COMPILED_LAYER` env var only): the input RMS norm,
-    /// the q, k, v projections, the q and k head norms, and the gate slice. `dims` holds
-    /// hidden, heads, kv_heads, width; `quant`
-    /// holds mode, group, bits per weight for the q, k, v projections; `inputs` holds the 13
-    /// closure inputs (the residual stream `[T, H]`, then the q, k, v packed triples, then
-    /// q_norm, k_norm, then the folded input norm weight). The four outputs
-    /// (q `[1, heads, T, width]`, k and v `[1, kv_heads, T, width]`, gate `[T, heads, width]`)
-    /// are lazy. A non-zero status is a native failure of the adapter.
+    /// attention closure, behind the `Q36_COMPILED_LAYER` env var only). This closure covers the
+    /// input RMS norm, the q, k, v projections, the q and k head norms, and the gate slice. `dims`
+    /// holds hidden, heads, kv_heads, width. `quant` holds mode, group, bits per weight for the q,
+    /// k, v projections. `inputs` holds the 13 closure inputs. Those inputs are the residual stream
+    /// `[T, H]`, then the q, k, v packed triples, then q_norm, k_norm, then the folded input norm
+    /// weight. The four outputs (q `[1, heads, T, width]`, k and v `[1, kv_heads, T, width]`, gate
+    /// `[T, heads, width]`) are lazy. A non-zero status is a native failure of the adapter.
     #[link_name = "inference_mlx_compile_attn_pre_layer_block"]
     pub(super) fn mlx_compile_attn_pre_layer_block(
         q: *mut mlx_array,
@@ -1017,18 +1010,17 @@ unsafe extern "C" {
         stream: mlx_stream,
     ) -> i32;
     /// The attention-layer POST closure of the chunk prefill as one compiled closure (window
-    /// attention closure, behind the `Q36_COMPILED_LAYER` env var only): the composite gate
-    /// chain, the output projection, the mixer residual, and the folded device-routed MoE
-    /// rows sequence. `dims` holds hidden, heads,
-    /// width, experts, top_k, renorm; `quant` holds mode, group, bits per weight for the six
-    /// packed weights (o_proj, shared gate, shared up, shared down, gate/up stack, down
-    /// stack); `inputs` holds the 24 caller inputs (the attention core output
-    /// `[1, heads, T, width]`, the gate `[T, heads, width]`, the residual stream `[T, H]`, the
-    /// o_proj triple, the post norm, the transposed router, the three shared-expert triples,
-    /// the shared scalar head weight, the two stack triples); the wrapper appends the two
-    /// gather row-index operands itself, per the window's row count. The two outputs
-    /// (out `[T, H]`, health `[T]`) are lazy. A non-zero status is a native failure of the
-    /// adapter.
+    /// attention closure, behind the `Q36_COMPILED_LAYER` env var only). This closure covers the
+    /// composite gate chain, the output projection, the mixer residual, and the folded
+    /// device-routed MoE rows sequence. `dims` holds hidden, heads, width, experts, top_k, renorm.
+    /// `quant` holds mode, group, bits per weight for the six packed weights (o_proj, shared gate,
+    /// shared up, shared down, gate/up stack, down stack). `inputs` holds the 24 caller inputs.
+    /// First come the attention core output `[1, heads, T, width]`, the gate `[T, heads, width]`,
+    /// and the residual stream `[T, H]`. Next come the o_proj triple, the post norm, the transposed
+    /// router, and the three shared-expert triples. Last come the shared scalar head weight and the
+    /// two stack triples. The wrapper appends the two gather row-index operands itself, per the
+    /// window's row count. The two outputs (out `[T, H]`, health `[T]`) are lazy. A non-zero status
+    /// is a native failure of the adapter.
     #[link_name = "inference_mlx_compile_attn_post_layer"]
     pub(super) fn mlx_compile_attn_post_layer(
         out: *mut mlx_array,
@@ -1043,15 +1035,15 @@ unsafe extern "C" {
         fun_id: usize,
         stream: mlx_stream,
     ) -> i32;
-    /// Clears the calling thread's MLX compile cache: the measurement harness between runs
-    /// and the adapter teardown, after its pending work completed and before its stream and
-    /// device are released. The cache is thread-local.
+    /// Clears the calling thread's MLX compile cache. The measurement harness calls this between
+    /// runs. The adapter teardown calls this after its pending work completes and before its
+    /// stream and device are released. The cache is thread-local.
     #[link_name = "inference_mlx_compile_clear_cache"]
     pub(super) fn mlx_compile_clear_cache() -> i32;
-    /// Reads the process-wide counts of compiled closure-body entries of the three block kinds:
-    /// the authoritative trace counts of the seam. A body entry means MLX traced the closure
-    /// (or returned the uncompiled function, which runs the body on every call); a cache hit
-    /// replays the compiled tape without entering the body.
+    /// Reads the process-wide counts of compiled closure-body entries of the three block kinds.
+    /// These are the authoritative trace counts of the seam. A body entry means MLX traced the
+    /// closure (or returned the uncompiled function, which runs the body on every call). A cache
+    /// hit replays the compiled tape without entering the body.
     #[link_name = "inference_mlx_compile_trace_counts"]
     pub(super) fn mlx_compile_trace_counts(delta: *mut u64, moe: *mut u64, attn: *mut u64);
     /// Zeroes the counts of [`mlx_compile_trace_counts`]. Test builds only, from the test-only

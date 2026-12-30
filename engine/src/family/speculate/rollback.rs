@@ -50,7 +50,7 @@ impl SwaRingSpec {
         self.window.saturating_add(self.slack)
     }
 
-    /// Validates that `ring_capacity >= window + slack` and `slack >= max_drafts + 1`.
+    /// Ensures that `ring_capacity >= window + slack` and `slack >= max_drafts + 1`.
     pub(crate) fn validate_capacity(
         &self,
         ring_capacity: usize,
@@ -95,7 +95,7 @@ impl SwaRingSpec {
     /// rollback slack without overwriting the preserved sliding-window tail.
     ///
     /// A verify window commits at least one row (the pending token) and discards at most
-    /// `rows - 1` draft rows, so `rows` is admitted when `window > 0`, `rows >= 1`, and
+    /// `rows - 1` draft rows. This method admits `rows` for `window > 0`, `rows >= 1`, and
     /// `rows - 1 <= slack`.
     pub(crate) fn allows_verify_window(&self, rows: usize) -> bool {
         self.window > 0 && rows > 0 && rows - 1 <= self.slack

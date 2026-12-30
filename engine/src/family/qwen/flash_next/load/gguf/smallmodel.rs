@@ -1,7 +1,7 @@
 //! A small `qwen4exp` GGUF with random weights, for the checks that compare the device with the
-//! host: the head geometry the kernels fix (256-value attention heads, 128-value indexer and
-//! DeltaNet heads, 64 rotary values) with few heads, four layers (three DeltaNet, one QSA, the
-//! PLE block in layer 1), 16 experts of which 10 are picked, and every tensor in a type the CUDA
+//! host. It uses the head geometry the kernels fix (256-value attention heads, 128-value indexer
+//! and DeltaNet heads, 64 rotary values) with few heads. It has four layers (three DeltaNet, one
+//! QSA, the PLE block in layer 1) and 16 experts, with 10 picked. Every tensor uses a type the CUDA
 //! kernels read (Q8_0 matrices, F32 vectors, BF16 for the indexer).
 
 use std::path::PathBuf;
@@ -60,9 +60,9 @@ pub(in crate::family::qwen::flash_next) fn small_geometry() -> Geometry {
     }
 }
 
-/// Qwen4's structure at CPU size: the head counts, ranks, hyper-connection rank, expert count
-/// and top-k, indexer heads and PLE placement of the real model, at the small model's hidden
-/// size, layer count, vocabulary and feed-forward width.
+/// Qwen4's structure at CPU size. It keeps the head counts, ranks, hyper-connection rank, expert
+/// count and top-k, indexer heads and PLE placement of the real model. It uses the small model's
+/// hidden size, layer count, vocabulary and feed-forward width.
 pub(in crate::family::qwen::flash_next) fn small_qwen4() -> Geometry {
     Geometry {
         heads: 16,
@@ -153,10 +153,10 @@ fn q8_0(values: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Quantizes `values` (a whole number of 256-value blocks) to Q6_K with one scale a block: the
-/// half is `amax / 31`, the sixteen sub-scales are 1, and a quant is the value over the half,
-/// rounded and held to -32..=31. The device and the host read the same bytes, so the block's
-/// precision is not what a device test compares.
+/// Quantizes `values` (a whole number of 256-value blocks) to Q6_K with one scale a block. The half
+/// is `amax / 31`, and the sixteen sub-scales are 1. A quant is the value over the half, rounded
+/// and held to -32..=31. The device and the host read the same bytes, so the block's precision is
+/// not what a device test compares.
 fn q6_k(values: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() / 256 * 210);
     for block in values.as_chunks::<256>().0 {
@@ -346,8 +346,8 @@ pub(in crate::family::qwen::flash_next) fn write_shaped_layout(
 mod tests {
     use super::*;
 
-    /// A block of the kit's Q6_K decodes, by the CPU oracle the host forward reads, to its
-    /// values within half a quant's step (and the half's own rounding).
+    /// A block of the kit's Q6_K decodes to its values within half a quant's step (and the half's
+    /// own rounding). The CPU oracle that the host forward reads performs this decode.
     #[test]
     fn a_q6_k_block_decodes_to_its_values_within_half_a_step() {
         let values: Vec<f32> = (0..512)

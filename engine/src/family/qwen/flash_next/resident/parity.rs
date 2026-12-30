@@ -1,10 +1,11 @@
 //! Real-checkpoint oracle gates and the decode measurement of the resident path.
 //!
-//! The three real-checkpoint tests are ignored. They need the Flash-Next artifact on the Mac, and
-//! they run through the resident-decode qualification harness. The teacher-forced and end-to-end
-//! tests reuse the frozen tolerances and the `Gate` of `flash_next/mlx.rs`. The decode test
-//! measures and writes its report; the runner applies the token-match and decode-run rules. The
-//! other tests check the helpers and run in the normal Mac suite.
+//! The three real-checkpoint tests are ignored. They need the Flash-Next artifact on the Mac,
+//! and they run through the resident-decode qualification harness. The teacher-forced
+//! and end-to-end tests reuse the frozen tolerances. They also reuse the `Gate` of
+//! `flash_next/mlx.rs`. The decode test measures and writes its report. The runner applies the
+//! token-match and decode-run rules. The other tests check the helpers and run in the normal
+//! Mac suite.
 
 use super::super::hyper::HyperShape;
 use super::super::load::FlashWeights;
@@ -178,7 +179,7 @@ fn expert_pool(
     ExpertSlots::new(POOL_SETS, set_bytes)
 }
 
-/// A counter value, or `-` when the build has no counter.
+/// A counter value, or `-` for a build with no counter.
 fn opt(value: Option<u64>) -> String {
     match value {
         Some(v) => v.to_string(),
@@ -330,9 +331,9 @@ fn block_attention(
 }
 
 /// One paged MoE step on an oracle `mixed` row: the input import, the router readback, and the
-/// output readback. The output readback evaluates the only consumer of the step's page set, so the
-/// set is released after it (the release contract of the page pool). After an error the step's
-/// graph is dropped unevaluated, so the release is safe as well.
+/// output readback. The output readback evaluates the only consumer of the step's page set.
+/// Thus the set is released after that readback (the release contract of the page pool). After an
+/// error, the step's graph is dropped unevaluated, so the release is safe as well.
 fn block_moe(
     ctx: &mut Ctx<'_>,
     ckpt: &StreamedCheckpoint,
@@ -1092,8 +1093,9 @@ fn swap_usage() -> String {
         )
 }
 
-/// Stored bytes of one expert in each layer: one slice of `gate`, `up`, and `down` with scales and
-/// biases, from the checkpoint headers (there is no fixed expert size). No reads.
+/// Stored bytes of one expert in each layer from the checkpoint headers. Each expert holds one
+/// slice of `gate`, `up`, and `down` with scales and biases. There is no fixed expert size. No
+/// reads occur.
 fn expert_bytes_per_layer(ckpt: &StreamedCheckpoint, weights: &ResidentWeights) -> Vec<usize> {
     let page = HostPages::page_size();
     weights
@@ -1114,17 +1116,18 @@ fn expert_bytes_per_layer(ckpt: &StreamedCheckpoint, weights: &ResidentWeights) 
 }
 
 /// Records the exact resident routing of every step of the prompts file and checks the reference
-/// tokens on the way. Each prompt starts from a zero state; its prompt tokens run in `Prompt` mode
-/// except the last, which runs in `Generate` mode as in the decode test, and then `generate - 1`
-/// more greedy tokens follow. End of sequence does not stop a prompt.
+/// tokens on the way. Each prompt starts from a zero state. Its prompt tokens run in `Prompt` mode
+/// except the last token. The last prompt token runs in `Generate` mode as in the decode test. Then
+/// `generate - 1` more greedy tokens follow. End of sequence does not stop a prompt.
 ///
 /// Environment: `FLASH_NEXT_ARTIFACT`, `FLASH_NEXT_CACHE_LIMIT`, `FLASH_NEXT_TRACE_PROMPTS` (the
-/// prompts file), `FLASH_NEXT_TRACE_DIR` (output directory, outside Git), optional
-/// `FLASH_NEXT_TRACE_ONLY` (comma-separated prompt ids), optional `FLASH_NEXT_TRACE_FULL=1` (also
-/// writes `probs.bin`, little-endian F32 `[rows, experts]` in trace row order), and optional
-/// `FLASH_NEXT_ARTIFACT_MANIFEST` (a manifest file of the artifact, for example its `SHA256SUMS`;
-/// the header records its SHA-256 as `artifact_manifest_sha256`, or `unset` without it, and the
-/// value can then be filled from the `SHA256SUMS` of the artifact).
+/// prompts file), and `FLASH_NEXT_TRACE_DIR` (output directory, outside Git). Optional
+/// `FLASH_NEXT_TRACE_ONLY` lists comma-separated prompt ids. Optional `FLASH_NEXT_TRACE_FULL=1`
+/// also writes `probs.bin` as little-endian F32 `[rows, experts]` in trace row order. Optional
+/// `FLASH_NEXT_ARTIFACT_MANIFEST` names a manifest file of the artifact. For example, this file
+/// can be the artifact's `SHA256SUMS`. The header records its SHA-256
+/// as `artifact_manifest_sha256`, or `unset` without it. The value can then be filled from the
+/// `SHA256SUMS` of the artifact.
 #[test]
 #[ignore = "needs the Flash-Next artifact on the Mac"]
 fn resident_route_trace() {

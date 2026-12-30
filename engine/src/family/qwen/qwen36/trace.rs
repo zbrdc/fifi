@@ -1,31 +1,30 @@
-//! An optional per-layer, per-step dump of the decode hidden row, a diagnostic for locating the
-//! first layer where two runs that differ only in chunk size diverge.
+//! An optional per-layer, per-step dump of the decode hidden row. This diagnostic locates the first
+//! layer where two runs that differ only in chunk size diverge.
 //!
 //! `Q36_LAYER_TRACE_DIR` controls it. Unset or empty means off. A value that is not an existing
 //! directory means off, with one warning on stderr that names the path, so a typo cannot break
-//! decoding. Any other value means on: each non-prompt step then writes one little-endian F32
-//! file per layer, `step{S:04}_layer{L:02}.f32` (the dump format that the `f32s` reader of
-//! `parity` reads). The row dumped is the residual after the layer's mixer, before its MoE.
-//! The check does not probe write access: an existing directory that is unwritable, full, or
-//! removed later makes the step fail with `Backend` and poisons the session until reset.
+//! decoding. Any other value means on. Each non-prompt step then writes one little-endian F32 file
+//! per layer, `step{S:04}_layer{L:02}.f32`. That uses the dump format that the `f32s` reader of
+//! `parity` reads. The row dumped is the residual after the layer's mixer, before its MoE. The
+//! check does not probe write access. An existing directory that is unwritable, full, or removed
+//! later makes the step fail with `Backend` and poisons the session until reset.
 //!
 //! The step counter is process-wide: every decoder, session, request and warm-up step of the
 //! process advances it. Files of two runs therefore line up only between fresh processes that
 //! run the same request sequence. The variable is read once, on the first non-prompt step.
 //!
-//! The CUDA engine adds a second counter for prefill pieces (the chunk-size diagnostic needs
-//! the piece rows too, and a piece is not a decode step): each prefill piece claims
-//! `begin_prefill` once and writes `prefill{P:04}_layer{L:02}.f32`, holding the last
-//! (up to) five rows of the piece's post-mixer residual, row-major. Keeping the two counters
-//! separate means the decode files of a `[295,5]` run and a `[300]` run still align from
-//! `step0000`, whatever the number of prefill pieces. Under the trace, the CUDA decoder runs
-//! EAGER (no graph capture): a readback cannot live inside a captured graph, and a traced
-//! diagnostic run does not need one.
+//! The CUDA engine adds a second counter for prefill pieces. The chunk-size diagnostic needs the
+//! piece rows too, and a piece is not a decode step. Each prefill piece claims `begin_prefill` once
+//! and writes `prefill{P:04}_layer{L:02}.f32`. That file holds the last (up to) five rows of the
+//! piece's post-mixer residual, row-major. The two counters stay separate. Thus the decode files of
+//! a `[295,5]` run and a `[300]` run still align from `step0000`, whatever the number of prefill
+//! pieces. Under the trace, the CUDA decoder runs EAGER (no graph capture). A readback cannot live
+//! inside a captured graph, and a traced diagnostic run does not need one.
 //!
-//! When off, a step costs one cached `OnceLock` load and each layer one `Option` check; the trace
-//! adds no graph operation, readback, write or counter increment.
+//! With the trace off, a step costs one cached `OnceLock` load and each layer one `Option` check.
+//! The trace adds no graph operation, readback, write, or counter increment.
 //!
-//! The directory rule, file names and file format are portable and carry Linux tests; only the
+//! The directory rule, file names, and file format are portable and carry Linux tests. Only the
 //! readback of the row from the MLX graph is Mac-only.
 
 use crate::EngError;
@@ -171,7 +170,7 @@ pub(super) fn write_prefill_rows(piece: u32, layer: usize, rows: &[f32]) -> Resu
 }
 
 /// Writes the logits row of a traced decode step (`step{S:04}_logits.f32`), the top-2 margin
-/// evidence of the chunk-split diagnostic; a no-op when off.
+/// evidence of the chunk-split diagnostic. It is a no-op with the trace off.
 pub(super) fn write_step_logits(step: u32, row: &[f32]) -> Result<(), EngError> {
     process_trace().write_logits(step, row)
 }
@@ -188,9 +187,8 @@ mod native {
         tensor::{Dtype, ExecutionTensor},
     };
 
-    /// The MLX readback of one hidden row: the hidden carries the activation dtype (BF16 in
-    /// serving), so the dump casts first; the cast and the readback belong to the traced
-    /// run only.
+    /// The MLX readback of one hidden row. The hidden carries the activation dtype (BF16 in
+    /// serving), so the dump casts first. The cast and the readback belong to the traced run only.
     pub(in crate::family::qwen::qwen36) fn hidden(
         ctx: &mut Ctx<'_>,
         layer: usize,

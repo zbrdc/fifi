@@ -1,7 +1,7 @@
-//! A test probe: the host values of the hidden rows after each mixer and each feed-forward block,
-//! for the one-row step and the window step, so a test can name the first layer where a window
-//! row differs from its solo result. Off unless a test starts it; the hooks cost one thread-local
-//! read.
+//! A test probe that records the host values of the hidden rows after each mixer and each
+//! feed-forward block. It records both the one-row step and the window step. Thus a test can name
+//! the first layer where a window row differs from its solo result. The probe stays off until a
+//! test starts it. The hooks cost one thread-local read.
 
 use super::ops::{Ctx, values};
 use crate::{
@@ -47,7 +47,7 @@ pub(super) fn take() -> Vec<Probed> {
     PROBE.with(|probe| probe.borrow_mut().take().unwrap_or_default())
 }
 
-/// Records `x` (rank two, `[rows, width]`) as the output of `after` in `layer`, when recording.
+/// During recording, records `x` (rank two, `[rows, width]`) as the output of `after` in `layer`.
 pub(super) fn record(
     ctx: &mut Ctx<'_>,
     layer: usize,

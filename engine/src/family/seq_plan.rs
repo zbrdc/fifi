@@ -1,19 +1,20 @@
 //! The sequence planner: how many sequences an engine can hold at once.
 //!
-//! The planner is a pure function of byte counts, so every family feeds it the numbers it already
-//! computes for its single-session plan and the host tests cover the arithmetic without a device.
+//! The planner is a pure function of byte counts. Thus every family feeds it the numbers
+//! that the family already computes for its single-session plan. For the same reason, host tests
+//! cover the arithmetic without a device.
 //!
 //! The lone-user rule: sequence 1 keeps the plan it has today. The input `free` is what remains
-//! after sequence 1 is resident or reserved, so extra sequences are funded only from slack and a
-//! single client never pays for them. The count is then bounded by the family's kernel row limit
-//! and by a policy ceiling, and an explicit request overrides the automatic count but never
-//! exceeds what the arithmetic funds.
+//! after sequence 1 is resident or reserved. Thus extra sequences draw funding only from slack,
+//! and a single client never pays for them. The family's kernel row limit and a policy ceiling then
+//! bound the count. An explicit request overrides the automatic count, but never exceeds what the
+//! arithmetic funds.
 
 use crate::EngError;
 
-/// The global automatic session target: no family hardcodes an operational session ceiling.
-/// Every pool/context planner funds the live count from the actual memory/card plan, and the
-/// shared decode-window driver chunks any count above the exact eight-row kernel bound.
+/// The global automatic session target: no family hardcodes an operational session ceiling. Every
+/// pool/context planner funds the live count from the actual memory/card plan. The shared
+/// decode-window driver chunks any count above the exact eight-row kernel bound.
 pub(crate) const GLOBAL_SESSION_TARGET: usize = usize::MAX;
 
 /// Formats a session target and maps `GLOBAL_SESSION_TARGET` to `sentinel_label`.
@@ -25,7 +26,8 @@ pub(crate) fn format_session_target(target: usize, sentinel_label: &'static str)
     }
 }
 
-/// Formats a session target and maps `GLOBAL_SESSION_TARGET` to `sentinel_label` only when `derived` is true.
+/// Formats a session target. Only for `derived = true`, maps `GLOBAL_SESSION_TARGET` to
+/// `sentinel_label`.
 pub(crate) fn format_derived_session_target(
     target: usize,
     derived: bool,
@@ -99,8 +101,8 @@ pub(crate) struct SeqPlan {
 }
 
 impl SeqPlan {
-    /// The numbers for the start line, in MiB. Sessions after the first are allocated when
-    /// requests need them: a lone client holds one.
+    /// The numbers for the start line, in MiB. Requests allocate sessions after the first as they
+    /// need them. A lone client holds one.
     pub(crate) fn describe(&self) -> String {
         let mib = |bytes: u64| bytes >> 20;
         format!(
@@ -131,10 +133,10 @@ fn per_sequence(inputs: &SeqInputs) -> Result<u64, EngError> {
         .ok_or_else(|| EngError::MemoryPlan("the per-sequence cost overflows or is zero".into()))
 }
 
-/// Plans the sequence count. `requested` is an explicit count: it must lie within the row cap and
-/// the ceiling and be funded by `free`, otherwise the plan is a `MemoryPlan` refusal that names
-/// the numbers. Without a request the count is as many sequences as the free bytes fund, at least
-/// one, within the row cap and the ceiling.
+/// Plans the sequence count. `requested` is an explicit count that must lie within the row cap
+/// and the ceiling and be funded by `free`. Otherwise, the plan is a `MemoryPlan` refusal
+/// that names the numbers. Without a request, the count is as many sequences as the free bytes
+/// fund, at least one, within the row cap and the ceiling.
 pub(crate) fn plan_seqs(inputs: SeqInputs, requested: Option<usize>) -> Result<SeqPlan, EngError> {
     let per_seq = per_sequence(&inputs)?;
     let spare = inputs.free.saturating_sub(inputs.headroom);

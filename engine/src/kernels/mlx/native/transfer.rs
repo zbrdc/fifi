@@ -1,8 +1,8 @@
 //! Movement between portable host tensors and resident native arrays.
 //!
-//! Both directions are resident paths. Any native failure is terminal: the copied array may still
-//! be in flight, so the adapter keeps it allocated (see "Native failure policy" in
-//! the kernels design).
+//! Both directions are resident paths. Any native failure is terminal: the copied array may
+//! still be in flight, so the adapter keeps it allocated. See "Native failure policy" in the
+//! kernels design.
 
 use super::{
     Context, State, ffi,
@@ -338,11 +338,11 @@ impl Context {
     /// `readback`, or any other synchronization completes it.
     ///
     /// An async submission is NOT a completed synchronization, so it never flushes the retire
-    /// list: retired arrays free after the next completed synchronization as before. The
+    /// list. Retired arrays free after the next completed synchronization as before. The
     /// evaluation synchronization counter counts only `mlx_synchronize` calls, and this method
-    /// makes none, so it adds no count and no timing entry; the graph encoding that runs on the
-    /// calling thread inside `mlx_async_eval` is part of this call's own wall time and no timing
-    /// slot records it. The retire-cap flush keeps its own synchronization, so a cap exceeded
+    /// makes none, so it adds no count and no timing entry. The graph encoding that runs on the
+    /// calling thread inside `mlx_async_eval` is part of this call's own wall time. No timing slot
+    /// records the encoding. The retire-cap flush keeps its own synchronization, so a cap exceeded
     /// while only async evaluations ran still completes that synchronization before it frees. A
     /// failure follows the `evaluate` rules: `Backend` with label `evaluate`, and the adapter
     /// becomes terminal.
@@ -418,14 +418,14 @@ impl Context {
         state.import_batch(sources, data)
     }
 
-    /// Returns the lazy graph of `outputs` as the text of `mlx_print_graph`, a
-    /// qualification-only graph dump. The graph is DESCRIBED, never run: the dump reads node
-    /// names, shapes, and dtypes of the pending graph, so it evaluates, synchronizes, and
-    /// releases nothing, and the retire list keeps its arrays (a dump never flushes). Like
-    /// `evaluate_async` the shim fills no output array, so it takes part in no selection of the
-    /// qualification operation faults and consumes no operation-fault slot; no counted fault
+    /// Returns the lazy graph of `outputs` as the text of `mlx_print_graph`, a qualification-only
+    /// graph dump. The dump DESCRIBES the graph and never runs it. The dump reads node names,
+    /// shapes, and dtypes of the pending graph. Thus it evaluates, synchronizes, and releases
+    /// nothing. The retire list keeps its arrays because a dump never flushes. Like
+    /// `evaluate_async`, the shim fills no output array. Thus it takes part in no selection of the
+    /// qualification operation faults and consumes no operation-fault slot. No counted fault
     /// applies to it. A native failure is terminal. The caller owns nothing: the shim frees its
-    /// buffer and the text lives in the returned `String`.
+    /// buffer, and the text lives in the returned `String`.
     #[cfg(feature = "native-fault-qualification")]
     pub(in crate::kernels::mlx) fn qualification_graph_text(
         &mut self,

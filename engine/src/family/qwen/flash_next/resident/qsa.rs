@@ -2,11 +2,11 @@
 //!
 //! A step appends one position and attends to the positions that the host rule selects
 //! (`flash_next/qsa.rs` lines 279-319). While every complete indexer block is selected (dense),
-//! attention runs over the whole cache and the indexer scoring is skipped. Beyond that (sparse),
-//! the graph scores every complete block, ranks the blocks with a stable sort, and builds an
-//! additive mask that hides the dropped blocks. Attention then runs over the whole cache with that
-//! mask. The mask needs no gather of the cache. Selection stays on the device and adds no
-//! synchronization. The raw indexer keys are appended in both cases.
+//! attention runs over the whole cache and skips indexer scoring. Beyond that (sparse), the graph
+//! scores every complete block and ranks the blocks with a stable sort. It then builds an additive
+//! mask that hides the dropped blocks. Attention then runs over the whole cache with that mask. The
+//! mask needs no gather of the cache. Selection stays on the device and adds no synchronization.
+//! The step appends the raw indexer keys in both cases.
 //!
 //! Retired bytes. A layer's step drops its old cache and its temporary tensors before the router
 //! readback of the same layer, which is the next synchronization. The retire list counts the full
@@ -106,7 +106,8 @@ impl Plan {
         })
     }
 
-    /// True when some complete block does not attend. Otherwise every position attends (dense).
+    /// True for a plan where some complete block does not attend. Otherwise every position
+    /// attends (dense).
     fn sparse(&self) -> bool {
         self.take < self.blocks
     }
@@ -272,10 +273,10 @@ struct Selection<'a> {
     ip: &'a ExecutionTensor,
 }
 
-/// Scores every complete block as the host does (qsa.rs:279-308): pool the raw indexer keys of the
-/// block, normalize and rotate the pooled key at the block start, and sum the rectified dot
-/// products with the rotated indexer queries. The host divides the sum by `sqrt(ID)`. This graph
-/// does not: a positive factor keeps the order and the ties. Returns `[blocks]`.
+/// Scores every complete block as the host does (qsa.rs:279-308). It pools the raw indexer keys of
+/// the block. It normalizes and rotates the pooled key at the block start. It sums the rectified
+/// dot products with the rotated indexer queries. The host divides the sum by `sqrt(ID)`. This
+/// graph does not: a positive factor keeps the order and the ties. Returns `[blocks]`.
 fn block_scores(
     ctx: &mut Ctx<'_>,
     shape: &QsaShape,
@@ -324,9 +325,9 @@ fn rank_blocks(ctx: &mut Ctx<'_>, scores: &ExecutionTensor) -> Result<ExecutionT
     ctx.kernels.argsort(&negated, 0)
 }
 
-/// The additive attention mask `[visible]` of a sparse step: 0 for the positions of the top blocks
-/// and of the tail, `MASK_OFF` for the positions of the dropped blocks (qsa.rs:313-319).
-/// `ratio` is the positions per block.
+/// The additive attention mask `[visible]` of a sparse step. Positions of the top blocks and of the
+/// tail hold 0. Positions of the dropped blocks hold `MASK_OFF` (qsa.rs:313-319). `ratio` is the
+/// positions per block.
 ///
 /// `rank_blocks` gives the block of each rank. The mask needs the rank of each block, which is the
 /// inverse permutation. Only F32 inputs sort, so the order becomes F32 through `take` on the

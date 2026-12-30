@@ -1,27 +1,25 @@
-//! The store-tier ladder: which pinned-store tier one host budget can
-//! carry, chosen family-neutrally so every bank family (Qwen3.6, Flint,
-//! Bolt, Flash-Next) downshifts through the same rungs.
+//! The store-tier ladder selects the pinned-store tier that one host budget can carry. The
+//! selection is family-neutral, so every bank family (Qwen3.6, Flint, Bolt, Flash-Next) downshifts
+//! through the same rungs.
 //!
 //! The ladder, in preference order:
 //! 1. [`TierChoice::Inclusive`] — every expert of every layer pinned.
-//! 2. [`TierChoice::Exclusive`] at the largest spare-place count that
-//!    fits, down to `min_spare_places`.
-//! 3. [`TierChoice::Disk`] — no pinned store; records read through the
-//!    staging ring on every miss.
+//! 2. [`TierChoice::Exclusive`] at the largest spare-place count that fits, down to
+//!    `min_spare_places`.
+//! 3. [`TierChoice::Disk`] — no pinned store. Records read through the staging ring on every
+//!    miss.
 //!
 //! Below the disk tier's minimum (the ring staging plus the fixed
 //! overhead) the choice refuses, named — the caller surfaces the two
 //! numbers that disagreed.
 //!
-//! A caller that also knows the card passes a [`CardBudget`]: when the
-//! whole load fits the free device bytes the ladder answers exactly as it
-//! does without one; when it does not, the ladder answers
-//! [`TierChoice::CardTiered`] (the routed experts stay on the host, the
-//! banks take what the card has left); when the host cannot hold the
-//! experts either, [`TierChoice::CardDisk`] (the experts are read from the
-//! file on a miss); it refuses, naming the side that cannot carry its
-//! share, only when the card cannot hold the minimum banks or the host
-//! cannot carry its fixed overhead.
+//! A caller that also knows the card passes a [`CardBudget`]. For a whole load that fits the free
+//! device bytes, the ladder answers exactly as it does without a card budget. Otherwise, the ladder
+//! answers [`TierChoice::CardTiered`]: the routed experts stay on the host, and the banks take the
+//! remaining card bytes. For a host that cannot hold the experts either, it answers
+//! [`TierChoice::CardDisk`]: a miss reads the experts from the file. It refuses only for a card
+//! below the minimum banks or a host below its fixed overhead. Each refusal names the side
+//! that cannot carry its share.
 
 // Ungated host code, but until a second family's start calls the ladder only tests do; the
 // flash-next start reaches it through `HostPinPlan::choose_store_tier` on the CUDA path.
@@ -39,28 +37,25 @@ pub(crate) enum TierChoice {
     Exclusive { spare_places: usize },
     /// No pinned store: every miss reads through the staging ring.
     Disk,
-    /// The card cannot carry the whole load: the routed experts stay on the
-    /// host (`host_bytes` of them) and each layer keeps at most `slots`
-    /// experts on the card.
+    /// The card cannot carry the whole load. The routed experts stay on the host (`host_bytes` of
+    /// them), and each layer keeps at most `slots` experts on the card.
     CardTiered { slots: usize, host_bytes: u64 },
-    /// The card cannot carry the whole load and the host cannot hold the experts either: the
-    /// experts stay in the file, each layer keeps at most `slots` experts on the card, and a
-    /// miss reads the expert through the page cache from disk. Slower than [`Self::CardTiered`],
-    /// never a refusal while the host carries its fixed overhead.
+    /// The card cannot carry the whole load, and the host cannot hold the experts either. The
+    /// experts stay in the file, and each layer keeps at most `slots` experts on the card. A miss
+    /// reads the expert through the page cache from disk. Slower than [`Self::CardTiered`], never a
+    /// refusal while the host carries its fixed overhead.
     CardDisk { slots: usize },
 }
 
-/// The pooled read depth of the staging ring: how many expert records are in
-/// flight at once. Every admission that charges the ring a placeholder reads
-/// this one number — the context budget's first pass and the start's
-/// two-phase choice — so the two can never charge different bytes for one
-/// pack (the two-frames defect this ladder exists to prevent, in small).
+/// The pooled read depth of the staging ring: how many expert records are in flight at once. Every
+/// admission that charges the ring a placeholder reads this one number. Both the context budget's
+/// first pass and the start's two-phase choice read it, so they never charge different bytes
+/// for one pack. In small, this prevents the two-frames defect that this ladder exists to prevent.
 pub(crate) const RUNG_RING_SLOTS: usize = 4;
 
-/// The ring bytes every admission charges before the real backing is read:
-/// the pooled depth's records in flight. The real figure (about four times
-/// the span plus a sector) is read only once the tier already points at the
-/// disk rung.
+/// The ring bytes every admission charges before reading the real backing: the pooled depth's
+/// records in flight. The real figure (about four times the span plus a sector) is read only
+/// after the tier already points at the disk rung.
 pub(crate) fn rung_ring_placeholder_bytes(record_bytes: usize) -> u64 {
     RUNG_RING_SLOTS as u64 * record_bytes as u64
 }
@@ -101,36 +96,35 @@ pub(crate) struct CardBudget {
     /// work and headroom): the figure the device admission compares to
     /// `free`.
     pub(crate) demand: u64,
-    /// The part of `demand` that is routed-expert tensors: the host serves
-    /// these when the card cannot carry the whole load.
+    /// The part of `demand` that is routed-expert tensors. The host serves these for a card
+    /// that cannot carry the whole load.
     pub(crate) expert_bytes: u64,
     /// Device bytes of one expert slot in one layer.
     pub(crate) slot_bytes: u64,
     /// The fewest slots per layer a token's picks need.
     pub(crate) min_slots: usize,
-    /// Device bytes the carried banks must leave free beyond the `demand`'s own non-expert part:
-    /// what the card-tiered load's admission keeps free in excess of the resident load's
-    /// headroom the `demand` was summed with. Zero when both keep the same.
+    /// Device bytes that the carried banks must leave free beyond the `demand`'s own non-expert
+    /// part. This is the extra headroom that card-tiered admission keeps free in excess of the
+    /// resident load's headroom summed into `demand`. Zero for equal headroom.
     pub(crate) carry_reserve: u64,
-    /// Bytes of the `demand` the family does not keep once the start ends: the cache it builds
-    /// at its ceiling and gives back before it serves (a session holds only the cells of its
-    /// tokens and grows on demand). The banks may take them. Zero for a family that keeps its
-    /// whole demand.
+    /// Bytes of `demand` that the family releases after the start ends. This is the cache that the
+    /// family builds at its ceiling and returns before serving. A session holds only the cells of
+    /// its tokens and grows on demand. The banks may take these bytes. Zero for a family that keeps
+    /// its whole demand.
     pub(crate) kv_credit: u64,
 }
 
 impl CardBudget {
-    /// Bytes the load is short of the card, or zero when it fits.
+    /// Bytes by which the load exceeds the card, or zero for a fitting load.
     pub(crate) fn short_by(&self) -> u64 {
         self.demand.saturating_sub(self.free)
     }
 }
 
-/// The family-neutral inputs of the ladder. One record's bytes, the bank
-/// geometry and the ONE host budget (the MemAvailable figure clamped by
-/// the enclosing cgroup — the landed one-budget snapshot); the family
-/// supplies its own fixed overhead (stream scratch, staging, heap,
-/// margin, OS floor) and page-cache floor, so the ladder's arithmetic is
+/// The family-neutral inputs of the ladder. They cover one record's bytes, the bank geometry,
+/// and the ONE host budget. That host budget is the MemAvailable figure clamped by the enclosing
+/// cgroup (the landed one-budget snapshot). The family supplies its own fixed overhead (stream
+/// scratch, staging, heap, margin, OS floor) and page-cache floor. Thus the ladder's arithmetic is
 /// exactly the family's plan arithmetic.
 pub(crate) struct TierBudget {
     /// Bytes of one expert record.
@@ -139,8 +133,7 @@ pub(crate) struct TierBudget {
     pub(crate) layers: usize,
     /// Experts per layer.
     pub(crate) experts: usize,
-    /// Device slots per layer (the VRAM bank; cold experts per layer are
-    /// `experts - slots`).
+    /// Device slots per layer (the VRAM bank). Cold experts per layer are `experts - slots`.
     pub(crate) slots: usize,
     /// The largest spare places per layer the exclusive tier may pin.
     pub(crate) max_spare_places: usize,
@@ -182,14 +175,12 @@ impl TierBudget {
 }
 
 impl TierBudget {
-    /// The card-short answer: the experts stay on the host (which must hold
-    /// them beside its fixed overhead and page-cache floor) and the banks
-    /// take the card's bytes left after everything else in the load. The
-    /// slot count is the most the card carries before the step's own state
-    /// is allocated, so it is an upper bound the caller's bank sizing may
-    /// lower. Refuses, naming both figures, when the card cannot hold the
-    /// non-expert load plus the minimum banks or the host cannot hold the
-    /// experts.
+    /// The card-short answer keeps the experts on the host, which must hold them beside its fixed
+    /// overhead and page-cache floor. The banks take the card bytes left after everything else in
+    /// the load. The slot count is the maximum that the card carries before allocating the step's
+    /// own state. Thus it is an upper bound that the caller's bank sizing may lower. Refuses
+    /// and names both figures for two cases. First, the card cannot hold the non-expert load plus
+    /// the minimum banks. Second, the host cannot hold the experts.
     fn card_tiered(&self, card: &CardBudget) -> Result<TierChoice, EngError> {
         let overflow = || tier_error("the card byte counts overflow".into());
         let resident = card
@@ -257,9 +248,9 @@ impl TierBudget {
     }
 }
 
-/// Chooses the tier: inclusive while it fits, then the exclusive tier at
-/// the largest fitting spare-place count, then the disk tier, and a named
-/// refusal below the minimum.
+/// Chooses the tier in order: inclusive while it fits, then the exclusive tier at the largest
+/// fitting spare-place count. Falls back to the disk tier, or returns a named refusal below
+/// the minimum.
 pub(crate) fn choose_tier(budget: &TierBudget) -> Result<TierChoice, EngError> {
     let overflow = || tier_error("the tier byte counts overflow".into());
     if let Some(card) = &budget.card

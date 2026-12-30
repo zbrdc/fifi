@@ -71,10 +71,10 @@ impl Context {
 
     /// Runs one host operation under the dispatch guard and returns its output as host bytes.
     ///
-    /// The one synchronization decides the outcome. If it fails, the work stays in the state and
-    /// the owner is terminal. If it succeeds, the work leaves the state first, so every temporary
-    /// array drops after confirmed completion. Then a dispatch error or a readback error returns
-    /// as `Backend`, and the adapter stays usable.
+    /// The one synchronization decides the outcome. For a failed synchronization, the work stays in
+    /// the state and the owner is terminal. For a successful synchronization, the work leaves the
+    /// state first, so every temporary array drops after confirmed completion. Then a dispatch
+    /// error or a readback error returns as `Backend`, and the adapter stays usable.
     fn run_host(&mut self, stage: impl FnOnce() -> HostWork) -> Result<Tensor, EngError> {
         let _dispatch = DispatchGuard::enter();
         self.check_ready()?;
@@ -446,9 +446,9 @@ fn matrix_tensor_shape(shape: [i32; 2]) -> Vec<u32> {
     shape.iter().map(|&dimension| dimension as u32).collect()
 }
 
-/// Checks that a completed `F32` output has the staged layout, then copies it into host bytes.
+/// Confirms that a completed `F32` output has the staged layout, then copies it into host bytes.
 ///
-/// `native_shape` and `elements` come from the validated preparation, not from the array.
+/// `native_shape` and `elements` come from the preparation after validation, not from the array.
 fn read_output(
     output: ffi::mlx_array,
     native_shape: &[i32],

@@ -1,43 +1,43 @@
 //! Chunk step assembly, without a page pool.
 //!
-//! `prefill` runs `T` prompt tokens. It splits them into chunks of at most `chunk_rows` tokens
-//! (each part at most the depth-aware size of `kv_plan::depth_ranges`, so the score matrix of a deep
-//! chunk stays within its budget) and runs each chunk layer by layer: layer 1 over all rows, then layer 2, and so on. A chunk of one
-//! row runs the same blocks with `T = 1`. Every chunk but the last runs in `Prompt` mode, and the
-//! last chunk runs in the requested mode. The head reads the last row only, except `Window`,
-//! which reads every row.
+//! `prefill` runs `T` prompt tokens. It splits them into chunks of at most `chunk_rows` tokens.
+//! Each part is at most the depth-aware size of `kv_plan::depth_ranges`, so the score matrix of a
+//! deep chunk stays within its budget. It runs each chunk layer by layer: layer 1 over all rows,
+//! then layer 2, and so on. A chunk of one row runs the same blocks with `T = 1`. Every chunk
+//! but the last runs in `Prompt` mode, and the last chunk runs in the requested mode. The head
+//! reads the last row only, except `Window`, which reads every row.
 //!
 //! Synchronizations of one chunk with `L` layers, `D` DeltaNet layers, and `S = ceil(T / s)` parts
-//! of the recurrence (`delta::gated_delta_recurrence`): the token-start import 1, then the routing
-//! mode of the decoder. `Routing::Host` (the reference) reads the probabilities and imports the
-//! sorted pairs of every layer (2 per layer, none for the last layer of a `Prompt` chunk);
-//! `Routing::Device` (the default) makes none in a layer and instead
-//! evaluates the layer output every `EVAL_CADENCE` layers (see below) plus the one health readback
-//! of the chunk (the stacked router sums). Then `S` per DeltaNet layer when `S > 1` (one evaluation
-//! of the operands and `S - 1` part boundaries) and none when `S = 1`, one final `evaluate`, and
-//! the readbacks of the one-token step for the last row. So `Routing::Host` makes `2 L` in
-//! `Prompt` and `2 L + 3`, `2 L + 4`, `2 L + 5` in `Generate`, `Logits`, and `Record` (8, 11, 12,
-//! and 13 on the four-layer test model). `Routing::Device` makes `1 + cadence + 1 + 1` in
-//! `Prompt` (6 on the test model with a cadence evaluate per layer) and one more per head readback
-//! (7, 8, and 9 in `Generate`, `Logits`, and `Record`). The qualification build counts them
-//! exactly.
+//! of the recurrence (`delta::gated_delta_recurrence`). First comes the token-start import 1, then
+//! the routing mode of the decoder. `Routing::Host` (the reference) reads the probabilities
+//! and imports the sorted pairs of every layer. That is 2 per layer, and none for the last layer of
+//! a `Prompt` chunk. `Routing::Device` (the default) makes none in a layer. Instead it evaluates
+//! the layer output every `EVAL_CADENCE` layers (see below) plus the one health readback of the
+//! chunk (the stacked router sums). Then come `S` per DeltaNet layer for `S > 1` (one evaluation of
+//! the operands and `S - 1` part boundaries), and none for `S = 1`. After that come one final
+//! `evaluate` and the readbacks of the one-token step for the last row. So `Routing::Host` makes
+//! `2 L` in `Prompt` and `2 L + 3`, `2 L + 4`, `2 L + 5` in `Generate`, `Logits`, and `Record`. On
+//! the four-layer test model, those counts are 8, 11, 12, and 13. `Routing::Device` makes
+//! `1 + cadence + 1 + 1` in `Prompt` (6 on the test model with a cadence evaluate per layer). It
+//! makes one more per head readback (7, 8, and 9 in `Generate`, `Logits`, and `Record`). The
+//! qualification build counts them exactly.
 //!
-//! The retire cap of the adapter is a flat 512 MiB while a chunk runs and the previous cap (the
-//! decoder's `DECODE_RETIRE_CAP`) afterwards, on every path. A chunk routes as its decoder holds:
-//! `Routing::Host` calls the host-routed `moe::chunk` and `Routing::Device` the device-routed
-//! `moe::chunk_device`; either way the result has `routes: None`. A chunk marks the state
-//! poisoned before its first native call and publishes the new state only after the final
+//! The retire cap of the adapter is a flat 512 MiB while a chunk runs. Afterwards, it is the
+//! previous cap (the decoder's `DECODE_RETIRE_CAP`), on every path. A chunk routes as its decoder
+//! holds: `Routing::Host` calls the host-routed `moe::chunk` and `Routing::Device` the
+//! device-routed `moe::chunk_device`. Either way the result has `routes: None`. A chunk marks the
+//! state poisoned before its first native call and publishes the new state only after the final
 //! `evaluate` and the readbacks succeed. A host check that fails first changes nothing.
 //!
-//! The activation dtype: a chunk runs the same boundary casts as the decode step of `step.rs` — the
-//! concatenated embedding rows, `bb`, the new keys and values, and the MoE combine convert at the
-//! block edges — and the same dtype guard runs after each norm, after each layer, and on every
-//! state tensor before the final `evaluate`; on the last layer of a `Prompt` chunk, where the head
+//! A chunk runs the same boundary casts for the activation dtype as the decode step of `step.rs`.
+//! The concatenated embedding rows, `bb`, the new keys and values, and the MoE combine convert at
+//! the block edges. The same dtype guard runs after each norm, after each layer, and on every state
+//! tensor before the final `evaluate`. On the last layer of a `Prompt` chunk, where the head
 //! and the post norm are skipped, the guard runs on the layer's `mid` itself. The DeltaNet state
-//! and the convolution ring stay F32 whatever the activation dtype, the key-value cache keeps its
-//! form's dtypes (F32 keys and values, or U32 codes beside activation-dtype scales and biases), and
-//! the recorded rows read back as F32. An F32 decoder with the F32 cache form builds the same graph
-//! as without the casts: every cast shares the tensor it would have copied.
+//! and the convolution ring stay F32 whatever the activation dtype. The key-value cache keeps its
+//! form's dtypes (F32 keys and values, or U32 codes beside activation-dtype scales and biases). The
+//! recorded rows read back as F32. An F32 decoder with the F32 cache form builds the same graph
+//! as without the casts. Every cast shares the tensor it would have copied.
 
 use super::super::attn::KvBuffers;
 use super::super::chunk_plan::{delta_retire_per_token, delta_subchunk};
@@ -67,17 +67,16 @@ use crate::{
     weights::StreamedCheckpoint,
 };
 
-/// Layers of a device-routed chunk between two evaluations of the layer output. The value
-/// is 1: without the host routing synchronizations the retired bytes
-/// of the chunk would grow by one layer of MoE temporaries per layer (the `repeat`, the gathered
-/// products, and the un-sorted rows are about 208 MB per 512-row layer, on top of the projections
-/// of the mixer), and a wider cadence would cross the flat 512 MiB `PREFILL_RETIRE_CAP` of the
-/// adapter at 512 rows and force retire flushes. One layer keeps the peak at about one layer of
-/// temporaries (about 1.04 GB planned workspace at 256 rows, `ChunkCost::workspace`); the cost is
-/// one `evaluate` per layer, which is a stream synchronization without a readback. The Mac gates
-/// measure the allocator peak (`mlx_peak_bytes` of the prompt-speed report) against the plan at
-/// 256 and 512 rows; a measured peak below the plan with a wider cadence would justify raising
-/// this constant.
+/// Layers of a device-routed chunk between two evaluations of the layer output. The value is 1.
+/// Without the host routing synchronizations, the retired bytes of the chunk would grow by one
+/// layer of MoE temporaries per layer. The `repeat`, the gathered products, and the un-sorted rows
+/// are about 208 MB per 512-row layer, on top of the projections of the mixer. A wider cadence
+/// would cross the flat 512 MiB `PREFILL_RETIRE_CAP` of the adapter at 512 rows and force retire
+/// flushes. One layer keeps the peak at about one layer of temporaries (about 1.04 GB planned
+/// workspace at 256 rows, `ChunkCost::workspace`). The cost is one `evaluate` per layer, which is a
+/// stream synchronization without a readback. The Mac gates measure the allocator peak
+/// (`mlx_peak_bytes` of the prompt-speed report) against the plan at 256 and 512 rows. A measured
+/// peak below the plan with a wider cadence would justify raising this constant.
 const EVAL_CADENCE: usize = 1;
 
 fn bad(message: &str) -> EngError {
@@ -106,13 +105,12 @@ fn repeat_count(shape: &crate::family::qwen::qwen36::host::HostShape) -> Result<
 
 /// Runs `tokens` as a prefill and publishes the state after them. See `ResidentDecoder::prefill`.
 ///
-/// The host checks of the whole prompt come first: a poisoned state, an empty prompt, and a prompt
+/// The host checks of the whole prompt come first. A poisoned state, an empty prompt, and a prompt
 /// that passes the context limit return an error and change nothing. Then the chunks run in order.
-/// A failed host check or a denied growth permit (`MemoryPlan`) in a later chunk comes before
-/// `begin`. It leaves the state clean, with the earlier chunks published and `state.pos()` after
-/// the last of them. An error after `begin` poisons the state until `reset`. A chunk routes as its
-/// decoder holds (`Routing::Host` or `Routing::Device`) and its result
-/// has `routes: None`.
+/// A failed host check or a denied growth permit (`MemoryPlan`) in a later chunk comes
+/// before `begin`. It leaves the state clean, with the earlier chunks published and `state.pos()`
+/// after the last of them. An error after `begin` poisons the state until `reset`. A chunk routes
+/// as its decoder holds (`Routing::Host` or `Routing::Device`) and its result has `routes: None`.
 pub(in super::super) fn prefill(
     decoder: &mut ResidentDecoder<'_>,
     state: &mut ResidentState,
@@ -197,9 +195,9 @@ pub(in super::super) fn chunk_with_cap(
     }
 }
 
-/// Reads the embedding row of every token, imports the packed rows, and
-/// dequantizes them to `[T, hidden]` in the activation dtype (the dequantized rows are F32 and one
-/// cast moves them to BF16). A token outside the table returns `BadRequest` from the read.
+/// Reads the embedding row of every token, imports the packed rows, and dequantizes them to
+/// `[T, hidden]` in the activation dtype. The dequantized rows are F32, and one cast moves them to
+/// BF16. A token outside the table returns `BadRequest` from the read.
 pub(in super::super) fn embed_rows(
     ctx: &mut Ctx<'_>,
     ckpt: &StreamedCheckpoint,

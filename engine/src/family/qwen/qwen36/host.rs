@@ -3,9 +3,9 @@
 //! Activations stay in host `f32` vectors. Reductions accumulate in `f64`. Projections go through
 //! the [`Projector`] seam. The block rules follow mlx-lm 0.31.0 (`qwen3_5.py`, `qwen3_next.py`,
 //! `gated_delta.py`), which the checkpoint was converted for. They differ from the Flash-Next host
-//! blocks in these points: norm weights apply as stored (no `1 +`), the DeltaNet output gate is
-//! `silu(z)`, the DeltaNet query and key norm uses `rms_norm(x, None, 1e-6)` (so the epsilon acts as
-//! `D * 1e-6` against the sum of squares), attention is dense with a sigmoid output gate, and the
+//! blocks in these points. Norm weights apply as stored (no `1 +`), and the DeltaNet output gate is
+//! `silu(z)`. The DeltaNet query and key norm uses `rms_norm(x, None, 1e-6)`, so the epsilon acts
+//! as `D * 1e-6` against the sum of squares. Attention is dense with a sigmoid output gate, and the
 //! residual stream has one branch.
 //!
 //! This code is a reference for later packets. It favors plain loops over speed.
@@ -50,7 +50,8 @@ pub(crate) struct DeltaW<'a, W> {
 }
 
 pub(crate) struct AttnW<'a, W> {
-    /// Query and gate projection `[heads_q * head_dim * 2, hidden]`; each head holds its query rows, then its gate rows.
+    /// Query and gate projection `[heads_q * head_dim * 2, hidden]`. Each head holds its query
+    /// rows, then its gate rows.
     pub(crate) q: &'a W,
     /// Key projection `[heads_kv * head_dim, hidden]`.
     pub(crate) k: &'a W,
@@ -227,11 +228,11 @@ pub(crate) fn qk_norm(q: &[f32], k: &[f32]) -> (Vec<f32>, Vec<f32>) {
     (q, k)
 }
 
-/// Rule (mlx-lm `GatedDeltaNet.__call__` with `gated_delta_ops`): project, causal depthwise
-/// convolution over the ring and the new row, SiLU, split into query, key, and value, normalize
-/// query and key, then per value head `S <- g S`, `delta = (v - S k) * beta`, `S <- S + delta (x) k`,
-/// `y = S q`; the head output is `silu(z) * rms_norm(y, norm)`. Key head `h / (value_heads / key_heads)`
-/// serves value head `h`.
+/// Rule (mlx-lm `GatedDeltaNet.__call__` with `gated_delta_ops`): project, apply causal depthwise
+/// convolution over the ring and the new row, and apply SiLU. Split into query, key, and value,
+/// and normalize query and key. Then per value head compute `S <- g S`, `delta = (v - S k) * beta`,
+/// `S <- S + delta (x) k`, and `y = S q`. The head output is `silu(z) * rms_norm(y, norm)`. Key
+/// head `h / (value_heads / key_heads)` serves value head `h`.
 pub(crate) fn delta_step<P: Projector>(
     projector: &mut P,
     shape: &HostShape,
@@ -385,9 +386,10 @@ pub(crate) fn attn_step<P: Projector>(
     Ok(result)
 }
 
-/// Rule (mlx-lm `Qwen3NextSparseMoeBlock`): softmax over the router logits, the top `top_k`
-/// experts (the lowest index wins a tie), gates renormalized over the selection, each expert
-/// `down(silu(gate x) * up x)`, plus the shared expert times `sigmoid(shared_scalar x)`.
+/// Rule (mlx-lm `Qwen3NextSparseMoeBlock`): apply softmax over the router logits and select the top
+/// `top_k` experts (the lowest index wins a tie). Renormalize gates over the selection. Each expert
+/// computes `down(silu(gate x) * up x)`. The output adds the shared expert times
+/// `sigmoid(shared_scalar x)`.
 pub(crate) fn moe_step<P: Projector>(
     projector: &mut P,
     shape: &HostShape,
@@ -435,7 +437,7 @@ pub(crate) fn moe_step<P: Projector>(
 pub(crate) struct HostStep {
     /// Next-token logits, `vocab` values.
     pub(crate) logits: Vec<f32>,
-    /// The residual stream after each layer, when the caller asked to record it; empty otherwise.
+    /// The residual stream after each layer for a caller that asked to record it. Empty otherwise.
     pub(crate) layer_outputs: Vec<Vec<f32>>,
 }
 

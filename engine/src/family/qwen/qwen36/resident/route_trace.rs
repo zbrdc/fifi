@@ -7,25 +7,23 @@
 //!
 //! NO ROUTER IS REIMPLEMENTED and no production path changes. The harness runs the production
 //! one-token step `ResidentDecoder::step` in `Record` mode with `Routing::Host`, the seam the
-//! parity gates already use: `StepResult.routes` holds the expert ids of every layer in rank
-//! order and `StepResult.probs` the router probability row `[experts]` behind each recorded
-//! route. The gates come from `route::route_experts`, the function
-//! the step itself routed with, run on the exact recorded rows, so the derived ids equal the
-//! reported ids by construction; the report carries that equality as the summary field
-//! `ids_equal_step_routes` instead of an assert.
+//! parity gates already use. `StepResult.routes` holds the expert ids of every layer in rank order.
+//! `StepResult.probs` holds the router probability row `[experts]` behind each recorded route. The
+//! gates come from `route::route_experts`, the function the step itself routed with, run on the
+//! exact recorded rows. Thus the derived ids equal the reported ids by construction. The report
+//! carries that equality as the summary field `ids_equal_step_routes` instead of an assert.
 //!
-//! THE BATCHED CHUNK PATH CANNOT BE REACHED FROM HERE without a production change: the stage
+//! THE BATCHED CHUNK PATH CANNOT BE REACHED FROM HERE without a production change. The stage
 //! functions of `prefill` (`prefill::attn`, `prefill::delta`, `prefill::moe`) are private to
-//! `prefill`, and `ResidentDecoder::prefill` drops the host routes of every chunk
-//! (`routes: None`), so a chunked trace would need a mirror inside `prefill` (the wiring
-//! `prefill/timing.rs` mirrors) or a visibility change. The one-token step IS the serving path
-//! without an admitted chunk (the serving fallback feeds one token per `decoder.step`), and
-//! `Record` routes EVERY layer including the last, where a `Prompt` chunk skips the last
-//! layer's MoE. Two honest differences from a chunked prefill stay: the router matmul runs
-//! `[1, H]` instead of `[T, H]` (a different F32 accumulation may flip a near tie), and
-//! `Record` also reads back the logits row and the layer rows of every token (about 1.3 MB per
-//! token on this model), so a trace names a depth the run can afford; the routing rows add no
-//! synchronization of their own.
+//! `prefill`. `ResidentDecoder::prefill` drops the host routes of every chunk (`routes: None`).
+//! Thus a chunked trace would need a mirror inside `prefill` (the wiring `prefill/timing.rs`
+//! mirrors) or a visibility change. The one-token step IS the serving path without an admitted
+//! chunk (the serving fallback feeds one token per `decoder.step`). `Record` routes EVERY layer
+//! including the last, where a `Prompt` chunk skips the last layer's MoE. Two honest differences
+//! from a chunked prefill stay. The router matmul runs `[1, H]` instead of `[T, H]` (a different
+//! F32 accumulation may flip a near tie). `Record` also reads back the logits row and the layer
+//! rows of every token (about 1.3 MB per token on this model). Thus a trace names a depth the run
+//! can afford. The routing rows add no synchronization of their own.
 //!
 //! Inputs by environment, the contract of `prefill/timing.rs` (whose parse helpers are private
 //! and frozen, so the rules are mirrored here as `timing.rs` mirrors `decode_timing`):
@@ -33,31 +31,31 @@
 //! | Variable | Meaning | Default |
 //! | --- | --- | --- |
 //! | `Q36_CKPT_DIR` | the pinned checkpoint directory | required |
-//! | `Q36_OUT_DIR` | the output directory; created after every input is validated, right before the load | required |
+//! | `Q36_OUT_DIR` | the output directory, created after every input is validated, right before the load | required |
 //! | `Q36_ACTIVATION` | the activation dtype: `bf16` or `f32` | required |
 //! | `Q36_KV_DTYPE` | the attention cache form: `f32` or `q8` | `f32` |
 //! | `DT_IDS_SOURCE` | must be `file`: this harness reads `Q36_PROMPT_IDS`, the only deep source | required `file` |
 //! | `Q36_PROMPT_IDS` | a file of little-endian `u32` ids, the format `route_parity` reads | required |
-//! | `DT_DEPTHS` | ONE prompt depth in tokens; the timing default names two depths and is refused | set one depth |
+//! | `DT_DEPTHS` | ONE prompt depth in tokens. The timing default names two depths and is refused | set one depth |
 //!
 //! A depth must fit the ids source and the context limit (262,144).
 //!
-//! The session budget covers the whole depth through `chunk_growth_bytes`, the quantum-law
-//! logical product the serving admission uses (`Q36_KV_GEOMETRIC` unset), the same one the
-//! per-token charges sum to, raised over the shipped cap when the depth needs more, exactly as
-//! `prefill/timing.rs` raises it; the report records the cap the run used.
+//! The session budget covers the whole depth through `chunk_growth_bytes`, the quantum-law logical
+//! product the serving admission uses (`Q36_KV_GEOMETRIC` unset). This is the same product the
+//! per-token charges sum to. For a depth that needs more, the budget is raised over the shipped
+//! cap, exactly as `prefill/timing.rs` raises it. The report records the cap the run used.
 //!
-//! Output: `router_traces.json` in `Q36_OUT_DIR` — the config identity (family, checkpoint
-//! path, `config_sha256`, the dtypes), the prompt ids sha256 over the little-endian `u32` bytes
-//! of the traced ids, one row per layer holding the `top_k` expert ids in choice order and
-//! their renormalized gates for every token in prompt order (row `t` of every layer is token
-//! `t`; the per-token arrays make the file grow linearly with the depth, so it is written
-//! COMPACT, not pretty), and a summary: total tokens, layers, top-k, the expert-usage
-//! histogram over every selection, the count of experts ever selected, and the mean and maximum
-//! gate per layer. Plus the one printed line
-//! `router_traces={"layers":N,"tokens":N,"top_k":N,"experts_seen":N,"rows":N}`. The test
-//! asserts only that the run reaches the depth and that every token of every layer selects
-//! exactly `top_k` experts (ids and gates); it asserts no accuracy or distribution bound.
+//! Output: `router_traces.json` in `Q36_OUT_DIR`. It holds the config identity (family, checkpoint
+//! path, `config_sha256`, the dtypes). It also holds the prompt ids sha256 over the little-endian
+//! `u32` bytes of the traced ids. It holds one row per layer with the `top_k` expert ids in choice
+//! order and their renormalized gates for every token in prompt order. Row `t` of every layer is
+//! token `t`. The per-token arrays make the file grow linearly with the depth, so it is written
+//! COMPACT, not pretty. The summary gives total tokens, layers, top-k, and the expert-usage
+//! histogram over every selection. It also gives the count of experts ever selected, and the mean
+//! and maximum gate per layer. The one printed line is
+//! `router_traces={"layers":N,"tokens":N,"top_k":N,"experts_seen":N,"rows":N}`. The test asserts
+//! only that the run reaches the depth and that every token of every layer selects exactly `top_k`
+//! experts (ids and gates). It asserts no accuracy or distribution bound.
 //!
 //! The exact Mac command:
 //!
@@ -115,9 +113,9 @@ fn require_file_ids_source() {
     }
 }
 
-/// Parses `DT_DEPTHS` exactly as `prefill/timing.rs` does (that helper is private, so the
-/// contract is mirrored here as `timing.rs` mirrors `decode_timing`): a comma list of depths
-/// from 1 to `max_depth`, entries trimmed, no duplicates.
+/// Parses `DT_DEPTHS` exactly as `prefill/timing.rs` does (that helper is private, so the contract
+/// is mirrored here as `timing.rs` mirrors `decode_timing`). It accepts a comma list of depths from
+/// 1 to `max_depth`, with trimmed entries and no duplicates.
 fn parse_depths(text: &str, max_depth: usize) -> Result<Vec<usize>, String> {
     if text.trim().is_empty() {
         return Err("DT_DEPTHS must name at least one depth".to_string());
@@ -158,9 +156,9 @@ fn depths_from_env(total_ids: usize) -> Vec<usize> {
     parse_depths(&text, max).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// The ONE depth a trace prefills: the same list rule as `prefill/timing.rs`, then exactly one
-/// entry — the timing default `16,<ids>` names two depths and is refused here, because the
-/// trace and its summary describe one prefill.
+/// The ONE depth a trace prefills uses the same list rule as `prefill/timing.rs`, then expects
+/// exactly one entry. The timing default `16,<ids>` names two depths and is refused here,
+/// because the trace and its summary describe one prefill.
 fn depth_from_env(total_ids: usize) -> usize {
     let depths = depths_from_env(total_ids);
     if depths.len() != 1 {
@@ -169,8 +167,8 @@ fn depth_from_env(total_ids: usize) -> usize {
     depths[0]
 }
 
-/// The router traces of the real model over the real prompt: one ignored Mac-only run through
-/// the production one-token step, one JSON report, one printed line. See the module doc for the
+/// The router traces of the real model over the real prompt. It is one ignored Mac-only run through
+/// the production one-token step, one JSON report, and one printed line. See the module doc for the
 /// environment contract, the seam, and the differences from the chunked prefill.
 #[test]
 #[ignore = "needs the real checkpoint on the Mac; run with --ignored"]

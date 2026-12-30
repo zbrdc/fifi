@@ -8,7 +8,7 @@
 //! needs an executor without a borrowed lifetime. `open` leaks one checkpoint with `Box::leak`. The
 //! leaked checkpoint stays open until the process ends, which is later than any GPU work that reads
 //! it. Known limit: each call to `open` leaks one checkpoint handle, so each engine reload leaks
-//! one more. A decoder that owns an `Arc<StreamedCheckpoint>` would remove the leak; that change
+//! one more. A decoder that owns an `Arc<StreamedCheckpoint>` would remove the leak. That change
 //! edits the files of `resident/`.
 //!
 //! Context limit: the executor reads the number of positions from the decoder's own authority,
@@ -19,21 +19,21 @@
 //! `the_context_limit_is_the_first_position_that_the_decoder_rejects` pins the value to
 //! `check_cache`.
 //!
-//! Prompt length: `prefill` rejects a prompt only when the chunk that crosses the limit arrives.
-//! Earlier chunks are already fed by then, and each fed token costs device time. The server must
-//! therefore compare the prompt length with `context_limit()` before it admits the job. A prompt of
-//! `context_limit()` tokens or more fails with `ContextLimit`. During generation the job ends with
-//! `Length` when the next feed would need position `context_limit()`.
+//! Prompt length: `prefill` rejects a prompt only at the chunk that crosses the limit. Earlier
+//! chunks are already fed by then, and each fed token costs device time. The server must therefore
+//! compare the prompt length with `context_limit()` before it admits the job. A prompt of
+//! `context_limit()` tokens or more fails with `ContextLimit`. During generation, the job ends with
+//! `Length` as soon as the next feed would need position `context_limit()`.
 //!
-//! Failure handling: a native failure returns `EngError::Backend` unchanged from `prefill` or
-//! `decode`. The worker then marks the engine `NativeFailed` and makes no further executor call. No
-//! holder keeps native state alive after such a failure: the unwind drops the state. An error that
-//! is not `Backend` (for example `ContextLimit`, or a failed token decode) fails only the job: the
-//! executor resets the session where it can and the engine stays `Ready`.
+//! Failure handling: a native failure returns `EngError::Backend` unchanged from `prefill`
+//! or `decode`. The worker then marks the engine `NativeFailed` and makes no further executor call.
+//! No holder keeps native state alive after such a failure: the unwind drops the state. An error
+//! that is not `Backend` (for example `ContextLimit`, or a failed token decode) fails only the job.
+//! The executor resets the session where it can, and the engine stays `Ready`.
 //!
 //! Teardown: `work` in `sched/worker.rs` drops the session before the executor. The session drops
-//! its resident state first, then the executor drops the decoder, whose fields wait for GPU
-//! completion before the pool and the adapter go (decisions 0032 and 0039).
+//! its resident state first, and then the executor drops the decoder. The decoder's fields wait for
+//! GPU completion before the pool and the adapter go (decisions 0032 and 0039).
 //!
 //! Call order: `reset`, `boundary`, `prefill` for each chunk, then `decode` until a finish. A
 //! prompt feeds every token except the last one as `Prompt` rows. The last token stays pending.
@@ -41,28 +41,28 @@
 //! job's sampler, and keeps that token pending. One token leaves per call.
 //!
 //! Batched prefill: `plan_prefill` applies the chunk admission rule to the engine budget and stores
-//! the chunk size. Until it runs, and when no chunk size fits, every `Prompt` row is a one-token
+//! the chunk size. Until it runs, or with no chunk size fitting, every `Prompt` row is a one-token
 //! step. With a chunk size, `prefill` runs its rows through `ResidentDecoder::prefill` in chunks of
 //! at most that size. A chunk of one row is a one-token step, and the decoder runs the rows past
 //! the dense QSA limit as one-token steps itself. The page sets of the chunks open at the first
 //! chunk of a prompt and close at the first `decode` or at a `reset`. A chunk equals the one-token
-//! steps within the chunk parity tolerance, not bit for bit, so a state saved by one path is not a
-//! state of the other. The worker's `prefill_chunk` should be at least the planned size, or the
+//! steps within the chunk parity tolerance, not bit for bit. Thus a state saved by one path is not
+//! a state of the other. The worker's `prefill_chunk` should be at least the planned size, or the
 //! chunks stay small.
 //!
 //! The token side of the session (history, pending token, finish rules, EOS, output and context
-//! limits, cancellation) lives in `family::session::DecodeSession`, which the Q36 executor shares
-//! `FlashStep` is the model side: it runs the `Prompt` and `Logits` steps, owns the chunk path of
-//! the batched prefill, and closes the prefill page sets at a reset.
+//! limits, cancellation) lives in `family::session::DecodeSession`. The Q36 executor shares
+//! that session type. `FlashStep` is the model side. It runs the `Prompt` and `Logits` steps, owns
+//! the chunk path of the batched prefill, and closes the prefill page sets at a reset.
 //!
 //! Prefix reuse: `save_prefix` snapshots the state after the held prompt, and `restore_prefix`
 //! gives it back after a reset. The executor keeps its entries in a `PrefixStore` with the default
-//! limits (one tip entry, saved by the worker), so it keeps no roots and no periodic points.
+//! limits (one tip entry, saved by the worker). Thus it keeps no roots and no periodic points.
 //! `DecodeSession::save_prefix` and `DecodeSession::restore_prefix` own the rules (the held prompt,
-//! the strict extension, the denied restore), and the executor passes the two calls that share the
+//! the strict extension, the denied restore). The executor passes the two calls that share the
 //! resident state. The entry carries the `PrefillPath` that built it. The one-token steps and each
-//! chunk size are separate paths, because a chunk matches the steps only within the chunk parity
-//! tolerance, so an entry restores only under its own path.
+//! chunk size are separate paths. The reason is that a chunk matches the steps only within the
+//! chunk parity tolerance, so an entry restores only under its own path.
 
 use super::super::{
     load::{FlashWeights, model_shape, resident_packed_payload},
@@ -131,7 +131,7 @@ pub(crate) struct FlashExecutor {
     chunk: Option<u32>,
     prefill_wave_cap: u32,
     mlx_plan: Option<MlxExecutionPlan>,
-    /// The chunk size that the open prefill page sets serve, or 0 when none are open.
+    /// The chunk size that the open prefill page sets serve, or 0 with none open.
     open_tokens: u32,
     /// Tests only: what the chunk path did, shared so that an engine thread test can read it.
     #[cfg(test)]
@@ -646,18 +646,19 @@ impl FlashExecutor {
     /// - `budget` is `B`, the engine memory budget (32,212,254,720 B in the memory plan).
     /// - The resident weights come from this executor (`FlashWeights` byte length).
     /// - `s3_cache` is the S3 cache (0 while no S3 cache exists).
-    /// - `session_reserve` holds three terms that the caller sums: the session state (QSA,
-    ///   DeltaNet, and rings; 245,471,984 B at 2,304 positions in the memory plan), the MLX cache
-    ///   limit (1 GiB in the plan), and the pressure margin (1 GiB in the plan). The
-    ///   executor does not know the position count, the cache limit setting, or the margin, so a
-    ///   caller that passes 0 admits a larger chunk than the memory plan allows.
+    /// - `session_reserve` holds three terms that the caller sums: session state, MLX cache limit,
+    ///   and pressure margin. The session state covers QSA, DeltaNet, and rings (245,471,984 B at
+    ///   2,304 positions in the memory plan). The memory plan sets the MLX cache limit to 1 GiB
+    ///   and the pressure margin to 1 GiB. The executor does not know the position count, the cache
+    ///   limit setting, or the margin. Thus a caller that passes 0 admits a larger chunk than the
+    ///   memory plan allows.
     /// - The decode pool is an extra term. The rule counts it as idle during prefill. This call
     ///   charges it anyway, which is conservative by 83,214,336 B on the real model.
     ///
-    /// It returns the chunk size, or `None` when no size above one token fits and the prefill runs
-    /// one-token steps, together with the terms it charged (the executor records which terms it
-    /// charged). Call it once after construction and before the first job. It closes open prefill
-    /// pages.
+    /// Returns the chunk size and the terms it charged (the executor records which terms it
+    /// charged). With no size above one token fitting, the chunk size is `None` and the prefill
+    /// runs one-token steps. Call it once after construction and before the first job. It closes
+    /// open prefill pages.
     pub(crate) fn plan_prefill(
         &mut self,
         budget: u64,
@@ -698,7 +699,7 @@ impl FlashExecutor {
         PrefillPath::of(self.chunk)
     }
 
-    /// The planned chunk size, or `None` when the prefill runs one-token steps.
+    /// The planned chunk size, or `None` for one-token prefill steps.
     pub(crate) fn prefill_chunk(&self) -> Option<u32> {
         self.chunk
     }
@@ -727,9 +728,9 @@ impl ExecutorOps for FlashExecutor {
         self.mlx_plan.as_ref()
     }
 
-    /// Refuses a prompt that cannot fit before any state changes: a prompt of `context_limit()`
-    /// tokens or more fails with `ContextLimit`, the Flash-Next rule that `prefill` enforces
-    /// chunk by chunk on the same number.
+    /// Refuses a prompt that cannot fit before any state changes. A prompt of `context_limit()`
+    /// tokens or more fails with `ContextLimit`. This is the Flash-Next rule that `prefill`
+    /// enforces chunk by chunk on the same number.
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
         check_prompt(prompt_tokens, self.context_limit())
     }
@@ -779,10 +780,9 @@ impl ExecutorOps for FlashExecutor {
         self.decoder.release_decode_cache();
     }
 
-    /// Shares the resident state as an entry of this executor's prefix store, saved as `kind`
-    /// (a pinned root at the first system message or a tip at the last boundary; the worker
-    /// passes the kind). The session rules decide whether the call is valid. The snapshot
-    /// charges the session budget.
+    /// Shares the resident state as an entry of this executor's prefix store, saved as `kind`. The
+    /// worker passes a pinned root at the first system message or a tip at the last boundary. The
+    /// session rules decide whether the call is valid. The snapshot charges the session budget.
     fn save_prefix(&mut self, st: &FlashSession, key: &[u32], kind: SaveKind) -> Result<bool> {
         let path = self.prefill_path();
         let decoder = &mut self.decoder;

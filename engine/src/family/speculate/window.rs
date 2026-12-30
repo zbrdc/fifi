@@ -1,13 +1,13 @@
 //! The bookkeeping of one verify window: which rows it feeds and what a verdict keeps.
 //!
 //! A window starts at `base_rows` committed rows and feeds `1 + k` rows: the pending token, then
-//! `k` drafts. Row `j` of the window holds the model's state after `j + 1` fed tokens. When the
-//! verdict keeps `n` tokens, rows `0..n` stay committed and the rest are discarded:
+//! `k` drafts. Row `j` of the window holds the model's state after `j + 1` fed tokens. For a
+//! verdict that keeps `n` tokens, rows `0..n` stay committed and the rest are discarded:
 //!
-//! * the attention cache keeps `base_rows + n` rows; later rows are overwritten by the next
-//!   window, because the cache is positional;
-//! * the recurrent layers (gated delta net state and convolution tail) continue from the state
-//!   that the window's scan left after row `n - 1`, which is the state slot `n - 1`.
+//! * the attention cache keeps `base_rows + n` rows. The next window overwrites later rows
+//!   because the cache is positional.
+//! * the recurrent layers (gated delta net state and convolution tail) continue from the state left
+//!   by the window's scan after row `n - 1`. That state is slot `n - 1`.
 
 use super::accept::Accepted;
 use crate::EngError;
@@ -17,7 +17,7 @@ use crate::EngError;
 pub(crate) struct Window {
     base_rows: usize,
     drafts: Vec<u32>,
-    /// The drafter's confidence score of each draft; empty when the drafter has none.
+    /// The drafter's confidence score of each draft. Empty for a drafter with none.
     scores: Vec<f32>,
 }
 
@@ -83,10 +83,10 @@ impl Window {
     }
 }
 
-/// How many drafts a window may carry: the setting's ceiling, held so that the job can still emit
-/// every token the window might commit and the cache can still hold every row it feeds.
-/// `remaining_tokens` is the job's output room (`None` for none); `context_rows` is the cache's
-/// capacity in rows.
+/// How many drafts a window may carry: the setting's ceiling, held so the job can still emit every
+/// token the window might commit. It is also held so the cache can still hold every row the window
+/// feeds. `remaining_tokens` is the job's output room (`None` for none). `context_rows` is the
+/// cache's capacity in rows.
 pub(crate) fn drafts_allowed(
     ceiling: usize,
     committed_rows: usize,

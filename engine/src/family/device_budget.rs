@@ -1,39 +1,35 @@
 //! The device-budget arithmetic shared by every family preflight.
 //!
-//! The families each know WHICH charges a load pins and HOW MUCH the search
-//! step is; the ledger rules — how a set of labelled charges folds into a
-//! checked total, and how a slack compares against an admission band — are
-//! the same everywhere, so they live here once. Nothing in this module
-//! touches a device, a feature gate, or an error string: the callers own
-//! their refusal text and their gate.
+//! Each family knows which charges a load pins and how large the search step is. The ledger rules
+//! are the same everywhere, so they live here once. Those rules fold a set of labelled charges into
+//! a checked total. They also compare a slack against an admission band. Nothing in this module
+//! touches a device, a feature gate, or an error string. The callers own their refusal text
+//! and their gate.
 //!
-//! * [`largest_fitting`] is the bisecting context search (a monotone
-//!   `fits`): the paper admission and its `fifisrv check` proposal
-//!   search both delegate to it.
-//! * [`largest_fitting_linear`] is the stop-at-first-false scan for
-//!   predicates that need not be monotone (an admitting later step must not
-//!   hide a refusing earlier one): the resident-context receipt uses
-//!   it.
-//! * [`DeviceReserve`] is the ordered, labelled charge list plus the
-//!   admission band, with a checked total.
+//! * [`largest_fitting`] is the bisecting context search for a monotone `fits`. The paper
+//!   admission and its `fifisrv check` proposal search both delegate to it.
+//! * [`largest_fitting_linear`] is the stop-at-first-false scan for predicates that need not be
+//!   monotone. An admitting later step must not hide a refusing earlier one. The resident-context
+//!   receipt uses this scan.
+//! * [`DeviceReserve`] is the ordered, labelled charge list plus the admission band, with a
+//!   checked total.
 
-/// The KV side of a family preflight: how many positions the caller configured and
-/// what one position costs. A plain pair of the caller's measurements (8-bit KV on
-/// every backend); the tiered plans and other family loaders fill it.
+/// The KV side of a family preflight: how many positions the caller configured and what one
+/// position costs. It is a plain pair of the caller's measurements (8-bit KV on every backend). The
+/// tiered plans and other family loaders fill it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvPlan {
     /// Context positions the caller configured (positions, not bytes).
     pub positions: u64,
-    /// KV bytes one position costs (8-bit KV on every backend; the number is
-    /// the caller's measurement of the model's attention layers).
+    /// KV bytes one position costs (8-bit KV on every backend). The number is the caller's
+    /// measurement of the model's attention layers.
     pub bytes_per_position: u64,
 }
 
-/// The largest context, a multiple of `step` and below `requested`, for which
-/// `fits` holds; `None` when not even one step fits (or `requested` is at
-/// most one step). `fits` must be monotone (a longer context never fits
-/// where a shorter one does not) and `requested` is assumed not to fit: it is
-/// never asked.
+/// The largest context that is a multiple of `step` and below `requested` for which `fits` holds.
+/// The result is `None` for `requested` at most one step, or for a failing first step. `fits` must
+/// be monotone: a longer context never fits where a shorter one does not. The search assumes
+/// `requested` does not fit and never asks it.
 pub(crate) fn largest_fitting(
     requested: u32,
     step: u32,
@@ -58,10 +54,9 @@ pub(crate) fn largest_fitting(
     Some(low)
 }
 
-/// The largest context, a multiple of `step` and at most `limit`, for which
-/// `admits` holds on EVERY step up to it: the scan stops at the first
-/// refusal, so a non-monotone predicate cannot report an admitting step
-/// beyond a refusing one. `None` when the first step does not admit.
+/// The largest context that is a multiple of `step` and at most `limit` for which `admits` holds on
+/// every step up to it. The scan stops at the first refusal. Thus a non-monotone predicate cannot
+/// report an admitting step beyond a refusing one. The result is `None` for a refusing first step.
 #[allow(
     dead_code,
     reason = "the resident-context scan in capability::preflight reaches it under native-cuda; a plain host build compiles that caller away"
@@ -84,11 +79,10 @@ pub(crate) fn largest_fitting_linear(
     largest
 }
 
-/// An ordered, labelled charge list with the admission band. The labels are
-/// the receipt's own words, in push order; the total folds with
-/// [`u64::checked_add`] so an untrusted composition reports instead of
-/// wrapping. The band is explicit, carried rather than global, so a future
-/// ledger can widen it without touching the others.
+/// An ordered, labelled charge list with the admission band. The labels are the receipt's own
+/// words, in push order. The total folds with [`u64::checked_add`], so an untrusted composition
+/// reports instead of wrapping. The band is explicit and carried rather than global. Thus a future
+/// ledger can widen the band without touching the others.
 #[derive(Debug, Clone)]
 pub(crate) struct DeviceReserve {
     #[cfg_attr(
@@ -128,7 +122,7 @@ impl DeviceReserve {
         &self.charges
     }
 
-    /// The folded charge total; `None` on u64 overflow.
+    /// The folded charge total, or `None` on u64 overflow.
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "read by the Apple Silicon budget only")

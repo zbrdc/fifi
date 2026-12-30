@@ -1,15 +1,15 @@
 //! Batched MoE with one expert wave.
 //!
-//! The chunk form of `R/moe.rs::step_paged` for `T` token rows. The router runs on the device and
-//! one readback of `[T, E]` probabilities is the only synchronization. The host selects the experts
-//! of each row with `moe::select`, merges the choices into the sorted union of the chunk
-//! (`prefill_plan::union_and_remap`), and reads the union once into a page set of the prefill pool.
-//! `gather_qmm_sorted` then runs over all `T * top_k` (token, choice) pairs: `split_waves` orders
-//! the pairs of each wave by local rank, the non-decreasing order that MLX's `sorted_indices` flag
-//! requires, and `pool.import_wave` proves that order on the host before the import, because the
-//! method cannot read the device indices (on the Q36 model the flag cut the expert products of a
-//! 512-row chunk from about 457 ms to 207 ms; the decode path keeps `gather_qmm` with `false`). The
-//! gate-weighted rows of a token are summed in choice order, as the decode step sums them.
+//! The chunk form of `R/moe.rs::step_paged` for `T` token rows. The router runs on the device,
+//! and one readback of `[T, E]` probabilities is the only synchronization. The host selects each
+//! row's experts with `moe::select` and merges the choices into the sorted union of the chunk
+//! (`prefill_plan::union_and_remap`). The host reads the union once into a page set of the prefill
+//! pool. Then `gather_qmm_sorted` runs over all `T * top_k` (token, choice) pairs. `split_waves`
+//! orders each wave's pairs by local rank, the non-decreasing order that MLX's `sorted_indices`
+//! flag requires. `pool.import_wave` proves that order on the host before the import because the
+//! method cannot read the device indices. On the Q36 model, the flag cut the expert products of a
+//! 512-row chunk from about 457 ms to 207 ms. The decode path keeps `gather_qmm` with `false`. The
+//! step sums the gate-weighted rows of a token in choice order, as the decode step sums them.
 
 use super::super::{
     ops::{Ctx, dim, values},
@@ -63,11 +63,11 @@ fn chunk_route(
 /// Returns the gate-weighted expert rows `[n, H]` of the `n` pairs of one wave.
 ///
 /// Row `i` is the token row `tokens[i]` of `x` through the expert `ranks[i]` of the wave, times
-/// `gates[i]`. The three expert products run `gather_qmm_sorted` with `pages.ranks`: the wave pairs
+/// `gates[i]`. The three expert products run `gather_qmm_sorted` with `pages.ranks`. The wave pairs
 /// arrive from `split_waves` sorted by local rank, the non-decreasing order that MLX's
-/// `sorted_indices` flag requires, and `pool.import_wave` proved that order before the import. A
-/// rank above the wave's expert count would clamp to the last expert on the device, so the ranks
-/// must come from `split_waves`.
+/// `sorted_indices` flag requires. `pool.import_wave` proved that order before the import. A rank
+/// above the wave's expert count would clamp to the last expert on the device, so the ranks must
+/// come from `split_waves`.
 fn wave_rows(
     ctx: &mut Ctx<'_>,
     pages: &WavePages,
@@ -95,13 +95,13 @@ fn wave_rows(
 /// Returns the gate-weighted expert rows `[T, H]` of a chunk whose union runs in the waves of
 /// `plan`.
 ///
-/// Each wave reads its experts into a free set. A wave before the last is evaluated and its set
-/// released at once (one synchronization), so the next wave can reuse a set. The last wave stays
-/// lent until the router readback of the next layer, as the only wave of a small chunk does. The
-/// rows of all waves are joined in wave order and restored to pair order with the inverse
-/// permutation, whatever the wave count: `split_waves` lists the pairs of every wave, a single
-/// wave included, in (local rank, pair) order, so one wave needs the inverse as much as several.
-/// The restored rows are summed in choice order, as the decode step sums them.
+/// Each wave reads its experts into a free set. This function evaluates each wave before the last
+/// and releases its set at once (one synchronization). Thus the next wave can reuse a set. The last
+/// wave stays lent until the router readback of the next layer, as the only wave of a small chunk
+/// does. For any wave count, this function joins all wave rows in wave order and restores them to
+/// pair order with the inverse permutation. `split_waves` lists each wave's pairs, including a
+/// single wave, in (local rank, pair) order. Thus one wave needs the inverse as much as several.
+/// This function sums the restored rows in choice order, as the decode step sums them.
 fn routed_rows(
     ctx: &mut Ctx<'_>,
     ckpt: &StreamedCheckpoint,
@@ -163,10 +163,10 @@ fn shared_rows(
 /// of the chunk. It synchronizes once for the router readback and once more for each wave after
 /// the first (`wave_count(distinct, pool.set_experts()) - 1` evaluations).
 ///
-/// The router readback evaluates `x`. Every set that `pool` lent before is released right after
-/// it, so the caller must make every earlier MoE output that is not yet evaluated an ancestor of
-/// `x`, as consecutive layers are. The set of the last wave stays lent until the next release.
-/// The union splits into waves of at most `pool.set_experts()` experts.
+/// The router readback evaluates `x`. Right after that readback, this function releases every set
+/// that `pool` lent before. Thus the caller must make every earlier MoE output that is not yet
+/// evaluated an ancestor of `x`, as consecutive layers are. The set of the last wave stays lent
+/// until the next release. The union splits into waves of at most `pool.set_experts()` experts.
 pub(super) fn step_chunk(
     ctx: &mut Ctx<'_>,
     ckpt: &StreamedCheckpoint,

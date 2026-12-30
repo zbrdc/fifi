@@ -1,6 +1,6 @@
-//! The parts of the GGUF start that need no device: pure decisions between the entry's
-//! options, the environment and the model, and the digests of the files it serves, so they are
-//! checked on the host.
+//! The parts of the GGUF start that need no device. They cover pure decisions between the entry's
+//! options, the environment, and the model, and the digests of the served files. Thus the host
+//! checks them.
 
 use std::path::Path;
 
@@ -11,9 +11,9 @@ fn refuse(detail: impl AsRef<str>) -> EngError {
     EngError::Checkpoint(format!("Flash-Next GGUF start: {}", detail.as_ref()))
 }
 
-/// The digest of a tokenizer file of `dir`: an absent file pins zeros and is reported by the
-/// load; one that cannot be read is an error, not a zero digest that would pass for the empty
-/// file and match any other unreadable one.
+/// The digest of a tokenizer file of `dir`. An absent file pins zeros, and the load reports it. An
+/// unreadable file is an error, not a zero digest. A zero digest would pass for the empty file
+/// and match any other unreadable file.
 fn file_digest(path: &Path) -> Result<[u8; 32], EngError> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(sha256_bytes(&bytes)),
@@ -59,10 +59,10 @@ pub(in crate::family::qwen::flash_next) fn tokenizer_digest(
 /// Bytes sampled at each end of every tensor for the weights digest.
 const SAMPLE: u64 = 64;
 
-/// The weights term of the prefix identity. The header digest and the tensor count say which
-/// layout a file has, not which weights: two files with the same layout and different weights
-/// shared an identity. The length of every shard and a sample of every tensor's first and last
-/// bytes change with the weights, at a cost that does not grow with the file.
+/// The weights term of the prefix identity. The header digest and the tensor count say which layout
+/// a file has, not which weights. Two files with the same layout and different weights shared an
+/// identity. The length of every shard and a sample of every tensor's first and last bytes change
+/// with the weights. The cost does not grow with the file.
 pub(in crate::family::qwen::flash_next) fn weights_digest(
     model: &super::GgufModel,
 ) -> Result<[u8; 32], EngError> {
@@ -91,10 +91,10 @@ pub(in crate::family::qwen::flash_next) fn weights_digest(
     Ok(hash.finalize())
 }
 
-/// A cache with fewer slots per layer than the router picks fails every token: a pick without a
-/// slot finds no victim to evict. Refused at the start, after the plan that gives the slot count
-/// (it needs the card's free memory) and before the tokenizer load and the engine thread, naming
-/// both numbers.
+/// A cache with fewer slots per layer than the router picks fails every token. A pick without a
+/// slot finds no victim to evict. The start refuses this cache after the plan that gives the slot
+/// count. The plan needs the card's free memory. It refuses before the tokenizer load and the
+/// engine thread, naming both numbers.
 pub(in crate::family::qwen::flash_next) fn check_slots(
     slots: usize,
     top_k: usize,
@@ -107,10 +107,10 @@ pub(in crate::family::qwen::flash_next) fn check_slots(
     Ok(())
 }
 
-/// The entry must leave `cuda_decode` on for the GGUF start, as the pack start requires it: the
-/// caller gives an unset value the pack's default first (`FlashOptions::card_default`), so what
-/// is refused here is `false`, and unset beside an MLX allocator key. The refusal is the pack
-/// start's text.
+/// The entry must leave `cuda_decode` on for the GGUF start, as the pack start requires. The caller
+/// gives an unset value the pack's default first (`FlashOptions::card_default`). Thus this rule
+/// refuses `false`, and it refuses an unset value beside an MLX allocator key. The refusal is the
+/// pack start's text.
 pub(in crate::family::qwen::flash_next) fn check_cuda_decode(
     cuda_decode: Option<bool>,
 ) -> Result<(), EngError> {
@@ -123,8 +123,8 @@ pub(in crate::family::qwen::flash_next) fn check_cuda_decode(
     Ok(())
 }
 
-/// The GGUF start is new behaviour whose device tests are not qualified: it runs only when the
-/// switch `FIFI_FLASH_NEXT_GGUF` equals exactly `1`. Without it the start refuses as it did
+/// The GGUF start is new behaviour whose device tests are not qualified. It runs only with the
+/// switch `FIFI_FLASH_NEXT_GGUF` equal to exactly `1`. Without it, the start refuses as it did
 /// before it read GGUF weights, and names the switch.
 pub(in crate::family::qwen::flash_next) fn check_opt_in(
     opt_in: bool,

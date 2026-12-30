@@ -1,14 +1,16 @@
-//! The attention A/B of the deep prefill: the composite `quantized_attention_prefix` against a
-//! dequantize-then-dense composition that never materialises a `[B, KVH, rep * L, len]` score
-//! array the way the composite does (Mac only, ignored, measurement only).
+//! The attention A/B of the deep prefill compares the composite `quantized_attention_prefix`
+//! against a dequantize-then-dense composition. The dequantize-then-dense path never materialises a
+//! `[B, KVH, rep * L, len]` score array the way the composite does. This test is Mac only, ignored,
+//! and for measurement only.
 //!
 //! The question. The deep-prefill measurement of tonight (Mac, 131,072-token prompt) spends
-//! 226.93 s of 367.33 s in attention, all of it the composite path: `guard.cpp:858-967` builds
-//! `quantized_matmul(q', K)`, the scaled copy, the masked copy, and the softmax copy of one
-//! `[B, KVH, rep * L, len]` score buffer per call, and the measured pace matches
+//! 226.93 s of 367.33 s in attention. All of that time is in the composite path. Per call,
+//! `guard.cpp:858-967` builds `quantized_matmul(q', K)`, the scaled copy, the masked copy,
+//! and the softmax copy of one `[B, KVH, rep * L, len]` score buffer. The measured pace matches
 //! memory-bandwidth saturation on those buffers. This harness times that composite against the
-//! other composition: dequantize the two quantized sides directly from their residents once
-//! per call, then `grouped_attention_prefix` over the dense F32 capacity buffers.
+//! other composition. The other composition dequantizes both quantized sides directly from
+//! their residents once per call. It then runs `grouped_attention_prefix` over the dense F32
+//! capacity buffers.
 //!
 //! The two timed compositions, per round (each round closes with one `evaluate` of the output,
 //! so the timed wall covers the GPU completion):
@@ -20,59 +22,60 @@
 //!            grouped_attention_prefix(&q, &k_dense, &v_dense, len, scale, causal = true)
 //! ```
 //!
-//! The seam. `dequantize` reads a `ResidentPackedWeight`, and the adapter has no constructor
-//! of that type from `QuantizedKv` residents (its fields are private and `import_packed` is
-//! the only entry, mlx/mod.rs:208-242 and 627-649), so the first form of this harness read the
-//! six quantized residents back once per case and imported one `PackedWeight` of logical shape
-//! `[1, KVH, cap, D]` per side - a host round trip production cannot pay per chunk. The
-//! test-only `dequantize_kv_for_test` (native/resident_ops.rs) closes that seam: it
-//! dequantizes a side directly from its three residents through the same native call, so no
-//! timed round and no production path crosses the host. The key side still builds ONE packed
-//! copy per case, outside every timed round - the bit-identity oracle below. No shape or dtype
-//! change is needed anywhere: both entries return F32 `[1, KVH, cap, D]`, the capacity-buffer
-//! form `grouped_attention_prefix` takes.
+//! The seam. `dequantize` reads a `ResidentPackedWeight`. The adapter has no constructor of
+//! that type from `QuantizedKv` residents. Its fields are private, and `import_packed` is the only
+//! entry (mlx/mod.rs:208-242 and 627-649). So the first form of this harness read the six quantized
+//! residents back once per case. It then imported one `PackedWeight` of logical shape
+//! `[1, KVH, cap, D]` per side, a host round trip production cannot pay per chunk. The test-only
+//! `dequantize_kv_for_test` (native/resident_ops.rs) closes that seam. It dequantizes a side
+//! directly from its three residents through the same native call. Thus no timed round and no
+//! production path crosses the host. The key side still builds ONE packed copy per case, outside
+//! every timed round, for the bit-identity oracle below. No shape or dtype change is needed
+//! anywhere. Both entries return F32 `[1, KVH, cap, D]`, the capacity-buffer form
+//! `grouped_attention_prefix` takes.
 //!
-//! Shapes. The real attention layer of the stepping stone: 16 query heads over 2 KV heads
-//! (`rep` 8), head dim 256, Q8 cache (affine 8-bit, group 64, `Q8_GROUP` and `Q8_BITS`). Cases
-//! run at prefix lengths 8,192, 32,768, and 65,536 with the full serving chunk of 256 rows -
-//! the planner's answer at those depths (`kv_plan::chunk_rows_for_depth`, kv_plan.rs:54-82) -
-//! and at 131,072 with 64 rows, half the planner's 128 there, so the deepest score matrix
-//! holds 256 MiB, half the budget, beside the two dense F32 capacity sides the dequantized
-//! path keeps. Causal masking is on. The capacity buffer holds one growth quantum (256,
-//! `kv_plan::KV_STEP`) of slack above the prefix, so both paths read a true prefix view of a
+//! Shapes. The real attention layer of the stepping stone has 16 query heads over 2 KV heads (`rep`
+//! 8) and head dim 256. It uses the Q8 cache (affine 8-bit, group 64, `Q8_GROUP` and `Q8_BITS`).
+//! Cases run at prefix lengths 8,192, 32,768, and 65,536 with the full serving chunk of 256 rows.
+//! That chunk size is the planner's answer at those depths (`kv_plan::chunk_rows_for_depth`,
+//! kv_plan.rs:54-82). The 131,072 case runs with 64 rows, half the planner's 128 there. Thus the
+//! deepest score matrix holds 256 MiB, half the budget, beside the two dense F32 capacity sides the
+//! dequantized path keeps. Causal masking is on. The capacity buffer holds one growth quantum (256,
+//! `kv_plan::KV_STEP`) of slack above the prefix. Thus both paths read a true prefix view of a
 //! larger buffer.
 //!
-//! Fixtures. Deterministic LCG values - the constants and the unit mapping of
-//! `compile_gate::lcg_values` (compile_gate.rs:69-81; the packet named a `q8_attention.rs`,
-//! which does not exist in this tree, and those constants are the crate's established
-//! generator) - with one sha256 per fixture array and per quantized cache array printed, so a
-//! Mac run is reproducible byte for byte.
+//! Fixtures. Deterministic LCG values use the constants and unit mapping of
+//! `compile_gate::lcg_values` (compile_gate.rs:69-81). The packet named a `q8_attention.rs`,
+//! which does not exist in this tree. Those constants are the crate's established generator. The
+//! harness prints one sha256 per fixture array and per quantized cache array, so a Mac run is
+//! reproducible byte for byte.
 //!
-//! Protocol. Three warm-up rounds and ten timed rounds per path, each round one graph build
-//! plus one `evaluate` of the output; the reported milliseconds are the mean wall of one timed
-//! round. The composite runs first, then the dequantized path, cases in ascending length, on
-//! one adapter under the 512 MiB serving prefill retire cap. No speed bound is asserted.
+//! Protocol. Each path runs three warm-up rounds and ten timed rounds. Each round is one graph
+//! build plus one `evaluate` of the output. The reported milliseconds are the mean wall of one
+//! timed round. The composite runs first, then the dequantized path, with cases in ascending
+//! length. All runs use one adapter under the 512 MiB serving prefill retire cap. No speed bound
+//! is asserted.
 //!
-//! Agreement. Both outputs are checked F32 of the query shape BEFORE the compare. Both paths
-//! run the same masked softmax over the same dequantized numbers (the composite reconstructs
-//! `code * scale + bias` inside `quantized_matmul`; the dense path feeds the `dequantize`
-//! reconstruction to the fused MLX attention, whose causal prefix mask the KV8 tests pinned
-//! equal to the composite's), so the difference is F32 accumulation order alone. The derived
-//! bound follows the crate's oracle argument (native_kv8_ops.rs:344-357): a D = 256 score dot
-//! of |q|, |k| <= 1 wanders at most about 2e-6 between the two kernels, scale 1/16 and the
-//! softmax bound `2 * eps * p` damp that to about 1e-6 per output, and the value mix over at
-//! most 65,536 keys adds at most one 2^-24 rounding per product (the probabilities sum to 1),
-//! so the asserted 1e-5 relative to `max(1, |composite|)` - the rule and the value of the
-//! crate's F32 oracles - keeps at least a 2x margin. Exact equality is NOT asserted.
+//! Agreement. Both outputs are checked F32 of the query shape BEFORE the compare. Both paths run
+//! the same masked softmax over the same dequantized numbers. The composite reconstructs
+//! `code * scale + bias` inside `quantized_matmul`. The dense path feeds the `dequantize`
+//! reconstruction to the fused MLX attention. The KV8 tests pinned that attention's causal prefix
+//! mask equal to the composite's. So the difference is F32 accumulation order alone. The derived
+//! bound follows the crate's oracle argument (native_kv8_ops.rs:344-357). A D = 256 score dot of
+//! |q|, |k| <= 1 wanders at most about 2e-6 between the two kernels. Scale 1/16 and the softmax
+//! bound `2 * eps * p` damp that to about 1e-6 per output. The value mix over at most 65,536 keys
+//! adds at most one 2^-24 rounding per product (the probabilities sum to 1). Thus the asserted 1e-5
+//! relative to `max(1, |composite|)` keeps at least a 2x margin. That value and rule match the
+//! crate's F32 oracles. Exact equality is NOT asserted.
 //!
-//! Packed equality. The direct entry and the packed `dequantize` run the same native operation
-//! over the same device bytes, so their F32 outputs must match bit for bit: once per case the
-//! harness asserts the byte equality of the two readbacks of the key side and prints the
-//! maximum absolute difference as `max_abs_diff_vs_packed`, 0.0 by that assertion.
+//! Packed equality. The direct entry and the packed `dequantize` run the same native operation over
+//! the same device bytes. So their F32 outputs must match bit for bit. Once per case, the harness
+//! asserts byte equality of the two readbacks of the key side. It prints the maximum absolute
+//! difference as `max_abs_diff_vs_packed`, 0.0 by that assertion.
 //!
 //! | Variable | Meaning | Default |
 //! | --- | --- | --- |
-//! | `Q36_OUT_DIR` | the output directory; must not exist, created before the GPU work | required |
+//! | `Q36_OUT_DIR` | the output directory, must not exist, created before the GPU work | required |
 //!
 //! Output: two fixture lines per case, one printed result line per case,
 //! `attention_ab={"len":N,"rows":N,"composite_ms":x,"dequant_ms":x,"ratio":x,"max_abs_diff":x,"max_abs_diff_vs_packed":x}`
@@ -102,8 +105,8 @@ use crate::{
     tensor::{Dtype, ExecutionTensor, Tensor},
 };
 
-/// The real attention shape of the stepping stone (kv_plan.rs): 16 query heads over 2 KV heads
-/// of head dim 256, so the query repeat per key-value head is 8.
+/// The real attention shape of the stepping stone (kv_plan.rs): 16 query heads over 2 KV heads of
+/// head dim 256. The query repeat per key-value head is 8.
 const HEADS: u32 = 16;
 const KV_HEADS: u32 = 2;
 const WIDTH: u32 = 256;
@@ -118,10 +121,10 @@ const REQUESTED_CHUNK: u64 = 256;
 /// The growth quantum of the capacity buffers (kv_plan.rs:30, `KV_STEP`): the slack the
 /// harness leaves above the prefix of every case.
 const KV_STEP: u32 = 256;
-/// The (prefix length, chunk rows) cases of the measurement, one growth-quantum multiple each.
-/// The first three run the full serving chunk - the planner's answer at those depths
-/// (`chunk_rows_for_depth`, kv_plan.rs:54-82: 256 up to 65,536) - and 131,072 runs at 64 rows,
-/// half the planner's 128 there, so the deepest score matrix holds 256 MiB, half the budget,
+/// The (prefix length, chunk rows) cases of the measurement, one growth-quantum multiple each. The
+/// first three run the full serving chunk, the planner's answer at those depths
+/// (`chunk_rows_for_depth`, kv_plan.rs:54-82: 256 up to 65,536). The 131,072 case runs at 64 rows,
+/// half the planner's 128 there. Thus the deepest score matrix holds 256 MiB, half the budget,
 /// beside the two dense F32 capacity sides the dequantized path keeps.
 const CASES: [(u32, u32); 4] = [(8_192, 256), (32_768, 256), (65_536, 256), (131_072, 64)];
 const WARMUP_ROUNDS: usize = 3;
@@ -134,9 +137,9 @@ const SEED_QUERIES: u64 = 0xa1;
 const SEED_KEYS: u64 = 0xa2;
 const SEED_VALUES: u64 = 0xa3;
 
-/// Deterministic pseudo-random values in `(-scale, scale)` from one multiplicative generator,
-/// the constants and the unit mapping of `compile_gate::lcg_values` (compile_gate.rs:69-81): a
-/// run is reproducible and no RNG crate enters the engine.
+/// Deterministic pseudo-random values in `(-scale, scale)` from one multiplicative generator. Uses
+/// the constants and unit mapping of `compile_gate::lcg_values` (compile_gate.rs:69-81). A run is
+/// reproducible, and no RNG crate enters the engine.
 fn lcg_values(seed: u64, count: usize, scale: f32) -> Vec<f32> {
     let mut state = seed;
     (0..count)
@@ -150,9 +153,9 @@ fn lcg_values(seed: u64, count: usize, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-/// The required `Q36_OUT_DIR`, the rule of `tool_forward::out_dir_must_be_new`
-/// (tool_forward.rs:209-218; `pub(super)` there, unreachable from this module, so the contract
-/// is mirrored): the path must not exist, so a rerun never appends to a stale report.
+/// The required `Q36_OUT_DIR`, mirroring the rule of `tool_forward::out_dir_must_be_new`
+/// (tool_forward.rs:209-218). That helper is `pub(super)` and unreachable from this module. The
+/// path must not exist, so a rerun never appends to a stale report.
 fn out_dir_must_be_new() -> String {
     let out = std::env::var("Q36_OUT_DIR").unwrap_or_else(|_| panic!("set Q36_OUT_DIR"));
     assert!(
@@ -162,7 +165,7 @@ fn out_dir_must_be_new() -> String {
     out
 }
 
-/// Creates `out` after the input contract is validated, the rule of
+/// Creates `out` after the input contract is checked, the rule of
 /// `tool_forward::create_out_dir` (tool_forward.rs:220-227).
 fn create_out_dir(out: &str) -> PathBuf {
     std::fs::create_dir(out).unwrap_or_else(|error| panic!("create Q36_OUT_DIR {out}: {error}"));
@@ -227,9 +230,9 @@ struct Case {
     k_packed: ResidentPackedWeight,
 }
 
-/// Builds one quantized capacity side from the F32 host `source` through the real
-/// `quantize_rows`, checking the packed shapes the adapter contract pins (the
-/// `quantized_capacity` helper of the KV8 tests does the same, native_kv8_ops.rs:326).
+/// Builds one quantized capacity side from the F32 host `source` through the real `quantize_rows`.
+/// Checks the packed shapes pinned by the adapter contract. The `quantized_capacity` helper of the
+/// KV8 tests does the same (native_kv8_ops.rs:326).
 fn quantized_side(kernels: &mut MlxKernels, source: &[f32], cap: u32) -> QuantizedSide {
     let host = import_f32(kernels, vec![1, KV_HEADS, cap, WIDTH], source);
     let (codes, scales, biases) = kernels.quantize_rows(&host, GROUP, BITS).unwrap();
@@ -261,11 +264,11 @@ fn read_side(kernels: &mut MlxKernels, side: &QuantizedSide) -> (Tensor, Tensor,
     )
 }
 
-/// The packed copy of one quantized side: the three readback tensors imported as one
-/// `PackedWeight` of logical shape `[1, KV_HEADS, cap, WIDTH]` - the layout the oracle builder
-/// of the KV8 tests uses (native_kv8_ops.rs:118-151). This host round trip feeds only the
-/// bit-identity oracle of the module doc; the timed dequantized path reads the residents
-/// directly through `dequantize_kv_for_test`, so no timed round and no production path pays it.
+/// The packed copy of one quantized side holds the three readback tensors imported as one
+/// `PackedWeight` of logical shape `[1, KV_HEADS, cap, WIDTH]`. That matches the layout of the KV8
+/// tests oracle builder (native_kv8_ops.rs:118-151). This host round trip feeds only the
+/// bit-identity oracle of the module doc. The timed dequantized path reads the residents directly
+/// through `dequantize_kv_for_test`. Thus no timed round and no production path pays it.
 fn pack_side(
     kernels: &mut MlxKernels,
     codes: Tensor,
@@ -299,8 +302,8 @@ fn dequant_side(
     kernels.dequantize_kv_for_test(side, &logical, GROUP, BITS)
 }
 
-/// Builds one case end to end; the six residents are evaluated here so no measured round
-/// materialises setup work (the lesson of the view-cost run, native_kv8_ops.rs:786-792).
+/// Builds one case end to end. Evaluates the six residents here so no measured round materialises
+/// setup work (the lesson of the view-cost run, native_kv8_ops.rs:786-792).
 fn build_case(kernels: &mut MlxKernels, len: u32, rows: u32, cap: u32) -> Case {
     let query_count = HEADS as usize * rows as usize * WIDTH as usize;
     let side_count = KV_HEADS as usize * cap as usize * WIDTH as usize;
@@ -344,8 +347,8 @@ fn build_case(kernels: &mut MlxKernels, len: u32, rows: u32, cap: u32) -> Case {
     }
 }
 
-/// Runs `build` for the warm-up and timed rounds; every round closes with one `evaluate` of
-/// its output so the timed wall covers the GPU completion.
+/// Runs `build` for the warm-up and timed rounds. Every round closes with one `evaluate` of its
+/// output so the timed wall covers the GPU completion.
 fn mean_ms(
     kernels: &mut MlxKernels,
     mut build: impl FnMut(&mut MlxKernels) -> ExecutionTensor,
@@ -365,8 +368,8 @@ fn mean_ms(
     (per_round * 1e3, last)
 }
 
-/// Both outputs must be F32 of the query shape before the compare: the bound is an F32
-/// argument, so a dtype drift must fail before the compare, not inside it.
+/// Both outputs must be F32 of the query shape before the compare. The bound is an F32 argument,
+/// so a dtype drift must fail before the compare, not inside it.
 fn assert_agreement(
     kernels: &mut MlxKernels,
     case: &Case,
@@ -414,9 +417,9 @@ fn max_abs_diff_between(direct: &Tensor, packed: &Tensor) -> f32 {
     max_abs_diff
 }
 
-/// Asserts the direct KV entry and the packed `dequantize` agree bit for bit on the key side
-/// of one case; both entries pin their own output shape and dtype, so the byte compare needs
-/// no shape preamble.
+/// Asserts the direct KV entry and the packed `dequantize` agree bit for bit on the key side of
+/// one case. Both entries pin their own output shape and dtype. Thus the byte compare needs no
+/// shape preamble.
 fn assert_packed_equality(kernels: &mut MlxKernels, case: &Case, keys: &QuantizedKv<'_>) -> f32 {
     let direct = dequant_side(kernels, keys, case.cap).unwrap();
     let packed = kernels.dequantize(&case.k_packed).unwrap();

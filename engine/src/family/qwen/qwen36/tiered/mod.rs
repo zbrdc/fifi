@@ -1,14 +1,13 @@
 //! Host-only tier policy and residency tables of the Q36 expert banks.
 //!
-//! Qwen3.6-35B-A3B decode keeps the expert weights in the OS page cache and holds a
-//! small per-layer VRAM bank of the hot experts; the rest is served on the CPU. This
-//! module is the pure-host brain of that split: the config and per-token report, the
-//! tier policy of the bank ([`policy`]) and the residency ledger of its slots
-//! ([`residency`]). There is no CUDA here and no clock read outside [`server`]'s
-//! thread and the pool's bounded `finish` (whose waits time themselves); time
-//! otherwise arrives as a parameter, and the only file access is the read-only
-//! mapping of [`crate::family::mapped_file`]. The tiered step uses it through `cuda/tiered_step.rs`
-//! and `cuda/tiered_load.rs`.
+//! Qwen3.6-35B-A3B decode keeps the expert weights in the OS page cache and holds a small per-layer
+//! VRAM bank of the hot experts. The CPU serves the rest. This module is the pure-host brain of
+//! that split. It holds the config and per-token report, the tier policy of the bank ([`policy`]),
+//! and the residency ledger of its slots ([`residency`]). There is no CUDA here. No clock read
+//! occurs outside [`server`]'s thread and the pool's bounded `finish` (whose waits time
+//! themselves). Time otherwise arrives as a parameter. The only file access is the read-only
+//! mapping of [`crate::family::mapped_file`]. The tiered step uses this module through
+//! `cuda/tiered_step.rs` and `cuda/tiered_load.rs`.
 
 pub use crate::expert_tier::{PolicyMode, TieredConfig, cpu_pool, guess, locator, policy, server};
 pub mod host;
@@ -67,9 +66,9 @@ pub(crate) fn plan_tiered_demand_from_header(
 }
 
 impl crate::family::tier_budget::ExpertSize {
-    /// WHY: the split is only meaningful for the same layer count the policy
-    /// and residency tables index, so the geometry is borrowed from the one
-    /// config instead of being retyped (and drifting).
+    /// WHY: the split is only meaningful for the same layer count that the policy and residency
+    /// tables index. Thus this function borrows the geometry from the one config instead of
+    /// retyping it (and drifting).
     pub fn from_config(cfg: &TieredConfig, bytes: u64) -> Self {
         Self {
             bytes,

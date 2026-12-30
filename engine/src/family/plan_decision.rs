@@ -4,12 +4,12 @@
 
 use serde::Serialize;
 
-/// When a planned decision is settled: at engine start (from the
-/// configuration) or at load (from the measured device budget).
+/// The stage at which a planned decision settles: at engine start from the configuration, or at
+/// load from the measured device budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanFixity {
-    /// Settled when the engine starts: changing it needs a new config.
+    /// Settled at engine start. Changing it needs a new config.
     #[default]
     Start,
     /// Re-decided at load against the measured free device bytes.
@@ -51,9 +51,8 @@ impl PlanScope {
     }
 }
 
-/// Where the chosen value came from. `Unclassified` is what a row says
-/// until its family classifies it; it may not be an input to measured
-/// selection.
+/// Where the chosen value came from. `Unclassified` is what a row says until its family classifies
+/// it. Such a row may not be an input to measured selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanSource {
@@ -79,10 +78,9 @@ impl PlanSource {
     }
 }
 
-/// What the decision does to the numbers, which decides whether it takes
-/// part in the numerical identity. `Tolerance` and `Unclassified` must
-/// contribute a term to the applicable numeric path; the other classes
-/// never do.
+/// What the decision does to the numbers, which decides whether it takes part in the numerical
+/// identity. `Tolerance` and `Unclassified` must contribute a term to the applicable numeric path.
+/// The other classes never do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanNumerics {
@@ -124,12 +122,12 @@ pub struct PlanDecision {
     pub fixed_at: PlanFixity,
     pub scope: PlanScope,
     pub source: PlanSource,
-    /// The `FIFI_*` override that decided it, when one did.
+    /// The optional `FIFI_*` override that decided it.
     pub env: Option<String>,
     pub numerics: PlanNumerics,
-    /// Declared device-memory cost, when the decision has one.
+    /// Declared device-memory cost for a decision that has one.
     pub vram_bytes: Option<u64>,
-    /// Declared first-run cost of measuring, when the decision has one.
+    /// Declared first-run cost of measuring for a decision that has one.
     pub tuning_ms: Option<u64>,
 }
 

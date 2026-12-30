@@ -1,33 +1,35 @@
-//! The D1 oracle: checks that a verify window equals one-row decode, written once against a model
-//! interface so that the same code runs on a fake model on the host and on the real step on a
-//! device.
+//! The D1 oracle checks that a speculative window equals one-row decode. It is written once
+//! against a model interface. Thus the same code runs on a fake model on the host and on the real
+//! step on a device.
 //!
-//! D1 is fifi's contract that a verify window is bitwise identical to sequential one-row decode
-//! (the test letters of its design study are used here). The checks, by letter:
+//! D1 is fifi's contract that a speculative window is bitwise identical to sequential one-row
+//! decode (the test letters of its design study are used here). The checks, by letter:
 //!
-//! * **A** [`full_logits`]: every row's complete logits row equals the logits row of a one-row
-//!   step on the same prefix, bit for bit over the whole row.
+//! * **A** [`full_logits`]: every row's complete logits row equals a one-row step's logits row on
+//!   the same prefix. The match is bit for bit over the whole row.
 //! * **C** [`later_rows_isolated`]: changing the rows after row `i`, or their number, leaves rows
-//!   `0..=i` unchanged; a control shows that an earlier row does reach the later ones, so the
-//!   check cannot pass because nothing is connected.
+//!   `0..=i` unchanged. A control shows that an earlier row does reach the later ones, so the check
+//!   cannot pass because nothing is connected.
 //! * **D** [`accepted_prefix`]: for every accepted-prefix length `a`, the whole observable state
-//!   after the commit equals the state of a one-row loop through the same `a + 1` tokens: the
+//!   after the commit matches a one-row loop through the same `a + 1` tokens. That state holds the
 //!   model state (recurrent, convolution, KV and its length), the tokens, the pending token, the
 //!   sampler's generator and the next step's logits.
-//! * **E** [`ties_break_low`]: the window's draw on exact ties is the one-row draw, which takes
-//!   the lowest id.
-//! * **G** [`repeated_rollbacks`] (not a letter of the spec; D1 spec section 5): many windows in a
-//!   row with varied accepted prefixes, including the same prefix twice and a full rejection right
-//!   after another, against a one-row loop of the same total length, with the whole observable
-//!   state compared after the first windows, in the middle and at the end.
-//! * **F** [`failure_recovery`] (not a letter of the spec): a fault injected mid-window or
-//!   mid-replay leaves the pre-window state or a refusing model, never a silent partial state.
+//! * **E** [`ties_break_low`]: the window's draw on exact ties is the one-row draw, which takes the
+//!   lowest id.
+//! * **G** [`repeated_rollbacks`] (not a letter of the spec, D1 spec section 5): runs many windows
+//!   in a row with varied accepted prefixes. The prefixes include the same prefix twice and a full
+//!   rejection right after another. It compares them against a one-row loop of the same total
+//!   length. It compares the whole observable state after the first windows, in the middle and at
+//!   the end.
+//! * **F** [`failure_recovery`] (not a letter of the spec): a fault injected mid-window
+//!   or mid-replay leaves the pre-window state or a refusing model. It never leaves a silent
+//!   partial state.
 //!
 //! Test B (per-layer taps) needs device-side debug taps and is not covered.
 //!
-//! **Status.** On the host these checks run against a fake model, including flawed copies of it:
-//! each check has a test that it fails on the flaw it is meant to catch, because an oracle that
-//! cannot fail proves nothing. A real step is checked by implementing `D1Subject` for it.
+//! **Status.** On the host these checks run against a fake model, including flawed copies of it.
+//! Each check has a test that it fails on the flaw it is meant to catch, because an oracle
+//! that cannot fail proves nothing. Implementing `D1Subject` for a real step checks it.
 
 use super::{
     accept::Accepted,
@@ -66,8 +68,8 @@ pub(crate) enum Fault {
     Capture(usize),
     /// While the device path copies a slot back at commit.
     Restore,
-    /// While the host commit finishes the pending prefix save, before the import (a refusal: the
-    /// state would stay valid at the end of the window without Q2).
+    /// While the host commit finishes the pending prefix save, before the import. This is a
+    /// refusal: without Q2, the state would stay valid at the end of the window.
     PrefixSave,
     /// While the host commit checks the saved state, before `begin_import` (a refusal).
     CheckImport,
@@ -75,8 +77,8 @@ pub(crate) enum Fault {
     ResidentKv,
     /// While the host import writes the device, after `begin_import` (poisons).
     ImportDevice,
-    /// While the commit replays kept row `i`: the row is refused before launch, which takes the
-    /// step back and leaves a valid state behind the verdict without Q2.
+    /// While the commit replays kept row `i`, the row is refused before launch. That takes the step
+    /// back and leaves a valid state behind the verdict without Q2.
     ReplayRefused(usize),
     /// Not an injection: the plan commits a verdict whose committed rows are not the window's.
     Verdict,
@@ -90,10 +92,10 @@ pub(crate) trait D1Subject: WindowModel {
     /// Copies the committed state. The model keeps running from where it was.
     fn snapshot(&mut self) -> Result<Self::State, EngError>;
 
-    /// Makes the model's state equal `state`, also when a failure left it poisoned.
+    /// Makes the model's state equal `state`, including after a failure left it poisoned.
     fn restore(&mut self, state: &Self::State) -> Result<(), EngError>;
 
-    /// Describes the first difference between two states, or `None` when they are bitwise equal.
+    /// Describes the first difference between two states, or `None` for bitwise-equal states.
     fn state_difference(&self, left: &Self::State, right: &Self::State) -> Option<String>;
 
     /// The complete logits row of every row of the window that `run_window` just ran.
@@ -102,17 +104,17 @@ pub(crate) trait D1Subject: WindowModel {
     /// Arms one fault for the next window or commit. A test hook: the fault fires once.
     fn inject_fault(&mut self, fault: Fault);
 
-    /// The fault points of a window of `rows` rows with the verdict each is committed under: the
+    /// The fault points of a window of `rows` rows with the verdict each is committed under. The
     /// fault is armed, the window runs, the verdict is committed, and the call must fail. The
-    /// default is the replay path (`Feed`, `Replay`); a model that rolls back another way lists
-    /// its own points.
+    /// default is the replay path (`Feed`, `Replay`). A model that rolls back another way lists its
+    /// own points.
     fn fault_plan(&self, rows: usize) -> Vec<(Fault, Commit)> {
         faults_for(rows)
     }
 
-    /// Whether a failed commit of this subject sets a recovery gate that only a reset clears.
-    /// When it does, check F requires, after every fault, that a step, a snapshot and an import
-    /// without a reset are all refused. The default is no gate.
+    /// Whether a failed commit of this subject sets a recovery gate that only a reset clears. With
+    /// a gate, check F requires that after every fault, a step, a snapshot and an import without a
+    /// reset are all refused. The default is no gate.
     fn models_recovery_gate(&self) -> bool {
         false
     }
@@ -130,8 +132,7 @@ pub(crate) struct D1Failure {
     /// The check, by its letter.
     pub(crate) test: &'static str,
     pub(crate) detail: String,
-    /// True when the contract was violated; false when the model returned an error where the
-    /// check needed a result.
+    /// True for a contract violation. False for a model error where the check needed a result.
     pub(crate) violation: bool,
 }
 
@@ -188,8 +189,8 @@ impl AddAssign for Tally {
 }
 
 /// The result line of a passed check. A tie check that met no exact tie did not exercise the tie
-/// rule, and says so instead of a plain PASS. The line does not start with `PASS`, so a grep or a
-/// prefix match for PASS never counts it; the test itself still succeeds.
+/// rule, and says so instead of a plain PASS. The line does not open with `PASS`, so a grep or a
+/// prefix match for PASS never counts it. The test itself still succeeds.
 pub(crate) fn describe_pass(test: &str, tally: &Tally) -> String {
     if test == "E" && tally.exact_ties == 0 {
         return format!(
@@ -254,7 +255,7 @@ pub(crate) fn tied_at_maximum(row: &[f32], vocab: usize) -> usize {
 }
 
 /// Check A: the rows of one window against one-row steps on the same prefix, from the state the
-/// subject is in now. The subject is back in that state when the check returns.
+/// subject is in now. The subject is back in that state on return.
 pub(crate) fn full_logits<S: D1Subject>(subject: &mut S, inputs: &[u32]) -> Verdict<Tally> {
     let base = subject.snapshot().at(A)?;
     let mut reference = Vec::with_capacity(inputs.len());
@@ -313,9 +314,10 @@ fn later_variants(inputs: &[u32], i: usize, alternatives: &[u32]) -> Vec<Vec<u32
     variants
 }
 
-/// Check C: rows `0..=i` do not move when the rows after `i` change or vanish. `alternatives`
-/// are the replacement tokens (a stop token, the sentinel, the largest id, a repeat). The
-/// control changes row 0 and requires row 1 to move.
+/// Check C: rows `0..=i` do not move for changes to or removal of the rows after `i`.
+/// `alternatives` are the replacement tokens (a stop token, the sentinel, the largest id, a
+/// repeat). The control
+/// changes row 0 and requires row 1 to move.
 pub(crate) fn later_rows_isolated<S: D1Subject>(
     subject: &mut S,
     inputs: &[u32],
@@ -389,8 +391,8 @@ fn control_reaches_later_rows<S: D1Subject>(
 /// A synthetic tokenizer: ids 0 to 7 are the letters a to h. For fake models.
 pub(crate) const FAKE_TOKENIZER_JSON: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7},"merges":[]}}"#;
 
-/// What the driver-level checks need around the subject: the prefilled session (the subject is in
-/// the state that goes with it), the tokenizer for the generation state, and the job limits.
+/// What the driver-level checks need around the subject. This holds the prefilled session (matching
+/// the subject's state), the tokenizer for the generation state, and the job limits.
 pub(crate) struct Setup<'a> {
     pub(crate) session: &'a DecodeSession,
     pub(crate) tokenizer: &'a Tokenizer,
@@ -404,9 +406,9 @@ impl Setup<'_> {
     }
 }
 
-/// Drafts that are accepted exactly `accepted` deep: the first `accepted` drafts are the draws a
-/// one-row run makes, the next one is a token that differs from the draw, and the rest (the
-/// later rows) are other tokens that `tail` chooses. One window only.
+/// Drafts accepted exactly `accepted` deep. The first `accepted` drafts are the draws of a one-row
+/// run. The next draft differs from the draw, and `tail` chooses the remaining later rows. One
+/// window only.
 struct ExactAccept {
     reference: Vec<u32>,
     prompt_len: usize,
@@ -539,9 +541,9 @@ pub(crate) fn observed_difference<S: D1Subject>(
         })
 }
 
-/// Check D with the real driver: for every `a` in `0..=drafts`, one speculative step whose
-/// window of `drafts + 1` rows accepts exactly `a` drafts must leave everything a one-row loop of
-/// `a + 1` tokens leaves. Two different tails of later rows per `a` (they must not matter). The
+/// Check D with the real driver, for every `a` in `0..=drafts`. One speculative step whose window
+/// of `drafts + 1` rows accepts exactly `a` drafts must leave everything a one-row loop of `a + 1`
+/// tokens leaves. Each `a` uses two different tails of later rows (they must not matter). The
 /// subject is in the prefilled state of `setup.session` on entry and on return.
 pub(crate) fn accepted_prefix<S: D1Subject>(
     subject: &mut S,
@@ -605,8 +607,8 @@ pub(crate) fn accepted_prefix<S: D1Subject>(
     Ok(tally)
 }
 
-/// Drafts for a run of windows whose accepted prefixes follow `pattern`: window `w` is accepted
-/// exactly `pattern[w % len]` deep, the draft after it differs from the draw, and the rest are
+/// Drafts for a run of windows whose accepted prefixes follow `pattern`. Window `w` is accepted
+/// exactly `pattern[w % len]` deep. The draft after it differs from the draw, and the rest are
 /// other tokens. The first `accepted` drafts are the draws of a one-row run.
 struct CycleAccept {
     reference: Vec<u32>,
@@ -649,9 +651,10 @@ impl Drafter for CycleAccept {
     }
 }
 
-/// The accepted prefixes of `windows` windows of `drafts` drafts: a full rejection twice, a full
-/// acceptance, the same middle prefix twice, a rejection right after an acceptance, then a fixed
-/// pseudo-random run over every depth (no clock, no entropy: the same run every time).
+/// The accepted prefixes of `windows` windows of `drafts` drafts. They cover a full rejection
+/// twice, a full acceptance, the same middle prefix twice, and a rejection right after an
+/// acceptance. A fixed pseudo-random run over every depth follows (no clock, no entropy, same run
+/// every time).
 fn rollback_pattern(drafts: usize, windows: usize) -> Vec<usize> {
     let mid = drafts / 2;
     let mut pattern = vec![0, 0, drafts, mid, mid, 0];
@@ -704,11 +707,11 @@ fn run_cycles<S: D1Subject>(
     Ok((emitted, session, generation))
 }
 
-/// Check G: `windows` speculative steps in a row, each accepted to the depth `rollback_pattern`
-/// says, leave the tokens, the history, the pending token, the generator and the model state of a
-/// one-row loop of the same total length, and so do the first 1, 2, 3 and `windows / 2` of them.
-/// No window is followed by an import or a reset: the rollbacks pile up on one state. The subject
-/// is in the prefilled state of `setup.session` on entry and on return.
+/// Check G runs `windows` speculative steps in a row, each accepted to the depth `rollback_pattern`
+/// says. They leave the tokens, the history, the pending token, the generator and the model state
+/// of a one-row loop of the same total length. The same holds for the first 1, 2, 3
+/// and `windows / 2` steps. No window is followed by an import or a reset, so rollbacks pile up on
+/// one state. The subject is in the prefilled state of `setup.session` on entry and on return.
 pub(crate) fn repeated_rollbacks<S: D1Subject>(
     subject: &mut S,
     setup: &Setup<'_>,
@@ -758,10 +761,10 @@ pub(crate) fn repeated_rollbacks<S: D1Subject>(
     Ok(tally)
 }
 
-/// Check E: for every row of a window, the greedy draw of the window, the greedy draw of a
-/// one-row step, the engine's sampler and the plain statement of the rule all give one id, the
-/// lowest of the tied ones. `tally.exact_ties` counts the rows that had a tie, so a caller can
-/// see whether the data exercised the rule.
+/// Check E tests every row of a window. The window's greedy draw, the one-row step's greedy draw,
+/// the engine's sampler, and the plain rule must give one id: the lowest tied id.
+/// `tally.exact_ties` counts the rows that had a tie, so a caller can see whether the data
+/// exercised the rule.
 pub(crate) fn ties_break_low<S: D1Subject>(
     subject: &mut S,
     vocab: usize,
@@ -814,10 +817,10 @@ pub(crate) fn faults_for(rows: usize) -> Vec<(Fault, Commit)> {
     faults
 }
 
-/// The fault points of a window of `rows` rows over `base` committed rows for a model that rolls
-/// back through per-row state slots: a fault at the first and last feed, at the first and last
-/// capture, and at the restore under the verdict that keeps one row (slot 0) and the one that keeps
-/// all but one (the last slot). The verdicts name the committed rows, which the slot path checks.
+/// The fault points of a window of `rows` rows over `base` committed rows for a model with per-row
+/// state slots. They inject faults at the first and last feed and at the first and last capture.
+/// They also inject faults at the restore under two verdicts: keep one row (slot 0) and keep all
+/// but one (the last slot). The verdicts name the committed rows, which the slot path checks.
 pub(crate) fn slot_faults_for(base: usize, rows: usize) -> Vec<(Fault, Commit)> {
     let under = |kept: usize| Commit {
         committed_rows: base + kept,
@@ -838,11 +841,11 @@ pub(crate) fn slot_faults_for(base: usize, rows: usize) -> Vec<(Fault, Commit)> 
     faults
 }
 
-/// The fault points of a window of `rows` rows over `base` committed rows for the host path: the
-/// feed, the three refusals before `begin_import`, the device failure after it, the replay (a
-/// failure that poisons and a refusal before launch), and a verdict that is not the window's. Each
-/// is committed under a partial verdict (so that a rollback is attempted), named by the committed
-/// rows it keeps.
+/// The fault points of a window of `rows` rows over `base` committed rows for the host path. They
+/// cover the feed, the three refusals before `begin_import`, and the device failure after it. They
+/// also cover the replay (a poisoning failure and a refusal before launch) and a verdict that is
+/// not the window's. Each commits under a partial verdict so a rollback is attempted, named by the
+/// committed rows it keeps.
 pub(crate) fn host_faults_for(base: usize, rows: usize) -> Vec<(Fault, Commit)> {
     let kept = rows.saturating_sub(1).max(1);
     let under = |committed: usize| Commit {
@@ -869,18 +872,18 @@ pub(crate) fn host_faults_for(base: usize, rows: usize) -> Vec<(Fault, Commit)> 
     faults
 }
 
-/// Check F: each fault ends the call with an error, leaves no window to draw from or commit, and
-/// leaves either the pre-window state or a model that refuses to go on; restoring the pre-window
-/// state then lets the same window run again with the same rows.
+/// Check F: each fault ends the call with an error and leaves no window to draw from or commit. It
+/// also leaves either the pre-window state or a model that refuses to go on. Restoring the
+/// pre-window state then lets the same window run again with the same rows.
 ///
-/// **What this models.** A fault is injected at a feed or replay row, at a refusal before
-/// `begin_import` (`PrefixSave`, `CheckImport`, `ResidentKv`), at a device failure after it
-/// (`ImportDevice`), at a replay row refused before launch (`ReplayRefused`), at a capture or a
-/// restore (device), or as a verdict that is not the window's (`Verdict`). Every one of them must
-/// end the call with an error and leave a closed window. For a subject with a recovery gate
-/// (`D1Subject::import_without_reset`), a failed commit also leaves a state that refuses a
-/// snapshot, a step and an import without a reset: the safe recovery is `reset_state`, which
-/// `D1Subject::restore` performs before the import.
+/// **What this models.** A fault is injected at a feed or replay row, or at a refusal
+/// before `begin_import` (`PrefixSave`, `CheckImport`, `ResidentKv`). It can also occur at a device
+/// failure after it (`ImportDevice`) or at a replay row refused before launch (`ReplayRefused`).
+/// Other cases are a capture or restore device fault, or a verdict that is not the window's
+/// (`Verdict`). Every one of them must end the call with an error and leave a closed window. For a
+/// subject with a recovery gate (`D1Subject::import_without_reset`), a failed commit leaves a state
+/// that refuses three calls. It refuses a snapshot, a step and an import without a reset. The safe
+/// recovery is `reset_state`, which `D1Subject::restore` performs before the import.
 pub(crate) fn failure_recovery<S: D1Subject>(
     subject: &mut S,
     vocab: usize,

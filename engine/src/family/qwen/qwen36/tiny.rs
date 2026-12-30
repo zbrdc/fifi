@@ -1,14 +1,15 @@
 //! Test support: small in-memory models with the key layout of `Qwen3.6-35B-A3B`.
 //!
-//! `TINY` is the two-layer model of the host reference tests: layer 0 is DeltaNet and layer 1 is dense
-//! attention with 2 query heads and 1 key-value head. `TINY_GQA` has four layers (DeltaNet, attention,
-//! DeltaNet, attention) and 4 query heads over 2 key-value heads, so that the head grouping is visible.
-//! `TINY_WIDE` is `TINY` with a wider DeltaNet. `TINY_KV8` is `TINY_GQA` with a head dimension of 64,
-//! the multiple of the Q8 cache group (64) that the 8-bit cache form needs —
-//! a 32-lane head cannot quantize. `TINY`, `TINY_GQA`, and `TINY_WIDE` use hidden 64, quantization
-//! groups of 32, vocabulary 8, 4 experts with top 2, head dimension 32, and a rotary dimension of 16
-//! (the config's partial factor of 0.5); `TINY_KV8` keeps every other number, takes head dimension 64
-//! with a rotary dimension of 32. Router and shared expert gate are 8-bit. Every other module is 4-bit.
+//! `TINY` is the two-layer model of the host reference tests. Layer 0 is DeltaNet, and layer 1 is
+//! dense attention with 2 query heads and 1 key-value head. `TINY_GQA` has four layers (DeltaNet,
+//! attention, DeltaNet, attention) and 4 query heads over 2 key-value heads, so the head grouping
+//! is visible. `TINY_WIDE` is `TINY` with a wider DeltaNet. `TINY_KV8` is `TINY_GQA` with a head
+//! dimension of 64. That value is the multiple of the Q8 cache group (64) that the 8-bit cache form
+//! needs. A 32-lane head cannot quantize. `TINY`, `TINY_GQA`, and `TINY_WIDE` use hidden 64,
+//! quantization groups of 32, vocabulary 8, and 4 experts with top 2. They also use head dimension
+//! 32 and a rotary dimension of 16 (the config's partial factor of 0.5). `TINY_KV8` keeps every
+//! other number and takes head dimension 64 with a rotary dimension of 32. Router and shared expert
+//! gate are 8-bit. Every other module is 4-bit.
 
 use serde_json::Value;
 
@@ -88,8 +89,8 @@ pub(super) const TINY_DENSE: FamilySpec = FamilySpec {
     ..TINY
 };
 
-/// Two layers like `TINY`, but DeltaNet has 2 key heads and 4 value heads (ratio 2), so that the map from
-/// value head to key head is visible. Its convolution has 256 channels.
+/// Two layers like `TINY`, but DeltaNet has 2 key heads and 4 value heads (ratio 2). Thus the map
+/// from value head to key head is visible. Its convolution has 256 channels.
 pub(super) const TINY_WIDE: FamilySpec = model(
     "q36_tiny_wide",
     2,

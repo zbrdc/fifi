@@ -1,16 +1,16 @@
 //! The reference of the device classification of one layer (TCAP C2): what the `tiered_classify`
 //! kernel computes from the router's picks and the layer's slot table row.
 //!
-//! WHAT: [`classify_reference`] maps each pick to a bank slot or to the dummy read (slot 0,
-//! weight +0.0), collects the misses in pick order, logs the raw picks, and flags a route the
-//! host would refuse. WHY: the host classification (`TieredHost::begin_layer`) moves onto the
-//! device so that the tiered token can be captured; this function is the host-side oracle that
-//! the kernel, the device tests and the host must agree with. No CUDA type appears here.
-//! Staged for the tiered step of the TCAP design (commits C2 and C6).
+//! WHAT: [`classify_reference`] maps each pick to a bank slot or to the dummy read (slot 0, weight
+//! +0.0). It collects the misses in pick order, logs the raw picks, and flags a route the host
+//! would refuse. WHY: the host classification (`TieredHost::begin_layer`) moves onto the device
+//! so that the tiered token can be captured. This function is the host-side oracle that the kernel,
+//! the device tests and the host must agree with. No CUDA type appears here. Staged for the tiered
+//! step of the TCAP design (commits C2 and C6).
 
-/// Bit of the tiered word the classification sets for a route the host would refuse: an id
-/// outside the layer (an id below -1 included, as in `TieredHost`'s route check), a pick twice,
-/// a table slot outside the bank, or a non-finite weight.
+/// Bit of the tiered word the classification sets for a route the host would refuse. Those routes
+/// are an id outside the layer (below -1 included, as in `TieredHost`'s route check). They also
+/// are a repeated pick, a table slot outside the bank, or a non-finite weight.
 pub const ROUTE_INVALID: i32 = 4;
 
 /// The ids and the weights of a layer differ in length: the reference refuses the call instead of
@@ -32,8 +32,8 @@ pub fn word_after(layer: usize, previous: i32, layer_word: i32) -> i32 {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Classified {
-    /// The bank slot of each pick for the expert launches: a resident pick maps to its slot, a
-    /// miss to slot 0, the router-fault id -1 and an invalid pick to -1.
+    /// The bank slot of each pick for the expert launches. A resident pick maps to its slot, and a
+    /// miss maps to slot 0. The router-fault id -1 and an invalid pick map to -1.
     pub slot_ids: Vec<i32>,
     /// The combine weight of each pick: the router weight, +0.0 for a miss.
     pub weights: Vec<f32>,
@@ -41,15 +41,15 @@ pub struct Classified {
     pub log: Vec<(i32, f32)>,
     /// The misses `(expert id, router weight)` in pick order: the request of the CPU server.
     pub misses: Vec<(i32, f32)>,
-    /// [`ROUTE_INVALID`] when a pick was refused, else 0. It is the word of THIS layer; see
-    /// `word_after` for the token's word.
+    /// [`ROUTE_INVALID`] for a refused pick, else 0. It is the word of THIS layer. See `word_after`
+    /// for the token's word.
     pub word: i32,
 }
 
 impl Classified {
-    /// True when every field is equal bit for bit: the weights and the log weights by `to_bits`
-    /// (so a +0.0 rule violated as -0.0 differs and a NaN equals the same NaN). The derived
-    /// `PartialEq` is not enough for a device comparison.
+    /// True for fields that are all equal bit for bit. Weights and log weights compare by
+    /// `to_bits`, so a +0.0 rule violated as -0.0 differs and a NaN equals the same NaN. The
+    /// derived `PartialEq` is not enough for a device comparison.
     #[cfg(test)]
     pub fn same_bits(&self, other: &Self) -> bool {
         let pairs = |a: &[(i32, f32)], b: &[(i32, f32)]| {
@@ -68,16 +68,17 @@ impl Classified {
 }
 
 /// Classifies one layer. `slot_row[e]` is the bank slot of expert `e` or -1 (see
-/// `TieredHost::slot_row`); `slots` is the bank size. A pick with `id == -1` (the router fault)
-/// passes through as `(-1, w)`; an id below -1 or at or above `slot_row.len()`, an expert picked
-/// twice, a table slot outside `0..slots` and a non-finite weight give `(-1, w)` and set
-/// [`ROUTE_INVALID`]. A table slot below -1 is refused beyond what the design text lists: the
-/// kernel of TCAP C2b must implement every refusal above identically (an id below -1 is in the
-/// design text, only the table-slot refusal goes beyond it). A miss next to a refused pick is still
-/// listed and still published: `[1, 1]` with expert 1 missing lists `(1, w0)` AND sets
-/// [`ROUTE_INVALID`] for the repeat, because the token fails on the word later and the kernel does
-/// not look ahead. `Err` when the lists differ in length. The function does not bound the number of
-/// picks: the kernel takes `top_k <= 12` as a launch argument (the served models use 8 and 10).
+/// `TieredHost::slot_row`). `slots` is the bank size. A pick with `id == -1` (the router fault)
+/// passes through as `(-1, w)`. Invalid picks give `(-1, w)` and set [`ROUTE_INVALID`]. An id
+/// below -1 or at or above `slot_row.len()` is invalid, as is an expert picked twice. A table slot
+/// outside `0..slots` and a non-finite weight are also invalid. A table slot below -1 is refused
+/// beyond what the design text lists. The kernel of TCAP C2b must implement every refusal above
+/// identically. An id below -1 is in the design text, so only the table-slot refusal goes beyond
+/// it. A miss next to a refused pick is still listed and still published. For example, `[1, 1]`
+/// with expert 1 missing lists `(1, w0)` AND sets [`ROUTE_INVALID`] for the repeat. The reason is
+/// that the token fails on the word later and the kernel does not look ahead. Returns `Err` for
+/// lists of different lengths. The function does not bound the number of picks. The kernel takes
+/// `top_k <= 12` as a launch argument (the served models use 8 and 10).
 pub fn classify_reference(
     slot_row: &[i32],
     slots: usize,

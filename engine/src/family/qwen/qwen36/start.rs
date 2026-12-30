@@ -6,18 +6,19 @@
 //! against the pinned digests for the selected family, so another template or tokenizer fails at
 //! load. The EOS ids (248046 and 248044) come from the pinned `generation_config.json`.
 //!
-//! Chunked prefill: the chunk path stays off unless the settings carry `prefill_budget_bytes`. Then
-//! the engine thread calls `Q36Executor::plan_prefill` once, after the weights are resident and
-//! before the first job, with `prefill_chunk` as the largest chunk. The plan result decides the
-//! worker piece: the executor reports the planned chunk through `ExecutorOps::prefill_piece`, so a
+//! Chunked prefill: the chunk path stays off without `prefill_budget_bytes` in the settings. Then
+//! the engine thread calls `Q36Executor::plan_prefill` once, after the weights are resident
+//! and before the first job, with `prefill_chunk` as the largest chunk. The plan result decides the
+//! worker piece. The executor reports the planned chunk through `ExecutorOps::prefill_piece`, so a
 //! planned chunk is never larger than a piece. Without a plan, or with a plan that admits no chunk,
-//! the piece is 16 (`NO_BUDGET_PIECE`), the fallback that `spawn_engine` receives. A plan that
-//! admits no chunk is not an error: the engine runs one-token steps and the start-up line says why.
+//! the piece is 16 (`NO_BUDGET_PIECE`). That piece is the fallback that `spawn_engine` receives. A
+//! plan that admits no chunk is not an error: the engine runs one-token steps and the start-up line
+//! says why.
 //!
-//! The activation dtype travels with the rules into `ResidentDecoder::new_with_kv`, and the cache
-//! form with them: `kv_dtype` `f32` is the control and `q8` keeps the 8-bit codes. The chunk path
-//! is dtype aware, so a BF16 engine plans its chunk exactly like an F32 engine when the budget
-//! allows one.
+//! The activation dtype and the cache form travel with the rules into
+//! `ResidentDecoder::new_with_kv`. `kv_dtype` `f32` is the control, and `q8` keeps the 8-bit codes.
+//! The chunk path is dtype aware. For a budget that allows a chunk, a BF16 engine plans its chunk
+//! exactly like an F32 engine.
 
 use super::resident::executor::{Q36Executor, Q36Rules, Q36Session};
 use super::settings::{
@@ -32,10 +33,10 @@ use crate::{
 };
 
 /// The rules of one engine, built from the settings and the pinned tokenizer facts. Every setting
-/// that the decoder reads travels here in one place: `compile` is the `qwen36.compile` member, so a
-/// settings change reaches the decoder exactly through this function, and `prefix_reuse` (set by
-/// the factory after `Q36Settings::new`) picks the prefix-store limits: two pinned roots and six
-/// LRU entries with the flag on, the one-entry store without it.
+/// that the decoder reads travels here in one place. `compile` is the `qwen36.compile` member, so a
+/// settings change reaches the decoder exactly through this function. The factory sets
+/// `prefix_reuse` after `Q36Settings::new`. That flag picks the prefix-store limits: two pinned
+/// roots and six LRU entries with the flag on, or the one-entry store without it.
 fn rules_of(settings: &Q36Settings, eos: Vec<u32>, sampler_vocab: usize) -> Q36Rules {
     Q36Rules {
         eos,
@@ -211,12 +212,11 @@ fn open_engine(
     Ok((executor, session))
 }
 
-/// Plans the chunked prefill of `executor` and returns the line to log. The budget comes from
-/// the device, explicit settings, or the lower of the two when both are present. Without a budget
-/// the executor uses one-token steps. A single-session plan that admits no chunk also succeeds.
-/// Concurrent serving
-/// requires an admitted chunk; it never falls back to single-token prefill. Both activation dtypes
-/// plan a chunk: the chunk path is dtype aware, and only the budget or the largest chunk can keep a
+/// Plans the chunked prefill of `executor` and returns the line to log. The budget comes from the
+/// device, explicit settings, or the lower of both. Without a budget, the executor uses one-token
+/// steps. A single-session plan that admits no chunk also succeeds. Concurrent serving requires an
+/// admitted chunk. It never falls back to single-token prefill. Both activation dtypes plan a
+/// chunk because the chunk path is dtype aware. Only the budget or the largest chunk can keep a
 /// chunk out.
 pub(super) fn plan_prefill(
     executor: &mut Q36Executor,

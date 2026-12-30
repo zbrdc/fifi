@@ -203,9 +203,9 @@ pub(crate) fn take(
     layout(operation, output)
 }
 
-/// Gathers along `axis` with an index tensor of the input rank, as `numpy.take_along_axis` does:
-/// the indices shape equals the input shape except on `axis`, and the output takes the indices
-/// shape (the device chunk MoE reads the top-k probability of each row this way).
+/// Gathers along `axis` with an index tensor of the input rank, as `numpy.take_along_axis` does.
+/// The indices shape equals the input shape except on `axis`, and the output takes the indices
+/// shape. The device chunk MoE reads the top-k probability of each row this way.
 pub(crate) fn take_along_axis(
     operation: &'static str,
     shape: &[u32],
@@ -239,10 +239,10 @@ pub(crate) fn clamp_max(operation: &'static str, bound: u32) -> Result<u32, EngE
         .ok_or_else(|| bad_request(operation, "bound must exceed zero"))
 }
 
-/// Whether ids that `bound_indices` clamped below the exclusive `bound` can never read outside
-/// an axis of `axis_len` entries, so a bounded gather or take along that axis can skip its own
-/// clamp. A bound past the axis leaves the clamp in place, so the safety
-/// rule of the public operations holds for every `BoundedIndices`, whatever bound it records.
+/// Whether ids that `bound_indices` clamped below the exclusive `bound` can never read outside an
+/// axis of `axis_len` entries. For a true result, a bounded gather or take along that axis can skip
+/// its own clamp. A bound past the axis leaves the clamp in place. Thus the safety rule of the
+/// public operations holds for every `BoundedIndices`, whatever bound it records.
 pub(crate) fn bound_covers(bound: u32, axis_len: u32) -> bool {
     bound <= axis_len
 }
@@ -374,10 +374,10 @@ pub(crate) fn attention(
     layout(operation, queries.to_vec())
 }
 
-/// Prefix attention: attention of `queries` `[B, Hq, Tq, D]` over the first
-/// `len` positions of the capacity buffers `keys` and `values` `[B, Hkv, CAP, D]`. The head
-/// grouping and the other checks are those of `attention`; `len` must be at least one and at most
-/// the capacity. The output is the query shape.
+/// Prefix attention: attention of `queries` `[B, Hq, Tq, D]` over the first `len` positions of the
+/// capacity buffers `keys` and `values` `[B, Hkv, CAP, D]`. The head grouping and the other checks
+/// are those of `attention`. `len` must be at least one and at most the capacity. The output is the
+/// query shape.
 pub(crate) fn attention_prefix(
     operation: &'static str,
     queries: &[u32],
@@ -415,10 +415,10 @@ pub(crate) fn float_operands(
     Ok(())
 }
 
-/// The dtype rule of `kv_append`: F32, BF16 after `allow_bf16`, and U32 —
-/// the quantized KV cache appends its U32 code rows beside the F32 and BF16 rows it already
-/// served. The caller still requires the two dtypes to be equal. `float_operands` keeps its old
-/// rule for the float-only operations.
+/// The dtype rule of `kv_append`: F32, BF16 after `allow_bf16`, and U32. The quantized KV
+/// cache appends its U32 code rows beside the F32 and BF16 rows it already served. The caller
+/// still requires the two dtypes to be equal. `float_operands` keeps its old rule for the
+/// float-only operations.
 pub(crate) fn kv_append_operands(
     operation: &'static str,
     allow_bf16: bool,
@@ -434,9 +434,9 @@ pub(crate) fn kv_append_operands(
     Ok(())
 }
 
-/// The dtype rule of `quantized_attention_prefix`: the queries and the four
-/// scale and bias residents are F32, or BF16 after `allow_bf16` (the stored scale dtype of the
-/// quantized cache, as `gather_qmm` takes it), and the two code residents are U32. The scales
+/// The dtype rule of `quantized_attention_prefix`: the queries and the four scale and bias
+/// residents are F32, or BF16 after `allow_bf16`. Those float types match the stored scale dtype
+/// of the quantized cache, as `gather_qmm` takes it. The two code residents are U32. The scales
 /// and biases of one side must share one dtype, and the two sides must agree.
 pub(crate) fn quantized_kv_operands(
     operation: &'static str,
@@ -468,15 +468,15 @@ pub(crate) fn quantized_kv_operands(
 pub(crate) struct QuantizeRowsLayout {
     /// The packed codes, U32 `[.., D * bits / 32]`. The byte count of 4-byte elements is exact.
     pub(crate) codes: ElementwiseLayout,
-    /// The scales and the biases, `[.., D / group]` of the input dtype. The byte count is the
-    /// F32 count; the caller halves it for a BF16 input.
+    /// The scales and the biases, `[.., D / group]` of the input dtype. The byte count is the F32
+    /// count. The caller halves it for a BF16 input.
     pub(crate) groups: ElementwiseLayout,
 }
 
-/// The portable checks of `quantize_rows`: `x` has rank at least two, its last
-/// axis is a multiple of `group_size`, and the packed width `D * bits` fills whole U32 words.
-/// `bits` is 8 only for now; widening to 4 bits is the one-line change of this check. The
-/// outputs are codes U32 `[.., D * bits / 32]` and scales and biases `[.., D / group]`.
+/// The portable checks of `quantize_rows`: `x` has rank at least two, its last axis is a multiple
+/// of `group_size`, and the packed width `D * bits` fills whole U32 words. `bits` is 8 only
+/// for now. Widening to 4 bits is the one-line change of this check. The outputs are codes U32
+/// `[.., D * bits / 32]` and scales and biases `[.., D / group]`.
 pub(crate) fn quantize_rows(
     operation: &'static str,
     shape: &[u32],
@@ -522,13 +522,12 @@ pub(crate) fn quantize_rows(
     })
 }
 
-/// The portable checks of `quantized_attention_prefix`: `queries` is
-/// `[B, QH, L, D]`, each quantized buffer is `[B, KVH, CAP, last]` with the codes packing
-/// `D * bits / 32` U32 words and the scales and biases holding `D / group` groups per row on
-/// both sides, the two sides agree, `QH` is a multiple of `KVH`, `len` is 1 to `CAP` and, for
-/// a causal chunk, at least `L` (the mask of query row t covers keys 0..=len - L + t, so a
-/// shorter prefix would leave the earliest rows with no visible key). The output is the
-/// query shape.
+/// The portable checks of `quantized_attention_prefix`: `queries` is `[B, QH, L, D]`, and each
+/// quantized buffer is `[B, KVH, CAP, last]`. On both sides, the codes pack `D * bits / 32` U32
+/// words and the scales and biases hold `D / group` groups per row. The two sides agree, and `QH`
+/// is a multiple of `KVH`. `len` is 1 to `CAP`, and for a causal chunk at least `L`. The mask of
+/// query row t covers keys 0..=len - L + t. Thus a shorter prefix would leave the earliest rows
+/// with no visible key. The output is the query shape.
 #[allow(
     clippy::too_many_arguments,
     reason = "len and causal name the attention, group_size and bits name the quantization \
@@ -637,19 +636,18 @@ pub(crate) fn quantized_attention_prefix(
 }
 
 /// The line that separates the two kernel bodies of the fused decode Metal source.
-/// `native/q8_decode_attention.metal` holds pass 1 and pass 2 as plain Metal text with
-/// exactly one marker line between them; `resident_ops.rs` includes that file with
-/// `include_str!` and splits it here.
+/// `native/q8_decode_attention.metal` holds pass 1 and pass 2 as plain Metal text with exactly one
+/// marker line between them. `resident_ops.rs` includes that file with `include_str!` and splits
+/// it here.
 pub(crate) const Q8_DECODE_PASS_MARKER: &str = "// ---- PASS 2 ----";
 
-/// The block-count rule NB of the fused decode attention, with tiers measured on the current
-/// kernel structure: at most 8,192 keys 64 blocks; at most 32,768 keys 128 (64 when the
-/// query heads per KV head stay below 6); above that 256 (128 below 6); always
-/// `min(NB, len)`, and at least one block. The rule can leave EMPTY tail blocks (len 130
-/// gives NB 64 and a block size of 3, so blocks 44 to 63 hold no key): pass 1 writes them a
-/// partial of max -FLT_MAX, sum 0, and zeros, and pass 2 weights them by
-/// `exp(-FLT_MAX - m*) = 0` under MLX's default safe math. Pure: the shim receives the
-/// result as a scalar.
+/// The block-count rule NB of the fused decode attention, with tiers measured on the current kernel
+/// structure. At most 8,192 keys use 64 blocks. At most 32,768 keys use 128 blocks, or 64 for fewer
+/// than 6 query heads per KV head. More keys use 256 blocks, or 128 below 6. Always clamp to
+/// `min(NB, len)`, and at least one block. The rule can leave EMPTY tail blocks. Len 130 gives NB
+/// 64 and a block size of 3, so blocks 44 to 63 hold no key. Pass 1 writes them a partial of max
+/// -FLT_MAX, sum 0, and zeros. Pass 2 weights them by `exp(-FLT_MAX - m*) = 0` under MLX's default
+/// safe math. Pure: the shim receives the result as a scalar.
 pub(crate) fn decode_blocks(len: u32, rep: u32) -> u32 {
     let nb = if len <= 8192 {
         64
@@ -663,14 +661,13 @@ pub(crate) fn decode_blocks(len: u32, rep: u32) -> u32 {
     nb.min(len).max(1)
 }
 
-/// The portable checks of `quantized_attention_decode`: the checks of
-/// `quantized_attention_prefix` with `causal = false`, plus the limits of the fused kernel -
-/// batch one and exactly one query row (the shim builds a `[1, QH, 1, D]` output and the
-/// kernels carry no batch stride), 8-bit codes, group 64, a head dim of 64, 128, or 256
-/// (each of the 32 lanes owns `D / 32` consecutive dims, a slice that must divide the group
-/// size 64 so it never straddles a quantization group; D 512 fits that lane rule but its
-/// register budget is unvalidated), and 1 to 8 query heads per KV head (REP 16 is
-/// unvalidated). The output is the query shape.
+/// The portable checks of `quantized_attention_decode`: the checks of `quantized_attention_prefix`
+/// with `causal = false`, plus the limits of the fused kernel. It requires batch one and exactly
+/// one query row (the shim builds a `[1, QH, 1, D]` output and the kernels carry no batch stride).
+/// It requires 8-bit codes, group 64, and a head dim of 64, 128, or 256. Each of the 32 lanes owns
+/// `D / 32` consecutive dims. That slice must divide group size 64 so it never straddles a
+/// quantization group. D 512 fits that lane rule, but its register budget is unvalidated. It also
+/// requires 1 to 8 query heads per KV head (REP 16 is unvalidated). The output is the query shape.
 pub(crate) fn quantized_attention_decode(
     operation: &'static str,
     queries: &[u32],

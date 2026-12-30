@@ -1,42 +1,47 @@
 //! Resident dense attention of the Q36 family.
 //!
 //! The graph follows the dense branch of `flash_next/resident/qsa.rs` and the rules of
-//! `qwen36/host.rs::attn_step`: the query projection holds, per head, the query rows and then the
-//! gate rows; the query and key take a weighted RMS norm with the weight as stored (Flash-Next adds
-//! 1); RoPE rotates the first `rotary_dim` dimensions; the head output is multiplied by
+//! `qwen36/host.rs::attn_step`. The query projection holds, per head, the query rows and then the
+//! gate rows. The query and key take a weighted RMS norm with the weight as stored (Flash-Next adds
+//! 1). RoPE rotates the first `rotary_dim` dimensions. The head output is multiplied by
 //! `sigmoid(gate)` before the output projection. There is no indexer and no block selection.
 //!
-//! The cache is preallocated capacity buffers written in place by the consuming `kv_append`: the
-//! first `len` positions are valid, the rest is slack with no value. In the F32 form
-//! (`kv_dtype: f32`, the control) it is a pair of F32 buffers `[1, KVH, cap, D]` for keys and for
-//! values, preallocated in `KV_STEP` quanta. In the Q8 form (`kv_dtype: q8`) it is three buffers
-//! per side: codes U32 `[1, KVH, cap, D/4]`, scales and biases `[1, KVH, cap, D/64]` in the
-//! ACTIVATION dtype (BF16 in the serving default, so the per-position cost is 1,088 B; F32
-//! activation mode widens the scales and costs 1,152 B). A decode step appends one position at
-//! `[0, 0, len, 0]`; a chunk appends its rows the same way. When `len + rows` passes `cap`, the
-//! layer builds a larger buffer of `round_up(len + rows, KV_STEP)` positions under the quantum
-//! law, or double the capacity clamped to the context limit under `Q36_KV_GEOMETRIC=1` - the valid prefix
-//! `[0, len)` of ALL the buffers copied once (a copy is acceptable once per growth), zero slack -
-//! and appends into that. Attention runs over the copy-free prefix view of the buffers
-//! (`grouped_attention_prefix` in the F32 form, `quantized_attention_prefix` in the Q8 form, the
-//! mlx-lm form of the quantized cache: no F32 copy of the prefix is built), so a step no longer
-//! copies the whole cache per token as the `concatenate` formulation did (about 671 MB per token at
-//! depth 8,192 on the real model in the F32 form). A snapshot shares the buffers; the next in-place
-//! append on a shared buffer copies it once (the operation falls back when the handle is not
-//! unique), so the snapshot keeps its own rows. With `Q36_KV_GEOMETRIC` unset the admission
-//! charge of the session budget is LOGICAL, `len` positions of growth bytes per layer
-//! (`settings::kv_growth_per_position`, the one byte authority), and the capacity slack of a
-//! whole session stays below one `KV_STEP` of growth bytes
-//! per attention layer (256 * 4,096 * 10 = 10,485,760 bytes on the real model in the F32 form;
-//! 256 * 1,088 * 10 = 2,785,280 at Q8 with BF16 scales). Under `Q36_KV_GEOMETRIC=1` (read once per process; restart to change) the capacity doubles instead, to the context limit; admission and the reserve then charge the ALLOCATED capacity (each layer's `cap`), so the charge never understates the buffers, and the per-layer slack can reach half that capacity. That slack bound EXCLUDES the growth
-//! transient: at a growth the old buffer and the new buffer are alive together (the copy is
-//! `slice(old)` concatenated with a zero block, so which pieces the graph materialises depends
-//! on MLX; per layer, computed from buffer sizes and not measured: under the quantum
-//! law about 68 MB at depth 8,192 in the F32 form (33.5 MB old + 34.6 MB new); under
-//! `Q36_KV_GEOMETRIC=1` about 101 MB at the 8,192-to-16,384 doubling (33.5 MB old +
-//! 67.1 MB new) and about 1.6 GB at the 128K-to-256K doubling (0.54 GB old + 1.07 GB
-//! new). The new buffer is inside the geometric charge; the old one is the part beyond it.
-//! The session reserve margin and the retire cap cover it. The step builds a lazy graph only.
+//! The cache holds preallocated capacity buffers written in place by the consuming `kv_append`. The
+//! first `len` positions are valid, and the rest is slack with no value. In the F32 form
+//! (`kv_dtype: f32`, the control), it uses two F32 buffers `[1, KVH, cap, D]` for keys and values.
+//! These buffers are preallocated in `KV_STEP` quanta. In the Q8 form (`kv_dtype: q8`), it holds
+//! three buffers per side: codes U32 `[1, KVH, cap, D/4]`, and scales and biases
+//! `[1, KVH, cap, D/64]` in the ACTIVATION dtype. BF16 is the serving default, so the per-position
+//! cost is 1,088 B. F32 activation mode widens the scales and costs 1,152 B. A decode step appends
+//! one position at `[0, 0, len, 0]`. A chunk appends its rows the same way. For `len + rows` past
+//! `cap`, the layer builds a larger buffer and appends into that. Under the quantum law,
+//! that buffer holds
+//! `round_up(len + rows, KV_STEP)` positions. Under `Q36_KV_GEOMETRIC=1`, the capacity doubles,
+//! clamped to the context limit. The valid prefix `[0, len)` of ALL the buffers is copied once (a
+//! copy is acceptable once per growth), with zero slack. Attention runs over the copy-free prefix
+//! view of the buffers (`grouped_attention_prefix` in the F32 form, `quantized_attention_prefix` in
+//! the Q8 form). That is the mlx-lm form of the quantized cache, so no F32 copy of the prefix is
+//! built. Thus a step no longer copies the whole cache per token as the `concatenate` formulation
+//! did. In the F32 form, that cost about 671 MB per token at depth 8,192 on the real model. A
+//! snapshot shares the buffers. The next in-place append on a shared buffer copies it once, falling
+//! back for a non-unique handle, so the snapshot keeps its own rows. With `Q36_KV_GEOMETRIC` unset,
+//! the session budget's admission charge is LOGICAL: `len` positions of growth bytes per layer
+//! (`settings::kv_growth_per_position`, the one byte authority). The capacity slack of a whole
+//! session stays below one `KV_STEP` of growth bytes per attention layer. On the real model,
+//! that is 256 * 4,096 * 10 = 10,485,760 bytes in the F32 form. At Q8 with BF16 scales, that is
+//! 256 * 1,088 * 10 = 2,785,280. Under `Q36_KV_GEOMETRIC=1` (read once per process, restart to
+//! change), the capacity doubles instead to the context limit.
+//! Admission and the reserve then charge the
+//! ALLOCATED capacity (each layer's `cap`), so the charge never understates the buffers. The
+//! per-layer slack can reach half that capacity. That slack bound EXCLUDES the growth transient,
+//! where the old buffer and the new buffer are alive together. The copy is `slice(old)`
+//! concatenated with a zero block, so which pieces the graph materialises depends on MLX. Per-layer
+//! transient sizes are computed from buffer sizes and not measured. Under the quantum law, it is
+//! about 68 MB at depth 8,192 in the F32 form (33.5 MB old + 34.6 MB new). Under
+//! `Q36_KV_GEOMETRIC=1`, it is about 101 MB at the 8,192-to-16,384 doubling (33.5 MB old + 67.1 MB
+//! new). It is about 1.6 GB at the 128K-to-256K doubling (0.54 GB old + 1.07 GB new). The new
+//! buffer is inside the geometric charge. The old one is the part beyond it. The session reserve
+//! margin and the retire cap cover it. The step builds a lazy graph only.
 
 use super::kv_plan;
 use super::ops::{Ctx, cast_to, dim, linear, to_act};
@@ -51,18 +56,19 @@ use crate::{
     tensor::{Dtype, ExecutionTensor},
 };
 
-/// The prefix length from which the Q8 decode step runs the fused one-row attention kernel. On
-/// the 36 GB Mac Studio (BF16 activation, 8-bit cache, run l9 of the KV8 gate record) the fused
-/// kernel costs about 0.7 ms more per token than the composite at 16 and 8,192 positions (two
-/// kernel launches per layer), saves 4.6 ms at 30,000 positions and 37 ms at 131,072 positions.
-/// The two costs cross near 11,000 positions; 16,384 stays on the safe side of that crossing.
+/// The prefix length from which the Q8 decode step runs the fused one-row attention kernel. These
+/// figures come from the 36 GB Mac Studio (BF16 activation, 8-bit cache, run l9 of the KV8 gate
+/// record). At 16 and 8,192 positions, the fused kernel costs about 0.7 ms more per token than the
+/// composite (two kernel launches per layer). It saves 4.6 ms at 30,000 positions and 37 ms at
+/// 131,072 positions. The two costs cross near 11,000 positions. 16,384 stays on the safe side of
+/// that crossing.
 pub(super) const FUSED_DECODE_MIN_LEN: usize = 16_384;
 
-/// The threshold in force. Test builds read the environment variable `Q36_KV8_FUSED_MIN_LEN`
-/// (a position count; 1 forces the fused kernel at every length the shapes allow, and a value
-/// above the context limit forces the composite) so that the Mac gates can compare the two
-/// paths on the same binary and exercise the fused kernel on short prompts. Production builds
-/// always use [`FUSED_DECODE_MIN_LEN`].
+/// The threshold in force. Test builds read the environment variable `Q36_KV8_FUSED_MIN_LEN`, a
+/// position count. A value of 1 forces the fused kernel at every length the shapes allow. A
+/// value above the context limit forces the composite. Thus the Mac gates can compare both paths
+/// on the same binary and exercise the fused kernel on short prompts. Production builds always
+/// use [`FUSED_DECODE_MIN_LEN`].
 #[cfg(test)]
 fn fused_min_len() -> usize {
     use std::sync::OnceLock;
@@ -88,7 +94,7 @@ fn fused_min_len() -> usize {
 /// the values by hand (MLX's affine scale is not the plain min/max form): the codes, scales and
 /// biases go only through MLX operations.
 pub(super) struct Q8Tensor {
-    /// The packed 8-bit codes, U32 `[1, KVH, cap, D / 4]`; the first `len` positions are valid.
+    /// The packed 8-bit codes, U32 `[1, KVH, cap, D / 4]`. The first `len` positions are valid.
     pub(super) codes: ExecutionTensor,
     /// The affine scales, `[1, KVH, cap, D / Q8_GROUP]` in the ACTIVATION dtype.
     pub(super) scales: ExecutionTensor,
@@ -101,18 +107,18 @@ pub(super) struct Q8Tensor {
 pub(super) enum KvBuffers {
     /// The F32 control: keys and values `[1, KVH, cap, D]`.
     F32 {
-        /// Keys after the norm and RoPE; the first `len` positions are valid.
+        /// Keys after the norm and RoPE. The first `len` positions are valid.
         k: ExecutionTensor,
-        /// Values; the first `len` positions are valid.
+        /// Values. The first `len` positions are valid.
         v: ExecutionTensor,
     },
-    /// The BF16 form: the F32 control's shapes at half storage (the decode-gap probe;
-    /// `KvDtype::Bf16`). Keys and values `[1, KVH, cap, D]`, appended with a cast, read
+    /// The BF16 form: the F32 control's shapes at half storage (the decode-gap probe,
+    /// `KvDtype::Bf16`). Keys and values `[1, KVH, cap, D]` are appended with a cast and read
     /// natively behind `allow_bf16`.
     Bf16 {
-        /// Keys after the norm and RoPE, stored BF16; the first `len` positions are valid.
+        /// Keys after the norm and RoPE, stored BF16. The first `len` positions are valid.
         k: ExecutionTensor,
-        /// Values stored BF16; the first `len` positions are valid.
+        /// Values stored BF16. The first `len` positions are valid.
         v: ExecutionTensor,
     },
     /// The Q8 form: the codes, scales, and biases of the keys and of the values.
@@ -121,20 +127,20 @@ pub(super) enum KvBuffers {
 
 /// Keys and values of one dense attention layer, as capacity buffers.
 pub(super) struct KvCache {
-    /// The buffers of both sides; `None` while the cache holds no position.
+    /// The buffers of both sides. `None` while the cache holds no position.
     pub(super) buffers: Option<KvBuffers>,
     /// The cache form: fixes how the buffers are shaped, appended, and read. The decoder's
-    /// `kv_dtype` sets it at `zero`; `check_buffers` refuses a mismatch.
+    /// `kv_dtype` sets it at `zero`. `check_buffers` refuses a mismatch.
     pub(super) kv: KvDtype,
     /// Valid positions.
     pub(super) len: usize,
     /// Allocated positions of each buffer. Zero while the cache holds no buffers.
     pub(super) cap: usize,
-    /// The growth quantum in positions. The default is `KV_STEP`; tests use a small step so a run
+    /// The growth quantum in positions. The default is `KV_STEP`. Tests use a small step so a run
     /// crosses a growth boundary within a few tokens.
     pub(super) step: usize,
     /// The geometric-growth ceiling in positions, from the decoder's `context_limit`. Zero (the
-    /// default, and whenever `Q36_KV_GEOMETRIC` is off) keeps the pure `step`-quantum growth.
+    /// default, and with `Q36_KV_GEOMETRIC` off) keeps the pure `step`-quantum growth.
     pub(super) ceiling: usize,
 }
 
@@ -163,9 +169,9 @@ impl KvCache {
         }
     }
 
-    /// The same empty cache under geometric growth: on a boundary the capacity doubles, clamped
-    /// to `ceiling`, instead of advancing one quantum. `ResidentState::zero_with` sets it from
-    /// the decoder's `context_limit` when `Q36_KV_GEOMETRIC` is on.
+    /// The same empty cache under geometric growth: on a boundary the capacity doubles, clamped to
+    /// `ceiling`, instead of advancing one quantum. With `Q36_KV_GEOMETRIC` on,
+    /// `ResidentState::zero_with` sets it from the decoder's `context_limit`.
     pub(super) fn with_ceiling(mut self, ceiling: usize) -> Self {
         self.ceiling = ceiling;
         self
@@ -200,9 +206,8 @@ impl KvCache {
         }
     }
 
-    /// Every buffer of the cache in a fixed order (keys then values; codes, scales, biases),
-    /// for the step's dtype guard and its one `evaluate`. Empty while the cache holds no
-    /// position.
+    /// Every buffer of the cache in a fixed order (keys then values: codes, scales, biases), for
+    /// the step's dtype guard and its one `evaluate`. Empty while the cache holds no position.
     pub(super) fn tensors(&self) -> Vec<&ExecutionTensor> {
         match &self.buffers {
             None => Vec::new(),
@@ -214,7 +219,7 @@ impl KvCache {
     }
 
     /// Stored bytes of the keys and values, from the tensors' own sizes: the capacity slack is
-    /// included. Reports and tests read this; the admission charge is the valid length with
+    /// included. Reports and tests read this. The admission charge is the valid length with
     /// `Q36_KV_GEOMETRIC` unset and the allocated capacity under it (`state::kv_bytes`).
     pub(super) fn byte_len(&self) -> u64 {
         self.tensors()
@@ -223,12 +228,12 @@ impl KvCache {
             .fold(0, u64::saturating_add)
     }
 
-    /// Validates the buffers against `kv_heads`, `width`, and the cache form `kv` with no native
-    /// call: in the F32 form a pair of `[1, KVH, cap, D]` tensors; in the Q8 form six tensors -
-    /// codes `[1, KVH, cap, D/4]`, scales and biases `[1, KVH, cap, D/64]` - all with
-    /// `cap >= len`, or no buffers at a zero `len` and `cap`. A cache of another form, or of the
-    /// wrong shapes, is the `BadRequest` of a cache that does not match its shape (a cache that
-    /// is not the form the decoder plans is refused before any native call).
+    /// Checks the buffers against `kv_heads`, `width`, and the cache form `kv` with no native call.
+    /// The F32 form holds a pair of `[1, KVH, cap, D]` tensors. The Q8 form holds six tensors:
+    /// codes `[1, KVH, cap, D/4]`, and scales and biases `[1, KVH, cap, D/64]`. All tensors satisfy
+    /// `cap >= len`, or there are no buffers at a zero `len` and `cap`. A cache of another form
+    /// or wrong shape returns `BadRequest` (a cache that does not match its shape). A cache not in
+    /// the form the decoder plans is refused before any native call.
     pub(super) fn check_buffers(
         &self,
         kv_heads: u32,
@@ -291,21 +296,21 @@ fn share_q8(side: &Q8Tensor) -> Q8Tensor {
 }
 
 /// Bytes that one more position adds to the cache of one layer, from the cache form and the
-/// activation dtype: the one authority is `settings::kv_growth_per_position`. The real model (KVH
-/// 2, D 256) adds 4,096 bytes per layer and position in the F32 form (40,960 over its 10 attention
-/// layers), and 1,088 at Q8 with BF16 scales (10,880) or 1,152 at F32 scales (11,520). This is the
-/// LOGICAL admission charge of one position: the capacity buffers hold up to one `KV_STEP` of slack
-/// per layer on top of it, so the slack of a whole session stays below `KV_STEP * growth_bytes`
-/// summed over the attention layers - 10,485,760 bytes on the real model in the F32 form, 2,785,280
-/// at Q8 with BF16 scales - and `state::kv_bytes` charges exactly this formula with
-/// `Q36_KV_GEOMETRIC` unset and the allocated capacity under it, never the stored bytes
-/// directly. The bound excludes the growth transient (the old buffer and the new buffer
-/// alive at a growth; per layer, computed from buffer sizes and not measured: under the
-/// quantum law about 68 MB at depth 8,192 in the F32 form (33.5 MB old + 34.6 MB new);
-/// under `Q36_KV_GEOMETRIC=1` about 101 MB at the 8,192-to-16,384 doubling (33.5 MB old
-/// + 67.1 MB new) and about 1.6 GB at the 128K-to-256K doubling (0.54 GB old + 1.07 GB
-///   new)), which the
-///   session reserve margin and the retire cap cover.
+/// activation dtype. The one authority is `settings::kv_growth_per_position`.
+/// The real model (KVH 2, D 256) adds 4,096 bytes per layer and position in the F32 form (40,960
+/// over its 10 attention layers). At Q8, it adds 1,088 with BF16 scales (10,880), or 1,152 with
+/// F32 scales (11,520). This is
+/// the LOGICAL admission charge of one position. The capacity buffers hold up to one `KV_STEP` of
+/// slack per layer on top of it. Thus the slack of a whole session stays below
+/// `KV_STEP * growth_bytes` summed over the attention layers. That is 10,485,760 bytes on the real
+/// model in the F32 form, and 2,785,280 at Q8 with BF16 scales. `state::kv_bytes` charges this
+/// exact formula with `Q36_KV_GEOMETRIC` unset, and the allocated capacity under it, never the
+/// stored bytes directly. The bound excludes the growth transient, where the old buffer and the new
+/// buffer are alive together. The session reserve margin and the retire cap cover that transient.
+/// Per-layer transient sizes are computed from buffer sizes and not measured. Under the quantum
+/// law, it is about 68 MB at depth 8,192 in the F32 form (33.5 MB old + 34.6 MB new). Under
+/// `Q36_KV_GEOMETRIC=1`, it is about 101 MB at the 8,192-to-16,384 doubling (33.5 MB old + 67.1 MB
+/// new). It is about 1.6 GB at the 128K-to-256K doubling (0.54 GB old + 1.07 GB new).
 pub(super) fn growth_bytes(
     shape: &HostShape,
     kv: KvDtype,
@@ -349,8 +354,8 @@ fn zero_rows(
     ctx.kernels.repeat(&seed, width, 3)
 }
 
-/// The buffer of a growth: the valid prefix of `old` (`[0, len)` of the time axis, copied once
-/// by the `slice`) followed by zero slack, so the result holds `cap` positions.
+/// The buffer of a growth: the valid prefix of `old` (`[0, len)` of the time axis), copied once by
+/// the `slice`. Zero slack follows, so the result holds `cap` positions.
 fn grown(
     ctx: &mut Ctx<'_>,
     old: &ExecutionTensor,
@@ -367,11 +372,11 @@ fn grown(
 }
 
 /// The zero capacity buffers of one Q8 side: `quantize_rows` of a zero `[1, KVH, positions, D]`
-/// tensor in the ACTIVATION dtype. The quantization of a constant row is well defined - every group
-/// holds one value, the scale is 0, and every code reconstructs to the bias, which is the zero (an
-/// oracle test of the quantization pins the constant group) - so the slack holds zero codes, zero
-/// scales, and zero biases. Like `zero_rows`, this builds a lazy graph only: no host import, no
-/// synchronization.
+/// tensor in the ACTIVATION dtype. The quantization of a constant row is well defined: every
+/// group holds one value and the scale is 0. Every code reconstructs to the bias, which is the
+/// zero. An oracle test of the quantization pins the constant group. Thus the slack holds zero
+/// codes, zero scales, and zero biases. Like `zero_rows`, this builds a lazy graph only: no host
+/// import, no synchronization.
 fn zero_q8_side(
     ctx: &mut Ctx<'_>,
     kv_heads: u32,
@@ -389,8 +394,8 @@ fn zero_q8_side(
 }
 
 /// Writes the three prefix views of `old` into the zero capacity buffers of `len` valid positions
-/// at `[0, 0, 0, 0]`: the growth of one Q8 side. The valid prefix of ALL three buffers is copied
-/// once - the `kv_append` writes the rows of the unique zero buffer in place - and the slack above
+/// at `[0, 0, 0, 0]`. This is the growth of one Q8 side. The valid prefix of ALL three buffers is
+/// copied once. The `kv_append` writes the rows of the unique zero buffer in place. The slack above
 /// `len` stays zero, exactly as the F32 `grown` copies its prefix once and zeroes its slack.
 fn grown_q8_side(
     ctx: &mut Ctx<'_>,
@@ -431,19 +436,19 @@ fn append_q8_side(
     })
 }
 
-/// Appends `rows` new positions - `k_new` and `v_new`, each `[1, KVH, rows, D]` F32 in the F32 form
-/// or of the ACTIVATION dtype in the Q8 form - to the validated `cache` and returns the next cache.
-/// When `len + rows` passes `cap`, the buffers grow to
-/// `kv_plan::next_capacity(len, rows, cap, step, ceiling)` positions - one `step` quantum, or a
-/// doubling clamped to the ceiling under geometric growth: the valid prefix of ALL the buffers
-/// copied once and zero slack, for keys and for values. The append itself is the consuming
-/// `kv_append` at `[0, 0, len, 0]`: a unique buffer is written in place (MLX donates it), a buffer
-/// shared with a snapshot is copied once. In the Q8 form the new rows arrive as the activation
-/// dtype and `quantize_rows` packs them - three buffers per side - so the scales and biases hold
-/// the ACTIVATION dtype (BF16 in the serving default; the per-position cost is 1,088 B, or 1,152 B
-/// in F32 activation mode). Every call here builds a lazy graph only; the caller validated the
-/// cache before its first native call, and after this consumed a buffer any error leaves the
-/// caller's state poisoned until `reset`.
+/// Appends `rows` new positions to the checked `cache` and returns the next cache. `k_new`
+/// and `v_new` are each `[1, KVH, rows, D]`: F32 in the F32 form, or the ACTIVATION dtype in the Q8
+/// form. For `len + rows` past `cap`, the buffers grow to
+/// `kv_plan::next_capacity(len, rows, cap, step, ceiling)` positions. That is one `step` quantum,
+/// or a doubling clamped to the ceiling under geometric growth. For keys and values, the valid
+/// prefix of ALL buffers is copied once with zero slack. The append itself is the consuming
+/// `kv_append` at `[0, 0, len, 0]`. A unique buffer is written in place (MLX donates it). A buffer
+/// shared with a snapshot is copied once. In the Q8 form, the new rows arrive as the activation
+/// dtype and `quantize_rows` packs them into three buffers per side. Thus the scales and biases
+/// hold the ACTIVATION dtype. BF16 is the serving default (1,088 B per position), and F32
+/// activation mode costs 1,152 B. Every call here builds a lazy graph only. The caller checked the
+/// cache before its first native call. After this consumes a buffer, any error leaves the caller's
+/// state poisoned until `reset`.
 pub(super) fn append(
     ctx: &mut Ctx<'_>,
     kv_heads: u32,
@@ -578,13 +583,13 @@ pub(super) fn append(
 
 /// Runs one dense attention decode step at `pos` on `x` (`H` values, any shape). It builds a lazy
 /// graph only: no readback and no evaluate. `cache` is CONSUMED: `kv_append` writes the new
-/// position into its buffer in place (a growth replaces the buffer), so the caller hands the
-/// layer's cache over and keeps only the returned one. The host validation — the position, the
-/// buffer shapes, and the capacity invariants — runs before the first native call and before any
-/// buffer is consumed; once a buffer is consumed, any error leaves the caller's state poisoned
-/// until `reset` (the rule of the decode step, which takes the layer states before it runs). A
-/// cache that holds a number of positions other than `pos`, or tensors of the wrong shape,
-/// returns `BadRequest` before the first native call.
+/// position into its buffer in place (a growth replaces the buffer). Thus the caller hands the
+/// layer's cache over and keeps only the returned one. The host check (position, buffer shapes,
+/// and capacity invariants) runs before the first native call and before any buffer is consumed.
+/// After a buffer is consumed, any error leaves the caller's state poisoned until `reset`. That is
+/// the rule of the decode step, which takes the layer states before it runs. A cache with a
+/// position count other than `pos`, or tensors of the wrong shape, returns `BadRequest` before the
+/// first native call.
 pub(super) fn step(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -619,11 +624,11 @@ pub(super) fn step(
     Ok(AttnStep { out, cache })
 }
 
-/// The compiled B=1 path: the pre-RoPE head runs as one compiled closure (the projections,
-/// the q/gate split, the q/k norms, and the reshape of q/k/v to `[1, heads, 1, D]`), then the
-/// position-scaled RoPE, the cache append, and the attention core stay eager, and the
-/// post-core tail (the sigmoid gate, the gated multiply, the cast, and the output projection)
-/// runs as a second compiled closure.
+/// The compiled B=1 path runs the pre-RoPE head as one compiled closure. That closure covers the
+/// projections, the q/gate split, the q/k norms, and the reshape of q/k/v to `[1, heads, 1, D]`.
+/// Then the position-scaled RoPE, the cache append, and the attention core stay eager. The
+/// post-core tail (the sigmoid gate, the gated multiply, the cast, and the output projection) runs
+/// as a second compiled closure.
 fn step_compiled(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -664,11 +669,11 @@ fn check_cache(shape: &HostShape, cache: &KvCache, pos: u32) -> Result<(), EngEr
     )
 }
 
-/// Everything between the projections and the output projection: query norm and
-/// RoPE, key/value norm, RoPE, cast and cache append, the prefix/decode core and
-/// the sigmoid gate. Takes the RAW projection outputs (each `[1, N]`); returns
-/// the gated attention output `[1, heads * width]` in the activation dtype,
-/// BEFORE `w.o` - so the batched path can stack all rows and project once.
+/// Everything between the projections and the output projection. Covers query norm and RoPE,
+/// key/value norm, RoPE, cast and cache append, the prefix/decode core, and the sigmoid gate. Takes
+/// the RAW projection outputs (each `[1, N]`). Returns the gated attention output
+/// `[1, heads * width]` in the activation dtype, BEFORE `w.o`. That allows the batched path to
+/// stack all rows and project once.
 pub(super) fn step_projected(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -706,11 +711,11 @@ pub(super) fn step_projected(
     step_tail(ctx, shape, cache, pos, &q, &k_new, &v_new, &gate)
 }
 
-/// The shared tail after the RoPE: the cache-form casts, the cache append, the prefix/decode
-/// core, and the sigmoid output gate. Takes the ROPED query `[1, heads, 1, D]`, the ROPED new
-/// key `[1, KVH, 1, D]`, the new value `[1, KVH, 1, D]`, and the output gate `[heads, D]`;
-/// returns the gated attention output `[1, heads * width]` in the activation dtype, BEFORE
-/// `w.o` (so the batched path can stack all rows and project once).
+/// The shared tail after the RoPE: the cache-form casts, the cache append, the prefix/decode core,
+/// and the sigmoid output gate. Takes the ROPED query `[1, heads, 1, D]`, ROPED new key
+/// `[1, KVH, 1, D]`, new value `[1, KVH, 1, D]`, and output gate `[heads, D]`. Returns the gated
+/// attention output `[1, heads * width]` in the activation dtype, BEFORE `w.o`. That allows the
+/// batched path to stack all rows and project once.
 #[expect(
     clippy::too_many_arguments,
     reason = "the four attention operands (q, k_new, v_new, gate) ride with the context, shape, cache and position; a parameter object would hide the dataflow of one private helper"
@@ -740,11 +745,11 @@ fn step_tail(
     Ok((o, cache))
 }
 
-/// The length-dependent half of the tail — the part that stays eager under the compile seam:
-/// the cache-form casts, the cache append, and the prefix/decode attention core. Takes the
-/// ROPED query `[1, heads, 1, D]`, the ROPED new key and the new value `[1, KVH, 1, D]`;
-/// returns the attention core output `[1, heads, 1, D]` (F32 over the F32 cache, the query
-/// dtype over the quantized cache) and the grown cache.
+/// The length-dependent half of the tail, which stays eager under the compile seam. Covers the
+/// cache-form casts, the cache append, and the prefix/decode attention core. Takes the ROPED query
+/// `[1, heads, 1, D]`, the ROPED new key, and the new value `[1, KVH, 1, D]`. Returns the attention
+/// core output `[1, heads, 1, D]` and the grown cache. That output is F32 over the F32 cache
+/// and the query dtype over the quantized cache.
 fn step_tail_to_att(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -843,10 +848,10 @@ pub(super) struct ConcatCache {
     pub(super) len: usize,
 }
 
-/// The decode step exactly as it was before the capacity-buffer cache (test-only): the cache is
-/// `[1, KVH, len, D]` and every step rebuilds it with `concatenate`. The bit equality of this
-/// formulation and the capacity buffers — asserted on every step by the tests of this file and
-/// of `prefill/attn.rs` — proves that the new cache changes no numerics.
+/// The decode step exactly as it was before the capacity-buffer cache (test-only). The cache is
+/// `[1, KVH, len, D]`, and every step rebuilds it with `concatenate`. The tests of this file
+/// and `prefill/attn.rs` assert bit equality between this formulation and the capacity buffers on
+/// every step. That equality proves that the new cache changes no numerics.
 #[cfg(test)]
 pub(super) fn concat_step(
     ctx: &mut Ctx<'_>,

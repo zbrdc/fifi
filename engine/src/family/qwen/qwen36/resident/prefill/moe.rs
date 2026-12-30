@@ -2,26 +2,26 @@
 //!
 //! The chunk form of `moe::step` for `T` token rows. Both routing modes of the decoder select the
 //! experts of every row. `Routing::Host` (the reference) reads the `[T, 256]` probabilities once
-//! and routes every row with `route_experts`, the function that the decode block and the host
-//! reference use (the lowest index wins a tie; the gates renormalize over the selection). The
-//! `T * top_k` (token, choice) pairs then go to the device sorted by expert
-//! (`chunk_plan::pair_plan`) with one `import_many`. `Routing::Device` (the decoder default) builds
-//! the whole route on the device as lazy graph nodes: the top-k by a stable `argsort` of the
-//! negated probabilities, the gates by `take_along_axis` and the renormalization, the pair sort by
-//! an `argsort` of the exact small integer keys, and the un-sort by its inverse permutation. It
-//! reads nothing back and imports nothing (the host side of the routing measured 140 ms of
-//! the 855 ms 512-row chunk). Its health check replaces the per-row finite check of
-//! `route_experts`: each layer returns the sum of its whole probability block, and the chunk step
-//! reads the stacked sums back once and checks them with `route::check_health`.
+//! and routes every row with `route_experts`. The decode block and the host reference use the same
+//! function. The lowest index wins a tie. The gates renormalize over the selection. The `T * top_k`
+//! (token, choice) pairs then go to the device sorted by expert (`chunk_plan::pair_plan`) with one
+//! `import_many`. `Routing::Device` (the decoder default) builds the whole route on the device
+//! as lazy graph nodes. It builds the top-k by a stable `argsort` of the negated probabilities. It
+//! builds the gates by `take_along_axis` and the renormalization. It builds the pair sort by an
+//! `argsort` of the exact small integer keys, and the un-sort by its inverse permutation. It reads
+//! nothing back and imports nothing. The host side of the routing measured 140 ms of the 855 ms
+//! 512-row chunk. Its health check replaces the per-row finite check of `route_experts`. Each layer
+//! returns the sum of its whole probability block. The chunk step reads the stacked sums back once
+//! and checks them with `route::check_health`.
 //!
 //! `gather_qmm` reads the selected experts in place, so a chunk has no page pool and no expert
 //! waves. The weighted rows return to token-major order with the inverse permutation and sum in
 //! choice order, as the decode step sums them. Sorting keeps the rows of one expert next to each
-//! other, and the three expert products call `gather_qmm_sorted_bounded`, which passes MLX's
-//! `sorted_indices` flag over ids that one `bound_indices` clamp covers for the whole chunk (the
-//! flag cuts the expert product time of a 512-row chunk from about 457 ms to 207 ms). The host path
+//! other. The three expert products call `gather_qmm_sorted_bounded`. That call passes MLX's
+//! `sorted_indices` flag over ids that one `bound_indices` clamp covers for the whole chunk. The
+//! flag cuts the expert product time of a 512-row chunk from about 457 ms to 207 ms. The host path
 //! proves the non-decreasing order of `plan.experts` before the import, because the method cannot
-//! read the device indices; the device path needs no proof, because its order comes from `argsort`
+//! read the device indices. The device path needs no proof, because its order comes from `argsort`
 //! by definition. The decode path keeps the unsorted flag (`gather_qmm_bounded` with `false`).
 
 use super::super::chunk_plan::{PairPlan, pair_plan, require_sorted_experts};
@@ -68,9 +68,9 @@ fn shared_rows(
     ctx.kernels.binary(BinaryOp::Mul, &factor, &so)
 }
 
-/// Imports the four index tensors of a plan with one synchronization: the sorted experts `[P]`,
-/// the token of each sorted pair `[P]`, the inverse permutation `[P]` (all U32), and the sorted
-/// gates `[P, 1, 1]` (F32). It returns them in that order.
+/// Imports the four index tensors of a plan with one synchronization. Three are U32: the sorted
+/// experts `[P]`, the token of each sorted pair `[P]`, and the inverse permutation `[P]`. The
+/// fourth is the sorted gates `[P, 1, 1]` (F32). It returns them in that order.
 fn import_plan(
     ctx: &mut Ctx<'_>,
     plan: &PairPlan,
@@ -218,10 +218,10 @@ pub(super) fn chunk_with_checkpoint(
     Ok((out, routed))
 }
 
-/// The routing trace of a device chunk that only tests read back (all U32 except the F32 gates):
-/// the rank-ordered experts `[T, K]` with their gates `[T, K]`, the sorted expert ids `[P]`, and
-/// the sort permutation and its inverse `[P]`. Production code drops the whole trace: the chunk
-/// step consumes only the output and the health of `DeviceChunk`.
+/// The routing trace of a device chunk that only tests read back (all U32 except the F32 gates). It
+/// holds the rank-ordered experts `[T, K]` with their gates `[T, K]`. It also holds the sorted
+/// expert ids `[P]` and the sort permutation and its inverse `[P]`. Production code drops the whole
+/// trace: the chunk step consumes only the output and the health of `DeviceChunk`.
 #[cfg(test)]
 pub(super) struct ChunkTrace {
     /// The chosen experts `[T, K]` (U32) in rank order, the lowest index first on ties.
@@ -394,18 +394,18 @@ pub(super) fn chunk_device(
     })
 }
 
-/// The phase split of one device-routed chunk MoE call: routing (router matmul, softmax,
-/// top-k, both sorts) vs the expert GEMMs (x gather, gate/up/down gathered products, SwiGLU)
-/// vs the tail (un-sort, gates, choice sum, shared expert, cast). The phase boundary is the
-/// barrier's evaluated frontier: routing ends at the clamped sorted ids (forcing both argsorts
-/// and the clamp), the expert GEMM phase ends at the un-evaluated `eo`, and the tail ends at the
-/// cast output - so each phase clock covers exactly its own graph segment. ONLY the ignored prefill
-/// stage harness reads this (the MoE roofline seam); production keeps the single
-/// `chunk_device` entry. The operations mirror `chunk_device` line for line in phase order,
-/// with one barrier evaluate per phase, so each phase clock covers its own graph segment
-/// only (the previous barrier flushed the earlier work). The three extra evaluates per layer
-/// inflate the stage sum slightly; the harness reports the inflation as a barrier-to-
-/// reference wall ratio.
+/// The phase split of one device-routed chunk MoE call covers three phases. Routing runs the router
+/// matmul, softmax, top-k, and both sorts. The expert GEMMs run the x gather, gate/up/down gathered
+/// products, and SwiGLU. The tail runs the un-sort, gates, choice sum, shared expert, and cast. The
+/// phase boundary is the barrier's evaluated frontier. Routing ends at the clamped sorted ids,
+/// forcing both argsorts and the clamp. The expert GEMM phase ends at the un-evaluated `eo`,
+/// and the tail ends at the cast output. Thus each phase clock covers exactly its own graph
+/// segment. ONLY the ignored prefill stage harness reads this (the MoE roofline seam). Production
+/// keeps the single `chunk_device` entry. The operations mirror `chunk_device` line for line in
+/// phase order, with one barrier evaluate per phase. Thus each phase clock covers its own graph
+/// segment only, because the previous barrier flushed the earlier work. The three extra evaluates
+/// per layer inflate the stage sum slightly. The harness reports the inflation as a
+/// barrier-to-reference wall ratio.
 #[cfg(test)]
 pub(super) struct MoePhases {
     pub(super) route_s: f64,

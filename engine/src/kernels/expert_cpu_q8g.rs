@@ -1,31 +1,32 @@
-//! Q4_K expert kernels on the CPU with activations on the 32-value group grid (the q8_1 grid
-//! of the device path), safe Rust (the kernel of the CPU expert tier).
+//! These safe Rust Q4_K expert kernels run on the CPU for the CPU expert tier. They place
+//! activations on the 32-value group grid (the q8_1 grid of the device path).
 //!
-//! WHY this grid: the Q8_K kernel of [`super::expert_cpu_q8k`] quantizes activations per
-//! 256 values, llama.cpp's CPU scheme. Its rounding noise is 1.7 to 3.5 percent of an expert
-//! output and, once the layer inputs differ by a hair, independent of the oracle's. The
-//! model-level accuracy gate failed at 80 percent CPU-served picks with that grid (p95 0.686
-//! against the bound 0.651) and passed with this one (0.478), better than the all-device run:
-//! 32-value groups bound the noise of an outlier to its own group. A Q4_K sub-block is 32
+//! WHY this grid: the Q8_K kernel of [`super::expert_cpu_q8k`] quantizes activations per 256
+//! values, llama.cpp's CPU scheme. Its rounding noise is 1.7 to 3.5 percent of an expert output.
+//! As soon as the layer inputs differ by a hair, that noise is independent of the oracle's. With
+//! that grid, the model-level accuracy gate failed at 80 percent CPU-served picks (p95 0.686
+//! against the bound 0.651). It passed with this grid (0.478), better than the all-device run.
+//! Groups of 32 values bound the noise of an outlier to its own group. A Q4_K sub-block is 32
 //! values wide, so each activation group lines up with exactly one weight sub-block.
 //!
-//! This mirrors the device's GRID (groups of 32, `d = amax / 127`, `q = round(x / d)`), not its bits: the
-//! CPU keeps `d` in f32 and the group sums as exact integers, where the device stores both as f16
-//! (`ds = half2(d, sum)`); the rule-C bound of the device tests carries that difference.
+//! This mirrors the device's GRID (groups of 32, `d = amax / 127`, `q = round(x / d)`), not its
+//! bits. The CPU keeps `d` in f32 and the group sums as exact integers. The device stores both
+//! as f16 (`ds = half2(d, sum)`). The rule-C bound of the device tests carries that difference.
 //!
-//! Numerics (binding; the scalar path is the reference, [`DotBackend`] may dispatch to the
-//! scoped AVX2 module `expert_cpu_avx2`, which reproduces it bit for bit). An activation row is
-//! quantized per group of 32: `amax = max|x_i|`; if `amax == 0` then `d = 0`, every `q = 0`;
-//! else `d = amax / 127.0`, `inv = 127.0 / amax` (f32), `q_i = round(x_i * inv)` (ties away
-//! from zero) clamped to `-127..=127`; `s` is the exact i32 sum of the group's `q`. For one
-//! 256-value weight block with sub-block `(sc_j, m_j)`, group `g = 8 * b + j`:
-//! `isum_j = sum of q4_i * q8_i` over the 32 values (exact i32);
-//! `p1_j = d_g * ((sc_j * isum_j) as f32)` and `p2_j = d_g * ((m_j * s_g) as f32)` (both
-//! integer products stay below 2^24, so the casts are exact; one f32 multiply each);
-//! `t1 = tree8(p1)`, `t2 = tree8(p2)` with `tree8(p) = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) +
-//! (p6 + p7))`; block value `= d_w * t1 - dmin_w * t2`; the row result is the f32 sum of the
-//! block values in block order from +0.0. Only integer parts and the fixed float order are
-//! involved, so any correct SIMD arrangement gives the same bits.
+//! Numerics are binding. The scalar path is the reference. [`DotBackend`] may dispatch to the
+//! scoped AVX2 module `expert_cpu_avx2`, which reproduces the scalar path bit for bit. The kernel
+//! quantizes an activation row per group of 32 with `amax = max|x_i|`. For `amax == 0`, it sets
+//! `d = 0` and every `q = 0`. Otherwise, it sets `d = amax / 127.0` and `inv = 127.0 / amax` (f32).
+//! It also sets `q_i = round(x_i * inv)` (ties away from zero), clamped to `-127..=127`. `s` is the
+//! exact i32 sum of the group's `q`. For one 256-value weight block with sub-block `(sc_j, m_j)`
+//! and group `g = 8 * b + j`, compute `isum_j = sum of q4_i * q8_i` over the 32 values (exact i32).
+//! Compute `p1_j = d_g * ((sc_j * isum_j) as f32)` and `p2_j = d_g * ((m_j * s_g) as f32)`. Both
+//! integer products stay below 2^24, so the casts are exact. Each term uses one f32 multiply.
+//! Compute `t1 = tree8(p1)` and `t2 = tree8(p2)` with
+//! `tree8(p) = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))`. The formula sets block value
+//! `= d_w * t1 - dmin_w * t2`. The row result is the f32 sum of the block values in block order
+//! from +0.0. Only integer parts and the fixed float order are involved, so any SIMD arrangement
+//! that keeps these parts and order gives the same bits.
 
 use super::expert_cpu::{
     ExpertCpuError, ExpertShape, ExpertSlices, Q4K_BLOCK_BYTES, Q4K_BLOCK_VALUES,
@@ -42,9 +43,10 @@ pub(crate) use aarch64::Q8DotProduct;
 pub(crate) const GROUP: usize = 32;
 pub(crate) const GROUPS_PER_BLOCK: usize = Q4K_BLOCK_VALUES / GROUP;
 
-/// One quantized activation row on the 32-value grid: a scale `d` and an exact sum `s` of the
-/// `q` values per group, and one signed byte `q` per value in `-127..=127`. Built by
-/// [`Q8gRow::zeros`] and filled by [`quantize_q8g`]; nothing else writes them.
+/// This struct holds one quantized activation row on the 32-value grid. It stores a scale `d`
+/// and an exact sum `s` of the `q` values per group, plus one signed byte `q` per value in
+/// `-127..=127`. [`Q8gRow::zeros`] builds these rows, and [`quantize_q8g`] fills them. Nothing else
+/// writes them.
 pub struct Q8gRow {
     /// Per-group scale `d = amax / 127`.
     pub(crate) d: Vec<f32>,
@@ -64,8 +66,8 @@ impl Q8gRow {
     }
 }
 
-/// Unvalidated allocation shared by [`Q8gRow::zeros`] and the expert scratch (floor sizes; the
-/// forward rejects a shape that is not a block multiple before it reads any scratch byte).
+/// Unvalidated allocation shared by [`Q8gRow::zeros`] and the expert scratch, using floor sizes.
+/// The forward rejects a shape that is not a block multiple before it reads any scratch byte.
 fn row_zeros(k: usize) -> Q8gRow {
     Q8gRow {
         d: vec![0.0; k / GROUP],
@@ -77,12 +79,12 @@ fn row_zeros(k: usize) -> Q8gRow {
 /// Activation quantization policy for the 32-value `Q8_G` grid.
 ///
 /// - [`Q8QuantPolicy::LegacyFp32Scale`]: keeps `d = amax / 127.0` in `f32`, computes
-///   `inv = 127.0 / amax`, and rounds ties away from zero (`f32::round`). Used by standalone
-///   CPU callers and when CUDA rolls back with `FIFI_CUDA_Q8_1_ROUNDED=0`.
+///   `inv = 127.0 / amax`, and rounds ties away from zero (`f32::round`). Standalone CPU callers
+///   use this policy. CUDA also uses it during rollback with `FIFI_CUDA_Q8_1_ROUNDED=0`.
 /// - [`Q8QuantPolicy::RoundedFp16Scale`]: matches CUDA's `store_q8_1_block_rounded`
-///   (`FIFI_CUDA_Q8_1_ROUNDED=1`, default): rounds `d` to IEEE fp16 (`d = f16(amax / 127.0)`),
-///   zeros the group when `d == 0.0`, computes `id = 1.0 / d`, rounds ties to even, and clamps
-///   each code to `-127..=127`.
+///   (`FIFI_CUDA_Q8_1_ROUNDED=1`, default). It rounds `d` to IEEE fp16 (`d = f16(amax / 127.0)`),
+///   zeros the group for `d == 0.0`, computes `id = 1.0 / d`, rounds ties to even, and clamps each
+///   code to `-127..=127`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Q8QuantPolicy {
     #[default]
@@ -163,10 +165,10 @@ fn round_ties_even_clamped(scaled: f32) -> i8 {
 }
 
 /// `FIFI_CPU_Q8G_FAST_QUANT` rolls the default back through the shared fail-safe switch
-/// (`env_switch::env_allows_default_on`): absent keeps the fast path where the host reports
-/// AVX2; once set, only the enable words ("1", "true", "on") keep it on, and every other
-/// value — "0", "off", "false", garbage, non-UTF-8 — returns to the reference path. Other
-/// architectures stay on the reference path until measured.
+/// (`env_switch::env_allows_default_on`). With the variable absent, the fast path stays on
+/// where the host reports AVX2. With the variable set, only the enable words ("1", "true", "on")
+/// keep the fast path on. Every other value — "0", "off", "false", garbage, non-UTF-8 — returns to
+/// the reference path. Other architectures stay on the reference path until measured.
 fn fast_quant_default() -> bool {
     // The detect macro only exists on x86 targets; every other arch stays on the
     // reference path.
@@ -262,15 +264,15 @@ pub(crate) fn tree8(p: [f32; GROUPS_PER_BLOCK]) -> f32 {
     ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]))
 }
 
-/// Shared verbatim by the scalar and AVX2 paths; each product is rounded once.
+/// The scalar and AVX2 paths share this verbatim. Each product is rounded once.
 pub(crate) fn q8g_block_value(d_w: f32, dmin_w: f32, t1: f32, t2: f32) -> f32 {
     d_w * t1 - dmin_w * t2
 }
 
-/// Integer dot of one Q4_K row (`n` whole [`Q4K_BLOCK_BYTES`] blocks) with a quantized row:
-/// the reference of the module doc. Nibbles are indexed exactly as the f32 kernel does:
-/// chunk `c = j / 2` of the 32 data bytes, low nibbles are sub-block `2c`, high nibbles `2c + 1`.
-/// `row` and `xq` must describe the same value count; the matvec validates that.
+/// This computes the integer dot of one Q4_K row (`n` whole [`Q4K_BLOCK_BYTES`] blocks) with a
+/// quantized row. It is the reference of the module doc. It indexes nibbles exactly as the f32
+/// kernel does: chunk `c = j / 2` of the 32 data bytes, low nibbles are sub-block `2c`, high
+/// nibbles `2c + 1`. `row` and `xq` must describe the same value count. The matvec checks that.
 pub fn q4k_q8g_row_dot_scalar(row: &[u8], xq: &Q8gRow) -> f32 {
     let mut acc = 0.0f32;
     for (b, blk) in row.as_chunks::<Q4K_BLOCK_BYTES>().0.iter().enumerate() {
@@ -305,7 +307,7 @@ fn row_dot(backend: DotBackend, row: &[u8], xq: &Q8gRow) -> f32 {
 }
 
 /// AVX2 hook: enters the scoped intrinsics module on x86_64, which re-checks the feature bit
-/// before any intrinsic runs; elsewhere `DotBackend::detect` never reports `Avx2`.
+/// before any intrinsic runs. Elsewhere `DotBackend::detect` never reports `Avx2`.
 #[cfg(target_arch = "x86_64")]
 fn row_dot_simd(row: &[u8], xq: &Q8gRow) -> f32 {
     super::expert_cpu_avx2::q4k_q8g_row_dot(row, xq)
@@ -328,8 +330,8 @@ fn xq_bad_length(xq: &Q8gRow, k: usize) -> Option<ExpertCpuError> {
     .map(|(what, got, want)| ExpertCpuError::BadLength { what, got, want })
 }
 
-/// The row loop shared by the public matvec and the expert forward once every length check
-/// has passed (no allocation, rows in order).
+/// The public matvec and the expert forward share this row loop after every length check passes (no
+/// allocation, rows in order).
 fn matvec_rows(backend: DotBackend, w: &[u8], k: usize, xq: &Q8gRow, out: &mut [f32]) {
     let row_bytes = k / Q4K_BLOCK_VALUES * Q4K_BLOCK_BYTES;
     for (o, row) in out.iter_mut().zip(w.chunks_exact(row_bytes)) {
@@ -337,10 +339,9 @@ fn matvec_rows(backend: DotBackend, w: &[u8], k: usize, xq: &Q8gRow, out: &mut [
     }
 }
 
-/// Contract of `q4k_q8k_matvec`: `k` a
-/// positive multiple of [`Q4K_BLOCK_VALUES`], `rows` nonzero, `w` exactly `rows * k / 256 * 144`
-/// bytes, `xq` describing exactly `k` values, `out` exactly `rows` long; every violation is
-/// reported before any output byte is touched.
+/// Contract of `q4k_q8k_matvec`: `k` is a positive multiple of [`Q4K_BLOCK_VALUES`], and `rows` is
+/// nonzero. `w` is exactly `rows * k / 256 * 144` bytes, `xq` describes exactly `k` values,
+/// and `out` is exactly `rows` long. Every violation is reported before any output byte is touched.
 pub fn q4k_q8g_matvec(
     backend: DotBackend,
     w: &[u8],
@@ -373,8 +374,8 @@ pub struct ExpertScratchQ8g {
 }
 
 impl ExpertScratchQ8g {
-    /// Allocates scratch sized for one expert of `shape` (floor-sized for a shape that is not
-    /// a block multiple; the forward rejects such shapes before reading any scratch byte).
+    /// Allocates scratch sized for one expert of `shape`. For a shape that is not a block multiple,
+    /// the scratch is floor-sized. The forward rejects such shapes before reading any scratch byte.
     pub fn new(shape: ExpertShape) -> Self {
         Self {
             gate: vec![0.0; shape.inter],
@@ -386,9 +387,9 @@ impl ExpertScratchQ8g {
     }
 }
 
-/// Validation is the `expert_forward` contract (shape first, then every implied length, `out`
-/// untouched on error) plus the quantizer's refusal of non-finite `x`; with matching scratch a
-/// call allocates nothing.
+/// Validation matches the `expert_forward` contract: shape first, then every implied length, with
+/// `out` untouched on error. It also refuses non-finite `x` in the quantizer. With matching
+/// scratch, a call allocates nothing.
 pub fn expert_forward_q8g(
     backend: DotBackend,
     shape: ExpertShape,
@@ -503,12 +504,11 @@ pub fn expert_forward_q8g_with_activation_and_policy(
     Ok(())
 }
 
-/// One half of the split side pass: the gate and up rows in `rows` (of `inter`),
-/// swiglu'd — exactly the values `expert_forward_q8g` leaves in `act[rows]`. Gate and
-/// up rows are independent integer dots over the same quantized input, so a half is
-/// BIT-IDENTICAL to the whole forward's rows; the down pass (`expert_down_q8g`) runs
-/// on the joining thread. `s.down` is checked too so one `ExpertSlices` serves both
-/// halves and the tail.
+/// This runs one half of the split side pass: the gate and up rows in `rows` (of `inter`),
+/// swiglu'd. The output matches the values `expert_forward_q8g` leaves in `act[rows]`. Gate and up
+/// rows are independent integer dots over the same quantized input, so a half is BIT-IDENTICAL to
+/// the whole forward's rows. The down pass (`expert_down_q8g`) runs on the joining thread. The call
+/// also checks `s.down`, so one `ExpertSlices` serves both halves and the tail.
 pub fn expert_act_half_q8g(
     backend: DotBackend,
     shape: ExpertShape,
@@ -665,10 +665,10 @@ pub fn expert_down_q8g_with_policy(
     Ok(())
 }
 
-/// The down pass as a WORKER half-job (the second split round): quantize the
-/// assembled `act` (duplicated per half, ~µs) and compute the down rows in `rows`
-/// (of `hidden`) — disjoint outputs, the same integer arithmetic as the whole
-/// forward's down rows, so a half is bit-identical to its rows of `out`.
+/// This runs the down pass as a WORKER half-job (the second split round). It quantizes the
+/// assembled `act` (duplicated per half, ~µs) and computes the down rows in `rows` (of `hidden`).
+/// The outputs are disjoint and use the same integer arithmetic as the whole forward's down rows.
+/// Thus a half is bit-identical to its rows of `out`.
 pub fn expert_down_half_q8g(
     backend: DotBackend,
     shape: ExpertShape,

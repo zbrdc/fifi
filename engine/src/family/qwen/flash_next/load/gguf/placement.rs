@@ -1,8 +1,8 @@
 //! Where the routed experts of a Flash-Next GGUF sit in the file and how the memory plan holds
-//! them: the three stacks of every layer, each with its own stored type and size, and the slot
-//! count and host homes that follow from those sizes. A model's layers differ in type per stack
-//! (the gate and up of a layer share a type, the down has its own), so the sizes are per stack
-//! and per layer, never one uniform record.
+//! them. Every layer has three stacks, each with its own stored type and size. The slot count
+//! and host homes follow from those sizes. A model's layers differ in type per stack (the gate
+//! and up of a layer share a type, and the down has its own). Thus the sizes are per stack and per
+//! layer, never one uniform record.
 
 use super::{
     GgufModel,
@@ -98,9 +98,10 @@ pub(in crate::family::qwen::flash_next) enum ExpertSetup {
     Cached(CachePlan),
 }
 
-/// How the routed experts are held when they do not all fit the card: `slots` experts of every
-/// layer sit on the card, and each layer's whole set of experts lives in pinned host memory
-/// ([`Home::Pinned`]) or is read from the model file in place on a miss ([`Home::Disk`]).
+/// How the routed experts are held for a model whose experts do not all fit the card. `slots`
+/// experts of every layer sit on the card. Each layer's whole set of experts lives either in pinned
+/// host memory ([`Home::Pinned`]) or in the model file ([`Home::Disk`]). In the file case, it is
+/// read in place on a miss.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::family::qwen::flash_next) struct CachePlan {
     /// Experts of each layer held on the card.

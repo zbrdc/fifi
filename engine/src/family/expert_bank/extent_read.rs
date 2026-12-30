@@ -1,15 +1,15 @@
 //! Parallel direct reads of one contiguous file extent into a sector-aligned buffer.
 //!
 //! A layer's expert stacks are each one contiguous byte range of a model file, 100 MiB to 1.3 GiB
-//! long. One buffered `pread` of such a range runs at the page cache's single-thread rate (1.9
-//! GB/s measured on a 990 PRO). [`read_extent`] splits the range into sector-aligned chunks and
-//! reads them with several threads at once, each thread keeping one read in flight, straight into
-//! the destination slice (pinned host memory in the card transport), bypassing the page cache.
+//! long. One buffered `pread` of such a range runs at the page cache's single-thread rate (1.9 GB/s
+//! measured on a 990 PRO). [`read_extent`] splits the range into sector-aligned chunks and reads
+//! them with several threads at once. Each thread keeps one read in flight straight into the
+//! destination slice (pinned host memory in the card transport). This bypasses the page cache.
 //!
-//! Alignment. A direct read needs a sector-aligned memory address, file offset and length. The
-//! extent is widened to the aligned span `[start, start + span)` ([`aligned_span`]); the extent's
-//! own bytes sit at `offset - start` inside the destination. The caller sizes the destination for
-//! the whole span and places it so that this position is where it wants the bytes.
+//! Alignment. A direct read needs a sector-aligned memory address, file offset, and length. The
+//! read widens the extent to the aligned span `[start, start + span)` ([`aligned_span`]). The
+//! extent's own bytes sit at `offset - start` inside the destination. The caller sizes the
+//! destination for the whole span and places it so that this position is where it wants the bytes.
 //!
 //! Plan. The thread count and chunk size depend on the drive: [`probe_plan`] times each candidate
 //! on the first bytes of a real extent and keeps the fastest.
@@ -128,9 +128,9 @@ fn read_chunk(file: &File, at: u64, part: &mut [u8]) -> Result<(), String> {
 }
 
 /// Reads `bytes` at `offset` of `file` (opened for direct reads) into the front of `dst`. `dst`
-/// must start at a sector-aligned address and hold at least [`span_of`]'s span; the extent's
-/// bytes end up `delta` bytes into it. A read that runs past the end of the file leaves the rest
-/// of its chunk untouched.
+/// must start at a sector-aligned address and hold at least [`span_of`]'s span. The extent's bytes
+/// end up `delta` bytes into it. A read that runs past the end of the file leaves the rest of its
+/// chunk untouched.
 pub(crate) fn read_extent(
     file: &File,
     offset: u64,
@@ -202,9 +202,9 @@ pub(crate) fn read_extent(
 }
 
 /// Times every candidate plan on the first `sample` bytes of the extent at `offset` (capped at
-/// `bytes`) and returns the fastest with every candidate's stats. `scratch` must be sector aligned
-/// and hold the sample's aligned span; the file is opened for direct reads, so the page cache
-/// does not flatter a repeat.
+/// `bytes`). Returns the fastest plan with every candidate's stats. `scratch` must be sector
+/// aligned and hold the sample's aligned span. The caller opens the file for direct reads, so the
+/// page cache does not flatter a repeat.
 pub(crate) fn probe_plan(
     file: &File,
     offset: u64,

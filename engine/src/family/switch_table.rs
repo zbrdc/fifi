@@ -2,12 +2,12 @@
 //! default.
 //!
 //! The shared boolean words turn a path on (`1`/`true`/`on`) or off (`0`/`false`/`off`/`no`),
-//! trimmed and case-folded; an unset name takes the default, `auto` is the default on every row
-//! and is never reported, and any other value keeps the default and is reported once. A row may
-//! state `auto` for its default: the boolean words then stay explicit, and an unset name, `auto`
-//! or any other value leaves the path's value to the code that runs it, which asks `value()`
-//! for `None` (such a row is on under an explicit enable word alone). The whole table is read
-//! once per process, on the first question.
+//! trimmed and case-folded. An unset name takes the default. `auto` is the default on every row
+//! and produces no report. Any other value keeps the default and produces one report. A row may
+//! state `auto` for its default, so the boolean words stay explicit. An unset name, `auto`, or any
+//! other value then leaves the decision to the code that runs the path. That code asks `value()`
+//! for `None`. Such a row is on under an explicit enable word alone. The process reads the whole
+//! table once, on the first question.
 
 /// A row's default as the table states it: `true`, `false`, or `auto` (no fixed value).
 macro_rules! default_value {
@@ -23,9 +23,9 @@ macro_rules! default_value {
 }
 pub(crate) use default_value;
 
-/// Declares a fieldless enum with one variant per row, the `TABLE` of its names and defaults,
-/// and `name()`, `on()` and `value()`: the row's environment name, and the answers from the
-/// environment as the module header describes.
+/// Declares a fieldless enum with one variant per row and the `TABLE` of its names and defaults. It
+/// also declares `name()`, `on()`, and `value()`. Those give the row's environment name and the
+/// answers from the environment as the module header describes.
 macro_rules! switch_table {
     ($(#[$meta:meta])* $vis:vis enum $switch:ident {
         $($variant:ident = $name:literal, $default:tt;)*
@@ -49,17 +49,16 @@ macro_rules! switch_table {
                 TABLE[self as usize].1
             }
 
-            /// Whether the path is on: the environment value when it is a recognized boolean
-            /// word, else the default. A row that defaults to `auto` is on only under an
-            /// explicit enable word.
+            /// Whether the path is on: the environment value for a recognized boolean word, else
+            /// the default. A row that defaults to `auto` is on only under an explicit enable word.
             #[allow(dead_code, reason = "a table may be queried by server or tests alone")]
             $vis fn on(self) -> bool {
                 self.value() == Some(true)
             }
 
-            /// The row's value, read once per process: `Some` under a recognized boolean word;
-            /// `None` when the default is `auto` and the name is unset, holds `auto` or another
-            /// value: the code that runs the path then decides.
+            /// The row's value, read once per process. It is `Some` under a recognized boolean
+            /// word. It is `None` for a default of `auto` with an unset name, `auto`, or another
+            /// value. The code that runs the path then decides.
             #[allow(dead_code, reason = "a table may be queried by server or tests alone")]
             $vis fn value(self) -> Option<bool> {
                 static VALUES: std::sync::OnceLock<Vec<Option<bool>>> = std::sync::OnceLock::new();
@@ -81,9 +80,10 @@ macro_rules! switch_table {
 }
 pub(crate) use switch_table;
 
-/// One row's value: the shared boolean words (`1`/`true`/`on`, `0`/`false`/`off`/`no`, trimmed
-/// and case-folded) as given, an unset name or `auto` the default (`None` when the default is
-/// `auto`), anything else (a value that is not UTF-8, or empty) the default with a warning.
+/// One row's value from the environment. The shared boolean words (`1`/`true`/`on`,
+/// `0`/`false`/`off`/`no`, trimmed and case-folded) return as given. An unset name or `auto`
+/// returns the default (`None` for a default of `auto`). Anything else (not UTF-8, or empty)
+/// returns the default with a warning.
 pub(crate) fn read(
     name: &str,
     value: Option<std::ffi::OsString>,

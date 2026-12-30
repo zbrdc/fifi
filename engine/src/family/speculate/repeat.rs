@@ -1,13 +1,14 @@
 //! Drafts from the committed tokens alone: the n-gram draft and the hybrid long-passage draft.
 //!
-//! `RepeatIndex` keeps the tokens of one session and, for each of two tail lengths, the position
-//! that followed the latest earlier occurrence of every tail. A draft is the run of tokens after
-//! that position. Hash collisions cannot produce a wrong draft that looks right: the match length
-//! is counted on the tokens themselves, and a draft is only a guess that the target verifies.
+//! `RepeatIndex` keeps the tokens of one session. For each of two tail lengths, it also keeps
+//! the position after the latest earlier occurrence of every tail. A draft is the run of tokens
+//! after that position. Hash collisions cannot produce a wrong draft that looks right. The
+//! index counts match length on the tokens themselves, and a draft is only a guess that the
+//! target verifies.
 
 use std::collections::HashMap;
 
-/// Longest match length the backward count measures; a longer repeat is the same to the caller.
+/// Longest match length the backward count measures. A longer repeat is the same to the caller.
 const MATCH_CAP: usize = 512;
 
 /// A guess for the tokens after the pending token.
@@ -37,8 +38,8 @@ fn gram_key(gram: &[u32]) -> u64 {
 }
 
 impl RepeatIndex {
-    /// An empty index. `short_len` is the n-gram tail length (at least 1); `long_len` is the
-    /// hybrid tail length, 0 for none.
+    /// An empty index. `short_len` is the n-gram tail length (at least 1). `long_len` is the hybrid
+    /// tail length, 0 for none.
     pub(crate) fn new(short_len: usize, long_len: usize) -> Self {
         Self {
             tokens: Vec::new(),
@@ -59,9 +60,9 @@ impl RepeatIndex {
         self.long.clear();
     }
 
-    /// Appends one committed token. The tail that ends just before it is registered with the
-    /// token as its follower, so the tail that ends AT the new token is not yet findable and a
-    /// lookup never matches itself.
+    /// Appends one committed token. The index registers the tail just before that token with the
+    /// token as its follower. Thus the tail ending AT the new token is not yet findable. A lookup
+    /// therefore never matches itself.
     pub(crate) fn push(&mut self, token: u32) {
         let at = self.tokens.len();
         self.tokens.push(token);
@@ -80,11 +81,11 @@ impl RepeatIndex {
         }
     }
 
-    /// Brings the index to `history`: appends the new tail when the index looks like a prefix of
-    /// it, rebuilds from scratch otherwise (a new conversation or a rewound session). The test
-    /// samples the first, middle and last indexed token instead of comparing the whole prefix, so a
-    /// call costs O(new tokens). A stale index after a lucky sample would only make worse guesses:
-    /// the target verifies every draft.
+    /// Brings the index to `history`. For an index that looks like a prefix of the history, it
+    /// appends the new tail. Otherwise (for a new conversation or a rewound session), it rebuilds
+    /// from scratch. The test samples the first, middle, and last indexed token, not the whole
+    /// prefix. Thus a call costs O(new tokens). A stale index after a lucky sample only makes worse
+    /// guesses. The target verifies every draft.
     pub(crate) fn sync(&mut self, history: &[u32]) {
         let held = self.tokens.len();
         let samples = [0, held / 2, held.saturating_sub(1)];
@@ -98,8 +99,7 @@ impl RepeatIndex {
         }
     }
 
-    /// The follower position and the match length of the tail of `n` tokens, if an earlier
-    /// occurrence exists.
+    /// Follower position and match length for an earlier occurrence of the `n`-token tail.
     fn lookup(&self, map: &HashMap<u64, u32>, n: usize) -> Option<(usize, usize)> {
         let len = self.tokens.len();
         if n == 0 || len < n {
@@ -132,7 +132,7 @@ impl RepeatIndex {
     }
 
     /// The tokens after the latest earlier occurrence of the last `long_len` tokens, at most
-    /// `max_tokens` of them. `None` when the hybrid draft is off.
+    /// `max_tokens` of them. `None` with the hybrid draft off.
     pub(crate) fn hybrid(&self, max_tokens: usize) -> Option<Draft> {
         self.draft_from(self.lookup(&self.long, self.long_len), max_tokens)
     }

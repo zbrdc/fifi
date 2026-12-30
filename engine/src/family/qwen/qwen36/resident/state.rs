@@ -1,24 +1,28 @@
 //! Resident Q36 session state, with the step's check, poison, and commit.
 //!
 //! DeltaNet layers keep a recurrent state `[VH, VD, KD]` and a convolution ring `[CD, CK - 1]`.
-//! Attention layers keep a key-value cache in preallocated capacity buffers written in place: in
-//! the F32 control `[1, KVH, cap, D]` per key and value tensor, in the Q8 form the codes
-//! `[1, KVH, cap, D/4]` beside scales and biases `[1, KVH, cap, D/64]` of the activation dtype,
-//! `len` valid positions, growth in `KV_STEP` quanta. The growth charge covers the cache only, as
-//! in the Flash-Next decoder: under the quantum law it is LOGICAL — `len` positions of growth
-//! bytes per layer, from the cache form and the activation dtype — so the capacity slack,
-//! bounded by one `KV_STEP` of
-//! growth bytes per attention layer (256 * 4,096 * 10 = 10,485,760 bytes on the real model in the
-//! F32 form; 256 * 1,088 * 10 = 2,785,280 at Q8 with BF16 scales), never enters a permit; Under `Q36_KV_GEOMETRIC=1` (read once per process; restart to change) the capacity doubles instead, to the context limit; admission and the reserve then charge the ALLOCATED capacity (each layer's `cap`), so the charge never understates the buffers, and the per-layer slack can reach half that capacity.
-//! `kv_storage_bytes` reports the stored bytes. The slack bound excludes the growth TRANSIENT:
-//! at a growth the old buffer and the new buffer are alive together (per layer, computed
-//! from buffer sizes and not measured: under the quantum law about 68 MB at depth 8,192
-//! in the F32 form (33.5 MB old + 34.6 MB new); under `Q36_KV_GEOMETRIC=1` about 101 MB
-//! at the 8,192-to-16,384 doubling (33.5 MB old + 67.1 MB new) and about 1.6 GB at
-//! the 128K-to-256K doubling (0.54 GB old + 1.07 GB new), of which the old buffer is the
-//! part beyond the geometric
-//! charge). The session reserve margin and the retire cap cover it. The fixed DeltaNet state of 65,863,680 bytes is not charged by the steps; a snapshot
-//! charges it once with its entry.
+//! Attention layers keep a key-value cache in preallocated capacity buffers written in place. The
+//! F32 control stores `[1, KVH, cap, D]` per key and value tensor. The Q8 form stores codes
+//! `[1, KVH, cap, D/4]` beside scales and biases `[1, KVH, cap, D/64]` of the activation dtype.
+//! Each attention layer has `len` valid positions and grows in `KV_STEP` quanta. The growth charge
+//! covers the cache only, as in the Flash-Next decoder. Under the quantum law, the charge is
+//! LOGICAL: `len` positions of growth bytes per layer, from the cache form and the activation
+//! dtype. Thus the capacity slack never enters a permit. That slack is bounded by one `KV_STEP` of
+//! growth bytes per attention layer. On the real model, that bound is 256 * 4,096 * 10 =
+//! 10,485,760 bytes in the F32 form. At Q8 with BF16 scales, that bound is 256 * 1,088 * 10 =
+//! 2,785,280 bytes. Under
+//! `Q36_KV_GEOMETRIC=1` (read once per process, restart to change), the capacity doubles instead to
+//! the context limit. Admission and the reserve then charge the ALLOCATED capacity (each layer's
+//! `cap`). Thus the charge never understates the buffers, and the per-layer slack can reach half
+//! that capacity. `kv_storage_bytes` reports the stored bytes. The slack bound excludes the growth
+//! TRANSIENT: at a growth, the old buffer and the new buffer are alive together. These per-layer
+//! transient sizes are computed from buffer sizes and not measured. Under the quantum law, the
+//! transient is about 68 MB at depth 8,192 in the F32 form (33.5 MB old + 34.6 MB new). Under
+//! `Q36_KV_GEOMETRIC=1`, it is about 101 MB at the 8,192-to-16,384 doubling (33.5 MB old +
+//! 67.1 MB new). At the 128K-to-256K doubling, it is about 1.6 GB (0.54 GB old + 1.07 GB new).
+//! The old buffer is the part beyond the geometric charge. The session reserve margin and the
+//! retire cap cover the transient. The steps do not charge the fixed DeltaNet state of
+//! 65,863,680 bytes. A snapshot charges that state once with its entry.
 
 mod snapshot_io;
 pub(in crate::family::qwen::qwen36::resident) use snapshot_io::{
@@ -39,10 +43,9 @@ use crate::{
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The global lineage counter of attention-buffer sets: every `zero_with` draws a
-/// fresh unique generation, so a snapshot restores only into the state whose buffers it
-/// aliased - a separately-zeroed state never matches, and a reset draws a new generation for
-/// its fresh buffers.
+/// The global lineage counter of attention-buffer sets. Every `zero_with` draws a fresh unique
+/// generation, so a snapshot restores only into the state whose buffers it aliased. A
+/// separately-zeroed state never matches. A reset draws a new generation for its fresh buffers.
 static BUFFER_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub(super) enum LayerState {
@@ -84,21 +87,21 @@ pub(super) fn kv_growth_per_layer_bytes(weights: &ResidentWeights) -> Result<u64
 }
 
 /// Bytes that a chunk of `rows` tokens adds to the stored caches: `rows` positions of
-/// `kv_growth_bytes`, every attention layer summed. It makes no native call. The test
-/// budget sizers use it; the serving paths charge `advance_charge`.
+/// `kv_growth_bytes`, every attention layer summed. It makes no native call. The test budget sizers
+/// use this function. The serving paths charge `advance_charge`.
 pub(super) fn chunk_growth_bytes(weights: &ResidentWeights, rows: u32) -> Result<u64, EngError> {
     kv_growth_bytes(weights)?
         .checked_mul(u64::from(rows))
         .ok_or_else(|| EngError::MemoryPlan("kv chunk growth bytes overflow u64".into()))
 }
 
-/// The growth charge of advancing `rows` rows. Under the quantum law it is the per-row
-/// bytes of every attention layer — the valid length is the charge, the capacity slack never
-/// enters a permit, unchanged behaviour. Under the geometric law (`Q36_KV_GEOMETRIC=1`, read
-/// once per process; restart to change) admission and the reserve charge the ALLOCATED
-/// capacity: the charge of an advance is the capacity it adds (zero while the rows fit the
-/// current capacity, the doubling when they do not), so the cumulative charge of a state is
-/// exactly its layers' allocated bytes — `check_commit_rows` enforces the equality.
+/// The growth charge of advancing `rows` rows. Under the quantum law, the charge is the per-row
+/// bytes of every attention layer. The valid length is the charge, and the capacity slack never
+/// enters a permit (unchanged behaviour). Under the geometric law (`Q36_KV_GEOMETRIC=1`, read once
+/// per process, restart to change), admission and the reserve charge the ALLOCATED capacity. The
+/// charge of an advance is the capacity the advance adds. That charge is zero while the rows fit
+/// the current capacity, or the doubling otherwise. Thus the cumulative charge of a state is
+/// exactly its layers' allocated bytes. `check_commit_rows` enforces the equality.
 pub(super) fn advance_charge(
     state: &ResidentState,
     weights: &ResidentWeights,
@@ -133,33 +136,33 @@ pub(super) fn advance_charge(
     Ok(total)
 }
 
-/// The bytes of the attention caches in `layers`: one
-/// `kv_plan::session_bytes` charge — the attention layer count, the valid length they hold, and
-/// the PER-LAYER growth — because every attention layer of a committed, snapshotted, or restored
-/// state holds the same valid length, the position (`check_step` before a step,
-/// `check_saved_layer` before a restore). Under the quantum law (`allocated == false`) the
-/// charge of a state at `pos` is therefore exactly `pos * kv_growth_bytes(weights)`, the
-/// formula the step and chunk permits hold; the capacity slack never enters it, and the slack
-/// of a whole session stays below one `KV_STEP` of growth bytes per attention layer
-/// (256 * 4,096 * 10 = 10,485,760 bytes on the real model). Under `Q36_KV_GEOMETRIC=1`
-/// (`allocated == true`, read once per process; restart to change) admission and the reserve
-/// charge the ALLOCATED capacity — each layer's `cap` positions, summed per layer because a
-/// mid-doubling session staggers them — so a doubling is charged when it happens and the
-/// reserve never understates the buffers. A NON-ZERO rewind keeps the capacity, so the
-/// rewound permit re-charges the same bytes; a rewind to ZERO adopts the snapshot's
-/// pristine capacity-zero caches and charges nothing. Attention layers of UNEQUAL valid length give `u64::MAX`, so a
-/// state whose layers disagree fails the permit equality check instead of passing on the last
-/// layer's length. Use `kv_storage_bytes` for the stored bytes.
+/// The bytes of the attention caches in `layers` as one `kv_plan::session_bytes` charge.
+/// That charge uses the attention layer count, the valid length, and the PER-LAYER growth. Every
+/// attention layer of a committed, snapshotted, or restored state holds the same valid length, the
+/// position. `check_step` enforces that before a step, and `check_saved_layer` enforces it before a
+/// restore. Under the quantum law (`allocated == false`), the charge of a state at `pos` is exactly
+/// `pos * kv_growth_bytes(weights)`. That matches the formula held by the step and chunk permits,
+/// and the capacity slack never enters the charge. The slack of a whole session stays below one
+/// `KV_STEP` of growth bytes per attention layer. On the real model, that bound is 256 * 4,096 * 10
+/// = 10,485,760 bytes. Under `Q36_KV_GEOMETRIC=1` (`allocated == true`, read once per process,
+/// restart to change), admission and the reserve charge the ALLOCATED capacity. The capacity is
+/// each layer's `cap` positions, summed per layer because a mid-doubling session staggers them.
+/// Thus each doubling adds to the charge as it happens, and the reserve never understates the
+/// buffers. A NON-ZERO rewind keeps the capacity, so the rewound permit re-charges the same bytes.
+/// A rewind to ZERO adopts the snapshot's pristine capacity-zero caches and charges nothing.
+/// Attention layers of UNEQUAL valid length give `u64::MAX`. Thus a state whose layers disagree
+/// fails the permit equality check instead of passing on the last layer's length. Use
+/// `kv_storage_bytes` for the stored bytes.
 fn kv_bytes(layers: &[LayerState], per_layer: u64, allocated: bool) -> u64 {
     kv_bytes_at_len(layers, None, per_layer, allocated)
 }
 
-/// The admission charge with an optional valid-length override: the rewind path acquires
-/// for the REWOUND extent before any mutation, so it passes the snapshot position while the
-/// caches still hold the longer valid length. Under `allocated` the override only feeds the
-/// equal-length invariant check — the charge itself is each layer's capacity, which a
-/// non-zero rewind does not change; a rewind to zero restores pristine capacity-zero caches,
-/// so the allocated charge of the rewound extent is 0.
+/// The admission charge with an optional valid-length override. The rewind path acquires for the
+/// REWOUND extent before any mutation. Thus it passes the snapshot position while the caches still
+/// hold the longer valid length. Under `allocated`, the override only feeds the equal-length
+/// invariant check. The charge itself is each layer's capacity, which a non-zero rewind does not
+/// change. A rewind to zero restores pristine capacity-zero caches, so the allocated charge of the
+/// rewound extent is 0.
 fn kv_bytes_at_len(
     layers: &[LayerState],
     len_override: Option<usize>,
@@ -198,8 +201,8 @@ fn kv_bytes_at_len(
 }
 
 /// Bytes that the attention cache tensors of `layers` store: the capacity buffers summed from
-/// the tensors' own sizes, slack included. Reports and tests read this;
-/// the admission charge is `kv_bytes`.
+/// the tensors' own sizes, slack included. Reports and tests read this value. The admission
+/// charge is `kv_bytes`.
 pub(super) fn kv_storage_bytes(layers: &[LayerState]) -> u64 {
     layers
         .iter()
@@ -274,27 +277,27 @@ fn check_saved_layer(
 /// Its own growth permit charges fixed DeltaNet bytes plus a bounded page-table allowance.
 /// The snapshot holds no logits.
 pub(crate) struct ResidentSnapshot {
-    /// Every layer state shared (Delta tensors AND the attention caches' capacity buffers,
-    /// zero-copy handles): an adoption restore takes them wholesale, so a snapshot of one
-    /// conversation restores into another whose state was reset.
+    /// Every layer state is shared (Delta tensors AND the attention caches' capacity buffers,
+    /// zero-copy handles). An adoption restore takes these handles wholesale. Thus a snapshot of
+    /// one conversation restores into another whose state was reset.
     layers: Vec<LayerState>,
     pos: u32,
     /// The entry's own charge: the fixed DeltaNet bytes plus the page-table allowance.
     charge: GrowthPermit,
-    /// Co-owned shares of the source state's KV growth permits:
-    /// the budget counts the KV bytes once while the source state or this snapshot lives,
-    /// and the last holder's drop releases them.
+    /// Co-owned shares of the source state's KV growth permits. The budget counts the KV bytes
+    /// once while the source state or this snapshot lives. The last holder's drop releases
+    /// those permits.
     kv_permits: Vec<GrowthPermit>,
     generation: u64,
-    /// The snapshot's bytes on the host, made when the disk tier first asks for them.
+    /// The snapshot's bytes on the host, made on the disk tier's first request.
     host: crate::family::host_store::HostCopy,
 }
 
 impl ResidentSnapshot {
-    /// Reads every attention layer's F32 key and value buffer back, whole, for the
-    /// parity oracle's held-snapshot immutability check (the bytes before and after a
-    /// window step must be equal). Layers in another cache form read nothing here. One
-    /// synchronization per buffer. Test support only.
+    /// Reads every attention layer's F32 key and value buffer back, whole, for the parity oracle's
+    /// held-snapshot immutability check. The bytes before and after a window step must be equal.
+    /// Layers in another cache form read nothing here. One synchronization per buffer. Test
+    /// support only.
     #[cfg(test)]
     pub(super) fn attn_f32_values(
         &self,
@@ -338,16 +341,15 @@ pub(super) struct ResidentState {
     layers: Vec<LayerState>,
     pos: u32,
     poisoned: bool,
-    /// The identity of this state's attention-cache buffers for the generation guard: a
-    /// snapshot restores only into a state whose buffers still hold its positions, so `reset`
-    /// and `restore` bump this counter and a stale snapshot is refused instead of silently
-    /// aliasing a rewritten cache.
+    /// The identity of this state's attention-cache buffers for the generation guard. A snapshot
+    /// restores only into a state whose buffers still hold its positions. `reset` and `restore`
+    /// bump this counter. Thus the guard refuses a stale snapshot instead of silently aliasing a
+    /// rewritten cache.
     generation: u64,
-    /// The highest position this state's buffers have ever held: a commit
-    /// that writes below it rewrites previously-published ground (a rewind followed by a
-    /// divergent step), so it draws a fresh generation and every older snapshot of the
-    /// rewritten positions stops restoring. A commit at or above it extends new ground and
-    /// keeps the generation.
+    /// The highest position this state's buffers have ever held. A commit that writes below this
+    /// position rewrites previously-published ground (a rewind followed by a divergent step). Such
+    /// a commit draws a fresh generation, and every older snapshot of the rewritten positions stops
+    /// restoring. A commit at or above this position extends new ground and keeps the generation.
     high_water: u32,
     /// One growth permit per committed step. Together they hold the cache bytes: the valid
     /// length with `Q36_KV_GEOMETRIC` unset, the allocated capacity under it.
@@ -361,19 +363,19 @@ pub(super) struct ResidentState {
     /// The growth quantum of the attention caches, in positions: `KV_STEP` for `zero` and the
     /// test step for `zero_with_step`. `reset` keeps it.
     kv_step: usize,
-    /// The geometric-growth ceiling of the attention caches, in positions: the decoder's
-    /// `context_limit` when `Q36_KV_GEOMETRIC` is on, zero (pure quantum growth) otherwise.
-    /// `reset` keeps it.
+    /// The geometric-growth ceiling of the attention caches, in positions. With `Q36_KV_GEOMETRIC`
+    /// on, the ceiling is the decoder's `context_limit`. Otherwise it is zero (pure quantum
+    /// growth). `reset` keeps the ceiling.
     kv_ceiling: usize,
 }
 
-/// Whether the attention caches grow geometrically (a boundary doubles the capacity, clamped to
-/// the context limit) instead of in `KV_STEP` quanta. Default off: the quantum growth stays the
-/// reference until the geometric arm is measured (the boundary wall harness, the segment
-/// rates, the peak-memory probe and the byte-parity digest across growth boundaries).
-/// Read once per process (restart to change). Accepted values are `0` (default) and `1`;
-/// anything else is a `BadRequest` configuration error raised at the first `zero_state`,
-/// inside engine open - not a panic.
+/// Whether the attention caches grow geometrically (a boundary doubles the capacity, clamped to the
+/// context limit) instead of in `KV_STEP` quanta. Default off: the quantum growth stays the
+/// reference until measurement of the geometric arm completes. Those measurements cover the
+/// boundary wall harness, segment rates, peak-memory probe, and byte-parity digest across growth
+/// boundaries. Read once per process (restart to change). Accepted values are `0` (default)
+/// and `1`. Any other value raises a `BadRequest` configuration error at the first `zero_state`
+/// inside engine open, not a panic.
 pub(super) fn geometric_growth() -> Result<bool, EngError> {
     use std::sync::OnceLock;
     static VALUE: OnceLock<Result<bool, String>> = OnceLock::new();
@@ -395,9 +397,9 @@ impl ResidentState {
         Self::zero_with(kernels, weights, KV_STEP, 0)
     }
 
-    /// Imports a zero state whose attention caches grow geometrically - a boundary doubles the
-    /// capacity, clamped to `kv_ceiling`. The decoder's `zero_state` calls this with its
-    /// `context_limit` when `Q36_KV_GEOMETRIC` is on.
+    /// Imports a zero state whose attention caches grow geometrically: a boundary doubles the
+    /// capacity, clamped to `kv_ceiling`. With `Q36_KV_GEOMETRIC` on, the decoder's `zero_state`
+    /// calls this method with its `context_limit`.
     pub(super) fn zero_geometric(
         kernels: &mut MlxKernels,
         weights: &ResidentWeights,
@@ -474,9 +476,9 @@ impl ResidentState {
         self.poisoned
     }
 
-    /// Test-only: leaves the state as a failed step leaves it — poisoned, its layer states taken
-    /// out, and the permits of its committed steps kept — without a native failure, which is
-    /// terminal for the whole process.
+    /// Test-only: leaves the state as a failed step leaves it, without a native failure. A native
+    /// failure is terminal for the whole process. The state is poisoned, its layer states are taken
+    /// out, and the permits of its committed steps stay kept.
     #[cfg(test)]
     pub(super) fn poison_for_test(&mut self) {
         self.poisoned = true;
@@ -489,12 +491,12 @@ impl ResidentState {
         &self.layers
     }
 
-    /// Host checks before a step. They make no native call. On error the state is unchanged and not
-    /// poisoned. A poisoned state returns `BadRequest`. A position at `context_limit` returns
-    /// `ContextLimit`. A layer kind, cache length, or attention buffer shape — the `[1, KVH, cap, D]`
-    /// pair with `cap >= len`, the same check as `KvCache::check_buffers` — that differs from the
-    /// weights or the position returns `BadRequest`, so every host validation of the step runs
-    /// before the first native call and before any buffer is consumed.
+    /// Host checks before a step. These checks make no native call. On error, the state stays
+    /// unchanged and unpoisoned. A poisoned state returns `BadRequest`. A position at
+    /// `context_limit` returns `ContextLimit`. An invalid layer kind, cache length, or attention
+    /// buffer shape returns `BadRequest`. The shape rule is the `[1, KVH, cap, D]` pair with
+    /// `cap >= len`, matching `KvCache::check_buffers`. Every host validation of the step thus runs
+    /// before the first native call and before the step consumes any buffer.
     pub(super) fn check_step(
         &self,
         weights: &ResidentWeights,
@@ -542,10 +544,10 @@ impl ResidentState {
         Ok(())
     }
 
-    /// Host checks before a chunk of `rows` tokens. They make no native call. On error the state is
-    /// unchanged and not poisoned. The checks of `check_step` apply. An empty chunk returns
-    /// `BadRequest`. A chunk whose last row passes `context_limit` returns `ContextLimit`, also when
-    /// the one-token path allows the first position.
+    /// Host checks before a chunk of `rows` tokens. These checks make no native call. On error, the
+    /// state stays unchanged and unpoisoned. The checks of `check_step` apply. An empty chunk
+    /// returns `BadRequest`. A chunk whose last row passes `context_limit` returns `ContextLimit`.
+    /// That error applies even for a chunk whose first position the one-token path allows.
     pub(super) fn check_chunk(
         &self,
         weights: &ResidentWeights,
@@ -594,10 +596,10 @@ impl ResidentState {
     }
 
     /// Publishes a step of `rows` tokens after its `evaluate` and readbacks succeeded. It keeps
-    /// `permit` only if the total charge equals the cache bytes — with `Q36_KV_GEOMETRIC`
-    /// unset the LOGICAL bytes (`len` positions of growth per layer), under it the ALLOCATED
-    /// capacity per layer. Otherwise it returns `MemoryPlan`, drops
-    /// `permit`, and changes nothing.
+    /// `permit` solely for a total charge equal to the cache bytes. With `Q36_KV_GEOMETRIC` unset,
+    /// those bytes are the LOGICAL bytes (`len` positions of growth per layer). With the switch
+    /// set, those bytes are the ALLOCATED capacity per layer. Otherwise it returns `MemoryPlan`,
+    /// drops `permit`, and changes nothing.
     pub(super) fn commit_rows(
         &mut self,
         rows: u32,
@@ -618,7 +620,7 @@ impl ResidentState {
         Ok(())
     }
 
-    /// Validates publication without changing state, so a batch can check every slot first.
+    /// Checks publication without changing state, so a batch can check every slot first.
     pub(super) fn check_commit_rows(
         &self,
         rows: u32,
@@ -650,9 +652,9 @@ impl ResidentState {
         Ok(pos)
     }
 
-    /// The bytes one snapshot of this state would charge (the fixed DeltaNet bytes plus the
-    /// bounded page-table allowance of its alias): the admission probe of the checkpoint
-    /// window (`Q36_SPEC_STEP_WINDOW=2`). It makes no charge and no native call.
+    /// The bytes one snapshot of this state would charge. That total is the fixed DeltaNet bytes
+    /// plus the bounded page-table allowance of its alias. This value is the admission probe of the
+    /// checkpoint window (`Q36_SPEC_STEP_WINDOW=2`). It makes no charge and no native call.
     pub(super) fn snapshot_bytes(&self) -> Result<u64, EngError> {
         fixed_bytes(&self.layers)?
             .checked_add(allowance_bytes(self.pos))
@@ -694,17 +696,16 @@ impl ResidentState {
         })
     }
 
-    /// Rewinds this live state to the snapshot's position. It makes no native call and
-    /// copies no array: the attention caches stay exactly as they are (the generation guard
-    /// proved this state's buffers still hold the snapshot's positions, and the cache only
-    /// appends), the DeltaNet tensors swap to the snapshot's shared handles (a step on a
-    /// Delta state always builds new arrays, so the shared ones are immutable), and the
-    /// position rewinds. The permits stay: the capacity buffers and their charge are
-    /// unchanged — EXCEPT a rewind to position ZERO, which swaps the attention caches for
-    /// pristine capacity-zero buffers and re-charges nothing (the rewound permit is 0). The
-    /// snapshot keeps its own permit. A snapshot of another generation, of a
-    /// position the live state no longer extends, or of another Delta layout returns
-    /// `BadRequest`. On error the state is unchanged.
+    /// Rewinds this live state to the snapshot's position. It makes no native call and copies no
+    /// array. The attention caches stay exactly as they are. The generation guard proved this
+    /// state's buffers still hold the snapshot's positions, and the cache only appends. The
+    /// DeltaNet tensors swap to the snapshot's shared handles. A step on a Delta state always
+    /// builds new arrays, so the shared ones are immutable. The position then rewinds. The permits
+    /// stay: the capacity buffers and their charge stay unchanged. A rewind to position ZERO is the
+    /// exception. It swaps the attention caches for pristine capacity-zero buffers and re-charges
+    /// nothing (the rewound permit is 0). The snapshot keeps its own permit. A snapshot of another
+    /// generation, of a position the live state no longer extends, or of another Delta layout
+    /// returns `BadRequest`. On error, the state stays unchanged.
     pub(super) fn restore(
         &mut self,
         snapshot: &ResidentSnapshot,
@@ -844,9 +845,9 @@ impl ResidentState {
         self.kv_ceiling > 0
     }
 
-    /// The ALLOCATED KV bytes of the attention layers - the charge `kv_bytes` computes under
-    /// the geometric law, and what a NON-ZERO rewind re-acquires (it keeps the capacity; a
-    /// rewind to zero charges 0).
+    /// The ALLOCATED KV bytes of the attention layers. Under the geometric law, `kv_bytes` computes
+    /// this charge. A NON-ZERO rewind re-acquires these bytes because it keeps the capacity. A
+    /// rewind to zero charges 0.
     pub(super) fn allocated_kv_bytes(&self) -> u64 {
         kv_bytes(&self.layers, self.kv_growth_per_layer, true)
     }
@@ -863,10 +864,10 @@ impl ResidentState {
         0
     }
 
-    /// Reads every attention layer's VALID F32 key and value rows back as host values, in
-    /// model order (keys then values per layer), for the growth-parity digest of the Mac
-    /// gates: only the first `len` positions of each buffer, so two growth laws that hold
-    /// the same rows at different capacities digest identically. One synchronization per
+    /// Reads every attention layer's VALID F32 key and value rows back as host values in model
+    /// order (keys then values per layer). The growth-parity digest of the Mac gates uses these
+    /// rows. The call reads only the first `len` positions of each buffer. Thus two growth laws
+    /// that hold the same rows at different capacities digest identically. One synchronization per
     /// buffer. Test support only.
     #[cfg(test)]
     pub(super) fn attn_kv_values(
@@ -900,10 +901,10 @@ impl ResidentState {
         Ok(all)
     }
 
-    /// Replaces this state with a fresh zero state. On error the state is unchanged. The state
+    /// Replaces this state with a fresh zero state. On error, the state stays unchanged. The state
     /// keeps its growth quantum: a state made with `zero_with_step` resets to the same step, not to
-    /// `KV_STEP`. A reset REWRITES the attention buffers (a fresh zero holds new arrays), so it
-    /// bumps the generation and every snapshot of the old generation stops restoring.
+    /// `KV_STEP`. A reset REWRITES the attention buffers because a fresh zero holds new arrays.
+    /// Thus it bumps the generation, and every snapshot of the old generation stops restoring.
     pub(super) fn reset(
         &mut self,
         kernels: &mut MlxKernels,

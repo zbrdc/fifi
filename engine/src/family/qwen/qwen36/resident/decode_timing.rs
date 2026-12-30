@@ -1,12 +1,12 @@
 //! What the served Q36 decode path costs per token, by phase.
 //!
-//! The Q36 speed numbers against mlx-lm were measured in a greedy mode (`StepMode::Generate`:
-//! the head runs and one token id is read back). The served path is different:
-//! `DecodeSession::decode` feeds the pending token through `TokenStepper::logits`, which runs
-//! `StepMode::Logits` and reads back the WHOLE logits row (vocab 248,320 F32, about 1 MB), and
-//! the host `Sampler` then samples (top-k 20, temperature 1.0, top-p 0.95, a bounded heap over
-//! 248K logits) before the next step can start. This test times that path per token and splits
-//! it into phases, so the choice between device-side sampling and pipelining has numbers.
+//! The Q36 speed numbers against mlx-lm used a greedy mode (`StepMode::Generate`: the head runs
+//! and one token id is read back). The served path is different. `DecodeSession::decode` feeds the
+//! pending token through `TokenStepper::logits`. That runs `StepMode::Logits` and reads back the
+//! WHOLE logits row (vocab 248,320 F32, about 1 MB). The host `Sampler` then samples before the
+//! next step can start. It uses top-k 20, temperature 1.0, and top-p 0.95, with a bounded heap over
+//! 248K logits. This test times that path per token and splits it into phases. That gives numbers
+//! for choosing between device-side sampling and pipelining.
 //!
 //! One ignored Mac-only real-checkpoint test, `decode_phase_timing_by_mode`, plus the portable
 //! unit tests of the pure parts below it. Inputs by environment:
@@ -14,82 +14,80 @@
 //! | Variable | Meaning | Default |
 //! | --- | --- | --- |
 //! | `Q36_CKPT_DIR` | the pinned checkpoint directory | required |
-//! | `IDS_FILE` | the fifi render dump with the 919 prompt ids (`DT_IDS_SOURCE=tool` only) | required with `tool` |
-//! | `REF_JSON` | the reference with the 3 `suffix_ids` and the token counts (`tool` only) | required with `tool` |
-//! | `Q36_OUT_DIR` | the output directory; created after every input is validated, right before the load | required |
+//! | `IDS_FILE` | fifi render dump, 919 prompt ids (`DT_IDS_SOURCE=tool`) | required (`tool`) |
+//! | `REF_JSON` | reference with 3 `suffix_ids` and token counts (`tool`) | required (`tool`) |
+//! | `Q36_OUT_DIR` | output dir, created before load after every input is checked | required |
 //! | `Q36_ACTIVATION` | the decode activation dtype | required: `bf16` or `f32`, no default |
 //! | `Q36_KV_DTYPE` | the attention cache form: `f32` or `q8` | `f32` |
-//! | `DT_IDS_SOURCE` | `tool` (the 922-id tool prompt) or `file` (the `Q36_PROMPT_IDS` ids) | `tool` |
-//! | `Q36_PROMPT_IDS` | a file of little-endian `u32` ids, the format `route_parity` reads (`file` only) | required with `file` |
+//! | `DT_IDS_SOURCE` | `tool` (922-id tool prompt) or `file` (`Q36_PROMPT_IDS` ids) | `tool` |
+//! | `Q36_PROMPT_IDS` | `u32` LE ids read by `route_parity` (`file`) | required (`file`) |
 //! | `DT_TOKENS` | decode tokens per case | 64 |
 //! | `DT_DEPTHS` | comma list of context depths in tokens | `16,<ids of the source>` |
 //!
-//! The depth is the number of prompt tokens prefilled before the timed tokens: the first N ids
-//! of the ids source — the 922-token tool prompt (919 render ids plus the 3 suffix ids) with
-//! `DT_IDS_SOURCE=tool`, or the ids of `Q36_PROMPT_IDS` with `DT_IDS_SOURCE=file`, the only
-//! source deep enough for the depths above 922 that the Mac speed gates need (up to 8,192) —
-//! prefilled with the serving chunk path exactly as `tool_forward::serve_run` feeds it (the
-//! planned chunk of the shipped config, read through the `Q36Settings` path like the server, or
-//! one-token steps when the plan admits no chunk); a chunk of 1 runs the token-by-token path.
-//! Every depth must be at most the number of ids the source holds, and the failure message says
-//! so.
+//! The depth is the number of prompt tokens prefilled before the timed tokens: the first N ids of
+//! the ids source. With `DT_IDS_SOURCE=tool`, that source is the 922-token tool prompt (919 render
+//! ids plus 3 suffix ids). With `DT_IDS_SOURCE=file`, that source is `Q36_PROMPT_IDS`. Only the
+//! file source reaches depths above 922 for the Mac speed gates (up to 8,192). Prefill uses the
+//! serving chunk path exactly as `tool_forward::serve_run` feeds it. It uses the planned chunk of
+//! the shipped config, read through the `Q36Settings` path like the server. A plan with no chunk
+//! runs one-token steps. A chunk of 1 runs the token-by-token path. Every depth must be at most the
+//! number of ids the source holds, and the failure message says so.
 //!
-//! The timed tokens do NOT run at context `depth`: prefill leaves the last prompt id
-//! pending, the two warm-up tokens and each timed token advance the position, so timed token `i`
+//! The timed tokens do NOT run at context `depth`. Prefill leaves the last prompt id pending,
+//! and the two warm-up tokens plus each timed token advance the position. Thus timed token `i`
 //! (0-based) attends over `depth + WARMUP_TOKENS + i` tokens, its own input included. Each row
-//! records `context_first` and `context_last` (with 64 timed tokens at depth 16: 18 and 81, a
-//! mean context of about 50).
+//! records `context_first` and `context_last` (with 64 timed tokens at depth 16: 18 and 81, a mean
+//! context of about 50).
 //!
 //! Each case and depth starts from a fresh state, the same prompt, and runs 2 untimed warm-up
 //! tokens in the case's own loop:
 //!
 //! - A `generate`: the greedy token read back on the device (`StepMode::Generate`).
-//! - B `logits_argmax`: `StepMode::Logits` with no host sampling; the full row is read back and
-//!   the next token is the argmax computed on the host from the row (this isolates the readback
-//!   plus a host scan).
-//! - C `served_sample`: the served path; `StepMode::Logits`, then `Sampler::sample` under
-//!   `SamplingParams::new(1.0, 0.95, 20)` with the fixed seed `SAMPLER_SEED`, and the sampled
-//!   token feeds the next step.
+//! - B `logits_argmax`: `StepMode::Logits` with no host sampling. The harness reads back the
+//!   full row and computes the next token as the host argmax. This isolates the readback plus a
+//!   host scan.
+//! - C `served_sample`: the served path. Runs `StepMode::Logits`, then `Sampler::sample` under
+//!   `SamplingParams::new(1.0, 0.95, 20)` with the fixed seed `SAMPLER_SEED`. The sampled token
+//!   feeds the next step.
 //!
-//! Per token and case the run records, in milliseconds: the whole token wall (the step plus the
-//! host token choice), the wall of `ResidentDecoder::step` (build + evaluate + readback as ONE
-//! number — the decoder API hides the boundaries), the counter-timed evaluate, readback, and
-//! import walls inside the step, the residual build, and the host sampling wall (the argmax scan
-//! in B, the sampler in C, zero in A). It reports p50 and p90 over the timed tokens, tok/s from
-//! the p50 wall, and the MLX active memory after each case plus the process-wide allocator peak
-//! since load (`mlx_peak_bytes_process`: monotone across the cases of a run, dominated by the
-//! weight load — NOT a per-case peak), and writes `decode_timing.json` plus one printed line per
+//! Per token and case, the run records several walls in milliseconds. It records the whole token
+//! wall (step plus host token choice) and the `ResidentDecoder::step` wall. That step wall combines
+//! build, evaluate, and readback as ONE number because the decoder API hides the boundaries. It
+//! also records the counter-timed evaluate, readback, and import walls inside the step, plus the
+//! residual build. The host sampling wall is the argmax scan in B, the sampler in C, and zero in A.
+//! The run reports p50 and p90 over the timed tokens, plus tok/s from the p50 wall. It also reports
+//! the MLX active memory after each case and the process-wide allocator peak since load
+//! (`mlx_peak_bytes_process`). That peak is monotone across the cases of a run and dominated by the
+//! weight load — NOT a per-case peak. The run writes `decode_timing.json` plus one printed line per
 //! case and depth into `Q36_OUT_DIR`.
 //!
-//! Two guarantees the phases carry: the greedy token chains of A and B must be
-//! EQUAL — A reads the argmax token back on the device and B computes the argmax on the host,
-//! so a difference is a defect of the measurement. Every row records `chains_equal` and the
-//! first differing index, and the test asserts the equality only AFTER `decode_timing.json`
-//! is written, so one divergence does not discard the rows of every earlier depth. Case B
-//! runs the same finite check over the row that the sampler of case C runs before it draws
-//! (`check_logits` of `sampler.rs`: non-empty and finite), so the host walls of B and C are
-//! comparable.
+//! The phases carry two guarantees. First, the greedy token chains of A and B must be EQUAL. A
+//! reads the argmax token back on the device, and B computes the argmax on the host. A difference
+//! is therefore a defect of the measurement. Every row records `chains_equal` and the first
+//! differing index. The test asserts equality only AFTER writing `decode_timing.json`, so one
+//! divergence does not discard earlier depths. Second, case B runs the same finite check over the
+//! row that case C runs before drawing (`check_logits` of `sampler.rs`: non-empty and finite).
+//! That keeps the host walls of B and C comparable.
 //!
-//! What the test could NOT split, and why: `ResidentDecoder::step` is one call that builds the
-//! graph, evaluates it, and reads back, and no production code was added for this measurement.
-//! The phase numbers come from the existing qualification counters
-//! (`MlxKernels::qualification_timing`, process-wide wall sums of the synchronizing calls)
-//! around wall clocks, so the split columns exist only in a build with
-//! `native-fault-qualification`; without it they are `null` and the step wall alone is reported.
-//! The build figure is the RESIDUAL of the step wall minus the counter-timed evaluate and
-//! readback walls: it holds the host graph construction, the imports (also reported on their
-//! own), and everything between the synchronizing calls. `evaluate` measures the wait for the
-//! GPU as the qualification timer counts it around the synchronizing evaluate call — the host
-//! wall of the call that blocks until the submitted graph finishes. It is NOT a GPU-side kernel
-//! time (the GPU may finish earlier than the host observes, and without the feature nothing is
-//! reported). The sampler of case C sees
-//! the FULL head row (248,320 logits): this run loads no tokenizer, while the served path
-//! narrows the row to the tokenizer vocabulary first (248,077 of 248,320), a negligible
-//! difference for the timing. The served loop's incremental text decode is not part of any
-//! phase (no tokenizer is loaded), and the sampler's two warm-up draws advance the fixed seed.
+//! The test cannot split inside `ResidentDecoder::step`. That call builds the graph, evaluates it,
+//! and reads back, with no extra production code for this measurement. The phase numbers come from
+//! `MlxKernels::qualification_timing`, the existing process-wide wall sums of synchronizing calls
+//! around wall clocks. Thus the split columns exist only in a build with
+//! `native-fault-qualification`. Without that feature, those columns are `null` and the run reports
+//! only the step wall. The build figure is the RESIDUAL of the step wall minus the counter-timed
+//! evaluate and readback walls. It holds host graph construction, imports (also reported on their
+//! own), and everything between synchronizing calls. `evaluate` measures the wait for the GPU
+//! around the synchronizing evaluate call, as the qualification timer counts it. That value is the
+//! host wall of the call that blocks until the submitted graph finishes. It is NOT a GPU-side
+//! kernel time. The GPU may finish earlier than the host observes, and without the feature the run
+//! reports nothing. The sampler of case C sees the FULL head row (248,320 logits) because this run
+//! loads no tokenizer. The served path narrows the row to the tokenizer vocabulary first (248,077
+//! of 248,320), a negligible timing difference. No tokenizer is loaded, so the served loop's
+//! incremental text decode is outside every phase. The sampler's two warm-up draws advance the
+//! fixed seed.
 //!
-//! The exact Mac command (both dtypes name `Q36_ACTIVATION`; an unset run stops with a message
-//! that names the variable and its two values, the same rule as `tool_forward`):
+//! The exact Mac command (both dtypes name `Q36_ACTIVATION`): An unset run stops with a message
+//! naming the variable and its two values, matching `tool_forward`.
 //!
 //! ```text
 //! Q36_CKPT_DIR=<CKPT_DIR> \
@@ -104,15 +102,14 @@
 //! ```
 //!
 //! The f32 control is the same command with `Q36_ACTIVATION=f32` and a fresh `Q36_OUT_DIR`. A
-//! deep-depth run reads the prompt ids from a file instead — the little-endian `u32` format of
-//! `Q36_PROMPT_IDS` — by adding `DT_IDS_SOURCE=file Q36_PROMPT_IDS=<PROMPT_IDS>
-//! DT_DEPTHS=16,8192`; the file must hold at least as many ids as the largest depth.
+//! deep-depth run reads prompt ids from a file in the little-endian `u32` format of
+//! `Q36_PROMPT_IDS`. Add `DT_IDS_SOURCE=file Q36_PROMPT_IDS=<PROMPT_IDS> DT_DEPTHS=16,8192`. The
+//! file must hold at least as many ids as the largest depth.
 //!
-//! `QWEN36_G2A_COMPILE` turns the compiled DeltaNet and MoE decode
-//! blocks on in this test build; unset is off and the run is the control. Both runs add the
-//! `compile` field (the value of the switch) and the `compile_counters` field (traces, cache
-//! hits, calls) to `decode_timing.json`. The off/on measurement pair at the three depths, with
-//! the ids file source (placeholders only):
+//! `QWEN36_G2A_COMPILE` enables the compiled DeltaNet and MoE decode blocks in this test build.
+//! Unset means off, and that run is the control. Both runs add the `compile` field (switch value)
+//! and the `compile_counters` field (traces, cache hits, calls) to `decode_timing.json`. The off/on
+//! measurement pair at the three depths, with the ids file source (placeholders only):
 //!
 //! ```text
 //! Q36_CKPT_DIR=<CKPT_DIR> IDS_FILE=<IDS_FILE> REF_JSON=<REF_JSON> Q36_OUT_DIR=<OUT_DIR_OFF> \
@@ -131,21 +128,21 @@
 
 use super::super::settings::{Activation, parse_activation};
 
-/// The highest `DT_TOKENS` the run accepts: the context limit (32,768) minus the deepest prompt
-/// the gates run (8,192 ids of a `Q36_PROMPT_IDS` file) leaves room for this many timed tokens
-/// plus the warm-up.
+/// The highest `DT_TOKENS` the run accepts. The context limit (32,768) minus the deepest
+/// gate prompt (8,192 ids of a `Q36_PROMPT_IDS` file) leaves room for this many timed
+/// tokens plus warm-up.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 const MAX_TIMED_TOKENS: usize = 4096;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 const WARMUP_TOKENS: usize = 2;
-/// The seed of the case-C sampler. The executor's seeded tests use 7 too; the two warm-up draws
+/// The seed of the case-C sampler. The executor's seeded tests use 7 too. The two warm-up draws
 /// advance it before the first timed draw.
 const SAMPLER_SEED: u64 = 7;
 
-/// Parses `DT_DEPTHS`, a comma list of context depths in tokens, each from 1 to `max_depth`
-/// (the number of ids the source holds). Entries are trimmed. An empty list, an entry that is
-/// not a number, a depth out of range, and a duplicate depth (which would overwrite its own
-/// result row) are errors naming the variable.
+/// Parses `DT_DEPTHS`, a comma list of context depths in tokens, each from 1 to `max_depth` (the
+/// source id count). The parser trims entries. Four inputs return errors naming the variable: an
+/// empty list, a non-numeric entry, an out-of-range depth, and a duplicate depth. A duplicate depth
+/// would overwrite its own result row.
 fn parse_depths(text: &str, max_depth: usize) -> Result<Vec<usize>, String> {
     if text.trim().is_empty() {
         return Err("DT_DEPTHS must name at least one depth".to_string());
@@ -173,10 +170,10 @@ fn parse_depths(text: &str, max_depth: usize) -> Result<Vec<usize>, String> {
     Ok(depths)
 }
 
-/// The nearest-rank percentile `p` (0 to 100) of `values`: the smallest value whose rank,
-/// `ceil(p/100 * n)`, reaches it, so p50 of an even count takes the lower of the middle two.
-/// The input needs no order. Panics on an empty slice; every caller feeds the timed window,
-/// which holds at least one token.
+/// The nearest-rank percentile `p` (0 to 100) of `values`. Returns the smallest value whose rank,
+/// `ceil(p/100 * n)`, reaches it. Thus p50 of an even count takes the lower of the middle two. The
+/// input needs no order. Panics on an empty slice. Every caller feeds the timed window, which holds
+/// at least one token.
 fn percentile(values: &[f64], p: u32) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -184,9 +181,9 @@ fn percentile(values: &[f64], p: u32) -> f64 {
     sorted[rank - 1]
 }
 
-/// The index of the largest entry of `row`: a tie goes to the lower index and a NaN never
-/// replaces the running maximum, the greedy rule and tie behavior of the sampler's own argmax,
-/// computed on the host for case B.
+/// The index of the largest entry of `row`, computed on the host for case B. A tie goes to the
+/// lower index, and a NaN never replaces the running maximum. This matches the greedy rule and tie
+/// behavior of the sampler's own argmax.
 fn host_argmax(row: &[f32]) -> u32 {
     let mut best_index = 0_usize;
     let mut best_value = f32::NEG_INFINITY;
@@ -204,9 +201,9 @@ fn host_argmax(row: &[f32]) -> u32 {
 enum NextToken {
     /// A `Generate` step reads the greedy token id back on the device.
     DeviceGreedy,
-    /// A `Logits` step reads the whole row; the host argmax of the row is the next token.
+    /// A `Logits` step reads the whole row. The host argmax of the row is the next token.
     HostArgmax,
-    /// A `Logits` step reads the whole row; the seeded `Sampler` draws the next token.
+    /// A `Logits` step reads the whole row. The seeded `Sampler` draws the next token.
     HostSampler,
 }
 
@@ -244,11 +241,11 @@ fn case_table() -> [Case; 3] {
     ]
 }
 
-/// The activation the run REQUIRES from the raw `Q36_ACTIVATION` text: the variable
-/// must name `bf16` or `f32`, the words of `settings::parse_activation`, in this harness and in
-/// `tool_forward` alike — an unset variable is an error that names the variable and the two
-/// accepted values, so one command line cannot quietly mean different dtypes in the two
-/// harnesses (the older rule defaulted an unset run to `bf16` here and to `f32` there).
+/// The activation the run REQUIRES from the raw `Q36_ACTIVATION` text. Both this harness
+/// and `tool_forward` accept `bf16` or `f32`, the words of `settings::parse_activation`. An unset
+/// variable is an error naming the variable and both accepted values. Thus one command line cannot
+/// quietly mean different dtypes in the two harnesses. The older rule defaulted an unset run to
+/// `bf16` here and to `f32` there.
 pub(super) fn required_activation(raw: Option<&str>) -> Result<Activation, String> {
     match raw {
         None => Err("Q36_ACTIVATION is unset; set it to bf16 or f32".to_string()),
@@ -257,9 +254,9 @@ pub(super) fn required_activation(raw: Option<&str>) -> Result<Activation, Strin
     }
 }
 
-/// The ids source of `DT_IDS_SOURCE` (the Mac speed gates need depths up to 8,192, which the
-/// 922-id tool prompt cannot reach): `tool`, the prompt of `IDS_FILE` plus `REF_JSON`, or
-/// `file`, the little-endian `u32` ids of `Q36_PROMPT_IDS`.
+/// The ids source of `DT_IDS_SOURCE`. The Mac speed gates need depths up to 8,192, beyond the
+/// 922-id tool prompt. `tool` uses the prompt of `IDS_FILE` plus `REF_JSON`. `file` uses the
+/// little-endian `u32` ids of `Q36_PROMPT_IDS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdsSource {
     Tool,
@@ -294,10 +291,10 @@ fn ids_from_le_bytes(bytes: &[u8]) -> Result<Vec<u32>, String> {
         .collect())
 }
 
-/// Reads the ids of the REQUIRED `Q36_PROMPT_IDS` file through `ids_from_le_bytes`: the one
-/// env-bound reader of the little-endian `u32` dump format, shared by the `file` ids source
-/// of this harness and by `route_parity` (whose own private reader it replaces), so the
-/// format keeps one definition with its unit test next to it.
+/// Reads the ids of the REQUIRED `Q36_PROMPT_IDS` file through `ids_from_le_bytes`. This is the one
+/// env-bound reader of the little-endian `u32` dump format. Both the `file` ids source here
+/// and `route_parity` share it, replacing the latter's private reader. The format thus keeps one
+/// definition with its unit test next to it.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(super) fn read_prompt_ids() -> Vec<u32> {
     let path = env_path("Q36_PROMPT_IDS");
@@ -305,11 +302,10 @@ pub(super) fn read_prompt_ids() -> Vec<u32> {
     ids_from_le_bytes(&bytes).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// The row check of case B: the same pass the sampler of case C runs over the row
-/// before it draws (`check_logits` of `sampler.rs`, which is private) — non-empty, no longer
-/// than `u32::MAX`, and finite values only — so the host wall of B holds the same full scan of
-/// the row that the sampler of C pays before its heap. A unit test ties this mirror to the
-/// real `Sampler::sample`, which rejects exactly the rows this check rejects.
+/// The row check of case B matches the private `check_logits` pass of `sampler.rs` before case C
+/// draws. It requires a non-empty row, at most `u32::MAX` entries, and finite values only. Thus the
+/// host wall of B holds the same full row scan that case C pays before its heap. A unit test ties
+/// this mirror to the real `Sampler::sample`, which rejects exactly the rows this check rejects.
 fn row_passes_the_sampler_check(row: &[f32]) -> bool {
     !row.is_empty() && u32::try_from(row.len()).is_ok() && row.iter().all(|v| v.is_finite())
 }
@@ -348,11 +344,11 @@ use {
     std::time::Instant,
 };
 
-/// The default depth list of a run that sets no `DT_DEPTHS`: `16` and the whole ids source,
-/// built as text and parsed by the same `parse_depths` validation as an explicit list, so an
-/// ids source with fewer than 16 ids (the first default depth exceeds the source), a source
-/// of exactly 16 ids (the two default entries duplicate), and an empty source are clear
-/// errors instead of a panic or a duplicated result row.
+/// The default depth list for a run without `DT_DEPTHS` is `16` and the whole ids source. It builds
+/// that list as text and parses it with the same `parse_depths` validation as an explicit list. An
+/// empty source returns a clear error instead of panicking. A source with fewer than 16 ids fails
+/// because the first default exceeds the source. A source of exactly 16 ids fails because the two
+/// defaults duplicate.
 fn default_depths(total_ids: usize) -> Result<Vec<usize>, String> {
     parse_depths(&format!("16,{total_ids}"), total_ids)
 }
@@ -398,10 +394,9 @@ fn ms(elapsed: std::time::Duration) -> f64 {
 
 /// The process-wide qualification counters at one instant:
 /// `[import_ns, readback_ns, evaluate_ns, import_calls, readback_calls, evaluate_calls]`.
-/// Qualification builds only.
-/// The class-partition marker `run_case` threads through its arms: without the
-/// qualification feature the module is compiled out and the marker can never be
-/// `Some` (the DT_CLASS_PARTITION driver panics instead).
+/// Qualification builds only. `run_case` threads this class-partition marker through its arms.
+/// Without the qualification feature, the module is compiled out and the marker can never be
+/// `Some`. The DT_CLASS_PARTITION driver panics instead.
 #[cfg(all(
     test,
     feature = "native-mlx",
@@ -450,7 +445,7 @@ struct TokenTimes {
     import_ms: Option<f64>,
 }
 
-/// The run of one case: the per-token phases, the counter call counts per timed token, the
+/// The run of one case. Holds the per-token phases, the counter call counts per timed token, the
 /// MLX memory after the case, and the row runs the prefill fed.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 struct CaseRun {
@@ -464,10 +459,11 @@ struct CaseRun {
     /// The MLX peak bytes after the case (process-wide, monotone across the cases of a run).
     peak: u64,
     /// The tokens the case drew, in order (the warm-up tokens first). A and B are both greedy
-    /// and must draw the same chain; C draws from the seeded sampler.
+    /// and must draw the same chain. C draws from the seeded sampler.
     chain: Vec<u32>,
-    /// The row runs the case OBSERVED its prefill feed, in order: one entry per prompt step or
-    /// chunk `ServeStep` fed, recorded by `ServeStep` itself (not derived from the plan).
+    /// The row runs the case OBSERVED its prefill feed, in order. Contains one entry per prompt
+    /// step or chunk that `ServeStep` fed. `ServeStep` itself records each entry instead of
+    /// deriving it from the plan.
     prefill_fed: Vec<usize>,
 }
 
@@ -480,10 +476,10 @@ fn step_mode(case: &Case) -> StepMode {
     }
 }
 
-/// The next token after the step and the host milliseconds of choosing it: the device greedy id
-/// of a `Generate` step (A), the host argmax of the full row (B), or the seeded sampler draw
-/// over the full row (C). The row readback itself happens inside the step, so the host wall
-/// holds only the host scan or the sampler.
+/// Returns the next token after the step and the host milliseconds of choosing it. Case A takes the
+/// device greedy id of a `Generate` step. Case B takes the host argmax of the full row. Case C
+/// draws from the seeded sampler over the full row. The row readback happens inside the step,
+/// so the host wall holds only the host scan or the sampler.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 fn host_choice(result: StepResult, case: &Case, sampler: &mut Option<Sampler>) -> (u32, f64) {
     match case.next {
@@ -557,10 +553,10 @@ fn one_token(
     )
 }
 
-/// One case at one depth, from a fresh state: the serving prefill of `prompt` (the planned
-/// chunk and the worker piece, exactly as `tool_forward::serve_run` feeds it), `WARMUP_TOKENS`
-/// untimed tokens of the case's own loop, then `timed` timed tokens, and the MLX memory after
-/// the case. The counter call counts cover the timed window only.
+/// Runs one case at one depth from a fresh state. First it runs the serving prefill of `prompt`
+/// with the planned chunk and worker piece, matching `tool_forward::serve_run`. Next it runs
+/// `WARMUP_TOKENS` untimed tokens of the case's own loop, then `timed` timed tokens. It records the
+/// MLX memory after the case. The counter call counts cover the timed window only.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
 fn run_case(
@@ -713,8 +709,8 @@ fn run_case(
     }
 }
 
-/// The `p` percentile of one phase over the timed tokens, or `None` when any token lacks the
-/// value (a build without the qualification counters).
+/// The `p` percentile of one phase over the timed tokens. Returns `None` for a missing token value
+/// (a build without the qualification counters).
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 fn percentile_of(
     times: &[TokenTimes],
@@ -1117,17 +1113,17 @@ fn decode_phase_timing_by_mode() {
     }
 }
 
-/// Speculative decode timing (Mac, ignored, real checkpoint): the serving decode path
-/// (`Q36Executor::decode_window`) with `draft_mode ngram` against speculation off, one model
-/// load, interleaved reps with the arm order alternating per rep. Both arms prefill the same
-/// prompt of the LAST `DT_DEPTHS` depth, warm up, then time `DT_SPEC_CALLS` decode calls per
-/// rep; the report is per arm: wall ms per call, published tokens per call, tokens per second
-/// and (ngram only) the calls that published more than one token. The tokenizer of the pinned
-/// serving setup is required (`DT_TOKENIZER_DIR`) because a serving decode builds the record
-/// chain of every published token. `DT_SPEC_DRAFTS` (default 2) is `num_draft_tokens`; the
-/// session cap defaults to the shipped `SESSION_CAP` and `DT_SPEC_SESSION_CAP` (bytes)
-/// overrides it — the ngram window snapshot charges the fixed DeltaNet bytes beside the row
-/// growth, so a tight cap refuses with `MemoryPlan`. Run like the decode timing, e.g.
+/// Speculative decode timing (Mac, ignored, real checkpoint). Compares the serving decode path
+/// (`Q36Executor::decode_window`) with `draft_mode ngram` against speculation off. Uses one model
+/// load and interleaved reps with the arm order alternating per rep. Both arms prefill the same
+/// prompt of the LAST `DT_DEPTHS` depth, warm up, and time `DT_SPEC_CALLS` decode calls per rep.
+/// Each arm reports wall ms per call, published tokens per call, and tokens per second. The ngram
+/// arm also reports calls that published more than one token. The pinned serving tokenizer
+/// (`DT_TOKENIZER_DIR`) is required because a serving decode builds the record chain of every
+/// published token. `DT_SPEC_DRAFTS` (default 2) sets `num_draft_tokens`. The session cap defaults
+/// to the shipped `SESSION_CAP`, and `DT_SPEC_SESSION_CAP` (bytes) overrides it. The ngram window
+/// snapshot charges the fixed DeltaNet bytes beside the row growth, so a tight cap refuses with
+/// `MemoryPlan`. Run like the decode timing with this example command:
 /// `Q36_CKPT_DIR=<CKPT> DT_TOKENIZER_DIR=<TOKENIZER> Q36_ACTIVATION=bf16 Q36_KV_DTYPE=q8 \
 ///  DT_IDS_SOURCE=file Q36_PROMPT_IDS=<IDS> DT_DEPTHS=16384 Q36_OUT_DIR=<OUT> \
 ///  QWEN36_G2A_COMPILE=1 cargo test --release --features native-mlx,native-fault-qualification \
@@ -1280,8 +1276,8 @@ fn speculative_decode_timing() {
     );
 }
 
-/// One serving decode call of the timing pair: a single-session `decode_window` whose batch
-/// must stay unfinished (the job has no token limit, so a finish is a defect).
+/// One serving decode call of the timing pair. Runs a single-session `decode_window` whose batch
+/// must stay unfinished. The job has no token limit, so a finish is a defect.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 fn one_serving_call(
     executor: &mut Q36Executor,
@@ -1299,15 +1295,15 @@ fn one_serving_call(
     batch
 }
 
-/// Prefill rate by depth segment (Mac, ignored, real checkpoint): the like-for-like counterpart of
-/// the segment rates that an mlx-lm baseline reports. One growing state is prefilled through
-/// the serving path (the same pieces, chunks and `DecodeSession` as `decode_phase_timing_by_mode`)
-/// up to each depth of `PT_DEPTHS` (a comma list, default `16,8192,30000`); the wall time of
-/// each segment (from the previous depth to this one) is measured around the whole segment, so a
-/// segment's rate includes the attention over the growing context, as a prompt of that length
-/// would pay it. Only the prefill runs: no token is decoded. The ids come from the same sources
-/// as the decode timing (`DT_IDS_SOURCE=file` with `Q36_PROMPT_IDS` for depths above the
-/// 922-id tool prompt). Run it like the decode timing with this test name.
+/// Prefill rate by depth segment (Mac, ignored, real checkpoint). This is the like-for-like
+/// counterpart of the segment rates that an mlx-lm baseline reports. The test prefills one growing
+/// state through the serving path up to each depth of `PT_DEPTHS` (a comma list, default
+/// `16,8192,30000`). It uses the same pieces, chunks, and `DecodeSession`
+/// as `decode_phase_timing_by_mode`. The test times each segment from the previous depth to this
+/// one. A segment's rate thus includes attention over the growing context, matching a prompt of
+/// that length. Only the prefill runs, with no decoded token. The ids come from the same sources
+/// as the decode timing (`DT_IDS_SOURCE=file` with `Q36_PROMPT_IDS` for depths above the 922-id
+/// tool prompt). Run it like the decode timing with this test name.
 #[test]
 #[ignore = "needs the real checkpoint on the Mac; run with --ignored"]
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]

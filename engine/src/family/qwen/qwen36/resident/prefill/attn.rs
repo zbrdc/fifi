@@ -1,19 +1,19 @@
 //! Batched dense attention over a chunk.
 //!
 //! `chunk` is the chunk form of `attn::step`. The `T` rows of a chunk attend to the `P` cached
-//! positions and to the chunk rows before them. The mask is causal and aligned to the last key, so
-//! row `i` sees the positions `0..P + i`: `grouped_attention_prefix` keeps the mask mode string of
-//! `grouped_attention`, and the new operation's test proved that the causal prefix view equals the
-//! contiguous formulation bit for bit. The rules are those of `attn.rs`: the query projection
-//! holds the query rows and then the gate rows per head, the query and key norms use the weights
-//! as stored, RoPE rotates the first `rotary_dim` dimensions, and the head output is multiplied
-//! by `sigmoid(gate)`. There is no indexer and no block selection.
+//! positions and to the chunk rows before them. The mask is causal and aligned to the last key,
+//! so row `i` sees the positions `0..P + i`. `grouped_attention_prefix` keeps the mask mode string
+//! of `grouped_attention`. The new operation's test proved that the causal prefix view equals the
+//! contiguous formulation bit for bit. The rules are those of `attn.rs`: the query projection holds
+//! the query rows and then the gate rows per head. The query and key norms use the weights
+//! as stored. RoPE rotates the first `rotary_dim` dimensions, and the head output is multiplied by
+//! `sigmoid(gate)`. There is no indexer and no block selection.
 //!
-//! The cache keeps the decode layout — capacity buffers written in place by `kv_append` — so a
-//! chunk and a decode step share it. The F32 control converts its new keys and values to F32 before
-//! the append (as the decode step of `attn.rs`); the Q8 form keeps the activation dtype and
-//! `quantize_rows` packs the rows. The attention runs `quantized_attention_prefix` over the
-//! quantized buffers, causal for a chunk of more than one row, and the block output converts to the
+//! The cache keeps the decode layout: capacity buffers written in place by `kv_append`. Thus a
+//! chunk and a decode step share the cache. The F32 control converts its new keys and values to F32
+//! before the append (as the decode step of `attn.rs`). The Q8 form keeps the activation dtype,
+//! and `quantize_rows` packs the rows. The attention runs `quantized_attention_prefix` over the
+//! quantized buffers, causal for a chunk of more than one row. The block output converts to the
 //! activation dtype at the o-projection.
 
 use super::super::attn::{AttnStep, KvBuffers, KvCache, append};
@@ -39,15 +39,15 @@ fn mismatch() -> EngError {
 }
 
 /// Runs one dense attention chunk of `x` `[T, H]` at position `pos`. It builds a lazy graph only:
-/// no readback and no evaluate. `cache` is CONSUMED: `kv_append` writes the chunk rows into its
-/// buffer in place at `[0, 0, len, 0]` (a growth replaces the buffer), so the caller hands the
-/// layer's cache over and keeps only the returned one. The host validation — the input rank, the
-/// position, the buffer shapes, and the capacity invariants — runs before the first native call
-/// and before any buffer is consumed; once a buffer is consumed, any error leaves the caller's
-/// state poisoned until `reset` (the rule of the chunk step, which takes the layer states before
-/// it runs). A cache that holds a number of positions other than `pos`, tensors of the wrong
-/// shape, or an input that is not `[T, H]` with `T > 0` returns `BadRequest` before the first
-/// native call.
+/// no readback and no evaluate. `cache` is CONSUMED because `kv_append` writes the chunk rows into
+/// its buffer in place at `[0, 0, len, 0]` (a growth replaces the buffer). Thus the caller hands
+/// the layer's cache over and keeps only the returned one. The host validation runs before the
+/// first native call and before any buffer is consumed. It covers the input rank, the position, the
+/// buffer shapes, and the capacity invariants. After a buffer is consumed, any error leaves the
+/// caller's state poisoned until `reset`. This is the rule of the chunk step, which takes the layer
+/// states before it runs. A cache with a number of positions other than `pos` returns `BadRequest`
+/// before the first native call. Tensors of the wrong shape, or an input other than `[T, H]` with
+/// `T > 0`, do the same.
 pub(super) fn chunk(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -59,11 +59,11 @@ pub(super) fn chunk(
     chunk_sliced(ctx, shape, w, cache, pos, x, query_slice_rows()?)
 }
 
-/// `chunk` with the query-block rows of the composite attention given explicitly: `None` is one
-/// attention call over the whole chunk (the default); `Some(n)` runs the calls on blocks of at
-/// most `n` query rows, which `Q36_PREFILL_QUERY_SLICE` selects. The projections, norms, RoPE,
-/// cache append, and output gate stay at the full chunk width either way. The flash kernel
-/// ignores the setting: it never builds the score matrix the blocks bound.
+/// `chunk` with the query-block rows of the composite attention given explicitly. `None` is one
+/// attention call over the whole chunk (the default). `Some(n)` runs the calls on blocks of at most
+/// `n` query rows, which `Q36_PREFILL_QUERY_SLICE` selects. The projections, norms, RoPE, cache
+/// append, and output gate stay at the full chunk width either way. The flash kernel ignores the
+/// setting: it never builds the score matrix the blocks bound.
 pub(super) fn chunk_sliced(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -139,12 +139,12 @@ pub(super) fn chunk_sliced(
     Ok(AttnStep { out, cache })
 }
 
-/// The eager middle of one attention chunk between the compiled attention closures: RoPE on the
-/// normed queries and keys, the cache-form casts, the capacity append, and the causal
-/// attention core over the valid prefix. The projections, head norms, and gate slice (the
-/// PRE closure) and the gate chain plus output projection (the POST closure) stay outside.
-/// `q`, `k_new`, and `v_new` arrive normed and batched (`[1, heads, rows, width]` and
-/// `[1, kv_heads, rows, width]`), unroped; returns the attention core output
+/// The eager middle of one attention chunk between the compiled attention closures. It runs RoPE on
+/// the normed queries and keys, the cache-form casts, the capacity append, and the causal attention
+/// core over the valid prefix. The projections, head norms, and gate slice (the PRE closure) stay
+/// outside. The gate chain plus output projection (the POST closure) also stays outside. `q`,
+/// `k_new`, and `v_new` arrive normed and batched (`[1, heads, rows, width]`
+/// and `[1, kv_heads, rows, width]`), unroped. The function returns the attention core output
 /// `[1, heads, rows, width]` and the grown cache.
 #[allow(clippy::too_many_arguments)] // the seam mirrors attn::chunk's parameter set; a struct would obscure the eager/compiled symmetry
 pub(super) fn chunk_core(
@@ -282,13 +282,13 @@ pub(super) fn chunk_core(
     Ok((att, cache))
 }
 
-/// Runs `attend(kernels, queries, len, block_rows)` once per query block of `blocks` and joins
-/// Pads a REP 6 query (`[1, heads, rows, width]`, heads = 6 * kv_heads, the dense 24q/4kv)
-/// to the flash kernel's REP 8 head contract: each kv group of 6 real heads is padded to 8
-/// with its own first 2 heads, so a pad row reads real memory, produces finite scores, and
-/// its output row is simply discarded by the caller's slice back to `heads` heads. Five lazy
-/// nodes (four 6-head slices, four 2-head slices, one concatenate), measured noise against
-/// the attention FLOPs at serving depths.
+/// Runs `attend(kernels, queries, len, block_rows)` once per query block of `blocks` and joins.
+/// Pads a REP 6 query to the flash kernel's REP 8 head contract. The query has shape
+/// `[1, heads, rows, width]`, heads = 6 * kv_heads, the dense 24q/4kv. Each kv group of 6 real
+/// heads is padded to 8 with its own first 2 heads. Thus a pad row reads real memory and produces
+/// finite scores. Its output row is simply discarded by the caller's slice back to `heads` heads.
+/// Five lazy nodes (four 6-head slices, four 2-head slices, one concatenate), measured noise
+/// against the attention FLOPs at serving depths.
 fn pad_rep6_query(
     kernels: &mut MlxKernels,
     q: &ExecutionTensor,
@@ -311,11 +311,10 @@ fn pad_rep6_query(
     kernels.concatenate(&views, 1)
 }
 
-/// The inverse of `pad_rep6_query`: keeps the FIRST 6 heads of each 8-head kv group of the
-/// padded flash output and concatenates them back to `heads` in order. A head-range slice
-/// of the first `heads` positions would interleave the discarded pad rows into the result
-/// (the padded layout is `[real 6, pad 2]` per group), so the real heads are re-assembled
-/// group by group.
+/// The inverse of `pad_rep6_query` keeps the FIRST 6 heads of each 8-head kv group of the padded
+/// flash output. It concatenates them back to `heads` in order. A head-range slice of the first
+/// `heads` positions would interleave the discarded pad rows into the result. The padded layout is
+/// `[real 6, pad 2]` per group, so the real heads are re-assembled group by group.
 fn unpad_rep6_output(
     kernels: &mut MlxKernels,
     padded: &ExecutionTensor,
@@ -337,12 +336,12 @@ fn unpad_rep6_output(
     kernels.concatenate(&views, 1)
 }
 
-/// Causal attention over the valid prefix in the blocks of `Q36_PREFILL_QUERY_SLICE`,
-/// concatenating the outputs on the query axis. A block `[start, stop)` of a chunk at position `pos` attends
-/// the first `len = pos + stop` positions with `block_rows = stop - start` queries, and the
-/// causal mask aligned to the last key makes its first query the row `pos + start`: the rows
-/// the whole-chunk call gave. A single block covering the chunk is that whole-chunk call on
-/// `q` itself, so the default builds the graph it always built.
+/// Causal attention over the valid prefix in the blocks of `Q36_PREFILL_QUERY_SLICE`, concatenating
+/// the outputs on the query axis. A block `[start, stop)` of a chunk at position `pos` attends the
+/// first `len = pos + stop` positions. It uses `block_rows = stop - start` queries. The causal mask
+/// aligned to the last key makes its first query the row `pos + start`: the rows the whole-chunk
+/// call gave. A single block covering the chunk is that whole-chunk call on `q` itself, so the
+/// default builds the graph it always built.
 fn attend_blocks<F>(
     kernels: &mut MlxKernels,
     q: &ExecutionTensor,

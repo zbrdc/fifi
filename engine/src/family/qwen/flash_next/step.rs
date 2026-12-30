@@ -24,12 +24,12 @@ pub(crate) struct ModelShape {
     pub(crate) vocab: usize,
 }
 
-/// The arithmetic of a native GGUF decode projection on the device. `Exact`, the default, keeps
-/// the f32 activation and multiplies the exactly decoded weight of every value. `Q8` quantizes
-/// the activation to q8_1 and dots it in integer against the decoded codes: it needs the
-/// quantization pass, and on the pinned Flash-Next checkpoint (one prompt) its first logits were
-/// measurably farther from the host's, relative error 0.21 against 0.0003. A matrix the exact
-/// decoders cannot serve is refused, never silently quantized; select `Q8` for such a checkpoint.
+/// The arithmetic of a native GGUF decode projection on the device. `Exact`, the default, keeps the
+/// f32 activation and multiplies the exactly decoded weight of every value. `Q8` quantizes the
+/// activation to q8_1 and dots it in integer against the decoded codes. It needs the quantization
+/// pass. On the pinned Flash-Next checkpoint (one prompt), its first logits were measurably farther
+/// from the host's, relative error 0.21 against 0.0003. A matrix the exact decoders cannot serve is
+/// refused, never silently quantized. Select `Q8` for such a checkpoint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::family::qwen::flash_next) enum GgufDecodePrecision {
     Q8,
@@ -103,7 +103,8 @@ impl ModelState {
         *self = Self::new(shape, weights);
     }
 
-    /// Host bytes held by all layer states and the PLE state, or an error when the sum overflows `usize`.
+    /// Host bytes held by all layer states and the PLE state. Returns an error for a sum
+    /// that overflows `usize`.
     pub(crate) fn byte_len(&self) -> Result<usize, EngError> {
         let overflow = || EngError::MemoryPlan("model state byte count overflows usize".into());
         let mut total = 0_usize;
@@ -130,7 +131,7 @@ impl ModelState {
 pub(crate) struct StepOutput {
     /// Next-token logits, length `vocab`.
     pub(crate) logits: Vec<f32>,
-    /// Post-MoE residual of every layer, when recording was requested.
+    /// Post-MoE residual of every layer for a recording request.
     pub(crate) layer_out: Option<Vec<Vec<f32>>>,
 }
 
@@ -164,7 +165,7 @@ pub(crate) fn step<P: Projector>(
     }
 }
 
-/// Runs the layers for one token. The caller poisons the state when this fails.
+/// Runs the layers for one token. On failure, the caller poisons the state.
 fn run<P: Projector>(
     projector: &mut P,
     shape: &ModelShape,

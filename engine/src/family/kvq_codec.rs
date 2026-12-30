@@ -1,16 +1,16 @@
 //! The KVQ transform codec: the host reference for the derived K/V plane.
 //!
-//! A derived plane keeps coarse codes of K and V rows instead of exact bytes. The
-//! codes are a deterministic function of the exact rows and of a table fitted once per
-//! layer and head, so a lost plane is regenerated from the canonical store and never
-//! is the only copy of a row. This module carries the pure host math of that codec:
-//! the fit (table from the moments of the rows), the encoding (codes from rows), the
-//! packing (the K2V1 wire layout) and the reference decode.
+//! A derived plane keeps coarse codes of K and V rows instead of exact bytes. The codes are a
+//! deterministic function of the exact rows and of a table fitted once per layer and head. Thus a
+//! lost plane is regenerated from the canonical store and never is the only copy of a row. This
+//! module carries the pure host math of that codec. It includes the fit (table from row moments)
+//! and the encoding (codes from rows). It also includes the packing (the K2V1 wire layout) and the
+//! reference decode.
 //!
-//! Every accumulation runs in a fixed order and without fused multiply-adds, so the
-//! outputs are bit-identical to the CPU reference the goldens were generated from.
-//! Staged: S0 is the codec alone; S1 wires it as a second derived plane next to the
-//! sparse plane under the dormant executor.
+//! Every accumulation runs in a fixed order and without fused multiply-adds, so the outputs are
+//! bit-identical to the CPU reference the goldens were generated from. Staged: S0 is the codec
+//! alone. S1 wires the codec as a second derived plane next to the sparse plane, under the
+//! dormant executor.
 
 use std::fmt;
 
@@ -108,8 +108,8 @@ pub(crate) fn gram(x: &[f32], n_rows: usize, n: usize, stride: usize, out: &mut 
     }
 }
 
-/// Symmetric eigen decomposition of `a` (row-major, overwritten): eigenvectors as
-/// columns, the eigenvalues ascending. `None` when the QL iteration does not converge.
+/// Symmetric eigen decomposition of `a` (row-major, overwritten): eigenvectors as columns, the
+/// eigenvalues ascending. Returns `None` for a QL iteration that does not converge.
 #[allow(
     clippy::needless_range_loop,
     reason = "the index arithmetic is the EISPACK transpose access; an iterator form would hide the correspondence with the reference"
@@ -513,10 +513,10 @@ pub(crate) fn fit_bits_uniform(t: &mut Table, avg_bits: f32) {
         .collect();
 }
 
-/// The fit from the moments of the rows: `mu` the mean, `cov` the sum over the rows of
-/// `(x - mu)(x - mu)^T`, `metric[n*n]` the quadratic error metric. Sets everything but
-/// `bits` and `step`. Returns the ridge the metric needed, 1e-6 of its mean diagonal
-/// when it is well conditioned; a metric from few queries can need 1e-4 or 1e-2.
+/// Fits the table from row moments: `mu` is the mean, and `cov` is the sum over rows of
+/// `(x - mu)(x - mu)^T`. `metric[n*n]` is the quadratic error metric. Sets everything but `bits`
+/// and `step`. Returns the ridge the metric needed: 1e-6 of its mean diagonal for a
+/// well-conditioned metric. A metric from few queries can need 1e-4 or 1e-2.
 pub(crate) fn fit_cov(
     t: &mut Table,
     mu: &[f32],
@@ -590,7 +590,7 @@ pub(crate) fn fit(
 }
 
 /// Same as [`fit`], optionally assigning a uniform bit width (`fit_bits_uniform`) to every
-/// component when `uniform_bits` is `true` so SIMD/warp decoders can take the zero-shuffle
+/// component with `uniform_bits` set to `true`. Then SIMD/warp decoders can take the zero-shuffle
 /// uniform fast path.
 pub(crate) fn fit_with_uniform(
     t: &mut Table,

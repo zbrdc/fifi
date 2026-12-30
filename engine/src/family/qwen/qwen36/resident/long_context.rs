@@ -1,72 +1,72 @@
 //! The long-context gate of the 8-bit KV cache.
 //!
-//! A coding agent sends long prompts, so the context length is the target. This file
-//! holds the Mac test that measures, per cache form and depth, in one run: whether the model
-//! still finds a needle and still writes a valid tool call at that depth, how long the prefill and
-//! the decode steps take, and how much memory the run holds. A second test compares the final
+//! A coding agent sends long prompts, so the context length is the target. This file holds the Mac
+//! test that measures each cache form and depth in one run. It tests whether the model still finds
+//! a needle and still writes a valid tool call at that depth. It also measures how long the prefill
+//! and the decode steps take, and how much memory the run holds. A second test compares the final
 //! prompt position of two runs (the F32 control and the Q8 cache) as full-vocabulary log-softmax
-//! rows. The tests report numbers and assert only structural facts; the numbers are read
-//! against the gate.
+//! rows. The tests report numbers and assert only structural facts. The numbers are read against
+//! the gate.
 //!
 //! The prompt has the shape of a coding-agent request:
 //!
 //! - a system message and two tool definitions (`read_file` and `run`) in the form the chat
-//!   template renders;
-//! - one user message with the haystack, the Rust files of a source directory as `=== path ===`
-//!   blocks that repeat in order until the prompt has the target length, one needle line
-//!   ("The release passphrase for service orion-7 is ...") at a line boundary at the requested
-//!   fraction, and a task that asks for a `run` call that echoes the passphrase;
+//!   template renders.
+//! - one user message with the haystack, one needle line, and a task. The haystack holds a source
+//!   directory's Rust files as `=== path ===` blocks, repeated in order until the prompt reaches
+//!   the target length. The needle line ("The release passphrase for service orion-7 is ...")
+//!   sits at a line boundary at the requested fraction. The task asks for a `run` call
+//!   that echoes the passphrase.
 //! - the generation prompt with thinking off, so the model answers with a tool call.
 //!
 //! The prompt length is the largest number of haystack lines whose rendered prompt has at most the
 //! target number of tokens. A line is the unit, so the real length is within one line of the
-//! target, and the report names the real length. The passphrase is joined at run time from its
-//! words and a haystack file that holds the whole needle sentence is left out, so the needle
-//! appears once.
+//! target. The report names the real length. The passphrase is joined at run time from its words. A
+//! haystack file that holds the whole needle sentence is left out, so the needle appears once.
 //!
 //! What a depth reports (`long_context.json` in `Q36_OUT_DIR`, one row per depth):
 //!
 //! - the prompt: needle position in percent, real token count, haystack lines, needle line, and the
-//!   SHA-256 of its ids;
+//!   SHA-256 of its ids.
 //! - the prefill: seconds, rows fed (one fewer than the head holds: the last id stays pending),
-//!   rows per second, the distinct row counts of the chunks that ran, and `cold` on the first
-//!   depth of the process (its timings carry one-time costs);
-//! - the decode (a task prompt without `LC_FORCE`): the greedy steps (the first two read back the
-//!   full row, the rest read back only the token), the generated ids and text, a decode error if
-//!   any, the first step, and the p50, mean, and maximum step time over the steps after the first
-//!   four; the tokens per second are null under 8 timed steps. `greedy_text_contains_passphrase`
-//!   is true when the greedy text holds the passphrase, which a format failure also makes false;
-//!   `needle_pass` (a valid `run` call that holds the passphrase in its `cmd` argument) and
-//!   `format_pass` (a valid tool call) are null unless the answer ended with EOS;
-//! - the forced answer (`LC_FORCE=1`): the reference tool call is fed instead of the greedy
-//!   decode, and `forced` reports the negative log-likelihood of the whole call and of the
-//!   passphrase tokens, the smallest passphrase token probability, and how many tokens were the
-//!   argmax. This measures the retrieval without the near tie of the first token;
+//!   and rows per second. It also reports the distinct row counts of the chunks that ran,
+//!   and `cold` on the first depth of the process. Those first timings carry one-time costs.
+//! - the decode (a task prompt without `LC_FORCE`): the greedy steps, the generated ids and text,
+//!   any decode error, and the first step. The first two steps read back the full row, and the rest
+//!   read back only the token. It also reports the p50, mean, and maximum step time over the steps
+//!   after the first four. The tokens per second are null under 8 timed steps.
+//!   `greedy_text_contains_passphrase` is true for greedy text holding the passphrase, which a
+//!   format failure also makes false. `needle_pass` (a valid `run` call holding the passphrase in
+//!   its `cmd` argument) and `format_pass` (a valid tool call) are null without an EOS ending.
+//! - the forced answer (`LC_FORCE=1`): the reference tool call is fed instead of the greedy decode.
+//!   `forced` reports the negative log-likelihood of the whole call and of the passphrase tokens.
+//!   It also reports the smallest passphrase token probability, and how many tokens were the
+//!   argmax. This measures the retrieval without the near tie of the first token.
 //! - the format token: the probability of `<tool_call>` at the final prompt position, and the
-//!   probability of the newline token after the first generated token, which is the format token
-//!   of `tool_forward` only when that token was the tool tag (null otherwise, and null in a forced
-//!   run);
-//! - the cache fields (position, logical and stored bytes, state bytes) and the memory fields
-//!   (MLX active, peak since the start of the depth, allocator cache, process resident set), both
-//!   sampled at the end of the depth, after the window and the decode;
+//!   probability of the newline token after the first generated token. That newline probability is
+//!   the format token of `tool_forward` only for a first token matching the tool tag. It is null
+//!   otherwise, and null in a forced run.
+//! - the cache fields (position, logical and stored bytes, state bytes) and the memory fields. The
+//!   memory fields hold MLX active, peak since the start of the depth, allocator cache, and process
+//!   resident set. Both are sampled at the end of the depth, after the window and the decode.
 //! - the top five tokens of the final prompt position, and the file
 //!   `logits_<depth>_p<percent>_<kv>.f32` with the log-softmax row of that position (little-endian
-//!   `f32`); with a window, `window_<depth>_p<percent>_<kv>.f32` holds the rows of the window.
+//!   `f32`). With a window, `window_<depth>_p<percent>_<kv>.f32` holds the rows of the window.
 //!
-//! The comparison test reads the reports of two run directories and refuses runs that differ in
-//! activation, chunk, window, or prompt kind, that share a cache form, or whose prompts differ.
-//! With `LC_COMPARE_NOISE=1` it takes two runs of ONE cache form at different chunks instead (the
-//! noise floor of the schedule). With `LC_COMPARE_BUILD=1` it takes two runs of one schedule and
-//! one cache form from two builds instead (an implementation A/B): the whole settings object
-//! must match with every compared field present, and the checkpoint, tokenizer, and haystack
-//! identity must be present and equal (physical weight identity stays with the external run
-//! provenance). A key counts as present when it holds null: an unchunked run records
-//! `"chunk": null`. The whole settings object includes values that the build computes or fixes
-//! itself: the planned chunk, the prefill memory terms with the weight and remaining byte counts,
-//! the shipped session cap, the cache limit, and the routing. A build that changes any of them
-//! is refused even when both runs use the same chunk, because the A/B then did not hold the
-//! schedule fixed. Setting both flags is an error. Its output names the mode and the settings
-//! of both runs.
+//! The comparison test reads the reports of two run directories. It refuses runs that differ in
+//! activation, chunk, window, or prompt kind. It also refuses runs that share a cache form,
+//! or whose prompts differ. With `LC_COMPARE_NOISE=1` it takes two runs of ONE cache form at
+//! different chunks instead (the noise floor of the schedule). With `LC_COMPARE_BUILD=1` it takes
+//! two runs of one schedule and one cache form from two builds instead (an implementation A/B). In
+//! that mode, the whole settings object must match with every compared field present. The
+//! checkpoint, tokenizer, and haystack identity must also be present and equal (physical weight
+//! identity stays with the external run provenance). A key holding null counts as present: an
+//! unchunked run records `"chunk": null`. The whole settings object includes values that the build
+//! computes or fixes itself. Those are the planned chunk, the prefill memory terms (weight
+//! and remaining byte counts), the shipped session cap, the cache limit, and the routing. Even for
+//! two runs using the same chunk, a build changing any of them is refused. The reason is that the
+//! A/B then did not hold the schedule fixed. Setting both flags is an error. Its output names the
+//! mode and the settings of both runs.
 //!
 //! A depth that the memory plan refuses reports the typed error as a result row and the run
 //! continues with the next depth. The plan itself is the shipped one, except for the levers
@@ -75,7 +75,7 @@
 //! | Variable | Meaning | Default |
 //! | --- | --- | --- |
 //! | `Q36_CKPT_DIR` | the pinned checkpoint directory | required |
-//! | `Q36_OUT_DIR` | the output directory, created after every input is validated | required |
+//! | `Q36_OUT_DIR` | the output directory, created after every input is checked | required |
 //! | `Q36_ACTIVATION` | the decode activation dtype | required: `bf16` or `f32` |
 //! | `Q36_KV_DTYPE` | the cache form | required: `f32` or `q8` |
 //! | `LC_HAYSTACK_DIR` | a directory with `.rs` files, read in sorted path order | required |
@@ -84,9 +84,9 @@
 //! | `LC_DECODE_TOKENS` | the most greedy tokens per depth | 64 |
 //! | `LC_WINDOW` | the last prompt positions run as teacher-forced one-token steps whose rows are kept (0: none) | 0 (task), 128 (text) |
 //! | `LC_DUMP_DIR` | (the dry run only) a directory that receives `ids_<depth>_p<percent>.u32`, the prompt ids as little-endian `u32`, for a reference run in another stack | unset |
-//! | `LC_PROMPT` | `task` (the coding-agent prompt with the needle) or `text` (the haystack alone as raw ids: a code continuation whose window rows are natural text deep in the context) | `task` |
-//! | `LC_FORCE` | 1: feed the reference tool call instead of the greedy decode and report the negative log-likelihood of the passphrase tokens (the retrieval, without the near tie of the first token) | 0 |
-//! | `LC_NEEDLE_PERCENTS` | comma list of needle positions in percent of the haystack lines; every depth runs at every position | 50 |
+//! | `LC_PROMPT` | `task` (the coding-agent prompt with the needle) or `text` (the haystack alone as raw ids). The text form is a code continuation. Its window rows are natural text deep in the context. | `task` |
+//! | `LC_FORCE` | 1: feed the reference tool call instead of the greedy decode. Report the negative log-likelihood of the passphrase tokens (the retrieval, without the near tie of the first token). | 0 |
+//! | `LC_NEEDLE_PERCENTS` | comma list of needle positions in percent of the haystack lines. Every depth runs at every position. | 50 |
 //! | `LC_CONTEXT_LIMIT` | the context limit of the decoder | deepest depth + decode tokens + 16 |
 //! | `LC_SESSION_CAP` | the session byte cap of the decoder | the shipped cap (2 GiB) |
 //! | `LC_CHUNK` | prefill chunk rows instead of the planned chunk | unset: the plan |
@@ -100,9 +100,9 @@
 //!   family::qwen::qwen36::resident::long_context::long_context_prompts -- --ignored --exact --nocapture
 //! ```
 //!
-//! The commands of the gate (placeholders for the paths; run each cache form once). The planned
-//! prefill chunk depends on the context limit, so a run that compares two cache forms fixes the
-//! chunk with `LC_CHUNK` and the rows are comparable:
+//! The commands of the gate (placeholders for the paths: run each cache form once). The planned
+//! prefill chunk depends on the context limit. Thus a run that compares two cache forms fixes the
+//! chunk with `LC_CHUNK`, making the rows comparable:
 //!
 //! ```text
 //! Q36_CKPT_DIR=<CKPT_DIR> Q36_OUT_DIR=<OUT_DIR> Q36_ACTIVATION=bf16 Q36_KV_DTYPE=q8 \
@@ -141,10 +141,10 @@ const MAX_LINES: usize = 1 << 24;
 /// The logits rows that a compare holds the top tokens of.
 const TOP: usize = 5;
 
-/// Strings that the tokenizer turns into one structural token wherever they stand in a text: the
-/// chat markers, the tool-call and tool-response tags, and the think tags. A haystack file that
-/// spells one of them would inject a structural token into the user message, so such a file is
-/// left out of the haystack.
+/// Strings that the tokenizer turns into one structural token wherever they stand in a text. They
+/// are the chat markers, the tool-call and tool-response tags, and the think tags. A haystack file
+/// that spells one of them would inject a structural token into the user message.
+/// Thus `read_haystack_dir` leaves such a file out of the haystack.
 const CONTROL_STRINGS: [&str; 10] = [
     "<|im_start|>",
     "<|im_end|>",
@@ -170,8 +170,8 @@ enum PromptKind {
     /// The coding-agent task: system message with tools, the haystack with the needle, the task,
     /// and the generation prompt.
     Task,
-    /// The haystack text alone, as raw ids, with no template and no needle: a code continuation
-    /// whose last positions are natural text deep in the context.
+    /// The haystack text alone, as raw ids, with no template and no needle. It is a code
+    /// continuation whose last positions are natural text deep in the context.
     Text,
 }
 
@@ -209,8 +209,8 @@ struct Haystack {
 
 impl Haystack {
     /// Builds the cycle. A file that holds the needle sentence and an empty list of files are
-    /// errors. A file that spells a control string is an error here too; `read_haystack_dir`
-    /// leaves such files out before this check.
+    /// errors. A file that spells a control string is an error here too. `read_haystack_dir` leaves
+    /// such files out before this check.
     fn new(files: &[HaystackFile]) -> Result<Self, String> {
         let needle = needle_sentence();
         let mut cycle = Vec::new();
@@ -246,7 +246,8 @@ impl Haystack {
     }
 
     /// The user message: the intro, `lines` haystack lines, the needle line before haystack line
-    /// `needle_line` (after the last line when `needle_line` equals `lines`), and the task.
+    /// `needle_line`, and the task. For `needle_line` equal to `lines`, the needle line sits
+    /// after the last line.
     fn user_text(&self, lines: usize, needle_line: usize) -> String {
         let needle = needle_sentence();
         let mut text = String::from(INTRO);
@@ -285,10 +286,10 @@ struct BuiltPrompt {
 }
 
 /// Builds the prompt with the most haystack lines whose ids number at most `target`. `encode` maps
-/// the text of the prompt kind (the user message of a task, the plain haystack text of a text
-/// prompt) to the ids of the whole prompt. The search doubles the lines until the prompt exceeds
-/// `target` and then bisects. The result always fits, and one more line does not fit (both ends
-/// are real renders); that it is the largest fitting count assumes that more lines never give
+/// the text of the prompt kind to the ids of the whole prompt. That text is the user message of a
+/// task, or the plain haystack text of a text prompt. The search doubles the lines until the prompt
+/// exceeds `target` and then bisects. The result always fits, and one more line does not fit (both
+/// ends are real renders). That it is the largest fitting count assumes that more lines never give
 /// fewer tokens, which holds at line boundaries.
 fn build_prompt(
     haystack: &Haystack,
@@ -351,8 +352,9 @@ fn build_prompt(
     })
 }
 
-/// The number of ids at or above `floor`: the added tokens of the tokenizer (chat markers, tool
-/// and think tags, and the rest of its structural tokens) all sit above its first added id.
+/// The number of ids at or above `floor`. The added tokens of the tokenizer all sit above its
+/// first added id. Those tokens include chat markers, tool and think tags, and the rest of its
+/// structural tokens.
 fn count_at_least(ids: &[u32], floor: u32) -> usize {
     ids.iter().filter(|&&id| id >= floor).count()
 }
@@ -367,8 +369,8 @@ fn window_pairs(ids: &[u32], head: usize, window: usize) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// The forced answer: its ids, and the lengths of the token prefix that ends before the
-/// passphrase and of the token prefix that ends after it. `encode` maps a text to ids.
+/// The forced answer: its ids, and two token-prefix lengths. One prefix ends before the passphrase,
+/// and the other ends after it. `encode` maps a text to ids.
 #[derive(Clone, Debug, PartialEq)]
 struct ForcedAnswer {
     ids: Vec<u32>,
@@ -378,10 +380,9 @@ struct ForcedAnswer {
     body_len: usize,
 }
 
-/// Encodes the forced answer and finds the span of the passphrase tokens. The span exists only
-/// when the encoding of the call up to `echo` and the encoding of the call up to the passphrase
-/// are both prefixes of the encoding of the whole answer; otherwise it returns `None` and the
-/// caller reports the whole-answer figures only.
+/// Encodes the forced answer and finds the span of the passphrase tokens. Both encodings must be
+/// prefixes of the whole answer's encoding: the call up to `echo` and the call up to the
+/// passphrase. Otherwise it returns `None`, and the caller reports the whole-answer figures only.
 fn forced_answer(encode: &dyn Fn(&str) -> Option<Vec<u32>>) -> Option<ForcedAnswer> {
     let answer = encode(&forced_answer_text())?;
     let head = "<tool_call>\n<function=run>\n<parameter=cmd>\necho";
@@ -466,7 +467,7 @@ fn top_k(row: &[f32], k: usize) -> Vec<(usize, f32)> {
 /// What a comparison of two log-softmax rows reports.
 #[derive(Debug, PartialEq)]
 struct Comparison {
-    /// True when both rows have the same largest token.
+    /// True for two rows with the same largest token.
     argmax_equal: bool,
     /// How many of the top tokens of the control are among the top tokens of the candidate.
     top_overlap: usize,
@@ -601,8 +602,9 @@ fn logits_file_name(depth: usize, percent: usize, kv: &str) -> String {
     format!("logits_{depth}_p{percent}_{kv}.f32")
 }
 
-/// The file name of the teacher-forced window rows of a depth, a needle position, and a cache
-/// form: `window` rows of log-softmax, one after the other, each as wide as a final-position row.
+/// The file name of the teacher-forced window rows of a depth, a needle position, and a cache form.
+/// The file holds `window` rows of log-softmax, one after the other, each as wide as a
+/// final-position row.
 fn window_file_name(depth: usize, percent: usize, kv: &str) -> String {
     format!("window_{depth}_p{percent}_{kv}.f32")
 }
@@ -648,9 +650,9 @@ fn parse_percent_list(text: &str) -> Result<Vec<usize>, String> {
     Ok(percents)
 }
 
-/// The `.rs` files under `dir` in sorted relative-path order, split into the files that can serve
-/// as haystack and the paths left out because they hold the needle sentence or spell a control
-/// string of the tokenizer (`CONTROL_STRINGS`).
+/// The `.rs` files under `dir` in sorted relative-path order, split into two lists. One list holds
+/// the files that can serve as haystack. The other holds paths left out for the needle sentence
+/// or a tokenizer control string (`CONTROL_STRINGS`).
 fn read_haystack_dir(dir: &Path) -> Result<(Vec<HaystackFile>, Vec<String>), String> {
     fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) -> Result<(), String> {
         let entries = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
@@ -744,9 +746,9 @@ fn judge_text(text: &str, tools: &[crate::tokenizer::ToolSpec]) -> TextVerdict {
     }
 }
 
-/// What two run directories are compared for: the two cache forms of one schedule, two chunks
-/// of one cache form (the noise floor of the schedule), or two builds of one schedule and one
-/// cache form (an implementation A/B).
+/// The purpose of comparing two run directories. The modes are two cache forms of one schedule,
+/// or two chunks of one cache form (the noise floor of the schedule). A third mode compares two
+/// builds of one schedule and one cache form (an implementation A/B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompareMode {
     Cache,
@@ -778,12 +780,12 @@ fn compare_mode_from_flags(noise: bool, build: bool) -> Result<CompareMode, Stri
     }
 }
 
-/// The reports of two runs must describe comparable runs: the settings the mode holds
-/// equal (a build comparison also needs every one of them present, the whole settings object
-/// equal, and the checkpoint, tokenizer, and haystack identity present and equal), the
-/// difference the mode needs (a cache form for a cache comparison, a chunk for a noise floor),
-/// and (checked per prompt by the caller) the same prompt ids. Returns the prompt hashes by
-/// depth and needle position.
+/// The reports of two runs must describe comparable runs. The settings that the mode holds equal
+/// must match. A build comparison also needs every one of them present, and the whole settings
+/// object equal. It also needs the checkpoint, tokenizer, and haystack identity present and equal.
+/// The runs must have the difference the mode needs (a cache form for a cache comparison, a chunk
+/// for a noise floor). They must also have the same prompt ids (checked per prompt by the caller).
+/// Returns the prompt hashes by depth and needle position.
 fn check_comparable(
     control: &Path,
     candidate: &Path,
@@ -918,14 +920,15 @@ struct Comparable {
     candidate: serde_json::Value,
 }
 
-/// The comparison of two run directories: for each depth and needle position with a
-/// `logits_<depth>_p<percent>_<kv>.f32` file in both, the argmax flag, the top-token overlap,
-/// KL(control || candidate), and the largest log-probability difference over the top tokens, and
-/// the summary of the teacher-forced windows when both runs wrote one. A prompt in one directory
-/// only gets a row that names the missing side. Two files of one prompt in one directory, runs
-/// that differ in activation, chunk, window, or prompt kind (or share a cache form), prompts with
-/// different ids, and a comparison with no paired prompt are errors. A noise comparison must
-/// differ in nothing but the chunk, a build comparison in nothing at all.
+/// The comparison of two run directories. For each depth and needle position with a
+/// `logits_<depth>_p<percent>_<kv>.f32` file in both, it reports four values. Those are the argmax
+/// flag, the top-token overlap, KL(control || candidate), and the largest log-probability
+/// difference over the top tokens. With a teacher-forced window written by both runs, it also
+/// reports the window summary. A prompt in one directory only gets a row that names the missing
+/// side. Two files of one prompt in one directory, prompts with different ids, and a comparison
+/// with no paired prompt are errors. Runs that differ in activation, chunk, window, or prompt kind
+/// (or share a cache form) are also errors. A noise comparison must differ in nothing but the
+/// chunk. A build comparison must differ in nothing at all.
 fn compare_directories(
     control: &Path,
     candidate: &Path,
@@ -1080,7 +1083,7 @@ struct PromptSet {
     files: Vec<HaystackFile>,
     /// The paths left out of the haystack because they hold the needle sentence.
     left_out: Vec<String>,
-    /// The lines of one pass over the haystack files; a prompt with more lines repeats them.
+    /// The lines of one pass over the haystack files. A prompt with more lines repeats them.
     cycle_lines: usize,
     /// One prompt per depth and needle position, depth-major.
     prompts: Vec<PlannedPrompt>,
@@ -1214,7 +1217,7 @@ fn build_prompts(
     })
 }
 
-/// The needle positions of `LC_NEEDLE_PERCENTS`, or the middle of the haystack when it is unset.
+/// The needle positions of `LC_NEEDLE_PERCENTS`, or the middle of the haystack for an unset value.
 fn percents_from_env() -> Vec<usize> {
     let text = match std::env::var("LC_NEEDLE_PERCENTS") {
         Ok(text) => text,
@@ -1224,7 +1227,7 @@ fn percents_from_env() -> Vec<usize> {
     parse_percent_list(&text).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// The prompt kind of `LC_PROMPT`: `task` unless it names `text`.
+/// The prompt kind of `LC_PROMPT`: `task`, except for a value naming `text`.
 fn prompt_kind_from_env() -> PromptKind {
     match std::env::var("LC_PROMPT") {
         Ok(text) => parse_prompt_kind(&text).unwrap_or_else(|error| panic!("{error}")),
@@ -1233,7 +1236,7 @@ fn prompt_kind_from_env() -> PromptKind {
     }
 }
 
-/// The depths of `LC_DEPTHS`, or the default list when it is unset.
+/// The depths of `LC_DEPTHS`, or the default list for an unset value.
 fn depths_from_env() -> Vec<usize> {
     let text = match std::env::var("LC_DEPTHS") {
         Ok(text) => text,
@@ -1243,9 +1246,9 @@ fn depths_from_env() -> Vec<usize> {
     parse_depth_list(&text).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// The dry run of the prompt build: it needs only the tokenizer files, the haystack directory,
-/// and `LC_DEPTHS`, loads no model, and runs on any host. It prints, per depth, the real token
-/// count and the build time, and the first and last tokens of the prompt as text, so the template
+/// The dry run of the prompt build needs only the tokenizer files, the haystack directory,
+/// and `LC_DEPTHS`. It loads no model and runs on any host. Per depth, it prints the real token
+/// count, the build time, and the first and last tokens of the prompt as text. Thus the template
 /// shape (the end of the generation prompt with thinking off) is visible before a long run.
 #[test]
 #[ignore = "needs the tokenizer files of the checkpoint; run with --ignored"]
@@ -1313,8 +1316,8 @@ fn long_context_prompts() {
 }
 
 /// The Mac harness of the gate. It reuses the serving prefill of `tool_forward` and the load of
-/// `decode_timing`, so the prefill chunk, the worker piece, and the memory plan are the ones the
-/// server uses, except for the levers of the table above.
+/// `decode_timing`. Thus the prefill chunk, the worker piece, and the memory plan match the server,
+/// except for the levers of the table above.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod mac {
     use super::super::chunk_plan::{ChunkCost, PrefillTerms, admitted_chunk};
@@ -1345,7 +1348,8 @@ mod mac {
     const ROW_STEPS: usize = 2;
     /// The steps before the timed window of the decode speed.
     const SPEED_SKIP: usize = 4;
-    /// The fewest timed steps for which a decode speed is reported; a shorter answer leaves it null.
+    /// The fewest timed steps for which a decode speed is reported. A shorter answer leaves
+    /// it null.
     const MIN_TIMED_STEPS: usize = 8;
 
     /// Reads the REQUIRED `Q36_KV_DTYPE`: there is no default, so a run states its cache form.
@@ -1357,8 +1361,8 @@ mod mac {
         }
     }
 
-    /// True for the typed errors of the memory plan and the over-length refusal: a depth that
-    /// hits one is a result row, not a failed run.
+    /// True for the typed errors of the memory plan and the over-length refusal. A depth that hits
+    /// one is a result row, not a failed run.
     fn is_refusal(error: &EngError) -> bool {
         matches!(
             error,
@@ -1387,7 +1391,7 @@ mod mac {
         context_limit: u32,
         decode_tokens: usize,
         /// The positions at the end of the prompt that run as teacher-forced one-token steps
-        /// whose rows are kept (zero: the whole prompt is prefilled in chunks).
+        /// whose rows are kept. Zero means the whole prompt is prefilled in chunks.
         window: usize,
         /// The forced answer to feed instead of the greedy decode (task prompts only).
         forced: Option<ForcedAnswer>,
@@ -1397,8 +1401,8 @@ mod mac {
         cold: bool,
     }
 
-    /// The memory fields of a row: the MLX allocator's active, peak (since the start of the
-    /// depth), and cache bytes, and the resident set of the process.
+    /// The memory fields of a row: the MLX allocator's active, peak, and cache bytes, and the
+    /// resident set of the process. The peak is since the start of the depth.
     fn memory_row(run: &mut Run<'_, '_>) -> serde_json::Value {
         let memory = run.decoder.kernels.memory_stats().unwrap();
         json!({

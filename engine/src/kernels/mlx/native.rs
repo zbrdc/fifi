@@ -24,10 +24,10 @@ use std::{marker::PhantomData, rc::Rc};
 mod attention;
 #[cfg(test)]
 pub(crate) mod attn_dispatch;
-/// The `mlx_compile` seam: the compiled DeltaNet and device-routed MoE decode steps behind
-/// `qwen36.compile`, the test-only gated-delta probe, and the teardown clear of the calling
-/// thread's MLX compile cache (the cache is thread-local; the per-adapter program registry lives
-/// in `State`).
+/// The `mlx_compile` seam. It holds the compiled DeltaNet and device-routed MoE decode steps behind
+/// `qwen36.compile`, plus the test-only gated-delta probe. It also holds the teardown clear of the
+/// calling thread's MLX compile cache. That cache is thread-local. The per-adapter program registry
+/// lives in `State`.
 pub(crate) mod compile;
 mod ffi;
 mod guard;
@@ -72,8 +72,8 @@ pub(crate) fn compiled_delta_rows_cleanup_count() -> u64 {
     unsafe { ffi::mlx_compile_delta_rows_cleanup_count() }
 }
 
-/// Per-operation-label build counts from `produce` (test builds only; the
-/// label-map instrumentation exists for the qualification label report).
+/// Per-operation-label build counts from `produce` (test builds only). The label-map
+/// instrumentation exists for the qualification label report.
 #[cfg(all(test, feature = "native-fault-qualification"))]
 pub(crate) fn resident_ops_labels() -> Vec<(&'static str, u64)> {
     let counts = resident_ops::operation_label_counts();
@@ -102,8 +102,8 @@ pub(super) fn float_flash_staging_bytes(dtype: Dtype, d: u32) -> u64 {
 /// The adapter state behind one `Context`.
 ///
 /// Field order is drop order. The retire core drops first, so retired arrays free before the stream
-/// and the device. Pending work drops next, and the lease drops after the stream and the device.
-/// At most one pending field holds work, because each method checks readiness first.
+/// and the device. Pending work drops next, and the lease drops after the stream and the device. At
+/// most one pending field holds work, because each method tests readiness first.
 struct State {
     retire: Rc<RetireCore>,
     pending_host: Option<host::HostWork>,
@@ -119,10 +119,10 @@ struct State {
     /// `Context::allow_bf16` sets it, so a caller that never calls it rejects BF16 exactly as before.
     allow_bf16: bool,
     max_threadgroup_memory: u64,
-    /// The compiled-program registry of THIS adapter context: the MLX compile cache is
-    /// thread-local and dies with its thread, so the registry lives and dies with the adapter.
-    /// The compile seam admits every cache key here before any native call; a sixth distinct key
-    /// of one adapter is a non-terminal `BadRequest`.
+    /// The compiled-program registry of THIS adapter context. The MLX compile cache is thread-local
+    /// and dies with its thread, so the registry lives and dies with the adapter. The compile seam
+    /// admits every cache key here before any native call. A sixth distinct key of one adapter is a
+    /// non-terminal `BadRequest`.
     programs: crate::kernels::compile_key::ProgramRegistry,
 }
 
@@ -165,7 +165,7 @@ mod live_contexts {
         LIVE.with(|live| live.set(live.get() + 1));
     }
 
-    /// Records one context gone; true when it was the last one of the thread.
+    /// Records one context gone. Returns true for the last context of the thread.
     pub(super) fn leave() -> bool {
         LIVE.with(|live| {
             let left = live.get().saturating_sub(1);

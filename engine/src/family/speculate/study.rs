@@ -1,19 +1,20 @@
 //! Host side of the offline MTP acceptance study (test-only, no device).
 //!
 //! The study runs the target greedily and records, at every pending position `m`, the chain of
-//! drafts the head proposes. This module scores such a trace the way a serving loop would: a
-//! window for pending token `s_m` feeds `1 + k` rows, draws `s_{m+1}..`, keeps drafts while they
-//! equal the draw (`accept_run`), and the next window starts at the last committed token. Every
-//! window costs its full `k + 1` rows, whatever the recorded stream does after it, so no recorded
-//! future length shortens a draft or a window; a stream that stopped early ends the window at the
-//! stop token exactly as `accept_run` does. A window with no chain, or a chain shorter than `k`,
-//! is an error: it is never read as a window with fewer drafts.
+//! drafts the head proposes. This module scores such a trace the way a serving loop would. A window
+//! for pending token `s_m` feeds `1 + k` rows, draws `s_{m+1}..`, and keeps drafts while they equal
+//! the draw (`accept_run`). The next window starts at the last committed token. Every window costs
+//! its full `k + 1` rows, whatever the recorded stream does after it. Thus no recorded future
+//! length shortens a draft or a window. A stream that stopped early ends the window at the stop
+//! token exactly as `accept_run` does. A window with no chain, or a chain shorter than `k`, is an
+//! error: it is never read as a window with fewer drafts.
 //!
 //! The decision rule is fixed in the protocol: `speedup = E[accepted + 1] / (W(k + 1) + H(k))`
-//! against the 1.15 benchmark, with `H(k)` the cost of drafting the k-token chain. A window and head
-//! cost whose ceiling `(k + 1) / (W + H)` is below the benchmark is marked infeasible instead of being
-//! given an acceptance above 100 percent. The Python collector in `qualification/mtp-acceptance/`
-//! scores the same traces; its trace tests use the same hand-made vector as `golden()` below.
+//! against the 1.15 benchmark, with `H(k)` the cost of drafting the k-token chain. A window
+//! and head cost whose ceiling `(k + 1) / (W + H)` is below the benchmark is marked infeasible
+//! instead of being given an acceptance above 100 percent. The Python collector in
+//! `qualification/mtp-acceptance/` scores the same traces. Its trace tests use the same hand-made
+//! vector as `golden()` below.
 
 use super::accept::accept_run;
 use crate::EngError;
@@ -24,8 +25,8 @@ pub(crate) const GATE: f64 = 1.15;
 
 /// The target's greedy stream and the head's chains over it.
 pub(crate) struct Trace<'a> {
-    /// Tokens `s_0 ..` the target drew. Holds at least `scored + max_k + 1` tokens unless it ends
-    /// with a stop token.
+    /// Tokens `s_0 ..` the target drew. Holds at least `scored + max_k + 1` tokens, or ends with a
+    /// stop token.
     pub(crate) stream: &'a [u32],
     /// `chains[m][j - 1]` is the head's draft for `s_{m + j}`, with `s_m` pending. Every scored
     /// position needs a chain of at least `k` drafts.
@@ -43,7 +44,7 @@ pub(crate) struct WindowOutcome {
     pub(crate) committed: usize,
 }
 
-/// The first `k` drafts of the chain at `pending`, or an error when there is no such chain.
+/// The first `k` drafts of the chain at `pending`, or an error for a missing chain.
 fn chain_of<'a>(trace: &Trace<'a>, pending: usize, k: usize) -> Result<&'a [u32], EngError> {
     match trace.chains.get(pending) {
         Some(chain) if chain.len() >= k => Ok(&chain[..k]),
@@ -94,7 +95,7 @@ pub(crate) fn mean_tokens(windows: &[WindowOutcome]) -> f64 {
 }
 
 /// `E[accepted + 1] / (W(k + 1) + H(k))`: all costs in solo decode steps. `H(k)` is the cost of
-/// drafting the whole k-token chain (`k * c_head` when every chained step costs the same).
+/// drafting the whole k-token chain (`k * c_head` for equal chained-step costs).
 pub(crate) fn speedup(mean_tokens: f64, window_cost: f64, draft_cost: f64) -> f64 {
     mean_tokens / (window_cost + draft_cost)
 }

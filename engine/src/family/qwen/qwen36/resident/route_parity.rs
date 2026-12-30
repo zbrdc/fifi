@@ -2,35 +2,35 @@
 //!
 //! Two ignored tests run on the Mac with the qualification counters.
 //!
-//! 1. `device_routing_picks_the_host_experts_on_the_real_checkpoint` runs the 5-token prompt of the
-//!    frozen host-reference evidence and 31 greedy steps twice in `Record` mode: once with host
-//!    routing and once with device routing, on the same tokens. It requires equal expert ids (rank
-//!    order) in every layer of every step, equal tokens, and logits with cosine at least 0.99999 in
-//!    the `f32` control. It also measures the synchronizations of each mode, and the forced retire
-//!    flushes of the device run.
-//!    The ids of an exact tie are equal too, because both rules take the lower index first. A
-//!    difference at an exact tie is a failure of the gate.
+//! 1. `device_routing_picks_the_host_experts_on_the_real_checkpoint` runs in `Record` mode twice on
+//!    the same tokens. It runs the 5-token prompt of the frozen host-reference evidence and 31
+//!    greedy steps, once with host routing and once with device routing. It requires equal expert
+//!    ids (rank order) in every layer of every step. It also requires equal tokens, and logits with
+//!    cosine at least 0.99999 in the `f32` control. It also measures the synchronizations of each
+//!    mode, and the forced retire flushes of the device run. The ids of an exact tie are equal too,
+//!    because both rules take the lower index first. A difference at an exact tie is a failure of
+//!    the gate.
 //!
-//!    The id rule follows the activation dtype. In the `f32` control the rule above is exact and
-//!    unchanged. In BF16 the two routings rank the SAME probability node but renormalize the
-//!    selected gates with different F32 summation orders, so their residual streams diverge in the
-//!    last BF16 bit after the first layer and near-tied experts can swap rank or exchange the last
-//!    expert of the top 8. The rule (`route::compare_top_k`): a set difference or a rank swap
-//!    passes only when the host-row probability gap to the nearest exchanged (or swapped) expert is
-//!    <= `BF16_TIE_EPSILON` (5e-3, an absolute probability gap); a missing exchange partner is a
-//!    fault; ties at exactly equal probability must agree with the lower index; any other
-//!    difference fails. The report prints the absolute and relative gap distributions of the
-//!    mismatching cells. The co-conditions of the BF16 run: no cell differs at layers 0 to 2 of
-//!    step 0 (`route::origin_fault`, the summation-order origin), no differing cell has a gap
-//!    relative to max(p_a, p_b) above `BF16_RELATIVE_GAP_LIMIT` (`route::route_cell_deltas`), the
-//!    fraction of differing cells stays at or under `BF16_DIFFERING_FRACTION_LIMIT`, and the
-//!    absolute signed mean of the per-cell host-minus-device probability sums stays at or under
-//!    `BF16_SIGNED_MEAN_LIMIT`. Greedy ids equal in all 36 steps is a gate of both dtypes, and the
-//!    logits-cosine floor follows the dtype too: `MIN_COSINE` (0.99999) for `f32` and
-//!    `BF16_MIN_COSINE` (0.997) for BF16, or `BF16_COMPILED_MIN_COSINE` (0.995) for BF16 with the
-//!    compiled decode steps (`route::cosine_passes`), so a cosine under the floor of the run still
-//!    fails the gate. Every failed check is collected into the report's `failures` list before the
-//!    test fails.
+//!    The id rule follows the activation dtype. In the `f32` control the rule above is exact
+//!    and unchanged. In BF16 the two routings rank the SAME probability node but renormalize the
+//!    selected gates with different F32 summation orders. Thus their residual streams diverge in
+//!    the last BF16 bit after the first layer. As a result, near-tied experts can swap rank
+//!    or exchange the last expert of the top 8. The rule is `route::compare_top_k`. A set
+//!    difference or a rank swap passes only for a probability gap <= `BF16_TIE_EPSILON` (5e-3, an
+//!    absolute probability gap). The rule reads that gap on the host row to the nearest exchanged
+//!    (or swapped) expert. A missing exchange partner is a fault. Ties at exactly equal probability
+//!    must agree with the lower index. Any other difference fails. The report prints the absolute
+//!    and relative gap distributions of the mismatching cells. The BF16 run enforces these
+//!    co-conditions. No cell differs at layers 0 to 2 of step 0 (`route::origin_fault`, the
+//!    summation-order origin). No differing cell has a gap relative to max(p_a, p_b) above
+//!    `BF16_RELATIVE_GAP_LIMIT` (`route::route_cell_deltas`). The fraction of differing cells stays
+//!    at or under `BF16_DIFFERING_FRACTION_LIMIT`. The absolute signed mean of the per-cell
+//!    host-minus-device probability sums stays at or under `BF16_SIGNED_MEAN_LIMIT`. Greedy ids
+//!    equal in all 36 steps is a gate of both dtypes. The logits-cosine floor follows the dtype
+//!    too. It is `MIN_COSINE` (0.99999) for `f32` and `BF16_MIN_COSINE` (0.997) for BF16. For BF16
+//!    with the compiled decode steps (`route::cosine_passes`), it is `BF16_COMPILED_MIN_COSINE`
+//!    (0.995). A cosine under the floor of the run still fails the gate. The test collects every
+//!    failed check into the report's `failures` list before it fails.
 //! 2. `device_routing_speed_table` times greedy decoding after a 16-token prompt (and, on request,
 //!    after an 8,192-token prompt) with the prompt ids of the mlx-lm reference run.
 //!
@@ -47,12 +47,13 @@
 //! device routing only. Any other set value of `Q36_SPEED_8K` fails the test.
 //!
 //! `QWEN36_G2A_COMPILE=1` runs the DeltaNet and device-routed MoE decode steps of the device
-//! routing block through `mlx_compile`d closures in the activation dtype of `Q36_ACTIVATION` (the
-//! dtype is part of the compile cache key); host routing, the parity reference, never compiles.
-//! Both reports then carry the `compile` row (the switch value and the `compile_counters`: traces,
-//! cache hits, calls, per block the cache key and the seconds of the first calls) beside
-//! `mlx_peak`, the active and cache bytes, and the retired-byte peak. Run each test with and
-//! without the variable, in each activation dtype, and compare the rows.
+//! routing block through `mlx_compile`d closures. Those closures use the activation dtype of
+//! `Q36_ACTIVATION`, and the dtype is part of the compile cache key. Host routing, the parity
+//! reference, never compiles. Both reports then carry the `compile` row beside `mlx_peak`, the
+//! active and cache bytes, and the retired-byte peak. That row holds the switch value
+//! and `compile_counters`: traces, cache hits, calls, and per block the cache key and seconds of
+//! first calls. Run each test with and without the variable, in each activation dtype, and compare
+//! the rows.
 //!
 //! The speed test has four more knobs for profile runs. The defaults give the plain speed table.
 //! A set value outside the range fails the test.
@@ -65,7 +66,7 @@
 //! | `Q36_SPEED_GAP_MS` | 1 to 10,000 ms of idle time | none |
 //!
 //! `Q36_ACTIVATION` selects the decode activation dtype of the speed test through the product
-//! lever: unset or `f32` is the table above and is unchanged, `bf16` runs BF16 activations with the
+//! lever. Unset or `f32` keeps the table above unchanged. `bf16` runs BF16 activations with the
 //! stored BF16 scales and the converted norms. Every row and the report carry `activation_dtype`,
 //! and the decode rows carry the first 32 tokens. The routing test does not read it.
 //!
@@ -74,9 +75,9 @@
 //! idle during them, so a trace shows each phase as its own cluster of GPU work. The idle GPU can
 //! lower its clock, so a run with the gap is not a speed result.
 //!
-//! Both tests pin `config.json` and `model.safetensors.index.json` by SHA-256. The allocator peak
-//! and the retired-byte peak are reset at the start of every routing block and recorded per block,
-//! so the device run and the host run can be compared.
+//! Both tests pin `config.json` and `model.safetensors.index.json` by SHA-256. Each routing block
+//! resets the allocator peak and the retired-byte peak at its start. It records both peaks per
+//! block for comparison between the device run and the host run.
 
 use sha2::{Digest, Sha256};
 
@@ -108,10 +109,10 @@ const INDEX_SHA256: &str = "e359cd95565275b923fed8df019dd8e869d9af5dc4a621b4114a
 /// `BF16_MIN_COSINE` instead.
 const MIN_COSINE: f64 = 0.99999;
 /// The logits-cosine floor of the BF16 run of this gate. The same summation-order noise that moves
-/// the router probabilities moves the logits: the reference BF16 gate run saw a minimum cosine of
-/// 0.99864 over its 36 steps against the 0.99999 of the unchanged F32 control. 0.97 would sit on
-/// the observed minimum, so the floor is 0.997, with a 1.64e-3 margin under it, and a logits cosine
-/// under it still fails the gate (`route::cosine_passes`).
+/// the router probabilities moves the logits. In the reference BF16 gate run, the minimum cosine
+/// over 36 steps was 0.99864, against 0.99999 in the unchanged F32 control. 0.97 would sit on the
+/// observed minimum, so the floor is 0.997 with a 1.64e-3 margin under it. A logits cosine under
+/// that floor still fails the gate (`route::cosine_passes`).
 const BF16_MIN_COSINE: f64 = 0.997;
 /// The logits-cosine floor of the BF16 run with the compiled decode steps. Compile fuses the
 /// elementwise chains of the DeltaNet and MoE blocks, which is another valid BF16 rounding. The
@@ -120,33 +121,33 @@ const BF16_MIN_COSINE: f64 = 0.997;
 /// cosine under it still fails the gate.
 const BF16_COMPILED_MIN_COSINE: f64 = 0.995;
 /// The near-tie epsilon of the BF16 routing rule, an absolute probability gap. The two routings of
-/// one token renormalize their selected gates with different F32 summation orders (the host sums
-/// the top 8 sequentially in `route::weights_for`; the device reduces them as one graph node), so
-/// after the first layer their residual streams differ in the last BF16 bit and the router
-/// probabilities of near-tied experts move by up to the 2.55e-3 maximum of the 600 mismatching
-/// cells of 1,440 that the reference BF16 gate run saw (median 2.4e-4; greedy ids equal in all 36
-/// steps, so the swaps are that ULP noise and not a bug). The number 5e-3 is chosen above the
-/// observed maximum 2.55e-3 of 600 differing cells over 36 steps of a 5-token prompt, a thin
-/// sample; the epsilon is to be re-derived from the 922-token prompt run and the longer-decode run.
-/// Every observed near-tie passes it, and any differing cell with a gap above it fails the gate.
-/// The report prints the gap distribution of every mismatching cell, so each Mac run re-checks the
-/// split.
+/// one token renormalize their selected gates with different F32 summation orders. The host sums
+/// the top 8 sequentially in `route::weights_for`. The device reduces them as one graph node.
+/// Thus, after the first layer, their residual streams differ in the last BF16 bit. The router
+/// probabilities of near-tied experts move by up to 2.55e-3, the maximum across 600 mismatching
+/// cells of 1,440 in the reference BF16 gate run. The median was 2.4e-4, and greedy ids were equal
+/// in all 36 steps. So those swaps are that ULP noise and not a bug. The number 5e-3 is chosen
+/// above the observed maximum 2.55e-3 of 600 differing cells over 36 steps of a 5-token prompt, a
+/// thin sample. The epsilon is to be re-derived from the 922-token prompt run and the longer-decode
+/// run. Every observed near-tie passes it, and any differing cell with a gap above it fails the
+/// gate. The report prints the gap distribution of every mismatching cell, so each Mac run
+/// re-checks the split.
 const BF16_TIE_EPSILON: f32 = 5e-3;
 /// The derivation of `BF16_TIE_EPSILON` for the report field.
 const BF16_TIE_EPSILON_BASIS: &str = "chosen above the observed maximum 2.55e-3 of 600 differing cells over 36 steps of a 5-token \
      prompt, a thin sample; the epsilon is to be re-derived from the 922-token prompt run and \
      the longer-decode run";
-/// The relative-gap gate of one differing BF16 cell: the cell's largest `gap / max(p_a, p_b)`
+/// The relative-gap gate of one differing BF16 cell. The cell's largest `gap / max(p_a, p_b)`
 /// (`route::route_cell_deltas`) may not exceed it. The reference evidence records absolute gaps
-/// only, so 0.5 is the first gate: the report prints the observed maximum relative gap, and the
-/// limit is to be tightened once a Mac run measures it.
+/// only, so 0.5 is the first gate. The report prints the observed maximum relative gap. The limit
+/// is to be tightened after a Mac run measures it.
 const BF16_RELATIVE_GAP_LIMIT: f32 = 0.5;
 /// The largest fraction of compared cells that may differ: 60% against the 42% (600 of 1,440)
 /// that the reference BF16 gate run observed.
 const BF16_DIFFERING_FRACTION_LIMIT: f64 = 0.6;
 /// The largest absolute signed mean of the per-cell host-minus-device probability sums over the
-/// differing cells: `BF16_TIE_EPSILON` / 5, 1e-3, so a one-sided bias beyond the near-tie noise
-/// fails the gate.
+/// differing cells. It equals `BF16_TIE_EPSILON` / 5, which is 1e-3, so a one-sided bias beyond the
+/// near-tie noise fails the gate.
 const BF16_SIGNED_MEAN_LIMIT: f64 = 1e-3;
 /// SHA-256 of the little-endian `u32` ids of the first 16 and the first 8,192 prompt tokens of the
 /// mlx-lm reference run (`ref-ops.json` and `ref-kernel.json`, `prompt_sha`).
@@ -206,7 +207,7 @@ fn id_bytes(ids: &[u32]) -> Vec<u8> {
     ids.iter().flat_map(|id| id.to_le_bytes()).collect()
 }
 
-/// The required `Q36_OUT_DIR`. Panics when it is unset or when the path exists, before the long run.
+/// The required `Q36_OUT_DIR`. Panics for an unset value or an existing path, before the long run.
 fn out_dir() -> String {
     let out = std::env::var("Q36_OUT_DIR").unwrap_or_else(|_| panic!("set Q36_OUT_DIR"));
     assert!(
@@ -730,8 +731,8 @@ fn gap_bucket(gap: f64) -> &'static str {
 }
 
 /// The bucket of one differing cell's relative gap, for the report distribution. The boundaries sit
-/// at 1e-2, 1e-1, and 5e-1 around `BF16_RELATIVE_GAP_LIMIT` (0.5, inside `le_5e-1`), so the report
-/// shows whether the tolerated relative gaps and the failing ones separate cleanly.
+/// at 1e-2, 1e-1, and 5e-1 around `BF16_RELATIVE_GAP_LIMIT` (0.5, inside `le_5e-1`). Thus the
+/// report shows whether the tolerated relative gaps and the failing ones separate cleanly.
 fn relative_bucket(relative: f64) -> &'static str {
     if relative <= 1e-2 {
         "le_1e-2"

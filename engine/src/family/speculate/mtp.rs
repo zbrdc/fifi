@@ -1,11 +1,12 @@
 //! The MTP drafter: a chain of steps of the model's own head.
 //!
-//! The head sees, per step, the token before the position it drafts and a hidden row: the
-//! target's final hidden row for the first step, its own previous output for the next ones. The
-//! device side (`MtpHead`) owns the hidden rows, the head's attention cache and the argmax; this
-//! side owns the chain length. With dynamic length on, every step is scored by the probability
-//! the head gave its token, a calibrator maps the score to the chance that the target accepts the
-//! token, and the chain stops when the running product of those chances falls below the setting.
+//! Per step, the head sees the token before the position it drafts and a hidden row. That row is
+//! the target's final hidden row for the first step, and the head's own previous output for the
+//! next ones. The device side (`MtpHead`) owns the hidden rows, the head's attention cache, and the
+//! argmax. This side owns the chain length. With dynamic length on, the probability the head gave
+//! its token scores every step. In this mode, a calibrator maps that score to the chance that the
+//! target accepts the token. The chain stops in this mode as soon as the running product of those
+//! chances falls below the setting.
 
 use super::{
     accept::Accepted,
@@ -36,7 +37,7 @@ pub(crate) trait MtpHead {
     /// draft before it for the later ones.
     fn step(&mut self, previous: u32) -> Result<HeadStep>;
 
-    /// Brings the head's own cache up to the window's verdict: the first `kept_rows` rows of the
+    /// Brings the head's own cache up to the window's verdict. The first `kept_rows` rows of the
     /// window stay, each paired with the target hidden row it produced.
     fn commit(&mut self, window: &Window, kept_rows: usize) -> Result<()>;
 }

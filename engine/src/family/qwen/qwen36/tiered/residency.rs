@@ -1,11 +1,11 @@
 //! The residency tables of the expert bank slots.
 //!
 //! WHAT: the generation/ledger protocol of the per-layer VRAM banks. A slot walks
-//! `Free -> Filling -> Ready -> Published -> Draining -> Free`, with `Poisoned` as
-//! the dead end of a fill that missed its deadline. WHY: the GPU fill and the CPU
-//! serve run asynchronously, and a stale read of a swapped expert corrupts the
-//! decode; the per-slot generations make every lookup self-verifying. Events are
-//! plain ids and time arrives as a parameter. Driven by `TieredHost`.
+//! `Free -> Filling -> Ready -> Published -> Draining -> Free`, with `Poisoned` as the dead end
+//! of a fill that missed its deadline. WHY: the GPU fill and the CPU serve run asynchronously,
+//! and a stale read of a swapped expert corrupts the decode. The per-slot generations make every
+//! lookup self-verifying. Events are plain ids and time arrives as a parameter. `TieredHost`
+//! drives this protocol.
 
 use super::TieredConfig;
 use crate::expert_tier::{
@@ -13,17 +13,17 @@ use crate::expert_tier::{
     expire_all_staging, publish_all_ready, sum_occupancy_snapshots,
 };
 
-/// The id of one asynchronous fill event; the caller assigns them (a device
-/// stream id or a plain counter) and completes them in `event_complete`.
+/// The id of one asynchronous fill event. The caller assigns each id (a device stream id or a plain
+/// counter) and completes it in `event_complete`.
 pub type EventId = u64;
 
-/// Why a reader holds a slot; the kinds count separately, so a drain can wait
-/// for exactly the readers it must.
+/// Why a reader holds a slot. The kinds count separately, so a drain can wait for exactly the
+/// readers it must.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReaderKind {
-    /// A device-side copy reading the slot as its source; short-lived.
+    /// A short-lived device-side copy reading the slot as its source.
     CopySource,
-    /// A CPU expert job computing on its bytes; lives to the end of the step.
+    /// A CPU expert job computing on its bytes. It lives to the end of the step.
     CpuJob,
 }
 
@@ -65,8 +65,8 @@ impl From<BlockSlotState> for SlotState {
 /// Why a residency operation failed. Every error leaves the table unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResidencyError {
-    /// `begin_fill` found no Free slot in `layer`; a victim must first be
-    /// unpublished and drained.
+    /// `begin_fill` found no Free slot in `layer`. The caller must first unpublish and drain
+    /// a victim.
     NoFreeSlot {
         layer: usize,
     },
@@ -172,9 +172,9 @@ impl ResidencyTable {
         Ok(slot)
     }
 
-    /// Completes the fill that waits on `event`: Filling -> Ready. An event no
-    /// filling slot waits on (unknown, completed, or poisoned) is refused without
-    /// touching the table; with duplicate ids the lowest `(layer, slot)` wins.
+    /// Completes the fill that waits on `event`: Filling -> Ready. This method refuses an event
+    /// that no filling slot waits on (unknown, completed, or poisoned) without touching the table.
+    /// With duplicate ids, the lowest `(layer, slot)` wins.
     pub fn event_complete(&mut self, event: EventId) -> Result<(), ResidencyError> {
         self.tables
             .iter_mut()
@@ -202,16 +202,16 @@ impl ResidencyTable {
             .map_err(|_| ResidencyError::NotPublished { layer, expert })
     }
 
-    /// The `(slot, generation)` of a published `expert` of `layer`; `None` for an
-    /// unknown, unpinned or unpublished expert. A generation older than the
-    /// returned one can never be a valid read again.
+    /// The `(slot, generation)` of a published `expert` of `layer`. Returns `None` for an unknown,
+    /// unpinned, or unpublished expert. A generation older than the returned one can never be a
+    /// valid read again.
     pub fn lookup(&self, layer: usize, expert: u16) -> Option<(usize, u64)> {
         self.tables.get(layer)?.lookup_published(u32::from(expert))
     }
 
-    /// Registers a reader of `kind` on a Published slot. Only a published slot
-    /// can be read: a filling or ready slot may still change hands, and a drained
-    /// slot may already hold the bytes of the next expert.
+    /// Registers a reader of `kind` on a Published slot. Only a published slot can be read. A
+    /// filling or ready slot may still change hands, and a drained slot may already hold the bytes
+    /// of the next expert.
     pub fn acquire(
         &mut self,
         layer: usize,
@@ -225,8 +225,8 @@ impl ResidencyTable {
             .map_err(|_| ResidencyError::BadState { layer, slot, state })
     }
 
-    /// Drops one reader of `kind`; a Draining slot with no readers left is freed
-    /// right here, which is what ends a drain without a timer.
+    /// Drops one reader of `kind`. A Draining slot with no readers left becomes Free right here,
+    /// which ends a drain without a timer.
     pub fn release(
         &mut self,
         layer: usize,
@@ -243,11 +243,10 @@ impl ResidencyTable {
             .map_err(|_| ResidencyError::ReaderUnderflow { layer, slot, kind })
     }
 
-    /// Poisons every Filling slot whose deadline lies before `now_ns` and returns
-    /// the `(layer, slot)` rows in layer and slot order. WHY: a fill that missed
-    /// its deadline must stop blocking its slot and must never publish stale
-    /// bytes; the poison drops the index entry at once and only
-    /// `reclaim_poisoned` frees the slot.
+    /// Poisons every Filling slot whose deadline lies before `now_ns` and returns the
+    /// `(layer, slot)` rows in layer and slot order. WHY: a fill that missed its deadline must stop
+    /// blocking its slot and must never publish stale bytes. The poison drops the index entry at
+    /// once, and only `reclaim_poisoned` frees the slot.
     pub fn expire(&mut self, now_ns: u64) -> Vec<(usize, usize)> {
         expire_all_staging(&mut self.tables, now_ns)
     }

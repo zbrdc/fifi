@@ -1,27 +1,26 @@
 //! What an ANE sidecar classifier costs while the engine decodes (packet ane-sidecar-1).
 //!
 //! The probe measures the private ANE route of the decision head (`DecisionHead::ane` through
-//! `ane_bridge`) and answers one question: what does one head call cost, and what does it do to
-//! a real Q36 decode loop? It prints one machine-parseable line per mode, both with the
-//! packet's exact key set and JSON nulls where a mode does not measure a field.
+//! `ane_bridge`). It answers one question: what does one head call cost, and what does it do to a
+//! real Q36 decode loop? It prints one machine-parseable line per mode. Both lines carry the
+//! packet's exact key set and JSON nulls for unmeasured fields.
 //!
-//! The threading answer comes first because it shapes the probe. `DecisionHead` is neither
-//! `Send` nor `Sync`: the `backend` field is `Box<dyn HeadBackend>` behind the private
-//! `HeadBackend` trait, which carries no `Send` bound (engine/src/kernels/decision/mod.rs), so
-//! the auto traits do not propagate and no second thread can hold the head. The C++ bridge
-//! serializes every entry point through `g_bridge_mutex`, which protects the FFI layer, but
-//! that changes nothing for the Rust type. A threaded sidecar therefore needs a design change
-//! (a `Send` wrapper or a channel), not a test trick, and the decode mode below is SERIAL: one
-//! head call between decode steps, on the same thread, labeled as such. It measures the serial
-//! insertion cost, not concurrency.
+//! The threading answer comes first because it shapes the probe. `DecisionHead` is neither `Send`
+//! nor `Sync`. The `backend` field is `Box<dyn HeadBackend>` behind the private `HeadBackend`
+//! trait, which carries no `Send` bound (engine/src/kernels/decision/mod.rs). Thus the auto traits
+//! do not propagate, and no second thread can hold the head. The C++ bridge serializes every entry
+//! point through `g_bridge_mutex`, which protects the FFI layer. However, that serialization
+//! changes nothing for the Rust type. A threaded sidecar therefore needs a design change (a `Send`
+//! wrapper or a channel),
+//! not a test trick. The decode mode below is SERIAL: one head call between decode steps, on the
+//! same thread, labeled as such. It measures the serial insertion cost, not concurrency.
 //!
-//! The decode mode reuses the load and prefill path of `decode_timing` (the same
-//! `Q36_CKPT_DIR`, the same required `Q36_ACTIVATION`, the optional `Q36_KV_DTYPE`, and the
-//! same ids sources: the tool prompt of `IDS_FILE` + `REF_JSON` by default, or the
-//! `Q36_PROMPT_IDS` file with `DT_IDS_SOURCE=file`), prefills the whole ids source through the
-//! serving path before each timed window, and decodes `DT_TOKENS` greedy tokens per window
-//! (default 64). No `Q36_OUT_DIR` is required: the probe prints and writes no artifact. The
-//! exact Mac command:
+//! The decode mode reuses the load and prefill path of `decode_timing`. It uses the same
+//! `Q36_CKPT_DIR`, the same required `Q36_ACTIVATION`, and the optional `Q36_KV_DTYPE`. It uses the
+//! same ids sources: the tool prompt of `IDS_FILE` + `REF_JSON` by default, or the `Q36_PROMPT_IDS`
+//! file with `DT_IDS_SOURCE=file`. Before each timed window, it prefills the whole ids source
+//! through the serving path. It then decodes `DT_TOKENS` greedy tokens per window (default 64). It
+//! requires no `Q36_OUT_DIR`: the probe prints and writes no artifact. The exact Mac command:
 //!
 //! ```text
 //! Q36_CKPT_DIR=<CKPT_DIR> IDS_FILE=<IDS_FILE> REF_JSON=<REF_JSON> Q36_ACTIVATION=bf16 \
@@ -186,10 +185,10 @@ fn tool_ids() -> Vec<u32> {
     read_ids(&ids_value, &ref_value)
 }
 
-/// The nearest-rank percentile `p` (0 to 100) of `values`, the method `decode_timing`'s own
-/// private helper uses (it stays module-private there, so this probe carries its own copy):
-/// the smallest value whose rank, `ceil(p/100 * n)`, reaches it. Panics on an empty slice;
-/// every caller feeds a non-empty timed window.
+/// The nearest-rank percentile `p` (0 to 100) of `values`: the smallest value whose rank,
+/// `ceil(p/100 * n)`, reaches it. This uses the same method as `decode_timing`'s own private
+/// helper. That helper stays module-private there, so this probe carries its own copy. Panics on an
+/// empty slice. Every caller feeds a non-empty timed window.
 #[cfg(all(
     feature = "native-mlx",
     feature = "native-ane",
@@ -271,8 +270,8 @@ struct LineFigures {
     target_arch = "aarch64",
 ))]
 impl LineFigures {
-    /// The line itself, with the packet's keys in its order; `threaded` is always `false`
-    /// because the head cannot cross threads (see the module doc).
+    /// The line itself, with the packet's keys in its order. `threaded` is always `false`
+    /// because the head cannot cross threads. See the module doc.
     fn text(&self) -> String {
         let figure = |value: Option<f64>| {
             value.map_or_else(|| "null".to_string(), |value| format!("{value:.3}"))
@@ -291,12 +290,13 @@ impl LineFigures {
     }
 }
 
-/// One timed decode window from a fresh state: the serving prefill of `prompt` (the planned
-/// chunk and worker piece, exactly as `decode_timing::run_case` feeds it), `WARMUP_TOKENS`
-/// untimed greedy tokens, then `timed` greedy tokens. When `probe` is `Some`, one ANE
-/// `predict` runs between each pair of timed steps on this same thread (serial, not
-/// concurrent) and its per-call walls are returned. The result is the timed window's wall in
-/// milliseconds and those call walls.
+/// One timed decode window from a fresh state. It runs the serving prefill of `prompt` (the planned
+/// chunk and worker piece, exactly as `decode_timing::run_case` feeds it). Then it runs
+/// `WARMUP_TOKENS` untimed greedy tokens, followed by `timed` greedy tokens. For a `Some` value of
+/// `probe`, one ANE `predict` runs between each pair of timed steps on this same thread (serial,
+/// not concurrent). On that path, the function returns the per-call walls of each call. The result
+/// is the timed window's wall
+/// in milliseconds and those call walls.
 #[cfg(all(
     feature = "native-mlx",
     feature = "native-ane",

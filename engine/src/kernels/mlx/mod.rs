@@ -20,10 +20,10 @@ pub(crate) mod native;
 mod row_products_tests;
 mod staging;
 
-/// The calling thread's native-dispatch count (the `Q36_WINDOW_TAPS` probe).
-/// One MLX-wide opt-in that routes every single packed import through the grouped
-/// import operation, so payload, scales and biases synchronize once for any family
-/// (Qwen3.6 embeddings, Flash-Next embeds, Flint gathers). Read once per process.
+/// The calling thread's native-dispatch count (the `Q36_WINDOW_TAPS` probe). One MLX-wide opt-in
+/// routes every single packed import through the grouped import operation. Payload, scales,
+/// and biases thus synchronize once for any family (Qwen3.6 embeddings, Flash-Next embeds, Flint
+/// gathers). Read once per process.
 pub(crate) fn grouped_import() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -35,23 +35,23 @@ pub(crate) fn dispatch_count() -> u64 {
     native::dispatch_count()
 }
 
-/// Zeroes the calling thread's native-dispatch count (the parity oracle's op-count asserts;
-/// only tests reset it, the probes read the live count).
+/// Zeroes the calling thread's native-dispatch count for the parity oracle's op-count asserts. Only
+/// tests reset it. The probes read the live count.
 #[cfg(test)]
 pub(crate) fn reset_dispatch_count() {
     native::reset_dispatch_count()
 }
 
 /// Process-wide production counters of the compiled block calls of the `mlx_compile` seam. The
-/// trace counts come from the NATIVE seam: the body of a compiled closure runs once per trace —
-/// and on every call when MLX returns the uncompiled function — while a cache hit replays the
-/// compiled tape without entering the body, so `traces` is the count of closure-body entries
-/// that the native side keeps and `cache_hits` is `calls - traces`. Closure-body entries under
-/// one key include approved MoE B=1/2/4/8 specializations, unexpected shape or dtype drift,
-/// `MLX_DISABLE_COMPILE`, and a second engine thread with its own thread-local cache. More
-/// traces than keys alone does not prove unexpected retracing. `call_seconds` times the first
-/// calls, so the first entry after a clear is the compile itself; the load-time warm-up's
-/// seconds land here too.
+/// trace counts come from the NATIVE seam. The body of a compiled closure runs once per trace —
+/// and on every call for an uncompiled function returned by MLX. A cache hit replays the compiled
+/// tape without entering the body. Thus `traces` is the count of closure-body entries that the
+/// native side keeps, and `cache_hits` is `calls - traces`. Closure-body entries under one key
+/// include approved MoE B=1/2/4/8 specializations, unexpected shape or dtype drift,
+/// `MLX_DISABLE_COMPILE`, and a second engine thread with its own thread-local cache. More traces
+/// than keys alone does not prove unexpected retracing. `call_seconds` times the first calls,
+/// so the first entry after a clear is the compile itself. The load-time warm-up's seconds land
+/// here too.
 pub(crate) mod compile_stats {
     use std::cell::Cell;
     use std::sync::{Mutex, OnceLock};
@@ -70,9 +70,9 @@ pub(crate) mod compile_stats {
         pub(crate) fun_id: Option<u64>,
         pub(crate) seen: Vec<u64>,
         pub(crate) calls: u64,
-        /// Calls that entered the closure body (traced) instead of hitting the MLX cache: the
-        /// native body-entry count, filled at every `read` (the stored value is stale between
-        /// reads).
+        /// Calls that entered the closure body (traced) instead of hitting the MLX cache. This
+        /// is the native body-entry count, filled at every `read`. The stored value is stale
+        /// between reads.
         pub(crate) traces: u64,
         pub(crate) call_seconds: Vec<f64>,
     }
@@ -122,9 +122,9 @@ pub(crate) mod compile_stats {
         stats
     }
 
-    /// Zeroes every counter, the stored ones and the native body-entry counts. Test builds
-    /// only: production code never resets a counter it read, and a test that reads `traces`
-    /// must see its own traces, not the body entries of the tests before it.
+    /// Zeroes every counter, the stored ones and the native body-entry counts. Test builds only.
+    /// Production code never resets a counter it read. A test that reads `traces` must see its own
+    /// traces, not the body entries of the tests before it.
     #[cfg(test)]
     pub(crate) fn reset() {
         *locked() = Stats::default();
@@ -164,7 +164,8 @@ pub(crate) mod compile_stats {
     }
 }
 
-/// Wall time of the synchronizing calls. Qualification builds record it; other builds only run the call.
+/// Wall time of the synchronizing calls. Qualification builds record it. Other builds only run
+/// the call.
 mod timing {
     #[derive(Clone, Copy)]
     pub(super) enum Kind {
@@ -259,17 +260,17 @@ pub struct QualificationTiming {
 /// The forced retire-cap flushes since the last reset, process-wide (qualification builds only).
 ///
 /// `sync_ns` is the wall time inside the forced `mlx_synchronize`. It includes the wait for GPU
-/// work that was already submitted, so it is an upper bound for the cost that a larger cap
-/// removes: that work still runs at the next synchronization. `free_ns` is the wall time that the
-/// flush then spent freeing the retired arrays.
+/// work already submitted. It is thus an upper bound for the cost that a larger cap removes.
+/// That work still runs at the next synchronization. `free_ns` is the wall time that the flush then
+/// spent freeing the retired arrays.
 #[cfg(feature = "native-fault-qualification")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QualificationFlushStats {
     pub flushes: u64,
     pub sync_ns: u64,
     pub free_ns: u64,
-    /// Sum, minimum, and maximum of the retired byte total at each flush. The minimum is zero
-    /// when `flushes` is zero. The mean is `bytes_sum / flushes`.
+    /// Sum, minimum, and maximum of the retired byte total at each flush. A zero `flushes` count
+    /// gives a minimum of zero. The mean is `bytes_sum / flushes`.
     pub bytes_sum: u64,
     pub bytes_min: u64,
     pub bytes_max: u64,
@@ -418,17 +419,17 @@ pub struct GatedDeltaOutput {
 
 /// A U32 id resident plus the exclusive bound it was clamped below.
 ///
-/// `MlxKernels::bound_indices` clamps the ids on the device with one `mlx_minimum` node, so
-/// one layer can pass the SAME clamped ids to every gather over the same axis instead of paying
-/// a clamp per operation. `from_clamped` is the second constructor: it wraps ids that the
-/// CALLER already clamped below `bound` with its own single clamp (the compiled decode blocks
-/// clamp inside their traced closure body), and the truth of that clamp is the caller's
-/// invariant — this type records the bound but proves nothing. The bounded variants of the
-/// gather and take operations (`gather_qmm_bounded`, `gather_qmm_sorted_bounded`,
-/// `take_bounded`) skip their own clamp exactly while the recorded bound covers their operand
-/// axis (`shape::bound_covers`, a portable pure function); with a bound past the axis they clamp
-/// again on the device, so an out-of-range id never reads outside its operand, the safety rule
-/// of the plain operations.
+/// `MlxKernels::bound_indices` clamps the ids on the device with one `mlx_minimum` node. One
+/// layer can thus pass the SAME clamped ids to every gather over the same axis instead of
+/// paying a clamp per operation. `from_clamped` is the second constructor. It wraps ids
+/// that the CALLER already clamped below `bound` with its own single clamp. The compiled decode
+/// blocks clamp inside their traced closure body. The truth of that clamp is the caller's
+/// invariant — this type records the bound but proves nothing. The bounded gather and take
+/// variants (`gather_qmm_bounded`, `gather_qmm_sorted_bounded`, `take_bounded`) skip their own
+/// clamp exactly while the recorded bound covers their operand axis. That cover uses the
+/// portable pure function `shape::bound_covers`. With a bound past the axis, they clamp again
+/// on the device. An out-of-range id thus never reads outside its operand, keeping the safety
+/// rule of the plain operations.
 pub struct BoundedIndices {
     ids: ExecutionTensor,
     bound: u32,
@@ -448,27 +449,25 @@ impl BoundedIndices {
     }
 }
 
-/// One side of the quantized KV cache: the three residents of one tensor (keys or values) as
-/// `quantize_rows` produces them and `kv_append` appends row by row into capacity buffers. The
-/// three buffers share one shape `[B, KVH, CAP, ·]` whose last axis is `D * bits / 32` U32
-/// words for the codes and `D / group` values for the scales and the biases; the codes are U32
-/// and the scales and biases share the dtype the cache was quantized in (F32, or BF16 after
-/// `allow_bf16`).
+/// One side of the quantized KV cache: the three residents of one tensor (keys or values).
+/// `quantize_rows` produces them, and `kv_append` appends them row by row into capacity buffers.
+/// The three buffers share one shape `[B, KVH, CAP, ·]`. Its last axis holds `D * bits / 32` U32
+/// words for the codes and `D / group` values for the scales and the biases. The codes are U32. The
+/// scales and biases share the dtype the cache was quantized in (F32, or BF16 after `allow_bf16`).
 #[derive(Clone, Copy)]
 pub struct QuantizedKv<'a> {
     /// The packed codes, U32 `[B, KVH, CAP, D * bits / 32]`, `bits`-wide fields from the low
     /// end of each word.
     pub codes: &'a ExecutionTensor,
     /// The affine scales, `[B, KVH, CAP, D / group]` of the cache dtype: one per group of
-    /// `group_size` lanes (MLX's affine definition, whose magnitude is close to
-    /// `(max - min) / (2^bits - 1)` and whose sign can be negative).
+    /// `group_size` lanes. This follows MLX's affine definition. Its magnitude is close to
+    /// `(max - min) / (2^bits - 1)`, and its sign can be negative.
     pub scales: &'a ExecutionTensor,
     pub biases: &'a ExecutionTensor,
 }
 
-/// The immutable KV block of one shared-attention request, in the storage the
-/// family publishes: float (f16/bf16/f32, [1, Hkv, S, D] each) or Q8 affine
-/// (the `QuantizedKv` the cache holds).
+/// The immutable KV block of one shared-attention request, in the storage the family publishes. It
+/// is float (f16/bf16/f32, [1, Hkv, S, D] each) or Q8 affine (the `QuantizedKv` the cache holds).
 #[derive(Clone, Copy)]
 pub enum KvBlock<'a> {
     Float {
@@ -482,16 +481,14 @@ pub enum KvBlock<'a> {
     },
 }
 
-/// FIFI_FLINT_MLX_DECODE_ATTN (default ON) routes the production T=1 decode
-/// shape (one row, BF16, sinks, exact- len or bounded key span) to the
-/// vendor fused SDPA with exactness-checked BF16 sinks. Read once per
-/// process (`OnceLock`, the family/session.rs:541-550 convention) so the
-/// decode hot path pays no env read per attention call. Polarity is the
-/// shared default-on reader `env_switch::env_allows_default_on` (pinned by
-/// the child-process rollback test): only an absent variable or an explicit
-/// enable word keeps it on; "0" (the rollback), any other value, or a value
-/// that is not UTF-8 restores the float-flash small-block path - a mis-set
-/// rollback can never silently fail.
+/// FIFI_FLINT_MLX_DECODE_ATTN (default ON) routes the production T=1 decode shape to the vendor
+/// fused SDPA with exactness-checked BF16 sinks. That shape has one row, BF16, sinks, and exact-
+/// len or bounded key span. Read once per process (`OnceLock`, the family/session.rs:541-550
+/// convention). The decode hot path thus pays no env read per attention call. Polarity uses the
+/// shared default-on reader `env_switch::env_allows_default_on`, pinned by the child-process
+/// rollback test. Only an absent variable or an explicit enable word keeps it on. "0" (the
+/// rollback), any other value, or a non-UTF-8 value restores the float-flash small-block path. A
+/// mis-set rollback can never silently fail.
 pub fn decode_attn_flagged() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -505,14 +502,13 @@ pub fn decode_attn_flagged() -> bool {
     })
 }
 
-/// FIFI_FLINT_MLX_COMPILE_LAYER=1 (default OFF) routes the production decode tail
-/// (post-attention residual + RMS + dense SwiGLU, rows == 1, dense FFN, in the layer's
-/// activation dtype — BF16 on the served path, F32 in fixtures)
-/// through one compiled MLX closure (graph-cache slice 1). Read once per process
-/// (`OnceLock`, the family/session.rs:541-550 convention). Fail-safe polarity like
-/// FIFI_FLINT_MLX_T1_FLASH (the default-ON FIFI_FLINT_MLX_DECODE_ATTN is the
-/// OPPOSITE convention): absent, non-UTF-8, or any value other than the explicit
-/// enable words keeps the eager tail.
+/// FIFI_FLINT_MLX_COMPILE_LAYER=1 (default OFF) routes the production decode tail through one
+/// compiled MLX closure (graph-cache slice 1). The tail covers post-attention residual + RMS +
+/// dense SwiGLU, rows == 1, and dense FFN. It runs in the layer's activation dtype — BF16 on the
+/// served path, F32 in fixtures. Read once per process (`OnceLock`, the family/session.rs:541-550
+/// convention). It has fail-safe polarity like FIFI_FLINT_MLX_T1_FLASH. The default-ON
+/// FIFI_FLINT_MLX_DECODE_ATTN is the OPPOSITE convention. Absent, non-UTF-8, or any value other
+/// than the explicit enable words keeps the eager tail.
 pub fn compile_layer_flagged() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -541,14 +537,12 @@ pub(crate) fn bf16_round_trip(value: f32) -> f32 {
     f32::from_bits(rounded)
 }
 
-/// The vendor decode route takes sinks in the output dtype: the loader
-/// casts at load time, the shared API promotes only after this check. The
-/// production checkpoint stores its 49x32 softmax_offset values AS BF16
-/// (all 1568 round-trip F32->BF16->F32 exactly, range -9.0..+12.375), so
-/// on real weights the cast is bit-exact. A checkpoint whose sinks are
-/// NOT BF16-representable would silently round learned logits, so a
-/// flagged load runs this check once per layer and refuses, naming the
-/// first offending layer/head.
+/// The vendor decode route takes sinks in the output dtype. The loader casts at load time, and the
+/// shared API promotes only after this check. The production checkpoint stores its 49x32
+/// softmax_offset values AS BF16 (all 1568 round-trip F32->BF16->F32 exactly, range -9.0..+12.375).
+/// On real weights the cast is thus bit-exact. A checkpoint whose sinks are NOT BF16-representable
+/// would silently round learned logits. A flagged load therefore runs this check once per layer
+/// and refuses, naming the first offending layer/head.
 pub fn assert_sinks_bf16_exact(values: &[f32], provenance: &str) -> Result<(), EngError> {
     for (head, &value) in values.iter().enumerate() {
         if !value.is_finite() || bf16_round_trip(value).to_bits() != value.to_bits() {
@@ -562,14 +556,12 @@ pub fn assert_sinks_bf16_exact(values: &[f32], provenance: &str) -> Result<(), E
     Ok(())
 }
 
-/// FIFI_FLINT_MLX_T1_FLASH routes the ONE-ROW F32-with-sinks shape (the
-/// Flint per-token arm) onto the same float-flash kernel the batched
-/// prefill uses, closing the vendor-SDPA-vs-flash inter-kernel drift (KL
-/// 0.041 at 2K/32). Default OFF until the window measures identity and
-/// decode tok/s. Fail-safe polarity (default-off, so the pure
-/// `env_allows_value(None) == true` half CANNOT be used here): absent,
-/// non-UTF-8, or any value other than the explicit enable words keeps it
-/// off - a mis-set rollback cannot fail silently.
+/// FIFI_FLINT_MLX_T1_FLASH routes the ONE-ROW F32-with-sinks shape (the Flint per-token arm) onto
+/// the same float-flash kernel the batched prefill uses. This closes the vendor-SDPA-vs-flash
+/// inter-kernel drift (KL 0.041 at 2K/32). Default OFF until the window measures identity
+/// and decode tok/s. Polarity is fail-safe. It is default-off, so the pure
+/// `env_allows_value(None) == true` half CANNOT be used here. Absent, non-UTF-8, or any value other
+/// than the explicit enable words keeps it off. A mis-set rollback cannot fail silently.
 pub(crate) fn t1_flash_flagged() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| match std::env::var("FIFI_FLINT_MLX_T1_FLASH") {
@@ -584,20 +576,17 @@ fn t1_flash_routes(rows: u32, dtype: Dtype, has_sinks: bool, flagged: bool) -> b
     rows == 1 && dtype == Dtype::F32 && has_sinks && flagged
 }
 
-/// One shared-attention request: absolute geometry (query_start = p0, the first
-/// query row's position; key_origin = the union view's first position), causal
-/// within the block, optional window and RAW published PER QUERY HEAD sinks
-/// (NOT QK-scaled - Flint: 32 distinct learned values; GQA shares K/V, not
-/// the denominator offset; None = the vanishing default). F32 when the
-/// decode route is off; with FIFI_FLINT_MLX_DECODE_ATTN armed Flint passes
-/// BF16 storage (load-cast after assert_sinks_bf16_exact) and the
-/// flash paths up-cast either storage exactly.
-/// ARMED CONTRACT (FIFI_FLINT_MLX_DECODE_ATTN, on by default): on the
-/// vendor-eligible one-row BF16 shape, raw F32 sinks cost a HOST READBACK
-/// and stream sync PER CALL and refuse loudly if any value is not
-/// BF16-exact; families should store BF16 sinks at load (the Flint loader
-/// does) to bypass both the readback and the refusal risk.
-/// Families select options, never a kernel.
+/// One shared-attention request with absolute geometry: query_start = p0 (the first query row's
+/// position) and key_origin (the union view's first position). Attention is causal within the
+/// block, with an optional window and RAW published PER QUERY HEAD sinks. The sinks are NOT
+/// QK-scaled (Flint: 32 distinct learned values). GQA shares K/V, not the denominator offset. None
+/// is the vanishing default. Sinks are F32 with the decode route off. With
+/// FIFI_FLINT_MLX_DECODE_ATTN armed, Flint passes BF16 storage (load-cast
+/// after assert_sinks_bf16_exact). The flash paths up-cast either storage exactly. ARMED CONTRACT
+/// (FIFI_FLINT_MLX_DECODE_ATTN, on by default): on the vendor-eligible one-row BF16 shape, raw F32
+/// sinks cost a HOST READBACK and stream sync PER CALL. The call refuses loudly for any value
+/// that is not BF16-exact. Families should store BF16 sinks at load (the Flint loader does) to
+/// bypass both the readback and the refusal risk. Families select options, never a kernel.
 pub struct SharedAttention<'a> {
     pub q: &'a ExecutionTensor,
     pub kv: KvBlock<'a>,
@@ -621,8 +610,8 @@ impl MlxKernels {
         self.context.owner_key()
     }
 
-    /// This diagnostic reads the existing counter. It does not reset the counter or alter fault
-    /// selection.
+    /// This diagnostic reads the existing counter. It does not reset the counter or change
+    /// fault selection.
     #[cfg(feature = "native-fault-qualification")]
     pub fn qualification_sync_count(&self) -> u64 {
         self.context.qualification_sync_count()
@@ -642,19 +631,19 @@ impl MlxKernels {
     }
 
     /// Returns the number of selected native operations of this process so far in qualification
-    /// builds: every resident operation shim counts, whether or not a fault is armed. A test that
-    /// must arm `INFERENCE_MLX_FAULT_NEXT_OPERATION` for the operation after a long setup reads
-    /// it once in a counting run and arms `call:N` with `N` one above it in the fault run. It
-    /// resets nothing and alters no fault selection. The context shim is feature-gated, so this
-    /// is qualification builds only.
+    /// builds. Every resident operation shim counts, whether or not a fault is armed. To arm
+    /// `INFERENCE_MLX_FAULT_NEXT_OPERATION` for the operation after a long setup, a test reads the
+    /// count once in a counting run. The test then arms `call:N` with `N` one above that count in
+    /// the fault run. This method resets nothing and changes no fault selection. The context
+    /// shim is feature-gated, so this is qualification builds only.
     #[cfg(feature = "native-fault-qualification")]
     pub fn selected_operation_count(&self) -> u64 {
         self.context.selected_operation_count()
     }
 
-    /// Returns the forced retire-cap flush attempts in this process, which never reset, and the
-    /// largest retired byte total of any single adapter since the last peak reset. Qualification
-    /// builds only.
+    /// Returns the forced retire-cap flush attempts in this process, which never reset. Also
+    /// returns the largest retired byte total of any single adapter since the last peak reset.
+    /// Qualification builds only.
     #[cfg(feature = "native-fault-qualification")]
     pub fn qualification_retire_stats(&self) -> (u64, u64) {
         self.context.qualification_retire_stats()
@@ -666,9 +655,9 @@ impl MlxKernels {
         self.context.qualification_reset_retire_peak();
     }
 
-    /// Returns the forced retire-cap flushes since the last `qualification_reset_flush_stats`:
-    /// their count, the wall time of their synchronizations and array frees, and the retired
-    /// bytes at each flush. Process-wide. Qualification builds only.
+    /// Returns the forced retire-cap flushes since the last `qualification_reset_flush_stats`. This
+    /// includes their count, the wall time of their synchronizations and array frees, and the
+    /// retired bytes at each flush. Process-wide. Qualification builds only.
     #[cfg(feature = "native-fault-qualification")]
     pub fn qualification_flush_stats(&self) -> QualificationFlushStats {
         self.context.qualification_flush_stats()
@@ -694,7 +683,7 @@ impl MlxKernels {
         }
     }
 
-    /// Test-only thread-bound capture; samples are per-thread, not per-kernel.
+    /// Test-only thread-bound capture. Samples are per-thread, not per-kernel.
     #[cfg(all(test, feature = "native-fault-qualification"))]
     pub(crate) fn qualification_capture_evaluate_wall(
         &self,
@@ -762,10 +751,9 @@ impl MlxKernels {
         native::recommended_working_set_bytes()
     }
 
-    /// Whether the sink-bearing float-flash prefill kernel is dispatchable
-    /// for this dtype and head dim on the live device. This is a device
-    /// property (threadgroup staging limit), not a per-call one, so the
-    /// budget planner asks it once to price the prefill ladder by the route
+    /// Whether the sink-bearing float-flash prefill kernel is dispatchable for this dtype and head
+    /// dim on the live device. This is a device property (threadgroup staging limit), not a
+    /// per-call one. The budget planner asks it once to price the prefill ladder by the route
     /// that will actually run.
     pub fn float_flash_prefill_available(
         &self,
@@ -800,8 +788,8 @@ impl MlxKernels {
     }
 
     /// Makes the one-row quantized and dense products of this thread take the tiled kernel a window
-    /// of rows takes, so a row's result does not depend on how many rows share its step. Set it
-    /// before the first trace: compiled blocks keep the products they were traced with.
+    /// of rows takes. A row's result thus does not depend on how many rows share its step. Set it
+    /// before the first trace. Compiled blocks keep the products they were traced with.
     pub fn set_row_invariant_products(&mut self, on: bool) -> Result<(), EngError> {
         self.context.set_row_invariant_products(on)
     }
@@ -815,8 +803,8 @@ impl MlxKernels {
     }
 
     /// Sets the retire cap of this adapter in bytes and returns the previous cap. The default is
-    /// 64 MiB. A cap of zero is a `BadRequest`. A lower cap does not flush at once; it applies
-    /// from the next retire. The chunked prefill step uses it.
+    /// 64 MiB. A cap of zero is a `BadRequest`. A lower cap does not flush at once. It applies from
+    /// the next retire. The chunked prefill step uses it.
     pub fn set_retire_cap(&mut self, bytes: u64) -> Result<u64, EngError> {
         if bytes == 0 {
             return Err(EngError::BadRequest("retire cap must exceed zero".into()));
@@ -916,23 +904,23 @@ impl MlxKernels {
     }
 
     /// Submits the graph of several resident outputs without waiting for the GPU. A later
-    /// `evaluate`, `readback`, or any other synchronization completes it; a read of a pending
+    /// `evaluate`, `readback`, or any other synchronization completes it. A read of a pending
     /// output blocks until then.
     ///
-    /// An async submission is not a completed synchronization: it never flushes the retire list
-    /// (retired arrays free after the next completed synchronization, as before) and it adds no
-    /// evaluation synchronization count or timing entry, because the counter and the timing
-    /// slots count only synchronizing calls and this method synchronizes nothing. The graph
+    /// An async submission is not a completed synchronization. It never flushes the retire list,
+    /// so retired arrays free after the next completed synchronization, as before. It adds no
+    /// evaluation synchronization count or timing entry. The reason is that the counter and timing
+    /// slots count only synchronizing calls, and this method synchronizes nothing. The graph
     /// encoding that `mlx_async_eval` performs on the calling thread is part of this call's own
-    /// wall time and no timing slot records it, so per-kind timings undercount the real cost of
-    /// a token whose graphs are submitted here. The 64 MB retire-cap flush keeps its own
-    /// synchronization, so a cap exceeded while only async evaluations ran still completes that
-    /// synchronization before it frees. CPU-side inputs (host staging buffers, page arenas)
-    /// may still be read by the GPU after this call returns, so a caller must not recycle or
-    /// mutate them before the next completed synchronization. The checks and the failure rules
-    /// are those of `evaluate`: an empty slice or a foreign owner is `BadRequest` before any
-    /// native call, and a native failure is `Backend` with label `evaluate` and makes the adapter
-    /// terminal.
+    /// wall time.
+    /// No timing slot records it, so per-kind timings undercount the real cost of a token
+    /// whose graphs are submitted here. The 64 MB retire-cap flush keeps its own synchronization. A
+    /// cap exceeded while only async evaluations ran still completes that synchronization before it
+    /// frees. CPU-side inputs (host staging buffers, page arenas) may still be read by the GPU
+    /// after this call returns. A caller must not recycle or mutate them before the next completed
+    /// synchronization. The checks and the failure rules are those of `evaluate`. An empty slice
+    /// or a foreign owner is `BadRequest` before any native call. A native failure is `Backend`
+    /// with label `evaluate` and makes the adapter terminal.
     pub fn evaluate_async(&mut self, outputs: &[&ExecutionTensor]) -> Result<(), EngError> {
         self.context.evaluate_async(outputs)
     }
@@ -1006,10 +994,11 @@ impl MlxKernels {
 
     /// Wraps page ranges as resident tensors without copying and without synchronizing.
     ///
-    /// The checks run before any native call and return `BadRequest`: an empty slice, an offset
-    /// that is not a page multiple, a zero or overflowing byte length, a range past the end, and a
-    /// dimension above the native `int`. A native failure returns `Backend` and makes the adapter
-    /// terminal. `pages` pins each result until `HostPages::release` or `HostPages::try_write`.
+    /// The checks run before any native call and return `BadRequest` for invalid inputs. These
+    /// include an empty slice, an offset that is not a page multiple, and a zero or overflowing
+    /// byte length. They also include a range past the end and a dimension above the native `int`.
+    /// A native failure returns `Backend` and makes the adapter terminal. `pages` pins each result
+    /// until `HostPages::release` or `HostPages::try_write`.
     pub fn import_pages(
         &mut self,
         pages: &HostPages,
@@ -1020,9 +1009,9 @@ impl MlxKernels {
         })
     }
 
-    /// Wraps packed weights and plain ranges of `pages` without copying and without
-    /// synchronizing. Each weight follows the `PackedWeight::try_new` layout rules, checked
-    /// before any native call; a violation returns `BadRequest`.
+    /// Wraps packed weights and plain ranges of `pages` without copying and without synchronizing.
+    /// Each weight follows the `PackedWeight::try_new` layout rules, checked before any native
+    /// call. A violation returns `BadRequest`.
     pub fn import_packed_pages(
         &mut self,
         pages: &HostPages,
@@ -1073,9 +1062,9 @@ impl MlxKernels {
         self.context.dequantize(weight)
     }
 
-    /// Dequantizes one quantized KV side directly from its three residents, with no host round
-    /// trip (test builds only). The attention A/B uses it so its dequantized path no longer
-    /// builds a packed weight per side; production callers keep `dequantize`.
+    /// Dequantizes one quantized KV side directly from its three residents, with no host round trip
+    /// (test builds only). The attention A/B uses it so its dequantized path no longer builds a
+    /// packed weight per side. Production callers keep `dequantize`.
     #[cfg(test)]
     pub(in crate::kernels::mlx) fn dequantize_kv_for_test(
         &mut self,
@@ -1161,12 +1150,12 @@ impl MlxKernels {
     }
 
     /// Multiplies each activation row by the expert that its index names in one native call, with
-    /// MLX's `sorted_indices` flag set. The indices must be non-decreasing along the flat axis:
-    /// with unsorted indices MLX may return wrong values, and this method cannot read the device
+    /// MLX's `sorted_indices` flag set. The indices must be non-decreasing along the flat axis.
+    /// With unsorted indices, MLX may return wrong values. This method cannot read the device
     /// indices, so the caller proves the order on the host. In the pinned MLX the flag changes the
     /// kernel only for at least 16 pairs with at least 4 pairs per expert on average. The checks
-    /// and the output layout are those of `gather_qmm`, and indices at or above the expert count
-    /// are clamped to the last expert on the device.
+    /// and the output layout are those of `gather_qmm`. Indices at or above the expert count are
+    /// clamped to the last expert on the device.
     pub fn gather_qmm_sorted(
         &mut self,
         x: &ExecutionTensor,
@@ -1178,10 +1167,10 @@ impl MlxKernels {
 
     /// Multiplies each activation row by the expert that its index names in one native call, with
     /// ids that `bound_indices` clamped once. The checks and the output layout are those of
-    /// `gather_qmm`. While the recorded bound covers the expert count the method builds no clamp
-    /// node (the once-clamped ids are already inside the stack); with a bound past the expert
-    /// count it clamps on the device itself, so ids at or above the expert count clamp to the last
-    /// expert exactly as `gather_qmm` does.
+    /// `gather_qmm`. While the recorded bound covers the expert count, the method builds no clamp
+    /// node (the once-clamped ids are already inside the stack). With a bound past the expert
+    /// count, it clamps on the device itself. Ids at or above the expert count thus clamp to the
+    /// last expert, exactly as `gather_qmm` does.
     pub fn gather_qmm_bounded(
         &mut self,
         x: &ExecutionTensor,
@@ -1235,9 +1224,9 @@ impl MlxKernels {
     }
 
     /// Gathers along `axis` with ids that `bound_indices` clamped once. The checks and the output
-    /// layout are those of `take`. While the recorded bound covers the axis length the method
-    /// builds no clamp node; with a bound past the axis length it clamps on the device itself, so
-    /// an id at or above the axis length clamps to the last element exactly as `take` does.
+    /// layout are those of `take`. While the recorded bound covers the axis length, the method
+    /// builds no clamp node. With a bound past the axis length, it clamps on the device itself. An
+    /// id at or above the axis length thus clamps to the last element, exactly as `take` does.
     pub fn take_bounded(
         &mut self,
         x: &ExecutionTensor,
@@ -1248,12 +1237,12 @@ impl MlxKernels {
             .take_bounded(x, indices.ids(), indices.bound(), axis)
     }
 
-    /// Clamps a U32 id resident below the exclusive `upper` with ONE `mlx_minimum` node and
-    /// returns it with the bound it was clamped below: the single clamp that the bounded gather
-    /// and take variants of one layer share. The output keeps the shape of `ids`; the clamp of an
-    /// already clamped tensor is the identity, so a graph that routes once and gathers several
-    /// times keeps its values bit for bit. `upper` of zero is a `BadRequest` before the first
-    /// native call; a native failure follows the resident rule and makes the adapter terminal.
+    /// Clamps a U32 id resident below the exclusive `upper` with ONE `mlx_minimum` node. Returns it
+    /// with the bound it was clamped below: the single clamp that the bounded gather and take
+    /// variants of one layer share. The output keeps the shape of `ids`. The clamp of an already
+    /// clamped tensor is the identity. A graph that routes once and gathers several times
+    /// thus keeps its values bit for bit. `upper` of zero is a `BadRequest` before the first native
+    /// call. A native failure follows the resident rule and makes the adapter terminal.
     pub fn bound_indices(
         &mut self,
         ids: &ExecutionTensor,
@@ -1406,24 +1395,24 @@ impl MlxKernels {
         self.context.slice_update(target, update, start)
     }
 
-    /// `slice_update` that consumes `target`: the update is written at `start` and the result
-    /// keeps the dtype and shape of `target`. The adapter releases its own native handle of
-    /// `target` right after the lazy node is built, so the node holds the only owner of the
-    /// target's buffer when the graph runs and MLX donates the buffer, writing the rows in place
-    /// instead of copying the whole capacity. Pass the only handle of `target`: a caller that
-    /// keeps a `share()` loses the in-place donation but stays correct.
+    /// `slice_update` that consumes `target`: the update is written at `start` and the result keeps
+    /// the dtype and shape of `target`. The adapter releases its own native handle of `target`
+    /// right after the lazy node is built. As the graph runs, the node thus holds the only owner
+    /// of the target's buffer. MLX then donates the buffer, writing the rows in place instead of
+    /// copying the whole capacity. Pass the only handle of `target`. A caller that keeps a
+    /// `share()` loses the in-place donation but stays correct.
     ///
-    /// That release is the one exception to the rule that no resident releases its array before
-    /// GPU completion: a consuming `kv_append` hands the KV buffer to the lazy graph node, the
-    /// resident's own reference moves into the graph, and MLX frees the buffer only after the
-    /// GPU is done with the graph. Every other drop keeps the retire list.
+    /// That release is the one exception to the rule that no resident releases its array before GPU
+    /// completion. A consuming `kv_append` hands the KV buffer to the lazy graph node. The
+    /// resident's own reference moves into the graph. MLX frees the buffer only after the GPU is
+    /// done with the graph. Every other drop keeps the retire list.
     ///
-    /// The target and the update are F32 residents of this adapter, BF16 after `allow_bf16`, or
-    /// U32 - the packed codes of the quantized KV cache, whose byte width equals F32 - and share
-    /// one dtype. A validation failure returns `BadRequest` before the first native call and frees
-    /// the consumed handle once through the retire list; the adapter stays usable. A native failure
-    /// follows the resident rule and makes the adapter terminal; a failed release of the taken
-    /// handle is terminal and returns `Backend` with label `kv append`.
+    /// The target and the update are residents of this adapter and share one dtype. That dtype is
+    /// F32, BF16 after `allow_bf16`, or U32 (the packed codes of the quantized KV cache,
+    /// whose byte width equals F32). A validation failure returns `BadRequest` before the first
+    /// native call and frees the consumed handle once through the retire list. The adapter stays
+    /// usable. A native failure follows the resident rule and makes the adapter terminal. A failed
+    /// release of the taken handle is terminal and returns `Backend` with label `kv append`.
     pub fn kv_append(
         &mut self,
         target: ExecutionTensor,
@@ -1433,8 +1422,8 @@ impl MlxKernels {
         self.context.kv_append(target, update, start)
     }
 
-    /// Builds an unevaluated BF16 [4, capacity, 128] KV plane of device
-    /// zeros; no host staging vector, no import copy.
+    /// Builds an unevaluated BF16 [4, capacity, 128] KV plane of device zeros. There is no host
+    /// staging vector and no import copy.
     pub fn kv_zeros(&mut self, capacity: u32) -> Result<ExecutionTensor, EngError> {
         self.context.kv_zeros(capacity)
     }
@@ -1453,18 +1442,17 @@ impl MlxKernels {
         self.context.u32_to_f32(x)
     }
 
-    /// Converts an F32 resident to `dtype`, or a BF16 resident to F32 or BF16, with the same
-    /// shape. `dtype` is F32, or BF16 after `allow_bf16`; a BF16 input also needs that call.
-    /// Another dtype is `BadRequest`. It returns an unevaluated resident. It uses the shim of
-    /// `u32_to_f32`.
+    /// Converts an F32 resident to `dtype`, or a BF16 resident to F32 or BF16, with the same shape.
+    /// `dtype` is F32, or BF16 after `allow_bf16`. A BF16 input also needs that call. Another dtype
+    /// is `BadRequest`. It returns an unevaluated resident. It uses the shim of `u32_to_f32`.
     pub fn cast(&mut self, x: &ExecutionTensor, dtype: Dtype) -> Result<ExecutionTensor, EngError> {
         self.context.cast(x, dtype)
     }
 
     /// Lets the resident float operations take BF16 operands and return BF16 results. The default
-    /// is off: `qmm`, `gather_qmm`, `mm`, and the elementwise, shape, norm, RoPE, and attention
-    /// operations then reject BF16 as before, so Flash-Next and every other caller that never
-    /// calls this see no change. An operation promotes mixed F32 and BF16 operands to F32, as MLX
+    /// is off. `qmm`, `gather_qmm`, `mm`, and the elementwise, shape, norm, RoPE, and attention
+    /// operations then reject BF16 as before. Flash-Next and every other caller that never calls
+    /// this thus see no change. An operation promotes mixed F32 and BF16 operands to F32, as MLX
     /// does. Quantized weights keep their stored scale dtype.
     pub fn allow_bf16(&mut self, allow: bool) {
         self.context.allow_bf16(allow);
@@ -1480,22 +1468,22 @@ impl MlxKernels {
         self.context.argmax(x, axis, keep_dims)
     }
 
-    /// One lazy F32 [1] health scalar: 1.0 when every element of `x` is finite,
-    /// 0.0 otherwise. Library nodes only - no evaluate, no host readback; the
-    /// caller checks the scalar once at its token boundary.
+    /// One lazy F32 [1] health scalar. Its value is 1.0 for an all-finite `x`, and 0.0 otherwise.
+    /// Library nodes only - no evaluate, no host readback. The caller checks the scalar once at
+    /// its token boundary.
     pub fn finite_health(&mut self, x: &ExecutionTensor) -> Result<ExecutionTensor, EngError> {
         self.context.finite_health(x)
     }
 
-    /// Returns U32 indices in ascending order along `axis`; equal values keep input order.
+    /// Returns U32 indices in ascending order along `axis`. Equal values keep input order.
     pub fn argsort(&mut self, x: &ExecutionTensor, axis: u32) -> Result<ExecutionTensor, EngError> {
         self.context.argsort(x, axis)
     }
 
-    /// Gathers along `axis` with U32 indices. Every index must stay inside axis `axis`; indices
+    /// Gathers along `axis` with U32 indices. Every index must stay inside axis `axis`. Indices
     /// above the axis length are clamped to the last element. The method does not read the indices.
     /// A take along axis 0 returns the fresh gather output of MLX `take` as is (row-contiguous by
-    /// construction); a take along another axis can end in the transpose view that MLX `take`
+    /// construction). A take along another axis can end in the transpose view that MLX `take`
     /// builds, so it still makes the result contiguous.
     pub fn take(
         &mut self,
@@ -1506,8 +1494,8 @@ impl MlxKernels {
         self.context.take(x, indices, axis)
     }
 
-    /// Gathers along `axis` with U32 indices of the input rank, as `numpy.take_along_axis` does:
-    /// the indices shape equals the input shape except on `axis`, and the output takes the indices
+    /// Gathers along `axis` with U32 indices of the input rank, as `numpy.take_along_axis` does.
+    /// The indices shape equals the input shape except on `axis`, and the output takes the indices
     /// shape. The input is F32, BF16 after `allow_bf16`, or U32, and the output keeps the input
     /// dtype. Indices above the axis length are clamped to the last element of the axis, as `take`
     /// does. The method does not read the indices.
@@ -1580,12 +1568,12 @@ impl MlxKernels {
     }
 
     /// Runs scaled dot-product attention over the first `len` positions of capacity buffers.
-    /// `queries` is `[B, QH, Tq, D]`; `keys` and `values` are capacity buffers `[B, KVH, CAP, D]`
-    /// with `QH` a multiple of `KVH` and `1 <= len <= CAP`. The prefix is an MLX `slice` view
-    /// with no `mlx_contiguous`, so the capacity buffer is read in place and the prefix is never
-    /// copied. With `causal` and `Tq > 1` the mask mode string is the one of `grouped_attention`,
-    /// so the causal mask aligns to the last key of the prefix. The output is the query shape,
-    /// F32, or BF16 after `allow_bf16` as `grouped_attention` returns.
+    /// `queries` is `[B, QH, Tq, D]`. `keys` and `values` are capacity buffers `[B, KVH, CAP, D]`
+    /// with `QH` a multiple of `KVH` and `1 <= len <= CAP`. The prefix is an MLX `slice` view with
+    /// no `mlx_contiguous`, so the capacity buffer is read in place and the prefix is never copied.
+    /// With `causal` and `Tq > 1`, the mask mode string is the one of `grouped_attention`, so the
+    /// causal mask aligns to the last key of the prefix. The output is the query shape, F32,
+    /// or BF16 after `allow_bf16` as `grouped_attention` returns.
     pub fn grouped_attention_prefix(
         &mut self,
         queries: &ExecutionTensor,
@@ -1599,15 +1587,15 @@ impl MlxKernels {
             .grouped_attention_prefix(queries, keys, values, len, scale, causal)
     }
 
-    /// Quantizes the last axis of `x` row by row with MLX affine quantization: per group of
-    /// `group_size` lanes, `scale = (max - min) / (2^bits - 1)`, `bias = min`, and the codes are
-    /// `round((x - bias) / scale)` packed `32 / bits` per U32 word from the low end. `bits` is 8
-    /// only for now (the one portable check rejects the rest, so a later 4-bit is a one-line
-    /// change). `x` is an F32 resident of this adapter, or BF16 after `allow_bf16`, of rank at
-    /// least two whose last axis is a multiple of `group_size`. Returns `(codes, scales,
-    /// biases)`, all lazy: codes U32 `[.., D * bits / 32]`, scales and biases `[.., D / group]`
-    /// of the dtype of `x`. A validation failure returns `BadRequest`; a native failure follows
-    /// the resident rule and makes the adapter terminal.
+    /// Quantizes the last axis of `x` row by row with MLX affine quantization. Per group of
+    /// `group_size` lanes, `scale = (max - min) / (2^bits - 1)` and `bias = min`. The codes are
+    /// `round((x - bias) / scale)` packed `32 / bits` per U32 word from the low end. `bits` is
+    /// 8 only for now. The one portable check rejects the rest, so a later 4-bit is a one-line
+    /// change. `x` is an F32 resident of this adapter, or BF16 after `allow_bf16`, of rank at least
+    /// two whose last axis is a multiple of `group_size`. Returns `(codes, scales, biases)`, all
+    /// lazy: codes U32 `[.., D * bits / 32]`, scales and biases `[.., D / group]` of the dtype of
+    /// `x`. A validation failure returns `BadRequest`. A native failure follows the resident rule
+    /// and makes the adapter terminal.
     pub fn quantize_rows(
         &mut self,
         x: &ExecutionTensor,
@@ -1618,21 +1606,21 @@ impl MlxKernels {
     }
 
     /// Runs scaled dot-product attention over the first `len` positions of QUANTIZED capacity
-    /// buffers, the form of mlx-lm's quantized KV cache: no F32 copy of the prefix is built.
-    /// `queries` is `[B, QH, L, D]`; `keys` and `values` are the three quantized residents of
-    /// each side, with `QH` a multiple of `KVH` and `1 <= len <= CAP`. The heads of one KV group
-    /// are adjacent, so query head `h` reads KV head `h / rep` with `rep = QH / KVH`: the
-    /// queries reshape to `[B, KVH, rep * L, D]`, the scores are `quantized_matmul(q', K,
-    /// transpose = true) * scale`, a causal chunk (`L > 1`) adds a mask aligned to the LAST
-    /// key - query row `t` sees keys `0..len - L + t`, broadcast over the repeats - the softmax
-    /// runs over the last axis in F32 (precise), and the output is `quantized_matmul(probs, V,
-    /// transpose = false)` reshaped back to `[B, QH, L, D]`. All six prefix views are MLX slice
-    /// views with no `mlx_contiguous`, so the capacity buffers are read in place: MLX's
-    /// quantized matmul reads a strided prefix view without copying it (the Mac view-cost test
-    /// measures the peak growth). `group_size` and `bits` must match the quantization of the
-    /// buffers (`bits` is 8 only). The result is F32 for F32 queries, or BF16 after `allow_bf16`
-    /// as the operand promotion goes. A validation failure returns `BadRequest`; a native
-    /// failure follows the resident rule and is terminal.
+    /// buffers, the form of mlx-lm's quantized KV cache. No F32 copy of the prefix is built.
+    /// `queries` is `[B, QH, L, D]`. `keys` and `values` are the three quantized residents of each
+    /// side, with `QH` a multiple of `KVH` and `1 <= len <= CAP`. The heads of one KV group are
+    /// adjacent, so query head `h` reads KV head `h / rep` with `rep = QH / KVH`. The queries
+    /// reshape to `[B, KVH, rep * L, D]`. The scores are
+    /// `quantized_matmul(q', K, transpose = true) * scale`. A causal chunk (`L > 1`) adds a mask
+    /// aligned to the LAST key. Query row `t` sees keys `0..len - L + t`, broadcast over the
+    /// repeats. The softmax runs over the last axis in F32 (precise). The output is
+    /// `quantized_matmul(probs, V, transpose = false)` reshaped back to `[B, QH, L, D]`. All six
+    /// prefix views are MLX slice views with no `mlx_contiguous`, so the capacity buffers are read
+    /// in place. MLX's quantized matmul reads a strided prefix view without copying it. The Mac
+    /// view-cost test measures the peak growth. `group_size` and `bits` must match the quantization
+    /// of the buffers (`bits` is 8 only). The result is F32 for F32 queries, or BF16
+    /// after `allow_bf16` as the operand promotion goes. A validation failure returns `BadRequest`.
+    /// A native failure follows the resident rule and is terminal.
     #[allow(
         clippy::too_many_arguments,
         reason = "len, scale, and causal name the attention, \
@@ -1654,26 +1642,26 @@ impl MlxKernels {
     }
 
     /// Runs the FUSED 8-bit KV decode attention over the first `len` positions of QUANTIZED
-    /// capacity buffers: exactly the semantics of [`Self::quantized_attention_prefix`] for one
-    /// query row (`L = 1`, non-causal), computed by one pair of custom Metal kernels instead of
+    /// capacity buffers. It has exactly the semantics of [`Self::quantized_attention_prefix`] for
+    /// one query row (`L = 1`, non-causal). One pair of custom Metal kernels computes it instead of
     /// two `quantized_matmul` calls and a softmax. `queries` is `[1, QH, 1, D]` in F32, or BF16
-    /// after `allow_bf16`; `keys` and `values` are the three quantized residents of each side
-    /// over buffers of shape `[1, KVH, CAP, ..]`, read through the first `len` positions with
-    /// the head stride CAP (no prefix copy, and no read at or beyond `len`). The output is `[1,
-    /// QH, 1, D]` in the dtype of the queries.
+    /// after `allow_bf16`. `keys` and `values` are the three quantized residents of each side over
+    /// buffers of shape `[1, KVH, CAP, ..]`. It reads them through the first `len` positions with
+    /// the head stride CAP (no prefix copy, and no read at or beyond `len`). The output is
+    /// `[1, QH, 1, D]` in the dtype of the queries.
     ///
-    /// Limits of the fused kernel, on top of the composite checks: batch one, exactly one
-    /// query row, `bits == 8`, `group_size == 64`, `D` one of 64, 128, or 256 (each of the 32
-    /// lanes owns `D / 32` dims, a slice that must divide the group size 64 so it never
-    /// straddles a quantization group; D 512 fits that lane rule but its register budget is
-    /// unvalidated), and `QH / KVH` from 1 to 8 (REP 16 is unvalidated). The scratch of one
-    /// call is the F32 block partials `nb · QH · (D + 2)` values, with `nb` the block count of
-    /// `shape::decode_blocks` - empty tail blocks included - freed with the call.
+    /// Limits of the fused kernel, on top of the composite checks: batch one, exactly one query
+    /// row, `bits == 8`, `group_size == 64`. `D` is one of 64, 128, or 256. Each of the 32 lanes
+    /// owns `D / 32` dims, a slice that must divide the group size 64 so it never straddles a
+    /// quantization group. D 512 fits that lane rule, but its register budget is unvalidated.
+    /// `QH / KVH` is from 1 to 8 (REP 16 is unvalidated). The scratch of one call is the F32 block
+    /// partials `nb · QH · (D + 2)` values, with `nb` the block count of `shape::decode_blocks` -
+    /// empty tail blocks included - freed with the call.
     ///
     /// No fallback: a failure is a native failure. There is no silent return to the composite
-    /// `quantized_attention_prefix`; a validation failure returns `BadRequest` before the first
-    /// native call and leaves the adapter usable, and a native failure returns `Backend` with
-    /// label `quantized attention decode` and makes the adapter terminal.
+    /// `quantized_attention_prefix`. A validation failure returns `BadRequest` before the first
+    /// native call and leaves the adapter usable. A native failure returns `Backend` with label
+    /// `quantized attention decode` and makes the adapter terminal.
     #[allow(
         clippy::too_many_arguments,
         reason = "len and scale name the attention, \
@@ -1695,13 +1683,12 @@ impl MlxKernels {
 
     /// Shared causal attention. Families select parameters, not kernels.
     ///
-    /// Small float blocks use vendor SDPA; larger float blocks and Q8 use flash.
-    /// `query_start` is the first absolute query position. `key_origin` names the
-    /// first KV position. Window W includes self and narrows each causal row.
-    /// Raw sinks are F32 [1, Hq], per QUERY head, never QK-scaled or GQA-folded;
-    /// with the decode route armed Flint stores them BF16 instead (load-cast
-    /// after `assert_sinks_bf16_exact`, up-cast bit-exactly here).
-    /// None omits the float sink; Q8 retains its -1e30 sentinel.
+    /// Small float blocks use vendor SDPA. Larger float blocks and Q8 use flash. `query_start` is
+    /// the first absolute query position. `key_origin` names the first KV position. Window W
+    /// includes self and narrows each causal row. Raw sinks are F32 [1, Hq], per QUERY head, never
+    /// QK-scaled or GQA-folded. With the decode route armed, Flint stores them BF16 instead
+    /// (load-cast after `assert_sinks_bf16_exact`, up-cast bit-exactly here). None omits the float
+    /// sink. Q8 retains its -1e30 sentinel.
     ///
     /// Output is [1, Hq, T, D] in query dtype.
     pub fn shared_attention(
@@ -2027,16 +2014,15 @@ impl MlxKernels {
         )
     }
 
-    /// `q8_flash_prefill`: the flash prefill attention as ONE fused Metal kernel (one
-    /// thread per query row and head, online softmax in registers, one causal pass over
-    /// the Q8 KV cache with fused dequant). The query arrives UNSCALED and `scale`
-    /// carries 1/sqrt(d); the kernel applies it. `len` is the valid key count including
-    /// this chunk (= q_offset + rows). The output is [1, H, rows, D] in the query dtype.
-    /// `sinks`: raw sink logits per query head ([1, Hq] F32, NOT QK-scaled - the family
-    /// publishes them); `None` publishes the vanishing -1e30 default. `window`: 0 = full
-    /// causal, > 0 = the sliding window width (row t sees [t-window+1, t]).
-    /// Same failure contract as the
-    /// decode: `BadRequest` on validation, `Backend` on native failure, no fallback.
+    /// `q8_flash_prefill`: the flash prefill attention as ONE fused Metal kernel. Each query row
+    /// and head uses one thread, with online softmax in registers. One causal pass reads the Q8 KV
+    /// cache with fused dequant. The query arrives UNSCALED and `scale` carries 1/sqrt(d).
+    /// The kernel applies it. `len` is the valid key count including this chunk (= q_offset +
+    /// rows). The output is [1, H, rows, D] in the query dtype. `sinks`: raw sink logits per query
+    /// head ([1, Hq] F32, NOT QK-scaled - the family publishes them). `None` publishes the
+    /// vanishing -1e30 default. `window`: 0 = full causal, > 0 = the sliding window width (row t
+    /// sees [t-window+1, t]). Same failure contract as the decode: `BadRequest` on validation,
+    /// `Backend` on native failure, no fallback.
     #[allow(
         clippy::too_many_arguments,
         reason = "the signature family of the decode attention: len, group_size, and bits \
@@ -2085,11 +2071,12 @@ impl MlxKernels {
     }
 
     /// Whether [`Self::quantized_attention_decode`] accepts these operands: the portable shape
-    /// and quantization checks of the fused kernel (batch one, one query row, 8 bits, group 64,
-    /// `D` in 64, 128, 256, one to eight query heads per KV head, `1 <= len <= CAP`). It makes
-    /// no native call and changes no state, so a caller can choose between the fused kernel and
-    /// the composite [`Self::quantized_attention_prefix`] by shape without a failed call. It
-    /// does not check owners or dtypes; those checks stay in the operation itself.
+    /// and quantization checks of the fused kernel. These require batch one, one query row, 8 bits,
+    /// group 64, and `D` in 64, 128, 256. They also require one to eight query heads per KV head
+    /// and `1 <= len <= CAP`. It makes no native call and changes no state. A caller can
+    /// thus choose between the fused kernel and the composite [`Self::quantized_attention_prefix`]
+    /// by shape without a failed call. It does not check owners or dtypes. Those checks stay in the
+    /// operation itself.
     pub fn supports_quantized_attention_decode(
         &self,
         queries: &ExecutionTensor,
@@ -2280,11 +2267,11 @@ impl MlxKernels {
         self.context.moe_combine(eo, inverse, gates, so, raw, rows)
     }
 
-    /// The fused MoE router top-k: the stable selection and renormalized gates of `[rows,
-    /// experts]` F32 probability rows (one to eight) in one kernel. One row returns `(ids [k],
-    /// gates [k, 1, 1])`, a window `(ids [rows, k], gates [rows, k, 1, 1])`; the ids are already
-    /// below `experts`. `BadRequest` outside the launch contract (F32 rows, experts a multiple
-    /// of 32 up to 1024, top-k up to 32).
+    /// The fused MoE router top-k: the stable selection and renormalized gates of `[rows, experts]`
+    /// F32 probability rows (one to eight) in one kernel. One row returns
+    /// `(ids [k], gates [k, 1, 1])`. A window returns `(ids [rows, k], gates [rows, k, 1, 1])`. The
+    /// ids are already below `experts`. `BadRequest` outside the dispatch contract (F32 rows,
+    /// experts a multiple of 32 up to 1024, top-k up to 32).
     pub fn router_topk(
         &mut self,
         probs: &ExecutionTensor,
@@ -2316,9 +2303,9 @@ impl MlxKernels {
     }
 
     /// Stage 1 of the compile seam, kept as the measurement probe it was: the gated delta kernel
-    /// through one `mlx_compile`d closure, so a Mac run can answer whether MLX traces the custom
+    /// through one `mlx_compile`d closure. A Mac run can thus answer whether MLX traces the custom
     /// kernel and compare the result bit for bit with [`MlxKernels::gated_delta`]. Test builds
-    /// only: no production path calls the probe.
+    /// only. No production path calls the probe.
     #[cfg(test)]
     pub(crate) fn compile_probe_gated_delta(
         &mut self,
@@ -2335,8 +2322,8 @@ impl MlxKernels {
         Ok(GatedDeltaOutput { y, state })
     }
 
-    /// Test-only per-kernel floor calibration: `m` back-to-back adds on `x`
-    /// through one compiled closure with a fixed cache key.
+    /// Test-only per-kernel floor calibration: `m` back-to-back adds on `x` through one compiled
+    /// closure with a constant cache key.
     #[cfg(all(test, feature = "native-fault-qualification"))]
     pub(crate) fn compile_probe_add_chain(
         &mut self,
@@ -2366,10 +2353,10 @@ impl MlxKernels {
             .compile_probe_flint_layer(x, wq, wk, wv, wo, wg, wu, wd, gamma1, gamma2, eps)
     }
 
-    /// One DeltaNet decode step through one `mlx_compile`d closure: the `qwen36.compile`
-    /// product seam behind the resident decoder. The closure, its cache key, its inputs, its
-    /// baked constants, its dtype rules, and its no-fallback failure discipline are documented
-    /// on the `Context` method of the same name in `kernels/mlx/native/compile.rs`.
+    /// One DeltaNet decode step through one `mlx_compile`d closure: the `qwen36.compile` product
+    /// seam behind the resident decoder. The `Context` method of the same name in
+    /// `kernels/mlx/native/compile.rs` documents the closure, cache key, inputs, baked constants,
+    /// dtype rules, and no-fallback failure discipline.
     pub(crate) fn compiled_delta_step(
         &mut self,
         args: &native::compile::CompileDeltaArgs<'_>,
@@ -2377,11 +2364,11 @@ impl MlxKernels {
         self.context.compiled_delta_step(args)
     }
 
-    /// One whole DELTA-mixer layer of the chunk prefill through one `mlx_compile`d closure
-    /// (B1): input norm, projections, fused prep/recurrence/post, mixer residual, and the
-    /// folded device-routed MoE rows sequence. T is an input shape the native cache
-    /// specializes; the gather row-index operands are appended natively per window. See the
-    /// `Context` method of the same name in `kernels/mlx/native/compile.rs`.
+    /// One whole DELTA-mixer layer of the chunk prefill through one `mlx_compile`d closure (B1). It
+    /// runs input norm, projections, fused prep/recurrence/post, mixer residual, and the folded
+    /// device-routed MoE rows sequence. T is an input shape the native cache specializes. The
+    /// native side appends the gather row-index operands per window. See the `Context` method of
+    /// the same name in `kernels/mlx/native/compile.rs`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn compiled_delta_layer(
         &mut self,
@@ -2390,10 +2377,11 @@ impl MlxKernels {
         self.context.compiled_delta_layer(args)
     }
 
-    /// The PRE head of one attention layer of the chunk prefill (window attention closure) through one
-    /// `mlx_compile`d closure: the input norm, the q/k/v projections, the q/k head norms, and
-    /// the gate slice, batched to `[1, heads, T, width]` for the eager window attention core.
-    /// See the `Context` method of the same name in `kernels/mlx/native/compile.rs`.
+    /// The PRE head of one attention layer of the chunk prefill (window attention
+    /// closure) through one `mlx_compile`d closure. It runs the input norm, the q/k/v
+    /// projections, the q/k head norms, and the gate slice. It batches them to
+    /// `[1, heads, T, width]` for the eager window attention core. See the `Context`
+    /// method of the same name in `kernels/mlx/native/compile.rs`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn compiled_attn_pre_layer(
         &mut self,
@@ -2402,9 +2390,9 @@ impl MlxKernels {
         self.context.compiled_attn_pre_layer(args)
     }
 
-    /// The POST tail of one attention layer of the chunk prefill (window attention closure) through one
-    /// `mlx_compile`d closure: the composite gate chain, the output projection, the mixer
-    /// residual, and the folded device-routed MoE rows sequence. See the `Context` method of
+    /// The POST tail of one attention layer of the chunk prefill (window attention closure) through
+    /// one `mlx_compile`d closure. It runs the composite gate chain, the output projection, the
+    /// mixer residual, and the folded device-routed MoE rows sequence. See the `Context` method of
     /// the same name in `kernels/mlx/native/compile.rs`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn compiled_attn_post_layer(
@@ -2414,8 +2402,8 @@ impl MlxKernels {
         self.context.compiled_attn_post_layer(args)
     }
 
-    /// Staged B2/4/8 DeltaNet seam. Slot zero is in `args`; other states follow row order.
-    /// The resident decoder stays solo until its separate preparation and wiring gate.
+    /// Staged B2/4/8 DeltaNet seam. Slot zero is in `args`. Other states follow row order. The
+    /// resident decoder stays solo until its separate preparation and wiring gate.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn compiled_delta_rows(
         &mut self,
@@ -2425,11 +2413,10 @@ impl MlxKernels {
         self.context.compiled_delta_rows(args, extra_states)
     }
 
-    /// One device-routed MoE decode step through one `mlx_compile`d closure: the
-    /// `qwen36.compile` product seam behind the resident decoder. The closure, its cache key,
-    /// its inputs, its baked constants, its dtype rules, and its no-fallback failure
-    /// discipline are documented on the `Context` method of the same name in
-    /// `kernels/mlx/native/compile.rs`.
+    /// One device-routed MoE decode step through one `mlx_compile`d closure: the `qwen36.compile`
+    /// product seam behind the resident decoder. The `Context` method of the same name in
+    /// `kernels/mlx/native/compile.rs` documents the closure, cache key, inputs, baked constants,
+    /// dtype rules, and no-fallback failure discipline.
     pub(crate) fn compiled_moe_step(
         &mut self,
         args: &native::compile::CompileMoeArgs<'_>,
@@ -2438,10 +2425,10 @@ impl MlxKernels {
     }
 
     /// The pre-RoPE head of one attention decode step (projections, q/gate split, q/k norms)
-    /// through one `mlx_compile`d closure: the `qwen36.compile` product seam behind the
-    /// resident decoder. The closure, its cache key, its inputs, its baked constants, its
-    /// dtype rules, and its no-fallback failure discipline are documented on the `Context`
-    /// method of the same name in `kernels/mlx/native/compile.rs`.
+    /// through one `mlx_compile`d closure: the `qwen36.compile` product seam behind the resident
+    /// decoder. The `Context` method of the same name in `kernels/mlx/native/compile.rs`
+    /// documents the closure, cache key, inputs, baked constants, dtype rules, and no-fallback
+    /// failure discipline.
     pub(crate) fn compiled_attn_pre(
         &mut self,
         args: &native::compile::CompileAttnPreArgs<'_>,
@@ -2449,11 +2436,11 @@ impl MlxKernels {
         self.context.compiled_attn_pre_step(args)
     }
 
-    /// The post-core tail of one attention decode step (sigmoid gate, gated multiply, cast,
-    /// output projection) through one `mlx_compile`d closure: the `qwen36.compile` product
-    /// seam behind the resident decoder. The closure, its cache key, its inputs, its baked
-    /// constants, its dtype rules, and its no-fallback failure discipline are documented on
-    /// the `Context` method of the same name in `kernels/mlx/native/compile.rs`.
+    /// The post-core tail of one attention decode step (sigmoid gate, gated multiply, cast, output
+    /// projection) through one `mlx_compile`d closure. This is the `qwen36.compile` product seam
+    /// behind the resident decoder. The `Context` method of the same name in
+    /// `kernels/mlx/native/compile.rs` documents the closure, cache key, inputs, baked constants,
+    /// dtype rules, and no-fallback failure discipline.
     pub(crate) fn compiled_attn_post(
         &mut self,
         args: &native::compile::CompileAttnPostArgs<'_>,
@@ -2473,10 +2460,10 @@ impl MlxKernels {
         self.context.flint_compiled_tail(args)
     }
 
-    /// Reads the process-wide production counters of the compiled block calls: calls, traces
-    /// (the native closure-body counts), cache hits, and the seconds of the first calls per
-    /// block kind, plus the seam cache clears. The load-time warm-up and the teardown clear
-    /// land here too, so a report separates the one-time compile from the steady decode.
+    /// Reads the process-wide production counters of the compiled block calls. These include calls,
+    /// traces (the native closure-body counts), cache hits, first-call seconds per block kind,
+    /// and seam cache clears. The load-time warm-up and the teardown clear land here too, so a
+    /// report separates the one-time compile from the steady decode.
     pub fn compile_counters(&self) -> compile_stats::Stats {
         compile_stats::read()
     }
@@ -2486,10 +2473,10 @@ impl MlxKernels {
         compile_stats::reset()
     }
 
-    /// Clears the calling thread's MLX compile cache and counts it, so the next block call
-    /// compiles again. The measurement harness of the test builds runs it between runs;
-    /// production clears the cache at adapter teardown, on its own path after the pending work
-    /// completed and before the stream and device are released.
+    /// Clears the calling thread's MLX compile cache and counts it, so the next block call compiles
+    /// again. The measurement harness of the test builds runs it between runs. Production clears
+    /// the cache at adapter teardown, on its own path after pending work completes
+    /// and before teardown releases the stream and device.
     #[cfg(test)]
     pub(crate) fn clear_compile_cache(&mut self) -> Result<(), EngError> {
         self.context.compile_clear_cache()

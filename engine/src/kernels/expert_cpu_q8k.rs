@@ -1,28 +1,27 @@
-//! Q8_K integer-dot expert kernels on the CPU, safe Rust (a reference kernel of the CPU expert
-//! tier: the tier runs the per-32 kernel of `expert_cpu_q8g`, see there for why).
+//! Q8_K integer-dot expert kernels on the CPU in safe Rust. This is a reference kernel of the CPU
+//! expert tier. The tier runs the per-32 kernel of `expert_cpu_q8g` (see that module for why).
 //!
-//! The safe f32 kernel in [`super::expert_cpu`] is DRAM-bound at ~2.6 GB/s per thread
-//! because it expands every Q4_K nibble to f32 before the dot.
-//! This module keeps the activation in llama.cpp's Q8_K integer form and dots it
-//! against the raw nibbles: per 256-value block, `sumi = sum_j sc_j * isum_j` and
-//! `summ = sum_j m_j * (bsums[2j] + bsums[2j+1])` are exact i32 sums, then the float
-//! tail `d_x * (d_w * sumi - dmin_w * summ)` of [`q8k_block_value`]. That is the same
-//! numerics class the GPU path already uses (q8_1 activations). The scalar path here
-//! is the reference and the fallback; [`DotBackend`] dispatches to the scoped AVX2
-//! module `expert_cpu_avx2`, which reproduces the exact
-//! integers and shares the float tail, so both backends are bitwise identical. The
-//! f32 `expert_forward` stays unchanged and remains the reference.
+//! The safe f32 kernel in [`super::expert_cpu`] is DRAM-bound at ~2.6 GB/s per thread because it
+//! expands every Q4_K nibble to f32 before the dot. This module keeps the activation in
+//! llama.cpp's Q8_K integer form and dots it against the raw nibbles. Per 256-value block,
+//! `sumi = sum_j sc_j * isum_j` and `summ = sum_j m_j * (bsums[2j] + bsums[2j+1])` are exact i32
+//! sums. [`q8k_block_value`] then applies the float tail `d_x * (d_w * sumi - dmin_w * summ)`.
+//! That is the same numerics class the GPU path already uses (q8_1 activations). The scalar path
+//! here is the reference and the fallback. [`DotBackend`] dispatches to the scoped AVX2 module
+//! `expert_cpu_avx2`. That module reproduces the exact integers and shares the float tail,
+//! so both backends are bitwise identical. The f32 `expert_forward` stays unchanged and remains
+//! the reference.
 
 use super::expert_cpu::{
     ExpertCpuError, ExpertShape, ExpertSlices, Q4K_BLOCK_BYTES, Q4K_BLOCK_VALUES,
     check_q8_matvec_shape, f16_bits_to_f32, scale_min,
 };
 
-/// One quantized activation row (the llama.cpp Q8_K layout): a scale `d` per
-/// 256-value block, one signed byte `q` per value in `-127..=127`, and the exact i16
-/// sums `bsums` of the 16 consecutive groups of 16 `q`s per block (the weight minima
-/// only ever need those group sums). Rows are built by [`Q8kRow::zeros`] and filled by
-/// [`quantize_q8k`]; nothing else writes them.
+/// One quantized activation row in the llama.cpp Q8_K layout holds a scale `d` per 256-value
+/// block and one signed byte `q` per value in `-127..=127`. It also holds the exact i16 sums
+/// `bsums` of the 16 consecutive groups of 16 `q`s per block. The weight minima only ever need
+/// those group sums. [`Q8kRow::zeros`] builds the rows and [`quantize_q8k`] fills them. Nothing
+/// else writes them.
 pub struct Q8kRow {
     /// Per-block scale `d = amax / 127`, dimensioned like the activation values.
     pub(crate) d: Vec<f32>,
@@ -107,24 +106,23 @@ pub fn quantize_q8k(x: &[f32], out: &mut Q8kRow) -> Result<(), ExpertCpuError> {
     Ok(())
 }
 
-/// The ONE piece of float arithmetic of the integer dot, shared verbatim by the scalar
-/// and AVX2 paths; `sumi`/`summ` are exact integers, so reproducing them reproduces the
-/// bits.
+/// The ONE piece of float arithmetic in the integer dot, shared verbatim by the scalar and AVX2
+/// paths. Because `sumi`/`summ` are exact integers, reproducing them reproduces the bits.
 pub(crate) fn q8k_block_value(d_x: f32, d_w: f32, dmin_w: f32, sumi: i32, summ: i32) -> f32 {
     let t1 = d_w * sumi as f32;
     let t2 = dmin_w * summ as f32;
     d_x * (t1 - t2)
 }
 
-/// Integer dot of one Q4_K row (`n` whole [`Q4K_BLOCK_BYTES`] blocks) with a
-/// quantized row: per block, `isum_j` is the exact i32 sum of `q4_i * q8_i` over the
-/// 32 values of sub-block `j` (nibbles indexed exactly as the f32 kernel does: chunk
-/// `c = j / 2`, low nibbles are sub-block `2c`, high nibbles `2c + 1`),
-/// `sumi = sum_j sc_j * isum_j`, `summ = sum_j m_j * (bsums[2j] + bsums[2j + 1])`,
-/// then [`q8k_block_value`]; block values accumulate into one f32 accumulator in
-/// block order from `+0.0`. Overflow bounds: `|sumi| <= 63 * 15 * 127 * 256` =
-/// 30.7M and `|summ| <= 63 * 2 * 16 * 127 * 8` = 2.05M, both far inside i32.
-/// `row` and `xq` must describe the same value count; the matvec validates that.
+/// Computes the integer dot of one Q4_K row (`n` whole [`Q4K_BLOCK_BYTES`] blocks) with a
+/// quantized row. Per block, `isum_j` is the exact i32 sum of `q4_i * q8_i` over the 32 values of
+/// sub-block `j`. Nibbles use the f32 kernel indexing: chunk `c = j / 2`, low nibbles are
+/// sub-block `2c`, and high nibbles are `2c + 1`. It computes `sumi = sum_j sc_j * isum_j`
+/// and `summ = sum_j m_j * (bsums[2j] + bsums[2j + 1])`, then calls [`q8k_block_value`]. Block
+/// values accumulate into one f32 accumulator in block order from `+0.0`. Overflow bounds are
+/// `|sumi| <= 63 * 15 * 127 * 256` = 30.7M and `|summ| <= 63 * 2 * 16 * 127 * 8` = 2.05M, both
+/// far inside i32. The `row` and `xq` inputs must describe the same value count. The matvec
+/// validates that.
 pub fn q4k_q8k_row_dot_scalar(row: &[u8], xq: &Q8kRow) -> f32 {
     let mut acc = 0.0f32;
     for (b, blk) in row.as_chunks::<Q4K_BLOCK_BYTES>().0.iter().enumerate() {
@@ -151,9 +149,9 @@ pub fn q4k_q8k_row_dot_scalar(row: &[u8], xq: &Q8kRow) -> f32 {
     acc
 }
 
-/// Which dot implementation a call uses. The `Avx2` state can only be obtained from
-/// [`DotBackend::detect`], which performs the runtime CPU check, so safe code cannot
-/// ask for the AVX2 path on a CPU without it.
+/// Which dot implementation a call uses. Only [`DotBackend::detect`] returns `Avx2`,
+/// after validating the CPU feature bit at runtime. Thus safe code cannot request the AVX2 path on
+/// a CPU without AVX2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DotBackend(Backend);
 
@@ -173,8 +171,8 @@ enum Backend {
 }
 
 impl DotBackend {
-    /// Probes the host: `Avx2` iff the target is x86_64 and the CPU reports the AVX2
-    /// feature at runtime; `Scalar` otherwise (the standard library caches the probe).
+    /// Probes the host and returns `Avx2` iff the target is x86_64 and the CPU reports the AVX2
+    /// feature at runtime. It returns `Scalar` otherwise (the standard library caches the probe).
     pub fn detect() -> Self {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
@@ -195,8 +193,7 @@ impl DotBackend {
     }
 }
 
-/// The AVX2 arm re-checks the feature bit inside its
-/// module before any intrinsic runs.
+/// The AVX2 arm validates the feature bit again inside its module before any intrinsic runs.
 fn row_dot(backend: DotBackend, row: &[u8], xq: &Q8kRow) -> f32 {
     match backend {
         DotBackend(Backend::Scalar) => q4k_q8k_row_dot_scalar(row, xq),
@@ -204,9 +201,9 @@ fn row_dot(backend: DotBackend, row: &[u8], xq: &Q8kRow) -> f32 {
     }
 }
 
-/// AVX2 hook: enters the scoped intrinsics module on x86_64, which re-checks the
-/// feature bit before any intrinsic runs; on other targets `DotBackend::detect`
-/// never reports `Avx2`, so the arm falls back to the scalar reference there.
+/// AVX2 hook: enters the scoped intrinsics module on x86_64, which validates the feature bit again
+/// before any intrinsic runs. On other targets, `DotBackend::detect` never reports `Avx2`, so the
+/// arm falls back to the scalar reference there.
 #[cfg(target_arch = "x86_64")]
 fn row_dot_simd(row: &[u8], xq: &Q8kRow) -> f32 {
     super::expert_cpu_avx2::q4k_q8k_row_dot(row, xq)
@@ -231,8 +228,8 @@ fn xq_bad_length(xq: &Q8kRow, k: usize) -> Option<ExpertCpuError> {
     .map(|(what, got, want)| ExpertCpuError::BadLength { what, got, want })
 }
 
-/// The row loop shared by the public matvec and the expert forward once every length
-/// check has passed (mirrors `expert_cpu::matvec_rows`; no allocation, rows in order).
+/// The row loop shared by the public matvec and the expert forward after every length validation
+/// passes. It mirrors `expert_cpu::matvec_rows` with no allocation and rows in order.
 fn matvec_rows(backend: DotBackend, w: &[u8], k: usize, xq: &Q8kRow, out: &mut [f32]) {
     let row_bytes = k / Q4K_BLOCK_VALUES * Q4K_BLOCK_BYTES;
     for (o, row) in out.iter_mut().zip(w.chunks_exact(row_bytes)) {
@@ -240,11 +237,11 @@ fn matvec_rows(backend: DotBackend, w: &[u8], k: usize, xq: &Q8kRow, out: &mut [
     }
 }
 
-/// The same contract as `expert_cpu::q4k_matvec`: `k` a positive multiple of
-/// [`Q4K_BLOCK_VALUES`], `rows` nonzero, `w` exactly `rows * k / 256 * 144` bytes,
-/// `xq` describing exactly `k` values, `out` exactly `rows` long; every violation is
-/// reported before any output byte is touched. With a matching row from
-/// [`quantize_q8k`] the call allocates nothing.
+/// This uses the same contract as `expert_cpu::q4k_matvec`: `k` a positive multiple of
+/// [`Q4K_BLOCK_VALUES`], `rows` nonzero, and `w` exactly `rows * k / 256 * 144` bytes. It also
+/// requires `xq` describing exactly `k` values and `out` exactly `rows` long. The call reports
+/// every violation before touching any output byte. With a matching row from [`quantize_q8k`], the
+/// call allocates nothing.
 pub fn q4k_q8k_matvec(
     backend: DotBackend,
     w: &[u8],
@@ -280,9 +277,8 @@ pub struct ExpertScratchQ8k {
 }
 
 impl ExpertScratchQ8k {
-    /// A shape that is not a
-    /// positive multiple of 256 still allocates floor-sized buffers; the forward
-    /// rejects such shapes before reading any scratch byte.
+    /// A shape that is not a positive multiple of 256 still allocates floor-sized buffers. The
+    /// forward rejects such shapes before reading any scratch byte.
     pub fn new(shape: ExpertShape) -> Self {
         Self {
             gate: vec![0.0; shape.inter],
@@ -294,9 +290,9 @@ impl ExpertScratchQ8k {
     }
 }
 
-/// Validation is the `expert_forward` contract verbatim (shape first, then every
-/// implied length, `out` untouched on error) plus the quantizer's refusal of
-/// non-finite `x`; with matching scratch a call allocates nothing.
+/// Validation uses the `expert_forward` contract verbatim: shape first, then every implied length,
+/// with `out` untouched on error. It also includes the quantizer's refusal of non-finite `x`. With
+/// matching scratch, a call allocates nothing.
 pub fn expert_forward_q8k(
     backend: DotBackend,
     shape: ExpertShape,

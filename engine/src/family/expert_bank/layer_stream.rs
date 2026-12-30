@@ -1,35 +1,35 @@
-//! Layer-major expert streaming: the shared half of a prefill that visits one layer at a time
-//! and moves each layer's routed experts to the card once per prompt piece.
+//! Layer-major expert streaming is the shared half of a layer-by-layer prefill. It visits one layer
+//! at a time and moves each layer's routed experts to the card once per prompt piece.
 //!
 //! WHAT. A model whose routed experts exceed the card keeps some layers' experts on the card
-//! ([`Home::Card`]), the rest in pinned host memory ([`Home::Pinned`]) or on disk read in place
-//! ([`Home::Disk`]). [`StreamPlan::choose`] decides this from the bytes it is given. A layer that
-//! is not on the card is copied into one of a few staging slots on the card before its visits.
-//! [`LayerMajor`] walks the layers in order: while layer `L` is visited for every piece of the
-//! prompt, the copy of the next streamed layer runs into the other staging slot, and the slot
-//! of `L` is released when its visits are queued.
+//! ([`Home::Card`]). The remaining layers stay in pinned host memory ([`Home::Pinned`]) or on disk
+//! read in place ([`Home::Disk`]). [`StreamPlan::choose`] decides this placement from the given
+//! bytes. Before visiting a non-resident layer, the streamer copies it into one of a few staging
+//! slots on the card. [`LayerMajor`] walks the layers in order. While visiting layer `L` for every
+//! prompt piece, it copies the next streamed layer into the other staging slot. The streamer
+//! releases the slot of `L` after queuing its visits.
 //!
 //! WHY layer-major. A chunk-major prefill visits every layer for chunk 0, then every layer for
-//! chunk 1, and so on; a layer whose experts are not on the card is copied again for every
-//! chunk (256-480 GB of host-to-card traffic for a 3,661-token prompt against a 46 GB expert
-//! set, measured on the EXL3 pack). Visiting the layer for every piece of the prompt before the next
-//! layer copies each streamed layer once.
+//! chunk 1, and so on. Every chunk copies each non-resident layer again. On the EXL3 pack,
+//! that caused 256-480 GB of host-to-card traffic (measured) for a 3,661-token prompt against a
+//! 46 GB expert set. Visiting each layer for every prompt piece before moving to the next layer
+//! copies each streamed layer once.
 //!
 //! WHICH experts. [`UploadRule::choose`] compares the cost of copying the whole layer in one
-//! contiguous transfer with the cost of copying only the experts the pieces pick, one transfer
-//! each, from the number of rows and the router's top-k. When a subset is cheaper the copy
-//! starts from the recipe's prediction (look-ahead) and the experts the router then picks and
-//! the prediction missed are copied on demand before the layer's compute.
+//! contiguous transfer against copying only the picked experts, one transfer each. It derives
+//! that comparison from the row count and the router's top-k. For a cheaper subset, the copy uses
+//! the recipe's prediction (look-ahead) first. Experts that the router picks outside
+//! that prediction are copied on demand before the layer's compute.
 //!
-//! The family supplies two seams and nothing else: a [`LayerRecipe`] (what visiting a layer for
-//! a piece does, and what the router picked) and an [`ExpertTransport`] (how bytes of a layer
-//! reach a staging slot: a pinned-memory copy, a disk read then a copy, an mmap). Everything
-//! about tiers, sizing, order, counters and overlap is here.
+//! The family supplies two seams and nothing else. [`LayerRecipe`] defines how a visit runs for a
+//! piece and what the router picked. [`ExpertTransport`] defines how a layer's bytes reach a
+//! staging slot (a pinned-memory copy, a disk read then a copy, or an mmap). This module handles
+//! all tiers, sizing, order, counters, and overlap.
 //!
-//! COUNTERS. Every layer reports the bytes moved, the bytes needed (the picked experts' bytes,
-//! when the recipe reports its picks), the copy seconds the transport measured and the seconds
-//! the host waited on the copy. From these: PCIe GB/s (moved over copy seconds) and overlap
-//! (the share of the copy time hidden behind compute).
+//! COUNTERS. Every layer reports the bytes moved, the copy seconds measured by the transport,
+//! and the seconds the host waited on the copy. For a recipe that reports its picks, the layer also
+//! reports the bytes needed (the picked experts' bytes). These counters yield PCIe GB/s (moved over
+//! copy seconds) and overlap (the share of copy time hidden behind compute).
 
 // Host code with no family wired yet; the tests and the first consumer's start use it.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -106,16 +106,15 @@ impl Home {
     }
 }
 
-/// The bytes a plan may place. The caller derives them from what it reads at load: the card's
-/// free memory after the trunk, the state and the activations; the host admission's pinnable
-/// bytes.
+/// The bytes that a plan may place. The caller derives them at load from the card's free memory
+/// (after the trunk, state, and activations) and the host admission's pinnable bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StreamBudget {
     /// Card bytes available to routed experts: resident layers and the staging slots.
     pub(crate) card_bytes: u64,
     /// Pinned host bytes available to routed experts.
     pub(crate) host_bytes: u64,
-    /// Staging slots when anything streams (two: one computes while one loads).
+    /// Staging slots for streaming (two: one computes while one loads).
     pub(crate) staging_slots: usize,
 }
 
@@ -131,12 +130,12 @@ pub(crate) struct StreamPlan {
 }
 
 impl StreamPlan {
-    /// Places `layers`. When everything fits the card, every layer is [`Home::Card`] and no
-    /// staging is allocated. Otherwise the staging slots (each the size of the largest layer
-    /// that streams) are charged first, the layers that fill the rest of the card's bytes stay
-    /// on the card (largest first: each resident byte saves a byte of copy per piece), the
-    /// pinned budget takes the next layers in the same order, and the remainder is read from
-    /// disk. Refuses, naming both figures, when the staging slots do not fit the card.
+    /// Places `layers`. For layers that all fit the card, every layer is [`Home::Card`] with no
+    /// staging allocated. Otherwise, the planner charges the staging slots first (each sized to the
+    /// largest streamed layer). The layers that fill the remaining card bytes stay on the card,
+    /// largest first (each resident byte saves a copy byte per piece). The pinned budget takes the
+    /// next layers in the same order, and the transport reads the remainder from disk. Refuses
+    /// and names both figures for staging slots that do not fit the card.
     pub(crate) fn choose(layers: &[LayerExperts], budget: StreamBudget) -> Result<Self, EngError> {
         if layers.is_empty() {
             return Err(plan_error("no layers".into()));
@@ -305,9 +304,9 @@ pub(crate) enum UploadSet {
     Subset(Vec<u32>),
 }
 
-/// The cost model that picks the whole layer or a subset: one copy of `record_bytes` costs
-/// `record_bytes / bandwidth + per_copy_s`, a whole layer costs `bytes / bandwidth` plus one
-/// copy of overhead per stack.
+/// The cost model that picks the whole layer or a subset. One copy of `record_bytes` costs
+/// `record_bytes / bandwidth + per_copy_s`. A whole layer costs `bytes / bandwidth` plus one copy
+/// of overhead per stack.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct UploadRule {
     pub(crate) top_k: usize,
@@ -329,7 +328,7 @@ impl UploadRule {
         }
     }
 
-    /// The experts `rows` token rows pick in a layer, on average, when picks are uniform:
+    /// The average experts that `rows` token rows pick in a layer under uniform picks:
     /// `E * (1 - (1 - k/E)^rows)`.
     pub(crate) fn expected_unique(&self, experts: usize, rows: usize) -> f64 {
         let e = experts as f64;
@@ -338,8 +337,8 @@ impl UploadRule {
     }
 
     /// The set to copy ahead of a layer's visits of `rows` rows. A `prediction` (the recipe's
-    /// look-ahead, in need order) makes a subset possible; without one the layer is copied
-    /// whole, because the picks are not known before the layer's router has run.
+    /// look-ahead, in need order) makes a subset possible. Without a prediction, the streamer
+    /// copies the layer whole because the router has not produced the picks yet.
     pub(crate) fn choose(
         &self,
         layer: &LayerExperts,
@@ -383,14 +382,14 @@ pub(crate) struct TransferReport {
     pub(crate) seconds: f64,
 }
 
-/// How a layer's experts reach a staging slot. The device half implements this for a family's
-/// card (pinned copy, disk read then copy); tests implement it with a clock.
+/// How a layer's experts reach a staging slot. The device half implements this for a family's card
+/// (pinned copy, or disk read then copy). Tests implement it with a clock.
 pub(crate) trait ExpertTransport {
     type Ticket;
 
-    /// Starts copying `set` of `layer` into staging slot `slot` and returns at once. The slot's
-    /// previous compute must be finished by the time the copy writes it: the transport orders
-    /// the copy after [`Self::release`] of the same slot.
+    /// Queues the copy of `set` of `layer` into staging slot `slot` and returns at once. The slot's
+    /// previous compute must be finished before the copy writes it. The transport orders the copy
+    /// after [`Self::release`] of the same slot.
     fn begin(
         &mut self,
         layer: usize,
@@ -405,9 +404,10 @@ pub(crate) trait ExpertTransport {
     /// stream.
     fn release(&mut self, slot: usize) -> Result<(), EngError>;
 
-    /// The seconds the compute stream stalled on each layer's copy, measured on the compute
-    /// stream itself (the layer number and the seconds, one entry per wait), and forgets them.
-    /// A transport that cannot measure it answers nothing and the report uses the host's wait.
+    /// Returns and clears the seconds that the compute stream stalled on each layer's copy. The
+    /// transport measures these stalls on the compute stream itself (layer number and seconds, one
+    /// entry per wait). A transport that cannot measure stalls returns nothing, and the report uses
+    /// the host's wait.
     fn take_stalls(&mut self) -> Result<Vec<(usize, f64)>, EngError> {
         Ok(Vec::new())
     }
@@ -451,9 +451,9 @@ pub(crate) trait LayerRecipe {
     fn pieces(&self) -> usize;
     /// Rows of `piece`.
     fn rows(&self, piece: usize) -> usize;
-    /// The experts the layer is expected to need, in need order (the look-ahead: a later
-    /// router run on the current state, or the previous piece's picks). `None` when the recipe
-    /// has no prediction.
+    /// The experts the layer is expected to need, in need order. This look-ahead is a later
+    /// router run on the current state or the previous piece's picks. Returns `None` for a recipe
+    /// with no prediction.
     fn predict(&mut self, layer: usize) -> Option<Vec<u32>>;
     /// The routed experts of `layer` for the piece's rows, shared by the family's other recipe
     /// steps. A dense layer or a recipe that does not read its picks back returns `None`.
@@ -469,7 +469,7 @@ pub(crate) struct LayerReport {
     pub(crate) layer: usize,
     pub(crate) home: Home,
     pub(crate) moved_bytes: u64,
-    /// The picked experts' bytes, or `None` when the recipe did not report picks.
+    /// The picked experts' bytes, or `None` for a recipe that did not report picks.
     pub(crate) needed_bytes: Option<u64>,
     pub(crate) copy_seconds: f64,
     pub(crate) exposed_seconds: f64,
@@ -600,9 +600,9 @@ impl<'a, T: ExpertTransport> LayerMajor<'a, T> {
         &self.transport
     }
 
-    /// Starts the copies that fill the free staging slots, in layer order. Call it before the
-    /// recipe's own preamble (embedding, host feeds) so the first layers' copies overlap it;
-    /// the run loop calls it again before each layer.
+    /// Queues the copies that fill the free staging slots, in layer order. Call it before the
+    /// recipe's own preamble (embedding, host feeds) so the first layers' copies overlap the
+    /// preamble. The run loop calls it again before each layer.
     pub(crate) fn warm(&mut self, recipe: &mut impl LayerRecipe) -> Result<(), EngError> {
         while self.next < self.streamed.len() && !self.free.is_empty() {
             let layer = self.streamed[self.next];

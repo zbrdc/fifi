@@ -1,21 +1,21 @@
-//! The compile-cache keys, the checked block dimensions, and the compiled-program registry of
-//! the MLX compile seam. Everything here is pure integer arithmetic over
-//! plain structs, so it carries the same cfg as `shape` and its unit tests run on Linux: the MLX
-//! arm builds the keys from its checked arguments and admits them into the per-adapter registry
-//! before any native call.
+//! The compile-cache keys, the checked block dimensions, and the compiled-program registry of the
+//! MLX compile seam. Everything here is pure integer arithmetic over plain structs, so it carries
+//! the same cfg as `shape` and its unit tests run on Linux. The MLX arm builds the keys from its
+//! checked arguments and admits them into the per-adapter registry before any native call.
 //!
 //! The cache key (`fun_id`) is the FNV-1a mix of ALL baked constants of a block, not only the
-//! dtypes: the tag, the activation dtype, the scale dtype of EACH packed weight, the
-//! quantization triple (mode, group, bits) of EACH packed weight, the hidden width, every
-//! dimension of `dims`, `f32::to_bits(eps)` for the DeltaNet block, and for the MoE block
-//! `experts`, `top_k`, `renorm`, and the clamp bound. Two engines whose baked constants differ
-//! never read each other's compiled program.
+//! dtypes. It mixes the tag, the activation dtype, and the scale dtype of EACH packed weight. It
+//! also mixes the quantization triple (mode, group, bits) of EACH packed weight and the hidden
+//! width. It also mixes every dimension of `dims` and `f32::to_bits(eps)` for the DeltaNet block.
+//! For the MoE block, it mixes `experts`, `top_k`, `renorm`, and the clamp bound. Two engines
+//! whose baked constants differ never read each other's compiled program.
 
 use crate::EngError;
 use crate::tensor::Dtype;
 
-/// The cache-key tag of the DeltaNet decode closure: the initial state of the mix, distinct from
-/// every other block tag, so a DeltaNet key and a MoE key never collide for equal field values.
+/// The cache-key tag of the DeltaNet decode closure. It is the initial state of the mix,
+/// distinct from every other block tag. Thus a DeltaNet key and a MoE key never collide for
+/// equal field values.
 pub(crate) const DELTA_TAG: u64 = 0x0036_5147_a5a0_0002;
 pub(crate) const MOE_TAG: u64 = 0x0036_5147_a5a0_0003;
 pub(crate) const FLINT_TAIL_TAG: u64 = 0x0036_5147_a5a0_0004;
@@ -39,9 +39,8 @@ pub(crate) const ATTN_POST_LAYER_TAG: u64 = 0x0036_5147_a5a0_0009;
 pub(crate) const ATTN_PRE_TAG: u64 = 0x0036_5147_a5a0_0005;
 pub(crate) const ATTN_POST_TAG: u64 = 0x0036_5147_a5a0_0006;
 
-/// The activation dtype and the scale dtype of every packed weight are part of the compile
-/// cache key, so the F32 and BF16 decoders never read each other's trace. Every dtype is its
-/// own key word.
+/// The activation dtype and the scale dtype of every packed weight join the compile cache key.
+/// Thus the F32 and BF16 decoders never read each other's trace. Every dtype is its own key word.
 pub(crate) fn dtype_key(dtype: Dtype) -> u64 {
     match dtype {
         Dtype::F32 => 0,
@@ -55,9 +54,9 @@ pub(crate) fn dtype_key(dtype: Dtype) -> u64 {
     }
 }
 
-/// Folds `parts` into one deterministic cache key (FNV-1a over the little-endian bytes, started
-/// at `tag`): one compiled program per block kind and set of baked constants, so runs with
-/// the same constants share one program and runs whose constants differ never read a stale trace.
+/// Folds `parts` into one deterministic cache key (FNV-1a over the little-endian bytes, started at
+/// `tag`). One compiled program exists per block kind and set of baked constants. Thus runs with
+/// the same constants share one program, and runs whose constants differ never read a stale trace.
 pub(crate) fn mix_fun_id(tag: u64, parts: &[u64]) -> u64 {
     let mut hash: u64 = tag;
     for part in parts {
@@ -69,12 +68,12 @@ pub(crate) fn mix_fun_id(tag: u64, parts: &[u64]) -> u64 {
     hash
 }
 
-/// The checked dimension set of one compiled DeltaNet decode step. `dims` holds `kh, kd, vh,
-/// vd, cd, taps`; the result is the full `dims` array of the native seam: the same six values
-/// plus `kw = kh * kd` and `kw2 = 2 * kw`. Every input dimension, every product (`vh * vd`,
-/// `kh * kd`, `2 * kw`), and the fused-projection identity `cd == 2 * kw + vh * vd` — the
-/// q, k, v slices of the closure body cover `kw`, `kw`, and `vh * vd` channels — must fit an
-/// i32, the width the native seam bakes; a violation is a `BadRequest` before any native call.
+/// The checked dimension set of one compiled DeltaNet decode step. `dims` holds
+/// `kh, kd, vh, vd, cd, taps`. The result is the full `dims` array of the native seam: the same six
+/// values plus `kw = kh * kd` and `kw2 = 2 * kw`. Every input dimension, every product (`vh * vd`,
+/// `kh * kd`, `2 * kw`), and the fused-projection identity `cd == 2 * kw + vh * vd` must fit an
+/// i32, the width the native seam bakes. The q, k, v slices of the closure body cover `kw`, `kw`,
+/// and `vh * vd` channels. A violation is a `BadRequest` before any native call.
 pub(crate) fn checked_delta_dims(dims: [u32; 6]) -> Result<[u32; 8], EngError> {
     let [kh, kd, vh, vd, cd, taps] = dims;
     let native = |name: &'static str, value: u64| -> Result<u32, EngError> {
@@ -115,27 +114,28 @@ pub(crate) fn checked_delta_dims(dims: [u32; 6]) -> Result<[u32; 8], EngError> {
     Ok([kh, kd, vh, vd, cd, taps, kw, kw2])
 }
 
-/// The baked constants of one compiled DeltaNet decode step: a
-/// small plain struct of integers, so the key compiles and tests on Linux. The field order is the
-/// mix order; every field is a baked constant of the closure body in `guard.cpp`.
+/// The baked constants of one compiled DeltaNet decode step. This small plain struct of integers
+/// lets the key compile and test on Linux. The field order is the mix order. Every field is a baked
+/// constant of the closure body in `guard.cpp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DeltaBaked {
     pub(crate) hidden: u32,
     /// `kh, kd, vh, vd, cd, taps` (conv_kernel - 1), `kw` (kh * kd), `kw2` (2 * kw): every
     /// dimension of the native seam's `dims`, as checked by [`checked_delta_dims`].
     pub(crate) dims: [u32; 8],
-    /// 1 when the pre-recurrence middle runs as the ONE `delta_middle` Metal kernel
-    /// (`Q36_FUSED_DECODE=1` with three taps): a different closure body, so a different key.
+    /// 1 for the pre-recurrence middle running as the ONE `delta_middle` Metal kernel
+    /// (`Q36_FUSED_DECODE=1` with three taps). That is a different closure body, so it needs a
+    /// different key.
     pub(crate) fused: u32,
     /// `f32::to_bits(eps)`: the RMS norm epsilon of the block output norm.
     pub(crate) eps_bits: u32,
-    /// The activation dtype key of the step (`dtype_key`): the dtype of the layer input and of
-    /// the block output, and the target of the block's final `to_act` cast.
+    /// The activation dtype key of the step (`dtype_key`). It is the dtype of the layer input
+    /// and block output, and the target of the block's final `to_act` cast.
     pub(crate) act: u64,
     /// The scale dtype key of EACH packed weight, in the seam's weight order qkv, z, b, a, out.
     pub(crate) scale_keys: [u64; 5],
-    /// The quantization triple (mode, group, bits; group or bits -1 when the mode has none) of
-    /// EACH packed weight, in the same order.
+    /// The quantization triple (mode, group, bits) of EACH packed weight, in the same order. For a
+    /// mode without a group or without bits, the absent field is -1.
     pub(crate) quant: [[i32; 3]; 5],
 }
 
@@ -144,15 +144,15 @@ pub(crate) struct MoeBaked {
     pub(crate) hidden: u32,
     pub(crate) experts: u32,
     pub(crate) top_k: u32,
-    /// 1 when the gates renormalize over the selection, 0 otherwise.
+    /// 1 for gates that renormalize over the selection, and 0 otherwise.
     pub(crate) renorm: u32,
     /// The clamp bound of the expert ids, `experts - 1`: the ONE `mlx_minimum` clamp per layer.
     pub(crate) clamp: u32,
     /// `f32::to_bits(eps)`: the RMS norm epsilon of the folded post-attention norm.
     pub(crate) eps_bits: u32,
     pub(crate) act: u64,
-    /// The scale dtype key of EACH packed weight, in the seam's weight order shared gate, up,
-    /// down, then the stacked gate/up expert operand and the down stack.
+    /// The scale dtype key of EACH packed weight, in the seam's weight order. The order is shared
+    /// gate, up, down, then the stacked gate/up expert operand, and the down stack.
     pub(crate) scale_keys: [u64; 5],
     /// The quantization triple of EACH packed weight, in the same order.
     pub(crate) quant: [[i32; 3]; 5],
@@ -172,11 +172,10 @@ pub(crate) fn delta_fun_id(baked: &DeltaBaked) -> u64 {
     mix_fun_id(DELTA_TAG, &parts)
 }
 
-/// The baked constants of one compiled whole-layer DeltaNet chunk step (B1): the input
-/// norm, the four projections, the fused prep/recurrence/post kernels, the mixer residual,
-/// and the folded device-routed MoE rows sequence. T (the row count) is NOT baked: the
-/// nonshapeless MLX cache specializes it under the one key, like the B axis of the decode
-/// blocks.
+/// The baked constants of one compiled whole-layer DeltaNet chunk step (B1). This covers the input
+/// norm, four projections, fused prep/recurrence/post kernels, mixer residual, and folded
+/// device-routed MoE rows sequence. T (the row count) is NOT baked. The nonshapeless MLX cache
+/// specializes it under the one key, like the B axis of the decode blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(feature = "native-mlx"),
@@ -188,14 +187,14 @@ pub(crate) struct DeltaLayerBaked {
     pub(crate) dims: [u32; 8],
     pub(crate) experts: u32,
     pub(crate) top_k: u32,
-    /// 1 when the gates renormalize over the selection, 0 otherwise.
+    /// 1 for gates that renormalize over the selection, and 0 otherwise.
     pub(crate) renorm: u32,
     /// `f32::to_bits(eps)`: the RMS norm epsilon of the input and post norms.
     pub(crate) eps_bits: u32,
     /// The activation dtype key of the layer input and output.
     pub(crate) act: u64,
-    /// The scale dtype key of EACH packed weight, in the seam's weight order qkv, z, b, a,
-    /// out, shared gate, shared up, shared down, gate/up stack, down stack.
+    /// The scale dtype key of EACH packed weight, in the seam's weight order. The order is qkv, z,
+    /// b, a, out, shared gate, shared up, shared down, gate/up stack, and down stack.
     pub(crate) scale_keys: [u64; 10],
     /// The quantization triple of EACH packed weight, in the same order.
     pub(crate) quant: [[i32; 3]; 10],
@@ -237,8 +236,8 @@ pub(crate) struct FlintTailBaked {
     pub(crate) act: u64,
     /// The scale dtype key of EACH packed weight, in the seam's weight order gate, up, down.
     pub(crate) scale_keys: [u64; 3],
-    /// The quantization triple (mode, group, bits; group or bits -1 when the mode has none) of
-    /// EACH packed weight, in the same order.
+    /// The quantization triple (mode, group, bits) of EACH packed weight, in the same order. For a
+    /// mode without a group or without bits, the absent field is -1.
     pub(crate) quant: [[i32; 3]; 3],
 }
 
@@ -255,10 +254,10 @@ pub(crate) fn flint_tail_fun_id(baked: &FlintTailBaked) -> u64 {
     mix_fun_id(FLINT_TAIL_TAG, &parts)
 }
 
-/// The baked constants of one compiled attention-layer PRE closure of the chunk prefill
-/// (window attention closure): the input RMS norm, the q, k, v projections, the q and k head norms, and the
-/// gate slice. T is NOT baked: the nonshapeless MLX cache specializes it under the one
-/// key, like the whole-layer delta closure.
+/// The baked constants of one compiled attention-layer PRE closure of the chunk prefill (window
+/// attention closure). This covers the input RMS norm, the q, k, v projections, the q and k head
+/// norms, and the gate slice. T is NOT baked. The nonshapeless MLX cache specializes it under the
+/// one key, like the whole-layer delta closure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(feature = "native-mlx"),
@@ -301,11 +300,11 @@ pub(crate) fn attn_pre_layer_fun_id(baked: &AttnPreLayerBaked) -> u64 {
     mix_fun_id(ATTN_PRE_LAYER_TAG, &parts)
 }
 
-/// The baked constants of one compiled attention-layer POST closure of the chunk prefill
-/// (window attention closure): the composite gate chain, the output projection, the mixer residual, and the
-/// folded device-routed MoE rows sequence (post norm, router, gathered experts, shared
-/// expert, output residual) — the same fold as the whole-layer delta closure. T rides on
-/// the residual operand's shape and is NOT baked.
+/// The baked constants of one compiled attention-layer POST closure of the chunk prefill (window
+/// attention closure). This covers the composite gate chain, the output projection, and the mixer
+/// residual. It also covers the folded device-routed MoE rows sequence (post norm, router, gathered
+/// experts, shared expert, output residual). That is the same fold as the whole-layer delta
+/// closure. T rides on the residual operand's shape and is NOT baked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(feature = "native-mlx"),
@@ -321,15 +320,15 @@ pub(crate) struct AttnPostLayerBaked {
     pub(crate) experts: u32,
     /// The router selection width.
     pub(crate) top_k: u32,
-    /// 1 when the gates renormalize over the selection, 0 otherwise.
+    /// 1 for gates that renormalize over the selection, and 0 otherwise.
     pub(crate) renorm: u32,
     /// `f32::to_bits(eps)`: the RMS norm epsilon of the post norm.
     pub(crate) eps_bits: u32,
     /// The activation dtype key of the layer input and output.
     pub(crate) act: u64,
-    /// The dtype key of the attention core output operand: it is F32 over the F32 cache and
-    /// the activation dtype over the quantized cache, so it joins the key even though the
-    /// body relies on MLX's runtime promotion instead of branching on it.
+    /// The dtype key of the attention core output operand. It is F32 over the F32 cache and the
+    /// activation dtype over the quantized cache. Thus it joins the key even though the body relies
+    /// on MLX's runtime promotion instead of branching on it.
     pub(crate) att: u64,
     /// The scale dtype key of EACH packed weight, in the seam's weight order o_proj,
     /// shared gate, shared up, shared down, gate/up stack, down stack.
@@ -360,10 +359,10 @@ pub(crate) fn attn_post_layer_fun_id(baked: &AttnPostLayerBaked) -> u64 {
     mix_fun_id(ATTN_POST_LAYER_TAG, &parts)
 }
 
-/// The baked constants of one compiled attention pre-RoPE step: the q/k/v projections, the
-/// interleaved q/gate split, and the q/k RMS norms, up to (but excluding) the position-scaled
-/// RoPE, which stays eager because `mlx_fast_rope` takes the offset as a C++ int and a baked
-/// offset would retrace every position.
+/// The baked constants of one compiled attention pre-RoPE step. This covers the q/k/v projections,
+/// the interleaved q/gate split, and the q/k RMS norms, up to (but excluding) the position-scaled
+/// RoPE. RoPE stays eager because `mlx_fast_rope` takes the offset as a C++ int and a baked offset
+/// would retrace every position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AttnPreBaked {
     /// The hidden width `H` of the layer.
@@ -399,10 +398,10 @@ pub(crate) fn attn_pre_fun_id(baked: &AttnPreBaked) -> u64 {
     mix_fun_id(ATTN_PRE_TAG, &parts)
 }
 
-/// The baked constants of one compiled attention post-core step: the sigmoid output gate, the
-/// gated multiply, the cast to the activation dtype, and the output projection, from the
-/// attention core output to the projected row. The cache append and the attention core stay
-/// eager because they read the position-dependent prefix length.
+/// The baked constants of one compiled attention post-core step. This covers the sigmoid output
+/// gate, the gated multiply, the cast to the activation dtype, and the output projection. The span
+/// runs from the attention core output to the projected row. The cache append and the attention
+/// core stay eager because they read the position-dependent prefix length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AttnPostBaked {
     /// The query head count.
@@ -413,9 +412,9 @@ pub(crate) struct AttnPostBaked {
     pub(crate) hidden: u32,
     /// The activation dtype key of the step.
     pub(crate) act: u64,
-    /// The dtype key of the attention core output operand: it is F32 over the F32 cache and
-    /// the query dtype over the quantized cache, so it joins the key even though the body
-    /// relies on MLX's runtime promotion instead of branching on it.
+    /// The dtype key of the attention core output operand. It is F32 over the F32 cache and the
+    /// query dtype over the quantized cache. Thus it joins the key even though the body relies on
+    /// MLX's runtime promotion instead of branching on it.
     pub(crate) att: u64,
     /// The scale dtype key of the packed output weight.
     pub(crate) scale_key: u64,
@@ -456,10 +455,10 @@ pub(crate) fn moe_fun_id(baked: &MoeBaked) -> u64 {
 
 pub(crate) use super::ProgramLimit;
 
-/// The compiled-program registry of ONE adapter context:
-/// the MLX compile cache is thread-local and dies with its thread, so the registry lives in the
-/// adapter state and dies with it — a fresh adapter starts with an empty registry and its own
-/// limit. The seam consults it BEFORE any native call, so a refused key compiles nothing.
+/// The compiled-program registry of ONE adapter context. The MLX compile cache is thread-local
+/// and dies with its thread. Thus the registry lives in the adapter state and dies with it. A fresh
+/// adapter starts with an empty registry and its own limit. The seam consults it BEFORE any native
+/// call, so a refused key compiles nothing.
 #[derive(Debug, Default)]
 pub(crate) struct ProgramRegistry {
     seen: Vec<u64>,
@@ -467,7 +466,7 @@ pub(crate) struct ProgramRegistry {
 }
 
 impl ProgramRegistry {
-    /// Configuration is allowed only before any key is admitted; it never resets deduplication.
+    /// Configuration is allowed only before any key is admitted. It never resets deduplication.
     pub(crate) fn set_limit(&mut self, limit: ProgramLimit) -> Result<(), EngError> {
         if !self.seen.is_empty() {
             return Err(EngError::BadRequest(

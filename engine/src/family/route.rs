@@ -14,10 +14,10 @@ pub struct Routed {
 /// ascending `index` tie-breaking. Places any `NaN` strictly after non-`NaN` values so
 /// sorting and max-heaps maintain a strict total order without panicking.
 ///
-/// Callers performing routing or sampling (`route_experts`, `InklingRoutes`, `Sampler`) must
-/// reject non-finite values with an explicit `Err(...)` before sorting rather than relying on
-/// this comparator to mask invalid distributions; this helper serves as a post-validation
-/// defense-in-depth panic guard and for infallible diagnostic formatters.
+/// Callers doing routing or sampling (`route_experts`, `InklingRoutes`, `Sampler`) must reject
+/// non-finite values with an explicit `Err(...)` before sorting. Do not rely on this comparator to
+/// mask invalid distributions. This helper serves as a post-validation defense-in-depth panic guard
+/// and for infallible diagnostic formatters.
 pub(crate) fn compare_desc_with_index(
     a_idx: usize,
     a_score: f32,
@@ -35,22 +35,22 @@ pub(crate) fn compare_desc_with_index(
     }
 }
 
-/// Selects the top-k experts from softmax probabilities or ungrouped sigmoid scores.
-/// The caller applies the scoring function; this seam never softmaxes logits. A sigmoid
-/// router's weights are scaled by its `scale`; a biased one is refused, because its choice
-/// needs the correction bias this seam does not take.
+/// Selects the top-k experts from softmax probabilities or ungrouped sigmoid scores. The caller
+/// applies the scoring function. This seam never softmaxes logits. A sigmoid router's weights are
+/// scaled by its `scale`. A biased router is refused because its choice needs a correction bias
+/// that this seam does not take.
 ///
 /// Error variants:
-/// - `Checkpoint` when the family declares a router kind this seam cannot route. The router kind
-///   comes from the family specification, so the defect is in the family and not in the request.
-/// - `BadRequest` when the arguments break the call contract: an empty row, a zero `top_k`, or a
+/// - `Checkpoint` for a router kind declared by the family that this seam cannot route. The
+///   router kind comes from the family specification, so the defect is in the family and not in
+///   the request.
+/// - `BadRequest` for arguments that break the call contract: an empty row, a zero `top_k`, or a
 ///   `top_k` beyond the row width.
-/// - `Backend` when the row holds a NaN, an infinite value, or a negative value, or when the
-///   selected values cannot renormalize. A softmax row never holds these, so the model execution
-///   that produced the row failed.
-///   This `Backend` error ends one job only and is not terminal: the engine stays ready and no
-///   native lease becomes unusable. It differs from the terminal `Backend` errors of the MLX
-///   adapter.
+/// - `Backend` for a row holding a NaN, an infinite value, or a negative value, or for selected
+///   values that cannot renormalize. A softmax row never holds these, so the model execution
+///   that produced the row failed. This `Backend` error ends one job only and is not terminal:
+///   the engine stays ready and no native lease becomes unusable. It differs from the terminal
+///   `Backend` errors of the MLX adapter.
 pub fn route_experts(probs: &[f32], router: &Router, top_k: u32) -> Result<Routed, EngError> {
     let (renorm, scale) = match *router {
         Router::SoftmaxTopK { renorm } => (renorm, 1.0),
@@ -125,11 +125,11 @@ fn backend_fault(message: &str) -> EngError {
 }
 
 /// Checks the stacked router-health values of a device-routed chunk. Each layer of the chunk sums
-/// its whole `[T, E]` probability block into one F32 value, the chunk stacks the values and reads
-/// them back once, and this check replaces the finite check that `route_experts` makes per row
-/// under host routing: any non-finite value returns the same `Backend` error with the same
-/// operation label, and a finite vector passes. A softmax row sums to 1, so a NaN or infinite entry
-/// makes its layer's sum non-finite, as in `route_device`.
+/// its whole `[T, E]` probability block into one F32 value. The chunk stacks those values and reads
+/// them back once. This check replaces the per-row finite check that `route_experts` makes under
+/// host routing. Any non-finite value returns the same `Backend` error with the same operation
+/// label, and a finite vector passes. A softmax row sums to 1, so a NaN or infinite entry makes its
+/// layer's sum non-finite, as in `route_device`.
 pub fn check_health(values: &[f32]) -> Result<(), EngError> {
     if values.iter().all(|value| value.is_finite()) {
         return Ok(());
@@ -143,17 +143,17 @@ pub fn check_health(values: &[f32]) -> Result<(), EngError> {
 /// probability row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteFault {
-    /// The compared rank position, or `None` when the fault is a set difference.
+    /// The compared rank position, or `None` for a set difference.
     pub rank: Option<usize>,
     /// The expert of the oracle selection: at `rank`, or an exchanged expert that only the
     /// oracle holds.
     pub oracle: u32,
     /// The expert of the routed selection at the same rank, or the exchanged expert nearest to
-    /// `oracle` that only the routed selection holds. When the other side holds no exchanged
-    /// expert at all, this is `oracle` itself.
+    /// `oracle` held only by the routed selection. Without any exchanged expert on the other side,
+    /// this is `oracle` itself.
     pub routed: u32,
-    /// The probability gap of `oracle` and `routed` on the compared row, or `None` when the row
-    /// cannot index one of them: no epsilon excuses that.
+    /// The probability gap of `oracle` and `routed` on the compared row. This field is `None` for
+    /// a row that cannot index one of them: no epsilon excuses that.
     pub gap: Option<f32>,
 }
 
@@ -162,7 +162,7 @@ pub struct TopKComparison {
     /// Every beyond-tie difference of the pair. An empty vector accepts the pair.
     pub faults: Vec<RouteFault>,
     /// The largest probability gap among the pair's differing ranks and exchanged experts,
-    /// tolerated or not. Zero when the two selections are equal.
+    /// tolerated or not. Zero for equal selections.
     pub max_gap: f32,
 }
 
@@ -179,16 +179,16 @@ fn exclusive(ids: &[u32], others: &[u32]) -> Vec<u32> {
 }
 
 /// Compares two top-k selections of one softmax router row under a near-tie epsilon. `oracle`
-/// and `routed` hold the expert ids in rank order of the two routings of the same token (the
-/// host oracle and the device routing of the Q36 parity gate), and `probs` is the probability
-/// row that ranked `oracle`.
+/// and `routed` hold the expert ids in rank order from the two routings of the same token. Those
+/// routings are the host oracle and the device routing of the Q36 parity gate. `probs` is the
+/// probability row that ranked `oracle`.
 ///
-/// The rule: a set difference or a rank swap passes only when the host-row probability gap to the
-/// nearest exchanged (or swapped) expert is <= `epsilon`; a missing exchange partner is a fault;
-/// ties at exactly equal probability must agree with the lower index; any other difference fails.
-/// An id that `probs` cannot index and a selection-width mismatch are faults whatever the epsilon.
-/// `max_gap` carries the largest gap the rule saw, tolerated or not, so a caller can report the gap
-/// distribution of the mismatching selections.
+/// The rule allows a set difference or rank swap only for a host-row probability gap to the nearest
+/// exchanged (or swapped) expert <= `epsilon`. A missing exchange partner is a fault. Ties at equal
+/// probability must agree with the lower index. Any other difference fails. An id that `probs`
+/// cannot index and a selection-width mismatch are faults whatever the epsilon. `max_gap` carries
+/// the largest gap the rule saw, tolerated or not, so a caller can report the gap distribution of
+/// the mismatching selections.
 pub fn compare_top_k(
     oracle: &[u32],
     routed: &[u32],
@@ -269,22 +269,21 @@ pub fn compare_top_k(
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RouteCellDeltas {
-    /// The largest `|p_a - p_b| / max(p_a, p_b)` over the pair's differing positions, where
-    /// `p_a` and `p_b` are the probabilities of the oracle's and the routed expert at that
-    /// position on the compared row. Zero when the selections are equal.
+    /// The largest `|p_a - p_b| / max(p_a, p_b)` over the pair's differing positions. `p_a`
+    /// and `p_b` are the probabilities of the oracle's expert and the routed expert at
+    /// that position on the compared row. Zero for equal selections.
     pub max_relative_gap: f32,
-    /// The sum of `p_a - p_b` over all of the pair's positions: equal positions cancel, a rank
-    /// swap cancels itself (its two positions carry opposite signs), and an exchanged tail
-    /// expert leaves the host-minus-device probability of the exchange. Zero when the
-    /// selections are equal.
+    /// The sum of `p_a - p_b` over all of the pair's positions. Equal positions cancel, and a rank
+    /// swap cancels itself because its two positions carry opposite signs. An exchanged tail expert
+    /// leaves the host-minus-device probability of the exchange. Zero for equal selections.
     pub signed_gap: f32,
 }
 
-/// Measures one differing pair of selections on the row that ranked `oracle`: the relative gap and
-/// the signed host-minus-device probability sum of its differing positions. The pair is one cell of
-/// the BF16 route gate; `compare_top_k` decides its faults, this decides its bias report and its
-/// relative-gap gate. A position whose ids the row cannot index is skipped (`compare_top_k` already
-/// faults it), and a selection width the other lacks is ignored.
+/// Measures one differing pair of selections on the row that ranked `oracle`. It computes the
+/// relative gap and the signed host-minus-device probability sum of its differing positions. The
+/// pair is one cell of the BF16 route gate. `compare_top_k` decides its faults. This function
+/// decides its bias report and its relative-gap gate. A position whose ids the row cannot index is
+/// skipped (`compare_top_k` already faults it), and a selection width the other lacks is ignored.
 pub fn route_cell_deltas(oracle: &[u32], routed: &[u32], probs: &[f32]) -> RouteCellDeltas {
     let mut deltas = RouteCellDeltas {
         max_relative_gap: 0.0,
@@ -308,14 +307,14 @@ pub fn route_cell_deltas(oracle: &[u32], routed: &[u32], probs: &[f32]) -> Route
     deltas
 }
 
-/// True when a differing cell at (`step`, `layer`) breaks the origin rule of the BF16 run: the F32
-/// summation-order noise starts after the first layers, so no cell of layers 0 to 2 of step 0 may
-/// differ. The d1 run first mismatched at step 0 layer 3.
+/// True for a differing cell at (`step`, `layer`) that breaks the origin rule of the BF16 run. The
+/// F32 summation-order noise starts after the first layers, so no cell of layers 0 to 2 of step
+/// 0 may differ. The d1 run first mismatched at step 0 layer 3.
 pub fn origin_fault(step: usize, layer: usize) -> bool {
     step == 0 && layer <= 2
 }
 
-/// True when the run's fraction of differing cells passes its gate. A run that compared nothing
+/// True for a run whose fraction of differing cells passes its gate. A run that compared nothing
 /// differs in nothing.
 pub fn differing_fraction_passes(compared: usize, differing: usize, limit: f64) -> bool {
     if compared == 0 {
@@ -328,15 +327,15 @@ pub fn signed_mean_passes(signed_mean: f64, limit: f64) -> bool {
     signed_mean.is_finite() && signed_mean.abs() <= limit
 }
 
-/// True for a finite cosine at or above `floor`: the shared NaN-rejecting form of the logits-cosine
-/// floors of the route gate, the exact 0.99999 floor for the `f32` control and 0.997 for BF16.
+/// True for a finite cosine at or above `floor`. This is the shared NaN-rejecting form of the
+/// logits-cosine floors of the route gate: exact 0.99999 for the `f32` control and 0.997 for BF16.
 pub fn cosine_passes(cosine: f64, floor: f64) -> bool {
     cosine.is_finite() && cosine >= floor
 }
 
-/// True when a measured minimum keeps its floored anchor: finite, at least `floor`, and no more
-/// than `regression` below `anchor`. The BF16 parity minimum keeps the anchor 0.9799 that the d1
-/// run observed with floor 0.95 and regression 0.01; a report-only rule is not allowed to ratchet.
+/// True for a measured minimum that keeps its floored anchor: finite, at least `floor`, and no more
+/// than `regression` below `anchor`. The BF16 parity minimum keeps the anchor 0.9799 observed in
+/// the d1 run, with floor 0.95 and regression 0.01. A report-only rule is not allowed to ratchet.
 pub fn keeps_floored_anchor(value: f64, floor: f64, anchor: f64, regression: f64) -> bool {
     value.is_finite() && value >= floor && value >= anchor - regression
 }

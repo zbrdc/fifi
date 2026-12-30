@@ -1,18 +1,19 @@
 //! The per-layer parity gate of the resident decoder on the real checkpoint.
 //!
 //! The ignored test runs the resident decoder on the 5-token prompt of the frozen host-reference
-//! evidence and compares it with that evidence: the residual stream after every layer for every
-//! prompt token, the last-row logits and their top 5, and 32 greedy tokens. The reference is the
-//! host forward, which shares no kernel with MLX. mlx-lm is not involved.
+//! evidence. It compares the output with that evidence: the residual stream after every layer for
+//! every prompt token. It also compares the last-row logits, their top 5, and 32 greedy tokens. The
+//! reference is the host forward, which shares no kernel with MLX. mlx-lm is not involved.
 //!
-//! `QWEN36_G2A_COMPILE=1` runs the DeltaNet and device-routed MoE decode steps through `mlx_compile`d
-//! closures in the activation dtype of `Q36_ACTIVATION` (unset or `f32` is the F32 control,
-//! `bf16` runs the BF16 decoder — the dtype is part of the compile cache key) and adds the
-//! `compile` row to the report: the switch value and the `compile_counters` (traces, cache hits,
-//! calls, per block the cache key and the seconds of the first calls). Run the gate twice, once
-//! without the variable (the control) and once with it, in each activation dtype: bit identity of
-//! the two `layers_sha256` values is the first expectation, and the cosine gates below are the
-//! stated fallback tolerance when fusion changes the numerics.
+//! `QWEN36_G2A_COMPILE=1` runs the DeltaNet and device-routed MoE decode steps through
+//! `mlx_compile`d closures in the activation dtype of `Q36_ACTIVATION`. Unset or `f32` is the F32
+//! control. `bf16` runs the BF16 decoder. The dtype is part of the compile cache key. The switch
+//! adds the `compile` row to the report. That row holds the switch value and the
+//! `compile_counters`: traces, cache hits, and calls. Per block, those counters also record the
+//! cache key and the seconds of the first calls. Run the gate twice in each activation dtype, once
+//! without the variable (the control) and once with it. Bit identity of the two `layers_sha256`
+//! values is the first expectation. For fusion that changes the numerics, the cosine gates below
+//! are the stated fallback tolerance.
 //!
 //! ```text
 //! Q36_CKPT_DIR=<model_dir> Q36_REF_DIR=<copy of the evidence directory ref/> \
@@ -21,12 +22,12 @@
 //!   family::qwen::qwen36::resident::parity -- --ignored --nocapture
 //! ```
 //!
-//! `Q36_ACTIVATION=bf16` runs the decode activations in BF16 through the product
-//! `activation_dtype` lever: the stored BF16 scales and the converted norms. Unset or `f32` is the
-//! F32 control above and its gates are unchanged. With BF16 the 0.99999 per-layer rule stays
-//! report-only, but the run asserts its floor: no cosine is NaN, the minimum layer cosine is at
-//! least 0.95, and it does not regress by more than 0.01 from the anchor 0.9799 - a report-only
-//! result is not allowed to ratchet. The report names the dtype in `activation_dtype`.
+//! `Q36_ACTIVATION=bf16` runs the decode activations in BF16 through the product `activation_dtype`
+//! lever: the stored BF16 scales and the converted norms. Unset or `f32` is the F32 control above,
+//! and its gates stay unchanged. With BF16, the 0.99999 per-layer rule stays report-only, but the
+//! run asserts its floor. No cosine is NaN, and the minimum layer cosine is at least 0.95. It does
+//! not regress by more than 0.01 from the anchor 0.9799, because a report-only result must not
+//! ratchet. The report names the dtype in `activation_dtype`.
 
 use sha2::{Digest, Sha256};
 

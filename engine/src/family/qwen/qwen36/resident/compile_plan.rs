@@ -1,28 +1,29 @@
-//! The load-time compile warm-up decision, pure so it compiles and tests on Linux: the decoder
-//! collects the weight facts of every layer, asks this module which programs the model needs, and
-//! refuses the load when the model cannot run compiled — BEFORE the first token, never in the
-//! middle of a request. The warm-up itself needs the Mac GPU and lives in `decoder.rs`.
+//! The load-time compile warm-up decision is pure, so it compiles and tests on Linux. The decoder
+//! collects the weight facts of every layer and asks this module which programs the model needs.
+//! For a model that cannot run compiled, the decoder refuses the load BEFORE the first token, never
+//! in the middle of a request. The warm-up itself needs the Mac GPU and lives in `decoder.rs`.
 
 use crate::EngError;
 use crate::kernels::compile_key::{self, AttnPreBaked, DeltaBaked, MoeBaked};
 
-/// The facts of one packed weight of a compiled block, as the load-time plan reads them: the
-/// scale dtype, the quantization, and whether the weight carries biases.
+/// Holds the facts of one packed weight of a compiled block for the load-time plan. These facts are
+/// the scale dtype, the quantization, and whether the weight carries biases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WeightFacts {
     /// The scale dtype key (`compile_key::dtype_key`).
     pub(super) scale_key: u64,
-    /// The quantization triple (mode, group, bits; group or bits -1 when the mode has none).
+    /// The quantization triple: mode, group, and bits. A mode without a group or bits stores -1 in
+    /// each missing slot.
     pub(super) quant: [i32; 3],
-    /// Whether the weight carries biases. A packed weight WITHOUT biases (an mxfp weight) has
-    /// no compiled form: the seam would pass a null biases slot into a vector that mlx-c
-    /// rejects, which would make the adapter terminal at the first token that reaches the
-    /// layer — so the plan refuses such a model at load instead.
+    /// Whether the weight carries biases. A packed weight WITHOUT biases (an mxfp weight) has no
+    /// compiled form. The seam would pass a null biases slot into a vector that mlx-c rejects.
+    /// That rejection would make the adapter terminal at the first token that reaches the layer.
+    /// Thus the plan refuses such a model at load instead.
     pub(super) biases: bool,
 }
 
-/// The facts of one DeltaNet layer of the model: where the layer sits, the block constants,
-/// and the weight facts of qkv, z, b, a, out in the seam's order.
+/// Holds the facts of one DeltaNet layer of the model: layer position and block constants. It also
+/// holds the weight facts of qkv, z, b, a, out in the seam's order.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DeltaLayerFacts {
     /// The layer index in the decoder's layer list (the refusal text and the warm-up name it).
@@ -30,9 +31,9 @@ pub(super) struct DeltaLayerFacts {
     pub(super) hidden: u32,
     /// The eight checked dimensions of the block (`compile_key::checked_delta_dims`).
     pub(super) dims: [u32; 8],
-    /// 1 when the pre-recurrence middle runs as the ONE `delta_middle` kernel
-    /// (`Q36_FUSED_DECODE=1` with three taps, read at load): a different closure body, so a
-    /// different warm-up program.
+    /// Holds 1 for a pre-recurrence middle that runs as the ONE `delta_middle` kernel
+    /// (`Q36_FUSED_DECODE=1` with three taps, read at load). That case uses a different closure
+    /// body, so it needs a different warm-up program.
     pub(super) fused: u32,
     /// `f32::to_bits(eps)`: the RMS norm epsilon of the block.
     pub(super) eps_bits: u32,
@@ -42,16 +43,16 @@ pub(super) struct DeltaLayerFacts {
     pub(super) weights: [WeightFacts; 5],
 }
 
-/// The facts of one MoE layer of the model: where the layer sits, the block constants, and the
-/// weight facts of the shared gate, up, down weights and the gate, up, down expert stacks in
-/// the seam's order.
+/// Holds the facts of one MoE layer of the model: layer position and block constants. It also
+/// holds the weight facts of the shared gate, up, down weights and the gate, up, down expert stacks
+/// in the seam's order.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MoeLayerFacts {
     pub(super) layer: usize,
     pub(super) hidden: u32,
     pub(super) experts: u32,
     pub(super) top_k: u32,
-    /// 1 when the gates renormalize over the selection, 0 otherwise.
+    /// Holds 1 for gates that renormalize over the selection, and 0 otherwise.
     pub(super) renorm: u32,
     /// The clamp bound of the expert ids, `experts - 1`.
     pub(super) clamp: u32,
@@ -63,9 +64,9 @@ pub(super) struct MoeLayerFacts {
     pub(super) weights: [WeightFacts; 5],
 }
 
-/// The facts of one attention layer of the model: where the layer sits, the baked constants of
-/// its compiled pre-RoPE step, and the weight facts of the q, k, v projections in the seam's
-/// order.
+/// Holds the facts of one attention layer of the model: layer position and baked constants of its
+/// compiled pre-RoPE step. It also holds the weight facts of the q, k, v projections in the
+/// seam's order.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct AttnLayerFacts {
     /// The layer index in the decoder's layer list (the refusal text and the warm-up name it).
@@ -112,13 +113,14 @@ fn refuse_biasless<const N: usize>(
     Ok(())
 }
 
-/// The load-time compile admission over the WHOLE model. With `compile` off nothing is needed.
-/// With `compile` on every DeltaNet layer compiles (its step ignores the routing) and every MoE
-/// layer compiles on the device-routed path alone — a host-routed decoder runs its MoE through
-/// the uncompiled parity reference, so the plan skips the MoE weights entirely there. A packed
-/// weight without biases is refused for the blocks that compile, and the model may need at most
-/// the adapter's configured budget of distinct programs: more is a model it cannot serve
-/// compiled, refused HERE at load instead of at the first token that reaches a new layer.
+/// Performs the load-time compile admission over the WHOLE model. With `compile` off, nothing is
+/// needed. With `compile` on, every DeltaNet layer compiles regardless of routing (its step ignores
+/// the routing). Under that setting, every MoE layer compiles on the device-routed path alone. A
+/// host-routed decoder runs its MoE through the uncompiled parity reference, so the plan skips the
+/// MoE weights entirely there. The plan refuses any packed weight without biases in blocks
+/// that compile. The model may need at most the adapter's configured budget of distinct programs.
+/// Beyond that budget, the adapter cannot serve the model compiled. Thus the plan refuses the model
+/// HERE at load instead of at the first token that reaches a new layer.
 pub(super) fn model_warmup(
     limit: compile_key::ProgramLimit,
     compile: bool,

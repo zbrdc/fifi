@@ -47,17 +47,17 @@ pub(super) const GATED_DELTA_SOURCE: &str = concat!(
     "\0"
 );
 
-/// The NUL-terminated Metal source of the flash-delta kernel (Q36_FLASH_DELTA=1): the
-/// placeholder is the vendored recurrent body verbatim, launched through the flash-delta
-/// chain; the chunked WY-form body (4.1x at 1024 rows).
+/// The NUL-terminated Metal source of the flash-delta kernel (Q36_FLASH_DELTA=1). The placeholder
+/// is the vendored recurrent body verbatim, launched through the flash-delta chain. It stands in
+/// for the chunked WY-form body (4.1x at 1024 rows).
 pub(super) const FLASH_DELTA_SOURCE: &str = concat!(include_str!("gated_delta_wy.metal"), "\0");
 
 /// The NUL-terminated Metal source of the gdn_prep kernel (Q36_FUSED_PREFILL=1).
 pub(super) const GDN_PREP_SOURCE: &str = concat!(include_str!("gdn_prep.body.metal"), "\0");
 
-/// The NUL-terminated Metal source of the delta_middle kernel (Q36_FUSED_DECODE=1): the
-/// decode-step pre-recurrence chain of ONE slot (conv, silu, q/k/v split, head norms,
-/// decay/beta gates, ring shift) in a single launch.
+/// The NUL-terminated Metal source of the delta_middle kernel (Q36_FUSED_DECODE=1). It runs the
+/// decode-step pre-recurrence chain of ONE slot in a single launch. That chain is conv, silu, q/k/v
+/// split, head norms, decay/beta gates, and ring shift.
 pub(super) const DELTA_MIDDLE_SOURCE: &str =
     concat!(include_str!("delta_middle_v1.body.metal"), "\0");
 
@@ -75,25 +75,25 @@ pub(super) const GDN_POST_SOURCE: &str = concat!(include_str!("gdn_post.body.met
 
 pub(super) const ATTN_GATE_SOURCE: &str = concat!(include_str!("attn_gate.body.metal"), "\0");
 
-/// The Metal source of the fused MoE combine (Q36_FUSED_PREFILL=1): the spike-validated
-/// body; the prefill chunk tail (un-sort, gate, sum, shared fold, cast) in one kernel.
+/// The Metal source of the fused MoE combine (Q36_FUSED_PREFILL=1), holding the spike-validated
+/// body. It runs the prefill chunk tail (un-sort, gate, sum, shared fold, cast) in one kernel.
 pub(super) const MOE_COMBINE_SOURCE: &str = concat!(include_str!("moe_combine.body.metal"), "\0");
 
-/// The Metal source of the fused MoE router top-k (Q36 decode): the stable selection and the
-/// renormalized gates of one router row in one kernel, replacing the eight-op chain.
+/// The Metal source of the fused MoE router top-k (Q36 decode). It computes the stable selection
+/// and the renormalized gates of one router row in one kernel. This replaces the eight-op chain.
 pub(super) const MOE_ROUTER_SOURCE: &str = concat!(include_str!("moe_router.body.metal"), "\0");
 
-/// The Metal source of the fused 8-bit KV decode attention: the two kernel bodies,
-/// separated by the marker line that `shape::Q8_DECODE_PASS_MARKER` names.
-/// `q8_decode_sources` splits it; the properties of the split are pinned by the portable
-/// unit test `kernels::shape::tests::q8_decode_attention_metal_splits_into_two_passes`.
+/// The Metal source of the fused 8-bit KV decode attention holds two kernel bodies. The marker line
+/// named by `shape::Q8_DECODE_PASS_MARKER` separates them. `q8_decode_sources` splits the source.
+/// The portable unit test `kernels::shape::tests::q8_decode_attention_metal_splits_into_two_passes`
+/// pins the properties of the split.
 const Q8_DECODE_SOURCE: &str = include_str!("q8_decode_attention.metal");
 
-/// Splits the fused decode Metal source into its two kernel bodies: (pass 1, pass 2). A
-/// malformed file (no marker, a repeated marker, or an empty part) is a NON-terminal
-/// `Backend` error - the split runs before the first native call, so the adapter stays
-/// usable - and never a panic; the unit test of `kernels::shape` proves the shipped file
-/// splits cleanly, so a failure here means the file and this adapter no longer match.
+/// Splits the fused decode Metal source into its two kernel bodies: (pass 1, pass 2). A malformed
+/// file (no marker, a repeated marker, or an empty part) returns a NON-terminal `Backend` error
+/// and never panics. The split runs before the first native call, so the adapter stays usable. The
+/// unit test of `kernels::shape` proves the shipped file splits cleanly. A failure here thus means
+/// the file and this adapter no longer match.
 fn q8_decode_sources() -> Result<(CString, CString), EngError> {
     let malformed = |message: &str| EngError::Backend {
         operation: "quantized attention decode",
@@ -117,22 +117,22 @@ fn q8_decode_sources() -> Result<(CString, CString), EngError> {
     Ok((nul_free(pass1)?, nul_free(pass2)?))
 }
 
-/// The kernel body of the flash prefill Metal source (`native/q8_flash_prefill_mma.metal`).
-/// The file holds only the kernel body; the includes live in the guard launcher's header
-/// constant, as with the decode kernels.
+/// The kernel body of the flash prefill Metal source (`native/q8_flash_prefill_mma.metal`). The
+/// file holds only the kernel body. The includes live in the guard launcher's header constant,
+/// as with the decode kernels.
 const Q8_FLASH_PREFILL_SOURCE: &str = include_str!("q8_flash_prefill_mma.metal");
 
-/// The flash-prefill MMA body's staging envelope: D and the
-/// Q8 group size must be multiples of 16 and D a multiple of the group. Quantization
-/// only builds groups 32/64/128 today, so reachable caches always satisfy it; the
-/// check guards future callers passing other group sizes straight to the wrapper.
+/// The flash-prefill MMA body's staging envelope requires D and the Q8 group size to be multiples
+/// of 16, and D a multiple of the group. Quantization only builds groups 32/64/128 today,
+/// so reachable caches always satisfy this envelope. The validation guards future callers passing
+/// other group sizes straight to the wrapper.
 pub(crate) fn q8_flash_envelope(d: u32, group: u32) -> bool {
     d.is_multiple_of(16) && d.is_multiple_of(group) && group.is_multiple_of(16)
 }
 
-/// Wraps the flash prefill kernel body as one NUL-terminated C string. A body holding a
-/// NUL byte is a NON-terminal `Backend` error; the wrap runs before the first native
-/// call, so the adapter stays usable.
+/// Wraps the flash prefill kernel body as one NUL-terminated C string. A body holding a NUL byte
+/// returns a NON-terminal `Backend` error. The wrap runs before the first native call, so the
+/// adapter stays usable.
 fn q8_flash_prefill_source() -> Result<CString, EngError> {
     CString::new(Q8_FLASH_PREFILL_SOURCE).map_err(|_| EngError::Backend {
         operation: "q8 flash prefill",
@@ -155,8 +155,8 @@ type ReduceAxis =
 enum GatherIds<'a> {
     /// Clamp the ids to the last expert on the device, the rule of the public operations.
     Clamp(&'a ExecutionTensor),
-    /// Ids that `bound_indices` clamped below `bound` already: the clamp is skipped while the
-    /// bound covers the expert count and rebuilt when it does not.
+    /// Ids that `bound_indices` already clamped below `bound`. The call skips the clamp for a bound
+    /// covering the expert count. It rebuilds the clamp otherwise.
     Bounded {
         ids: &'a ExecutionTensor,
         bound: u32,
@@ -166,8 +166,8 @@ enum GatherIds<'a> {
 enum TakeIds<'a> {
     /// Clamp the ids to the last element of the axis, the rule of `take`.
     Clamp(&'a ExecutionTensor),
-    /// Ids that `bound_indices` clamped below `bound` already: the clamp is skipped while the
-    /// bound covers the axis length and rebuilt when it does not.
+    /// Ids that `bound_indices` already clamped below `bound`. The call skips the clamp for a bound
+    /// covering the axis length. It rebuilds the clamp otherwise.
     Bounded {
         ids: &'a ExecutionTensor,
         bound: u32,
@@ -358,9 +358,8 @@ impl Context {
         self.reshape_with(x, target, reuse_identity_reshape())
     }
 
-    /// The reshape above with an explicit reuse decision, so the
-    /// same-shape reuse branch is testable in-process without the env
-    /// switch (the switch only picks between the two paths).
+    /// The reshape above with an explicit reuse decision. This makes the same-shape reuse branch
+    /// testable in-process without the env switch. The switch only picks between the two paths.
     pub(in crate::kernels::mlx) fn reshape_with(
         &mut self,
         x: &ExecutionTensor,
@@ -652,10 +651,10 @@ impl Context {
     }
 
     /// `quantize_rows`: affine quantization of the last axis of `x` in groups of `group_size`, at
-    /// `bits` bits (8 only for now). Returns the codes U32 `[.., D * bits / 32]` and the scales
-    /// and biases `[.., D / group]` of the dtype of `x`. The shim unpacks the `mlx_quantize`
-    /// result vector into the three handles and frees the vector on every path; the injected
-    /// faults strike the codes output.
+    /// `bits` bits (8 only for now). It returns the codes U32 `[.., D * bits / 32]` and the scales
+    /// and biases `[.., D / group]` of the dtype of `x`. The shim unpacks the `mlx_quantize` result
+    /// vector into the three handles and frees the vector on every path. The injected faults strike
+    /// the codes output.
     pub(in crate::kernels::mlx) fn quantize_rows(
         &mut self,
         x: &ExecutionTensor,
@@ -719,12 +718,12 @@ impl Context {
         ))
     }
 
-    /// `quantized_attention_prefix`: attention over the first `len` positions of quantized
-    /// capacity buffers, the form of mlx-lm's quantized KV cache. The one composite
-    /// shim builds the six prefix views (no `mlx_contiguous`), reshapes the queries to
-    /// `[B, KVH, rep * L, D]`, runs the two `mlx_quantized_matmul` calls, applies the causal chunk
-    /// mask, softmaxes over the last axis in F32, and reshapes back, so its temporaries free on
-    /// every path as `grouped_attention_prefix` does.
+    /// `quantized_attention_prefix`: attention over the first `len` positions of quantized capacity
+    /// buffers, the form of mlx-lm's quantized KV cache. The one composite shim builds the six
+    /// prefix views (no `mlx_contiguous`) and reshapes the queries to `[B, KVH, rep * L, D]`. It
+    /// runs the two `mlx_quantized_matmul` calls, applies the causal chunk mask, softmaxes over the
+    /// last axis in F32, and reshapes back. Its temporaries thus free on every path
+    /// as `grouped_attention_prefix` does.
     #[allow(
         clippy::too_many_arguments,
         reason = "len, scale, and causal name the attention, \
@@ -816,14 +815,14 @@ impl Context {
         Ok(promoting_elementwise_result(state, output, layout))
     }
 
-    /// `quantized_attention_decode`: the fused 8-bit KV decode attention,
-    /// `quantized_attention_prefix` for one query row (`L = 1`, non-causal) as ONE pair of Metal
-    /// kernels instead of two `quantized_matmul` calls and a softmax. The shim builds the two
-    /// kernels of `native/q8_decode_attention.metal` per call and frees every handle on every
-    /// path, as the gated delta shim does; `len`, `scale`, the capacity, and the block count of
-    /// `shape::decode_blocks` travel as shim scalars, and `scale` and `len` are kernel inputs,
-    /// so one compiled program serves every length. The output takes the query dtype exactly
-    /// (the kernel casts it), so the expected-output record is strict, not promoting.
+    /// `quantized_attention_decode`: the fused 8-bit KV decode attention, running
+    /// `quantized_attention_prefix` for one query row (`L = 1`, non-causal). It uses ONE pair of
+    /// Metal kernels instead of two `quantized_matmul` calls and a softmax. The shim builds the two
+    /// kernels of `native/q8_decode_attention.metal` per call and frees every handle on every path,
+    /// as the gated delta shim does. `len`, `scale`, the capacity, and the block count of
+    /// `shape::decode_blocks` travel as shim scalars. `scale` and `len` are kernel inputs, so one
+    /// compiled program serves every length. The output takes the query dtype exactly (the kernel
+    /// casts it), so the expected-output record is strict, not promoting.
     #[allow(
         clippy::too_many_arguments,
         reason = "len and scale name the attention, \
@@ -1014,14 +1013,13 @@ impl Context {
         Ok(state.resident(output, dtype, vec![1, hq, rows, d], byte_len))
     }
 
-    /// The LARGE-BATCH float path: the same flash kernel, kvq8 = 0 - keys/values
-    /// are the bf16 (or f16/f32) KV PLANES [1, Hkv, cap, D]; the quant slots carry
-    /// null dummies. K staging retains T; FLOAT P/V use
-    /// F32 to avoid tile-dependent BF16 probability rounding and half range loss.
-    /// Validation is total BEFORE any import or native call: batch 1, exact ranks,
-    /// matching float dtypes (the float gate), D in the kernel envelope, GQA
-    /// integral, positions checked - a malformed request is a BadRequest, and the
-    /// resident stays usable (a later valid call works).
+    /// The LARGE-BATCH float path uses the same flash kernel with kvq8 = 0. Keys and values are the
+    /// bf16 (or f16/f32) KV PLANES [1, Hkv, cap, D]. The quant slots carry null dummies. K staging
+    /// retains T. FLOAT P/V use F32 to avoid tile-dependent BF16 probability rounding and half
+    /// range loss. Validation is total BEFORE any import or native call. It covers batch 1, exact
+    /// ranks, matching float dtypes (the float gate), D in the kernel envelope, integral GQA,
+    /// and validated positions. A malformed request returns BadRequest, and the resident stays
+    /// usable for a later valid call.
     #[allow(
         clippy::too_many_arguments,
         reason = "Native flash ABI mirrors the validated tensor operands and scalars"
@@ -1301,18 +1299,18 @@ impl Context {
         Ok(state.resident(output, dtype, layout.shape, byte_len))
     }
 
-    /// `kv_append`: `slice_update` that consumes `target`. The lazy node must hold the only owner
-    /// of the target's buffer when the graph runs, so MLX donates the buffer and writes the rows
-    /// in place. The adapter releases its own native handle of the target right after the node is
-    /// built, outside the retire list: a retired entry would keep
-    /// a second owner of the buffer until the next synchronization, and MLX would copy the whole
-    /// capacity instead. The node holds the array until the GPU completes, so the release is as
-    /// safe as a retire-list entry. A caller that keeps a `share()` of `target` loses the donation
-    /// but stays correct. The result keeps the dtype and shape of `target`. The target and the
-    /// update may also be U32 - the packed codes of the quantized KV cache - whose byte width
-    /// equals F32, so the byte-length scaling below changes nothing for them. A failed release of
-    /// the taken handle is terminal and this call reports it as `Backend` with label `kv append`,
-    /// as `evaluate` reports a failed vector release.
+    /// `kv_append`: `slice_update` that consumes `target`. At graph execution time, the lazy node
+    /// must hold the only owner of the target's buffer. MLX then donates the buffer and writes the
+    /// rows in place. The adapter releases its own native handle of the target right after building
+    /// the node, outside the retire list. A retired entry would keep a second owner of the buffer
+    /// until the next synchronization. MLX would then copy the whole capacity instead. The node
+    /// holds the array until the GPU completes, so the release is as safe as a retire-list entry.
+    /// A caller that keeps a `share()` of `target` loses the donation but stays correct. The result
+    /// keeps the dtype and shape of `target`. The target and update may also be U32, the packed
+    /// codes of the quantized KV cache. U32 has the same byte width as F32, so the byte-length
+    /// scaling below changes nothing for U32. A failed release of the taken handle is terminal.
+    /// This call reports that failure as `Backend` with label `kv append`, as `evaluate` reports a
+    /// failed vector release.
     pub(in crate::kernels::mlx) fn kv_append(
         &mut self,
         mut target: ExecutionTensor,
@@ -1466,11 +1464,10 @@ impl Context {
         Ok(promoting_elementwise_result(state, output, layout))
     }
 
-    /// One lazy F32 [1] health scalar: 1.0 when every element of `x` is finite,
-    /// 0.0 otherwise (the router bounds-health piece). The guard wrapper
-    /// sequences the library nodes - isfinite, all, astype, reshape - so this
-    /// adds no evaluate and no host readback; the caller checks the scalar
-    /// once at its token boundary.
+    /// One lazy F32 [1] health scalar (the router bounds-health piece). Its value is 1.0 for an `x`
+    /// whose elements are all finite, and 0.0 otherwise. The guard wrapper sequences the library
+    /// nodes (isfinite, all, astype, reshape), adding no evaluate and no host readback. The caller
+    /// inspects the scalar once at its token boundary.
     pub(in crate::kernels::mlx) fn finite_health(
         &mut self,
         x: &ExecutionTensor,
@@ -1612,9 +1609,9 @@ impl Context {
         self.take_with(x, TakeIds::Clamp(indices), axis)
     }
 
-    /// `take` over ids that `bound_indices` clamped once: the clamp is skipped while the
-    /// recorded bound covers the axis length and rebuilt when it does not, so an id at or above
-    /// the axis length still clamps to the last element of the axis.
+    /// `take` over ids that `bound_indices` clamped once. The call skips the clamp for a recorded
+    /// bound covering the axis length. Otherwise it rebuilds the clamp, so an id at or above the
+    /// axis length still clamps to the last element of the axis.
     pub(in crate::kernels::mlx) fn take_bounded(
         &mut self,
         x: &ExecutionTensor,
@@ -1625,11 +1622,11 @@ impl Context {
         self.take_with(x, TakeIds::Bounded { ids, bound }, axis)
     }
 
-    /// The one body of `take` and `take_bounded`. MLX `take` composes a gather, a transpose of
-    /// the taken axis into place (only when `axis` is not 0), and a squeeze. The gather output is
-    /// a fresh row-contiguous array and the squeeze of it keeps that, so an axis-0 take returns
-    /// the gather output as is; a take along another axis can end in the strided transpose view,
-    /// so that case still makes the result contiguous.
+    /// The one body of `take` and `take_bounded`. MLX `take` composes a gather, a transpose of the
+    /// taken axis into place (only for `axis` other than 0), and a squeeze. The gather output is a
+    /// fresh row-contiguous array, and the squeeze keeps it contiguous. An axis-0 take thus returns
+    /// the gather output as is. A take along another axis can end in the strided transpose view.
+    /// That case still makes the result contiguous.
     fn take_with(
         &mut self,
         x: &ExecutionTensor,
@@ -1708,13 +1705,13 @@ impl Context {
         Ok(promoting_elementwise_result(state, output, layout))
     }
 
-    /// `take_along_axis`: gathers along `axis` with U32 indices of the input rank, as
-    /// `numpy.take_along_axis` does. The input is F32, BF16 after `allow_bf16`, or U32 (the
-    /// device chunk MoE gathers its sorted expert ids, and `take` rejects a U32 input); the
-    /// output keeps the input dtype and takes the indices shape. Indices above the axis length
-    /// are clamped to the last element of the axis on the device, as `take` does. The gather is
-    /// one fresh MLX `GatherAxis` output with no trailing view, so it is row-contiguous by
-    /// construction and the method adds no `Contiguous` node.
+    /// `take_along_axis`: gathers along `axis` with U32 indices of the input rank,
+    /// as `numpy.take_along_axis` does. The input is F32, BF16 after `allow_bf16`, or U32. The
+    /// device chunk MoE gathers its sorted expert ids, and `take` rejects a U32 input. The output
+    /// keeps the input dtype and takes the indices shape. On the device, the gather clamps indices
+    /// above the axis length to the last element of the axis, as `take` does. The gather is one
+    /// fresh MLX `GatherAxis` output with no trailing view. Thus it is row-contiguous by
+    /// construction, and the method adds no `Contiguous` node.
     pub(in crate::kernels::mlx) fn take_along_axis(
         &mut self,
         x: &ExecutionTensor,
@@ -1768,11 +1765,11 @@ impl Context {
         Ok(state.resident(output, dtype, layout.shape, byte_len))
     }
 
-    /// Clamps U32 `ids` below the exclusive `bound` with ONE `mlx_minimum` node: the single
-    /// clamp that the bounded gather and take variants of one layer share. The output keeps
-    /// the shape of `ids` and the U32 dtype; `output_bytes` counts 4-byte elements, exact for
-    /// U32. A `bound` of zero is a `BadRequest` before the first native call; a native failure
-    /// follows the resident rule and makes the adapter terminal.
+    /// Clamps U32 `ids` below the exclusive `bound` with ONE `mlx_minimum` node. The bounded gather
+    /// and take variants of one layer share this single clamp. The output keeps the shape of `ids`
+    /// and the U32 dtype. `output_bytes` counts 4-byte elements, exact for U32. A `bound` of zero
+    /// returns `BadRequest` before the first native call. A native failure follows the resident
+    /// rule and makes the adapter terminal.
     pub(in crate::kernels::mlx) fn bound_indices(
         &mut self,
         ids: &ExecutionTensor,
@@ -1833,7 +1830,7 @@ impl Context {
     }
 
     /// `gather_qmm` with MLX's `sorted_indices` flag set. The indices must be non-decreasing along
-    /// the flat axis: with unsorted indices MLX may return wrong values, and this method cannot
+    /// the flat axis, because MLX may return wrong values for unsorted indices. This method cannot
     /// read the device indices, so the caller proves the order on the host.
     pub(in crate::kernels::mlx) fn gather_qmm_sorted(
         &mut self,
@@ -1844,8 +1841,8 @@ impl Context {
         self.gather_qmm_with(x, stack, GatherIds::Clamp(indices), true)
     }
 
-    /// `gather_qmm` over ids that `bound_indices` clamped once: the clamp is skipped while the
-    /// recorded bound covers the expert count and rebuilt when it does not.
+    /// `gather_qmm` over ids that `bound_indices` clamped once. The call skips the clamp for a
+    /// recorded bound covering the expert count. It rebuilds the clamp otherwise.
     pub(in crate::kernels::mlx) fn gather_qmm_bounded(
         &mut self,
         x: &ExecutionTensor,
@@ -1856,9 +1853,9 @@ impl Context {
         self.gather_qmm_with(x, stack, GatherIds::Bounded { ids, bound }, false)
     }
 
-    /// `gather_qmm_sorted` over ids that `bound_indices` clamped once: the clamp is skipped while
-    /// the recorded bound covers the expert count and rebuilt when it does not, and the
-    /// sortedness duty is the one of `gather_qmm_sorted`.
+    /// `gather_qmm_sorted` over ids that `bound_indices` clamped once. The call skips the clamp for
+    /// a recorded bound covering the expert count. It rebuilds the clamp otherwise. The sortedness
+    /// duty matches `gather_qmm_sorted`.
     pub(in crate::kernels::mlx) fn gather_qmm_sorted_bounded(
         &mut self,
         x: &ExecutionTensor,
@@ -1869,10 +1866,10 @@ impl Context {
         self.gather_qmm_with(x, stack, GatherIds::Bounded { ids, bound }, true)
     }
 
-    /// The one body of the `gather_qmm` family: `sorted` is the value passed to MLX's
-    /// `sorted_indices` flag, which changes the kernel choice only, not the checks or the layout,
-    /// and `indices` names the ids and whether this call clamps them itself (`Bounded` ids skip
-    /// the clamp exactly while their bound covers the expert count).
+    /// The one body of the `gather_qmm` family. `sorted` passes to MLX's `sorted_indices` flag,
+    /// which changes the kernel choice only, not the validation or the layout. `indices` names the
+    /// ids and whether this call clamps them itself. `Bounded` ids skip the clamp while their bound
+    /// covers the expert count, and only then.
     fn gather_qmm_with(
         &mut self,
         x: &ExecutionTensor,
@@ -2004,18 +2001,18 @@ impl Context {
 
     /// Dequantizes one quantized KV side directly from its three residents (test builds only).
     ///
-    /// The measurement twin of [`Self::dequantize`]: the packed entry reads the same three
-    /// arrays through a `ResidentPackedWeight`, whose only constructor `import_packed` needs a
-    /// host `PackedWeight`, so a caller that already holds a `QuantizedKv` side would have to
-    /// read its residents back and import them again. This entry hands the residents to the
-    /// same native call with no host round trip. A `QuantizedKv` side is affine by definition,
-    /// so `group_size` and `bits` carry its whole quantization. `logical_shape` declares the
-    /// F32 output shape (`[B, KVH, cap, D]` for a cache side); the native output shape comes
-    /// from the codes and the bits, so a declaration that disagrees with the residents fails
-    /// the strict result check and makes the adapter terminal, as a packed weight whose
-    /// imported parts disagree with its logical shape would. Every check, the F32 pin, and the
-    /// terminal failure rule are those of `dequantize`. No production caller can reach this
-    /// entry: it exists only in test builds and only inside the kernels mlx module.
+    /// The measurement twin of [`Self::dequantize`]. The packed entry reads the same three arrays
+    /// through a `ResidentPackedWeight`, whose only constructor `import_packed` needs a host
+    /// `PackedWeight`. A caller holding a `QuantizedKv` side would otherwise have to read its
+    /// residents back and import them again. This entry hands the residents to the same native call
+    /// with no host round trip. A `QuantizedKv` side is affine by definition, so `group_size`
+    /// and `bits` carry its whole quantization. `logical_shape` declares the F32 output shape
+    /// (`[B, KVH, cap, D]` for a cache side). The native output shape comes from the codes and the
+    /// bits. A declaration that disagrees with the residents fails the strict result validation
+    /// and makes the adapter terminal. This matches a packed weight whose imported parts disagree
+    /// with its logical shape. Every validation step, the F32 pin, and the terminal failure rule
+    /// match `dequantize`. No production caller can reach this entry: it exists only in test builds
+    /// and only inside the kernels mlx module.
     #[cfg(test)]
     pub(in crate::kernels::mlx) fn dequantize_kv_for_test(
         &mut self,
@@ -2237,9 +2234,9 @@ impl Context {
     }
 
     /// Runs the fused MoE combine (`Q36_FUSED_PREFILL=1`): out[t] = bf16(sum_k
-    /// gates[t][k] * eo[inverse[t*K+k]] + sigmoid(raw[t]) * so[t]) - the un-sort take, the
-    /// F32 gate product, the choice sum, the shared-expert sigmoid fold, and the activation
-    /// cast in one kernel (the spike-validated `moe_combine_v1`).
+    /// gates[t][k] * eo[inverse[t*K+k]] + sigmoid(raw[t]) * so[t]). It runs the un-sort take,
+    /// F32 gate product, choice sum, shared-expert sigmoid fold, and activation cast in one kernel
+    /// (the spike-validated `moe_combine_v1`).
     pub(in crate::kernels::mlx) fn moe_combine(
         &mut self,
         eo: &ExecutionTensor,
@@ -2291,15 +2288,16 @@ impl Context {
         Ok(state.resident(out, Dtype::Bf16, vec![rows, hidden], byte_len))
     }
 
-    /// The fused MoE router top-k (Q36 decode): the stable top-k selection of `[rows, experts]`
-    /// F32 probability rows (one to eight rows) plus the renormalized gates in ONE kernel - the
-    /// same rank order and tie rule as the op chain of `route_device`, with gates within two units in the last place. Returns
-    /// `(ids, gates)`: one row gives `ids` `[k]` and `gates` `[k, 1, 1]`, a window gives `[rows,
-    /// k]` and `[rows, k, 1, 1]`. The ids are U32 in rank order, already below `experts`, so the
-    /// caller wraps them in `BoundedIndices` without a clamp node. `BadRequest` unless the rows
-    /// are F32 with `experts` a nonzero multiple of 32 at most 1024 and `top_k` between 1 and
-    /// `experts` at most 32; the general path stays the op chain. Health is NOT computed here:
-    /// the caller keeps its own reduce node.
+    /// The fused MoE router top-k (Q36 decode) runs the stable top-k selection of `[rows, experts]`
+    /// F32 probability rows (one to eight rows) in ONE kernel. It also computes the renormalized
+    /// gates in the same kernel. It uses the same rank order and tie rule as the op chain of
+    /// `route_device`, with gates within two units in the last place. Returns `(ids, gates)`: one
+    /// row gives `ids` `[k]` and `gates` `[k, 1, 1]`. A window gives `[rows, k]`
+    /// and `[rows, k, 1, 1]`. The ids are U32 in rank order, already below `experts`, so the caller
+    /// wraps them in `BoundedIndices` without a clamp node. For inputs outside F32 rows, nonzero
+    /// multiple-of-32 `experts` up to 1024, and `top_k` in 1 to `experts` (at most 32), this
+    /// returns `BadRequest`. The general path stays the op chain. Health is NOT computed here: the
+    /// caller keeps its own reduce node.
     pub(in crate::kernels::mlx) fn router_topk(
         &mut self,
         probs: &ExecutionTensor,
@@ -2387,11 +2385,11 @@ impl Context {
         Ok((ids, gates))
     }
 
-    /// Runs the flash-delta gated rule (`Q36_FLASH_DELTA=1`): the same contract as
-    /// `gated_delta` - the same strict F32 operands, the same layout validation, the same lazy
-    /// F32 outputs `y` and the new recurrent state - through the `gated_delta_wy` program. The
-    /// placeholder body is the vendored recurrent kernel, so the results are identical; the
-    /// chunked WY-form body lands in its place with the same interface.
+    /// Runs the flash-delta gated rule (`Q36_FLASH_DELTA=1`) through the `gated_delta_wy` program.
+    /// It shares the contract of `gated_delta`: the same strict F32 operands, layout validation,
+    /// and lazy F32 outputs `y` and the new recurrent state. The placeholder body is the vendored
+    /// recurrent kernel, so the results are identical. The chunked WY-form body lands in its place
+    /// with the same interface.
     pub(in crate::kernels::mlx) fn flash_delta(
         &mut self,
         q: &ExecutionTensor,
@@ -2467,9 +2465,9 @@ impl Context {
         ))
     }
 
-    /// Runs the gdn_prep fused kernel (`Q36_FUSED_PREFILL=1`): ONE Metal kernel for the
-    /// whole DeltaNet pre-recurrence chain (causal conv, silu, split, L2 norms, gates g
-    /// and beta, and the new ring). All outputs are lazy F32.
+    /// Runs the gdn_prep fused kernel (`Q36_FUSED_PREFILL=1`), ONE Metal kernel for the whole
+    /// DeltaNet pre-recurrence chain. That chain covers causal conv, silu, split, L2 norms, gates g
+    /// and beta, and the new ring. All outputs are lazy F32.
     #[allow(clippy::too_many_arguments, reason = "the fused kernel contract")]
     pub(in crate::kernels::mlx) fn gdn_prep(
         &mut self,
@@ -2590,12 +2588,12 @@ impl Context {
         })
     }
 
-    /// Runs the delta_middle fused kernel (`Q36_FUSED_DECODE=1`): ONE Metal kernel for the
-    /// pre-recurrence chain of ONE decode slot (causal conv over the three-tap ring, silu,
-    /// split, head norms, gates, ring shift). `dims` is `kh, kd, vh, vd, cd`; `u_in`,
-    /// `a_in`, and `b_in` are the raw activation-dtype projections of the slot. All outputs
-    /// are lazy F32 in their decode shapes (q/k `[1,1,KH,KD]`, v `[1,1,VH,VD]`, gates
-    /// `[1,1,VH]`, ring `[CD,3]`).
+    /// Runs the delta_middle fused kernel (`Q36_FUSED_DECODE=1`), ONE Metal kernel for the
+    /// pre-recurrence chain of ONE decode slot. That chain covers causal conv over the three-tap
+    /// ring, silu, split, head norms, gates, and ring shift. `dims` is `kh, kd, vh, vd, cd`.
+    /// `u_in`, `a_in`, and `b_in` are the raw activation-dtype projections of the slot. All outputs
+    /// are lazy F32 in their decode shapes (q/k `[1,1,KH,KD]`, v `[1,1,VH,VD]`, gates `[1,1,VH]`,
+    /// ring `[CD,3]`).
     #[allow(clippy::too_many_arguments, reason = "the fused kernel contract")]
     pub(in crate::kernels::mlx) fn delta_middle(
         &mut self,
@@ -3251,10 +3249,10 @@ impl Context {
 
     /// Rotates `q` and `k` with one shared step and rebinds both handles to the new storage.
     ///
-    /// The call builds both outputs and checks their metadata before it assigns either handle. A
+    /// The call builds both outputs and validates their metadata before assigning either handle. A
     /// failure at any build step returns before the first assignment, so neither handle rebinds.
-    /// Evaluation and synchronization happen at `readback`. A caller that holds no share of the
-    /// old `q` or `k` releases them when the handles rebind.
+    /// Evaluation and synchronization happen at `readback`. Rebinding the handles releases the old
+    /// `q` or `k` for a caller holding no share of them.
     pub(in crate::kernels::mlx) fn rope(
         &mut self,
         q: &mut ExecutionTensor,
@@ -3343,26 +3341,27 @@ impl Context {
     }
 }
 
-/// What a lazy native operation's output must look like. `complete` checks it without evaluating.
+/// What a lazy native operation's output must look like. `complete` validates it
+/// without evaluating.
 struct ExpectedOutput<'a> {
     operation: &'static str,
     stream: ffi::mlx_stream,
     shape: &'a [u32],
     byte_len: u64,
     dtype: Dtype,
-    /// Whether a BF16 result with half the bytes may replace the F32 one. Only a wrapper that
-    /// `allow_bf16` opened for operands may set it: an F32-only wrapper that sees a BF16 result
-    /// has a dtype bug, and the check must reject it, not absorb it.
+    /// Whether a BF16 result with half the bytes may replace the F32 one. Only a wrapper
+    /// that `allow_bf16` opened for operands may set it. An F32-only wrapper that sees a BF16
+    /// result has a dtype bug. The validation must reject that result, not absorb it.
     promotes: bool,
 }
 
 impl ExpectedOutput<'_> {
-    /// Checks the metadata of the lazy `output` without evaluating it.
+    /// Validates the metadata of the lazy `output` without evaluating it.
     ///
-    /// `built` holds the outcome of the native calls that produced `output`. Evaluation and
-    /// synchronization happen at `readback`. Every failure marks the adapter terminal before
-    /// this function returns, so the caller can drop its temporary arrays afterwards and
-    /// `Array::drop` retains them instead of freeing them.
+    /// `built` holds the outcome of the native calls that produced `output`. Evaluation
+    /// and synchronization happen at `readback`. Every failure marks the adapter terminal
+    /// before this function returns. The caller can then drop its temporary arrays,
+    /// and `Array::drop` retains them instead of freeing them.
     fn complete(&self, output: &Array, built: Result<(), EngError>) -> Result<(), EngError> {
         let result = built.and_then(|()| self.validate(output));
         if result.is_err() {
@@ -3389,10 +3388,9 @@ impl ExpectedOutput<'_> {
     }
 }
 
-/// Runs one native call that fills `slot` and rejects a null result.
-/// Per-operation-label build counts (test builds only): every lazy adapter op
-/// passes through `produce` with its operation name, so this mirrors the
-/// native `selected_operation_total` accounting split by MLX primitive.
+/// Runs one native call that fills `slot` and rejects a null result. Per-operation-label build
+/// counts (test builds only): every lazy adapter op passes through `produce` with its operation
+/// name. This mirrors the native `selected_operation_total` accounting split by MLX primitive.
 #[cfg(test)]
 pub(in crate::kernels::mlx) fn operation_label_counts()
 -> &'static std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> {
@@ -3459,7 +3457,7 @@ fn dispatch_elementwise(
     dispatch_typed(operation, layout, Dtype::F32, stream, native_call)
 }
 
-/// Builds one lazy F32 operation of a wrapper that `allow_bf16` opened for BF16 operands: the
+/// Builds one lazy F32 operation of a wrapper that `allow_bf16` opened for BF16 operands. The
 /// result may be BF16 with half the F32 bytes, as MLX promotes the operands.
 fn dispatch_promoting_elementwise(
     operation: &'static str,
@@ -3483,7 +3481,7 @@ fn dispatch_promoting_elementwise(
 
 /// Rotates one tensor with the static-offset RoPE call.
 ///
-/// The call builds the graph and checks metadata. It does not evaluate.
+/// The call builds the graph and validates metadata. It does not evaluate.
 ///
 /// The output has the shape of `x`. A failure marks the adapter terminal before this function
 /// returns, so the caller can drop its temporary arrays afterwards.
@@ -3521,8 +3519,8 @@ fn dispatch_rope(
 ///
 /// The callers are the operations whose MLX primitive can return a strided view — `transpose`,
 /// `slice`, and `repeat`. Every operation with a fresh, row-contiguous output by construction
-/// validates its product directly instead, and `readback` itself copies a
-/// strided array at the read, so a missed case fails no read.
+/// validates its product directly instead. `readback` itself copies a strided array at the read,
+/// so a missed case fails no read.
 ///
 /// The call does not evaluate. Evaluation happens at `readback`.
 fn dispatch_contiguous(
@@ -3557,10 +3555,10 @@ fn promoting_elementwise_result(
 
 /// The dtype and byte length of a float result whose layout counts F32 bytes.
 ///
-/// Only a wrapper that `allow_bf16` opened for BF16 operands calls this: such a wrapper gets a
-/// BF16 result when every operand is BF16, because MLX promotes mixed F32 and BF16 operands to
-/// F32. With the switch off, every float operand is F32, so the result is F32 and the byte
-/// length is the layout's own count.
+/// Only a wrapper that `allow_bf16` opened for BF16 operands calls this. Such a wrapper gets a BF16
+/// result for all-BF16 operands, because MLX promotes mixed F32 and BF16 operands to F32. With the
+/// switch off, every float operand is F32. Thus the result is F32 and the byte length is the
+/// layout's own count.
 fn float_result(output: &Array, f32_byte_len: u64) -> (Dtype, u64) {
     if !output.0.ctx.is_null()
         && unsafe { ffi::mlx_array_dtype(output.0) } == native_dtype(Dtype::Bf16)
@@ -3803,10 +3801,10 @@ pub(super) fn check_operand(
 }
 
 /// Rejects an input of another owner or a dtype other than F32, before any native call. The
-/// wrappers whose native path is F32 by construction use this even with `allow_bf16` on: the
-/// gated delta Metal kernel reads plain F32 bytes (`InT` is float), and a BF16 operand there is
-/// silent garbage, not a promoted operand. The rejection text is the text of `check_operand`
-/// from before the switch existed.
+/// wrappers whose native path is F32 by construction use this even with `allow_bf16` on. The gated
+/// delta Metal kernel reads plain F32 bytes (`InT` is float). A BF16 operand there is silent
+/// garbage, not a promoted operand. The rejection text is the text of `check_operand` from
+/// before the switch existed.
 pub(super) fn check_f32_operand(
     operation: &'static str,
     state: &State,

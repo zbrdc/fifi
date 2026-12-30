@@ -1,21 +1,21 @@
 //! Test support for the activation dtype of the Q36 resident decoder.
 //!
-//! The product lever is the `activation_dtype` setting of the engine entry (`settings.rs`): `bf16`
-//! keeps the stored BF16 scales and biases and runs BF16 activations with converted norms, `f32`
-//! keeps the scales and biases widened to F32, and the decoder constructor refuses any other
-//! pairing. The ignored real-checkpoint runs have no engine entry, so this file reads the same
-//! lever from one knob and builds the decoder through the product constructor.
+//! The product lever is the `activation_dtype` setting of the engine entry (`settings.rs`). The
+//! `bf16` value keeps the stored BF16 scales and biases and runs BF16 activations with converted
+//! norms. The `f32` value keeps the scales and biases widened to F32. The decoder constructor
+//! refuses any other pairing. The ignored real-checkpoint runs have no engine entry. Thus this file
+//! reads the same lever from one knob and builds the decoder through the product constructor.
 //!
 //! | Variable | Values | Default |
 //! | --- | --- | --- |
 //! | `Q36_ACTIVATION` | `f32` is the qualification control, `bf16` builds the BF16 decoder | `f32` |
 //! | `Q36_KV_DTYPE` | `f32` is the control cache, `q8` keeps the attention cache as 8-bit codes | `f32` |
 //!
-//! Any other set value fails the test. The knob applies to the real-checkpoint tests of `parity`,
-//! `route_parity` (both tests), and `prefill/parity` (its two parity gates and the prompt-speed
-//! test). The weights load test keeps `Q36_SCALE_DTYPE`, the older knob that selects the scale
-//! import alone, because it measures both import forms at the weights level; as a decoder pairing
-//! that combination is refused.
+//! Any other set value fails the test. The knob applies to the real-checkpoint tests of `parity`
+//! and `route_parity` (both tests). It also applies to `prefill/parity` (its two parity gates
+//! and the prompt-speed test). The weights load test keeps `Q36_SCALE_DTYPE`, the older knob
+//! that selects the scale import alone. It does so because it measures both import forms at the
+//! weights level. The decoder refuses that combination as a pairing.
 
 use sha2::{Digest, Sha256};
 
@@ -28,8 +28,8 @@ use crate::{
     weights::StreamedCheckpoint,
 };
 
-/// The packed weights of the 35B model: the head, 30 x 5 DeltaNet, 10 x 4 attention, and 40 x 6
-/// MoE weights (three shared and three expert stacks).
+/// The packed weights of the 35B model. They are the head, 30 x 5 DeltaNet, 10 x 4 attention,
+/// and 40 x 6 MoE weights. The MoE weights hold three shared stacks and three expert stacks.
 const PACKED_WEIGHTS: u64 = 431;
 
 /// Reads `Q36_SCALE_DTYPE`: unset or `f32` is true, `bf16` is false, any other value panics. The
@@ -43,9 +43,9 @@ pub(super) fn scales_f32_requested() -> bool {
     }
 }
 
-/// Builds the decoder that `Q36_ACTIVATION` asks for, through the product constructor, and checks
-/// the dtype of every scale and bias tensor: 862 tensors in 431 packed weights, all F32 (control)
-/// or all BF16. Returns the decoder and the activation it holds, for the report.
+/// Builds the decoder that `Q36_ACTIVATION` asks for through the product constructor. It checks the
+/// dtype of every scale and bias tensor: 862 tensors in 431 packed weights, all F32 (control)
+/// or all BF16. Returns the decoder and the activation it holds for the report.
 pub(super) fn new_decoder<'c>(
     kernels: MlxKernels,
     ckpt: &'c StreamedCheckpoint,

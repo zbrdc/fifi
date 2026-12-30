@@ -1,32 +1,31 @@
-//! The decode-vs-prefill KL gate: the standard check every KV8/quant/fusion change runs before it
-//! merges. Method per DeepInfer `tests/models/test_kl.py`: the last `window` prompt positions run
-//! teacher-forced through the decode path, then the same tokens re-run through the prefill path,
-//! and the per-position KL divergence of the two rows stays under a bound. DeepInfer asserts exact
-//! equality behind `BATCH_INVARIANT=1`, an NVIDIA-only mode documented as slower; fifi has no
-//! batch-invariant kernels, so this is the truth-tolerance form: control = the prefill row,
-//! candidate = the decode row.
+//! The decode-vs-prefill KL gate: the standard check every KV8/quant/fusion change runs
+//! before merging. Method per DeepInfer `tests/models/test_kl.py`: the last `window` prompt
+//! positions run teacher-forced through the decode path. The same tokens then re-run through the
+//! prefill path. The per-position KL divergence of the two rows stays under a bound. DeepInfer
+//! asserts exact equality behind `BATCH_INVARIANT=1`, an NVIDIA-only mode documented as slower.
+//! Because fifi has no batch-invariant kernels, this gate uses the truth-tolerance form: control =
+//! the prefill row, candidate = the decode row.
 //!
-//! What the two arms share and what they differ in: both prefill the head of the prompt as
-//! chunks (three times, into three states, with a bitwise-equal output control), then the
-//! decode arm feeds the window positions one `step` at a time (the served decode path) while
-//! the prefill arm feeds the same ids as one-row `prefill` chunks (`prefill` runs a prompt of
-//! one token as a chunk, not as a `step`, so the chunk graph — prefill attention, the chunked
-//! KV append, the chunked Q8 quantize — is the prefill path even at one row). A third state
-//! feeds the whole window as one multi-row chunk; its final row pairs with the decode arm's
-//! last row, so drift that only a multi-row chunk shows is caught at that position. The
-//! final position therefore contributes two rows (the one-row-chunk control and the
-//! multi-row-chunk control both pair with the decode row) — intended: they are distinct
-//! comparisons of the same position. The per-position controls are one-row chunks; extending
-//! every position to a multi-row control (a snapshot rewind per position, about `window^2 / 2`
-//! extra rows) is a follow-up slice.
+//! What the two arms share and how they differ: both prefill the prompt head as chunks three times
+//! into three states. Those three states share a bitwise-equal output control. The decode arm feeds
+//! the window positions one `step` at a time (the served decode path). The prefill arm feeds the
+//! same ids as one-row `prefill` chunks. `prefill` runs a prompt of one token as a chunk, not as a
+//! `step`. Thus the chunk graph (prefill attention, chunked KV append, chunked Q8 quantize) is the
+//! prefill path even at one row. A third state feeds the whole window as one multi-row chunk. Its
+//! final row pairs with the decode arm's last row to catch drift that only a multi-row chunk shows.
+//! The final position therefore contributes two rows: the one-row-chunk control and the
+//! multi-row-chunk control both pair with the decode row. This duplication is intended because they
+//! are distinct comparisons of the same position. The per-position controls are one-row chunks.
+//! Extending every position to a multi-row control (a snapshot rewind per position, about
+//! `window^2 / 2` extra rows) is a follow-up slice.
 //!
-//! The gate runs the Q8 cache by default — the KV8 form the bound guards — through
-//! `new_with_kv`; `new_with_activation` would pin the F32 control cache instead (its doc:
-//! "the shipped default stays F32").
+//! The gate runs the Q8 cache (the KV8 form that the bound guards) by default through
+//! `new_with_kv`. By contrast, `new_with_activation` would pin the F32 control cache instead (its
+//! doc: "the shipped default stays F32").
 //!
 //! The comparison core (this file's top level) is pure and carries Linux unit tests, like
-//! `long_context`; the model-touching arms and gates live in the `mac` module behind the
-//! native cfg, like that module's `mac` harness.
+//! `long_context`. The model-touching arms and gates live in the `mac` module behind the native
+//! cfg, like that module's `mac` harness.
 //!
 //! The standard commands (the "script" a change runs):
 //!
@@ -43,27 +42,26 @@
 //!   real_weights_decode_vs_prefill_kl -- --ignored --nocapture
 //! ```
 //!
-//! The real-weights bound: `Q36_KL_MEAN` (default 0.004), `Q36_KL_MAX` (default 0.05), and
-//! `Q36_KL_TOP1` (default 0.99) — the tolerance family of the batch KL gate
-//! (`batch_real_tests.rs`). The mean and worst-row bounds are judged per prompt, so one bad
-//! prompt cannot be diluted by the others; the top-1 floor is judged over the pooled rows of
-//! all prompts, where the real row counts give it its meaning. Every prompt runs and prints
-//! its receipt, and the POOLED verdict line with the run's single `passed` field prints
-//! whatever the earlier prompts did (its `passed` folds in the per-prompt bounds; a wrapper
-//! finds it by the `DECODE_PREFILL_KL_POOLED` prefix, since the assert payload may print
-//! after it). A breach fails the test, so the command exits nonzero; a structural panic can
-//! stop the run before the POOLED line, so a wrapper treats a missing POOLED line as a
-//! failure. The window is `Q36_KL_WINDOW` (default 32, at least 2, clamped to the prompt
-//! length minus two); the cache form is `Q36_KV_DTYPE` (default `q8`, the house words
-//! `f32 | bf16 | q8`) and the activation is `Q36_ACTIVATION` (default `bf16`, `f32 | bf16`);
-//! the F32-activation/BF16-cache pair is not a valid cell and is refused up front. The tiny
-//! bound is calibrated from the first Mac plain-suite receipt (see the tiny test).
+//! The real-weights bound uses `Q36_KL_MEAN` (default 0.004), `Q36_KL_MAX` (default 0.05),
+//! and `Q36_KL_TOP1` (default 0.99). This is the tolerance family of the batch KL gate
+//! (`batch_real_tests.rs`). Per-prompt judgment applies to mean and worst-row bounds, so one bad
+//! prompt cannot be diluted by the others. The top-1 floor is judged over the pooled rows of all
+//! prompts, where real row counts give it meaning. Every prompt runs and prints its receipt. The
+//! POOLED verdict line with the run's single `passed` field prints regardless of earlier prompt
+//! results. Its `passed` field folds in the per-prompt bounds. A wrapper finds that line by the
+//! `DECODE_PREFILL_KL_POOLED` prefix, because the assert payload may print after it. A breach fails
+//! the test and exits nonzero. A structural panic can stop the run before the POOLED line, so a
+//! wrapper treats a missing POOLED line as a failure. The window is `Q36_KL_WINDOW` (default 32, at
+//! least 2, clamped to prompt length minus two). The cache form is `Q36_KV_DTYPE` (default `q8`,
+//! house words `f32 | bf16 | q8`). The activation is `Q36_ACTIVATION` (default `bf16`,
+//! `f32 | bf16`). The F32-activation/BF16-cache pair is invalid and refused up front. The tiny test
+//! uses a bound calibrated from the first Mac plain-suite receipt.
 
 use super::compile_logits::kl_divergence;
 
-/// The pass bar over the compared positions: the mean KL, the worst single-position KL, and
-/// the top-1 agreement rate (the share of positions where both rows pick the same greedy
-/// token), boundaries included.
+/// The pass bar over the compared positions, boundaries included: mean KL, worst single-position
+/// KL, and top-1 agreement rate. That rate is the share of positions where both rows pick the same
+/// greedy token.
 #[derive(Debug, PartialEq)]
 struct KlBound {
     mean: f64,
@@ -78,8 +76,8 @@ struct ArmRow {
     token: Option<u32>,
 }
 
-/// What one compared position reports. `position` is the index in the prompt ids of the id the
-/// two rows predict; `chunked` marks the multi-row-chunk row.
+/// What one compared position reports. `position` is the index in the prompt ids of the id that the
+/// two rows predict. `chunked` marks the multi-row-chunk row.
 #[derive(Debug, PartialEq)]
 struct RowKl {
     position: usize,
@@ -110,10 +108,10 @@ impl KlReport {
         self.rows.iter().filter(|row| row.top1_equal).count() as f64 / self.rows.len() as f64
     }
 
-    /// A report with no rows, a non-finite KL, or any metric past its bound fails. The top-1
-    /// rate bound is a floor; the other two are ceilings. A KL a hair below zero is the f64
-    /// rounding of the `p * ln(p/q)` sum on near-equal rows, so the sibling gate's `-1e-12`
-    /// slack applies here too (`batch_real_tests.rs`).
+    /// A report with no rows, a non-finite KL, or any metric past its bound fails. The top-1 rate
+    /// bound is a floor. The other two are ceilings. A KL slightly below zero comes from f64
+    /// rounding of `p * ln(p/q)` on near-equal rows. Thus the sibling gate's `-1e-12` slack applies
+    /// here too (`batch_real_tests.rs`).
     fn passes(&self, bound: &KlBound) -> bool {
         self.passes_mean_and_row(bound) && self.top1_rate() >= bound.top1_rate
     }
@@ -131,9 +129,9 @@ impl KlReport {
     }
 }
 
-/// Compares the prefill rows (control) with the decode rows (candidate) position by position.
-/// Row `i` of each arm predicts prompt id `head + i`; the arms must hold the same number of
-/// rows, and every row must hold the full vocabulary.
+/// Compares the prefill rows (control) with the decode rows (candidate) position by position. Row
+/// `i` of each arm predicts prompt id `head + i`. The arms must hold the same number of rows,
+/// and every row must hold the full vocabulary.
 fn compare_arms(control: &[ArmRow], candidate: &[ArmRow], head: usize) -> Vec<RowKl> {
     assert_eq!(
         control.len(),
@@ -387,8 +385,8 @@ mod mac {
         KlReport { rows }
     }
 
-    /// The receipt of one prompt: the metrics of its rows, with no verdict (the per-prompt
-    /// row count is too small for the top-1 floor to mean anything; the verdict is pooled).
+    /// The receipt of one prompt: row metrics with no verdict. The per-prompt row count is too
+    /// small for the top-1 floor to mean anything. The verdict is pooled.
     fn receipt(
         prompt_tokens: usize,
         window: usize,
@@ -413,10 +411,10 @@ mod mac {
         })
     }
 
-    /// The pooled verdict line the wrapper script reads: the one `passed` field of the run.
-    /// Its own object, not a per-prompt receipt: the per-prompt fields (prompt tokens, the
-    /// chunked row, a position inside one prompt) have no pooled meaning, and the worst
-    /// position stays in the per-prompt receipts that name it.
+    /// The pooled verdict line that the wrapper script reads: the run's single `passed` field. This
+    /// is its own object, not a per-prompt receipt. Per-prompt fields (prompt tokens, the chunked
+    /// row, a position inside one prompt) have no pooled meaning. The worst position stays in the
+    /// per-prompt receipts that name it.
     fn pooled_receipt(
         prompts: usize,
         kv: KvDtype,
@@ -442,13 +440,13 @@ mod mac {
         })
     }
 
-    /// Runs the gate over every prompt, prints each receipt and then the pooled verdict, and
-    /// returns the pooled report with the run's single `passed` verdict (computed here once,
-    /// printed by the POOLED line, asserted by the caller). Every prompt runs and every
-    /// receipt prints whatever the earlier prompts did, so a wrapper reads the verdict from
-    /// the `DECODE_PREFILL_KL_POOLED` line (the assert payload may print after it). A
-    /// structural panic (a control mismatch, a row width) can still stop the run first, so a
-    /// wrapper treats a missing POOLED line as a failure.
+    /// Runs the gate over every prompt, prints each receipt, and then prints the pooled verdict. It
+    /// returns the pooled report with the run's single `passed` verdict, computed here once,
+    /// printed by the POOLED line, and asserted by the caller. Every prompt runs and every receipt
+    /// prints regardless of earlier prompt results. Thus a wrapper reads the verdict from the
+    /// `DECODE_PREFILL_KL_POOLED` line, because the assert payload may print after it. A structural
+    /// panic (a control mismatch or row width) can still stop the run first. Therefore a wrapper
+    /// treats a missing POOLED line as a failure.
     fn run_all(
         decoder: &mut ResidentDecoder<'_>,
         prompts: &[Vec<u32>],
@@ -477,11 +475,11 @@ mod mac {
     }
 
     /// The gate on the tiny KV8 model (the Q8 cache), the portable-form member of the Mac plain
-    /// suite. The pinned bound holds the first Mac run's measured tiny numerics with headroom
-    /// (pooled over 8 prompts / 72 rows: mean 5.5e-8, worst row 1.0e-6, top-1 rate 1.0): about an
-    /// order above the measurement and over three orders below the real-weights bound family
-    /// (Q36_KL_MEAN 0.004). A path split — a decode-side quantize change that misses the prefill
-    /// side — lands orders past it.
+    /// suite. The pinned bound holds the first Mac run's measured tiny numerics with headroom.
+    /// Pooled over 8 prompts / 72 rows, those numerics are mean 5.5e-8, worst row 1.0e-6, and top-1
+    /// rate 1.0. That bound is about one order above the measurement. It sits over three orders
+    /// below the real-weights bound family (Q36_KL_MEAN 0.004). A path split — a decode-side
+    /// quantize change that misses the prefill side — lands orders past it.
     #[test]
     fn decode_vs_prefill_kl_passes_on_the_tiny_kv8_model() {
         let _serial = crate::native_test_lock();
@@ -598,9 +596,9 @@ mod mac {
         })
     }
 
-    /// `name` as a settings word through the house parser of `real.rs`, or `default` when
-    /// unset; a bad or non-UTF-8 value fails the run. The house parser keeps the env knob and
-    /// the config member from drifting apart.
+    /// `name` as a settings word through the house parser of `real.rs`, or `default` for an unset
+    /// variable. A bad or non-UTF-8 value fails the run. The house parser keeps the env knob
+    /// and the config member from drifting apart.
     fn env_setting<T>(name: &str, default: T, parse: fn(Option<&str>) -> Result<T, String>) -> T {
         match std::env::var_os(name) {
             None => default,

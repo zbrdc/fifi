@@ -1,10 +1,10 @@
 //! Batched QSA attention over a chunk.
 //!
 //! `chunk` is the chunk form of `qsa::step`. The `T` rows of a chunk attend to the `P` cached
-//! positions and to the chunk rows before them. The mask is causal and aligned to the last key, so
-//! row `i` sees the positions `0..P + i`. The pinned MLX must align it that way when there are
-//! more keys than queries; the test `grouped_attention_aligns_the_causal_mask_to_the_last_key` in
-//! `tests/native_fast.rs` decides, and the chunk tests here repeat the check through the layer.
+//! positions and to the chunk rows before them. The mask is causal and aligned to the last key,
+//! so row `i` sees the positions `0..P + i`. With more keys than queries, the pinned MLX must align
+//! the mask that way. The test `grouped_attention_aligns_the_causal_mask_to_the_last_key` in
+//! `tests/native_fast.rs` decides. The chunk tests here repeat the check through the layer.
 //!
 //! Dense batches stop at the dense limit. Sparse batches use the decode selector on each row's
 //! causal prefix while sharing the layer's projections and cache append.
@@ -88,10 +88,10 @@ fn overflow() -> EngError {
     EngError::BadRequest("resident qsa dimension overflows".into())
 }
 
-/// Checks, before any native call, that the cache holds `pos` positions and that the last row of a
-/// chunk of `rows` rows still selects every indexer block, so dense attention equals the host
-/// rule. The last row sees `pos + rows` positions. The rule of `qsa::check_dense` is monotone in
-/// the position, so the last row decides for all rows.
+/// Checks two facts before any native call. First, the cache holds `pos` positions. Second, the
+/// last row of a chunk of `rows` rows still selects every indexer block. Thus dense attention
+/// equals the host rule. The last row sees `pos + rows` positions. The rule of `qsa::check_dense`
+/// is monotone in the position, so the last row decides for all rows.
 pub(in super::super) fn check_chunk_dense(
     shape: &QsaShape,
     len: usize,

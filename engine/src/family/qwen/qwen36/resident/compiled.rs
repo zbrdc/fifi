@@ -1,42 +1,39 @@
 //! The compiled decode blocks of the resident Q36 decoder.
 //!
-//! The engine setting `qwen36.compile` (default false) turns the seam on: `delta::step` and the
-//! device-routed `moe::step_device` run through the compiled closures of the kernels seam, and the
-//! decoder admits the whole model at load — one warm-up trace per distinct program, so a trace
-//! failure or a model the seam cannot compile is a typed load error, never a failure in the middle
-//! of a request. B2/4/8 require explicit decoder preparation after that B1 warm-up; default loading
-//! does not trace those row counts. The environment variable `QWEN36_G2A_COMPILE` stays as a
-//! TEST-only override (it is read by `step_requested` in test builds alone and never reaches a
-//! production build): a test decoder built with the setting off still compiles when the variable is
-//! `1`, which is how the measurement harness keeps running. The HOST-ROUTED `moe::step` never
-//! compiles the MoE block: it is the parity reference — the DeltaNet block compiles on a
-//! host-routed decoder too, because its step ignores the routing — and the chunked prefill never
-//! compiles (its chunk shapes vary).
+//! The engine setting `qwen36.compile` (default false) enables the seam. `delta::step` and the
+//! device-routed `moe::step_device` then run through the compiled closures of the kernels seam. The
+//! decoder admits the whole model at load with one warm-up trace per distinct program. Thus a trace
+//! failure or an uncompilable model is a typed load error, never a mid-request failure. B2/4/8
+//! require explicit decoder preparation after that B1 warm-up. Default loading does not trace those
+//! row counts. The environment variable `QWEN36_G2A_COMPILE` stays as a test-only override.
+//! `step_requested` reads it in test builds alone, and it never reaches a production build. With
+//! the variable set to `1`, a test decoder built with the setting off still compiles for the
+//! measurement harness. The host-routed `moe::step` never compiles the MoE block because it is the
+//! parity reference. The DeltaNet block compiles on a host-routed decoder too, because its step
+//! ignores the routing. The chunked prefill never compiles because its chunk shapes vary.
 //!
 //! The compiled closures replay the two block op sequences in
-//! `engine/src/kernels/mlx/native/guard.cpp`, calling the same native shims in the same order as
-//! the uncompiled blocks of THIS branch, so the measurement compares like with like in BOTH
-//! activation dtypes: the `bb` cast to F32 before the sigmoid, the F32 recurrence state and ring,
-//! the `to_act` before the output projection, the BF16 (or F32) scales of the packed weights, the
-//! F32 router, the F32 gates, and the ONE `mlx_minimum` clamp of the expert ids per layer. The
-//! cache key mixes every baked constant, the activation dtype, and the scale dtype of each packed
-//! weight (`kernels::compile_key`), so the F32 and BF16 decoders keep distinct traces. The block
-//! outputs are row-contiguous MLX arrays (every block ends in a quantized matmul, a reshape view of
-//! one, or a fresh elementwise node), so later uncompiled code reads them directly and none goes
-//! through the readback net.
+//! `engine/src/kernels/mlx/native/guard.cpp`. They call the same native shims in the same order
+//! as this branch's uncompiled blocks. Thus the measurement compares like with like in both
+//! activation dtypes. This covers the `bb` cast to F32 before the sigmoid, the F32 recurrence state
+//! and ring, and the `to_act` before the output projection. It also covers the BF16 (or F32) scales
+//! of the packed weights, the F32 router, and the F32 gates. It includes the one `mlx_minimum`
+//! clamp of the expert ids per layer. The cache key mixes every baked constant, the activation
+//! dtype, and each packed weight's scale dtype (`kernels::compile_key`). Thus the F32 and BF16
+//! decoders keep distinct traces. The block outputs are row-contiguous MLX arrays. Every block ends
+//! in a quantized matmul, a reshape view of one, or a fresh elementwise node. Thus later uncompiled
+//! code reads them directly, and none goes through the readback net.
 //!
-//! What the seam does NOT compile, and why. The attention POSITION-dependent middle, the head,
-//! the embedding, and the whole prefill stay uncompiled. The attention pre-RoPE head — the
-//! projections, the q/gate split, and the q/k norms — and the attention post-core tail — the
-//! sigmoid gate, the gated multiply, the cast, and the output projection — compile as two
-//! closures (B = 1 only), because none of their inputs varies per position; the RoPE, the
-//! cache append, and the core
-//! stay eager, because the RoPE bakes the position as a scalar of each step (a different
-//! constant per token, so a compiled closure would retrace every position and the cache would
-//! never hit) and the append bakes int slice bounds. The head and the embedding serve shapes
-//! the seam did not trace ([1, vocab] against the resident row reads), and the prefill runs
-//! chunk shapes that differ from the decode shapes (a shapeless trace would change the
-//! numerics the gates compare).
+//! What the seam does not compile, and why. The attention position-dependent middle, the head, the
+//! embedding, and the whole prefill stay uncompiled. The attention pre-RoPE head holds the
+//! projections, q/gate split, and q/k norms. The attention post-core tail holds the sigmoid gate,
+//! gated multiply, cast, and output projection. Both compile as two closures (B = 1 only),
+//! because none of their inputs varies per position. The RoPE, cache append, and core stay eager
+//! because RoPE bakes the position as a per-step scalar. A compiled closure would retrace every
+//! position and miss the cache. Also, the append bakes int slice bounds. The head and the embedding
+//! serve shapes the seam did not trace ([1, vocab] against the resident row reads). The prefill
+//! runs chunk shapes that differ from the decode shapes. A shapeless trace would change the
+//! numerics the gates compare.
 
 use super::compile_plan::{AttnLayerFacts, DeltaLayerFacts, MoeLayerFacts, WeightFacts};
 use super::delta::DeltaStep;
@@ -54,9 +51,9 @@ use crate::{
     tensor::Dtype,
 };
 
-/// The load-time facts of one packed weight for the warm-up plan: the scale dtype key, the
-/// quantization triple, and whether the weight carries biases (a weight without biases has no
-/// compiled form, so the plan refuses it at load).
+/// The load-time facts of one packed weight for the warm-up plan. This holds the scale dtype key,
+/// the quantization triple, and whether the weight carries biases. A weight without biases has no
+/// compiled form, so the plan refuses it at load.
 fn weight_facts(weight: &ResidentPackedWeight) -> Result<WeightFacts, EngError> {
     Ok(WeightFacts {
         scale_key: compile_key::dtype_key(weight.scales().dtype()),
@@ -65,9 +62,9 @@ fn weight_facts(weight: &ResidentPackedWeight) -> Result<WeightFacts, EngError> 
     })
 }
 
-/// The load-time facts of one DeltaNet layer (index `layer`) for the warm-up plan: the baked
-/// constants of its compiled step over the checked block dimensions and the weight facts of
-/// qkv, z, b, a, out.
+/// The load-time facts of one DeltaNet layer (index `layer`) for the warm-up plan. This holds the
+/// baked constants of its compiled step over the checked block dimensions. It also holds the weight
+/// facts of qkv, z, b, a, and out.
 pub(super) fn delta_facts(
     layer: usize,
     shape: &HostShape,
@@ -109,9 +106,9 @@ pub(super) fn delta_facts(
     })
 }
 
-/// The load-time facts of one MoE layer (index `layer`) for the warm-up plan: the baked
-/// constants of its compiled device-routed step and the weight facts of the shared gate, up,
-/// down weights and the gate, up, down expert stacks.
+/// The load-time facts of one MoE layer (index `layer`) for the warm-up plan. This holds the baked
+/// constants of its compiled device-routed step. It also holds the weight facts of the shared gate,
+/// up, down weights and the gate, up, down expert stacks.
 pub(super) fn moe_facts(
     layer: usize,
     shape: &HostShape,
@@ -141,8 +138,8 @@ pub(super) fn moe_facts(
     })
 }
 
-/// The load-time facts of one attention layer (index `layer`) for the warm-up plan: the baked
-/// constants of its compiled pre-RoPE step and the weight facts of the q, k, v projections.
+/// The load-time facts of one attention layer (index `layer`) for the warm-up plan. This holds the
+/// baked constants of its compiled pre-RoPE step and the weight facts of the q, k, v projections.
 pub(super) fn attn_facts(
     layer: usize,
     shape: &HostShape,
@@ -218,10 +215,10 @@ pub(super) fn delta_step(
     })
 }
 
-/// Runs the pre-RoPE head of one attention decode step (B = 1) through the compiled closure:
-/// the q, k, v projections, the q/gate split, the q/k RMS norms, and the `[1, heads, 1, D]`
-/// reshapes. The caller (`attn::step_compiled`) applies the position-scaled RoPE and the eager
-/// tail on the outputs.
+/// Runs the pre-RoPE head of one attention decode step (B = 1) through the compiled closure. This
+/// covers the q, k, v projections, the q/gate split, the q/k RMS norms, and the `[1, heads, 1, D]`
+/// reshapes. The caller (`attn::step_compiled`) applies the position-scaled RoPE and the eager tail
+/// on the outputs.
 pub(super) fn attn_pre_step(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -245,11 +242,11 @@ pub(super) fn attn_pre_step(
     ctx.kernels.compiled_attn_pre(&args)
 }
 
-/// Runs the post-core tail of one attention decode step (B = 1) through the compiled closure:
-/// the sigmoid output gate, the gated multiply, the cast to the activation dtype, and the
-/// output projection. The caller (`attn::step_compiled`) supplies the attention core output
-/// and the gate of the pre closure; the returned row `[1, hidden]` replaces the eager tail
-/// and the eager `linear` of `w.o`.
+/// Runs the post-core tail of one attention decode step (B = 1) through the compiled closure. This
+/// covers the sigmoid output gate, the gated multiply, the cast to the activation dtype, and the
+/// output projection. The caller (`attn::step_compiled`) supplies the attention core output and the
+/// gate of the pre closure. The returned row `[1, hidden]` replaces the eager tail and the eager
+/// `linear` of `w.o`.
 pub(super) fn attn_post_step(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -273,8 +270,8 @@ pub(super) fn attn_post_step(
     Ok(got.out)
 }
 
-/// Runs B2/4/8 rows with distinct persistent state pairs in row order.
-/// Slot zero belongs in the base arguments; the extras contain exactly B-1 pairs.
+/// Runs B2/4/8 rows with distinct persistent state pairs in row order. Slot zero belongs in the
+/// base arguments. The extras contain exactly B-1 pairs.
 pub(super) fn delta_rows(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -347,9 +344,9 @@ fn delta_args<'a>(
     })
 }
 
-/// Runs B1/2/4/8 device-routed MoE rows through the existing compiled seam.
-/// One row is the same graph as a window of one; its route reads as [k] ids. Every route retains each
-/// row's health value, which the caller must check before publication. The activation dtype is `ctx.consts.act`.
+/// Runs B1/2/4/8 device-routed MoE rows through the existing compiled seam. One row is the same
+/// graph as a window of one. Its route reads as [k] ids. Every route retains each row's health
+/// value, which the caller must check before publication. The activation dtype is `ctx.consts.act`.
 pub(super) fn moe_step_device(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -393,10 +390,9 @@ pub(super) fn moe_step_device(
     ))
 }
 
-/// The `compile_counters` object of the reports: the traced, cached, and
-/// total calls over the three block kinds, then the per-block rows (cache key, calls, traces,
-/// the seconds of the first calls) and the cache clears. `kernels` supplies the process-wide
-/// counters.
+/// The `compile_counters` object of the reports. It holds the traced, cached, and total calls over
+/// the three block kinds. It also holds the per-block rows (cache key, calls, traces, and seconds
+/// of the first calls) and the cache clears. `kernels` supplies the process-wide counters.
 #[cfg(test)]
 fn counters(kernels: &crate::kernels::MlxKernels) -> serde_json::Value {
     let stats = kernels.compile_counters();

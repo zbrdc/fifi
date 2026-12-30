@@ -161,7 +161,7 @@ static FLUSH_FREE_NS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "native-fault-qualification")]
 static FLUSH_BYTES_SUM: AtomicU64 = AtomicU64::new(0);
 /// Minimum of the retired byte total at each forced flush. It starts at `u64::MAX`, so a fetch-min
-/// works; the accessor reports zero when no flush ran.
+/// works. The accessor reports zero with no flushes.
 #[cfg(feature = "native-fault-qualification")]
 static FLUSH_BYTES_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
 #[cfg(feature = "native-fault-qualification")]
@@ -252,8 +252,8 @@ impl RetireCore {
         })
     }
 
-    /// Sets the largest retired byte total before a retire forces a flush and returns the
-    /// previous cap. A lower cap takes effect at the next retire; it does not flush at once.
+    /// Sets the largest retired byte total before a retire forces a flush and returns the previous
+    /// cap. A lower cap takes effect at the next retire. It does not flush at once.
     pub(super) fn set_cap(&self, bytes: u64) -> u64 {
         self.cap.replace(bytes)
     }
@@ -350,7 +350,7 @@ impl Resident {
 
     /// Takes the native handle out of this resident without freeing or retiring it (for
     /// `kv_append`). The caller owns the taken handle and releases it once, right after the
-    /// consuming graph node is built: the node holds the array alive until the GPU completes,
+    /// consuming graph node is built. The node holds the array alive until the GPU completes,
     /// so the retire list never needs it. A later drop of this resident retires nothing.
     pub(super) fn take_array(&mut self) -> Option<Array> {
         self.array.take()
@@ -381,10 +381,10 @@ impl Resident {
     /// Copies the array into portable host bytes. The caller has evaluated the array
     /// and synchronized the stream, so an array that an earlier lazy call built is complete here.
     ///
-    /// An array that is not row-contiguous — the strided view a `slice`, `transpose`, `repeat`,
-    /// or `broadcast` can return — is made contiguous HERE, at the read: one `mlx_contiguous`
-    /// node, evaluated and synchronized on `stream`, and its bytes are what the read returns.
-    /// `readback` therefore no longer fails on a strided array; a failure of the copy, its
+    /// An array that is not row-contiguous (the strided view a `slice`, `transpose`, `repeat`,
+    /// or `broadcast` can return) is made contiguous HERE, at the read. This step runs one
+    /// `mlx_contiguous` node, evaluates and synchronizes it on `stream`, and returns its bytes.
+    /// `readback` therefore no longer fails on a strided array. A failure of the copy, its
     /// evaluation, or its synchronization follows the terminal readback rule.
     pub(super) fn readback(&self, stream: ffi::mlx_stream) -> Result<Tensor, EngError> {
         let array = self.array.as_ref().unwrap().0;

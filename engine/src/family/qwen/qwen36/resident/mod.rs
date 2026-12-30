@@ -21,10 +21,11 @@ mod layout;
 ))]
 mod decode_class_partition;
 
-/// The ANE sidecar latency probe: the idle and between-steps cost of one `DecisionHead::ane` call,
-/// and the plain statement that the head is neither `Send` nor `Sync`, so an ANE sidecar would be
-/// serial. `cfg(test)` like `decode_timing`; the ignored Mac-only test inside carries the native
-/// feature pair, so it compiles exactly where the loader helpers it reuses do.
+/// The ANE sidecar latency probe measures the idle and between-steps cost of one
+/// `DecisionHead::ane` call. It also states plainly that the head is neither `Send` nor `Sync`,
+/// so an ANE sidecar would be serial. The module is `cfg(test)` like `decode_timing`. The ignored
+/// Mac-only test inside carries the native feature pair, so it compiles exactly where the loader
+/// helpers it reuses do.
 #[cfg(test)]
 mod ane_latency;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
@@ -38,8 +39,8 @@ mod attn;
     )
 )]
 mod batch;
-/// The Mac gate tests of the compiled decode blocks: the tiny-model tests run with the plain
-/// test suite, the real-checkpoint tests are `#[ignore]`d like their siblings.
+/// The Mac gate tests of the compiled decode blocks. The tiny-model tests run with the plain test
+/// suite. The real-checkpoint tests are `#[ignore]`d like their siblings.
 #[cfg(all(
     test,
     feature = "native-mlx",
@@ -47,11 +48,11 @@ mod batch;
     target_arch = "aarch64"
 ))]
 mod compile_gate;
-/// The `compile_changes_nothing_in_the_logits` test and the pure
-/// `compare_logit_files` with its Linux unit tests. `cfg(test)` like `decode_timing` and
-/// `graph_count`: the pure parts carry Linux unit tests, and the ignored Mac-only
-/// real-checkpoint test inside carries `tool_forward`'s own native cfg, so pf-typecheck.sh
-/// compile-checks it on Linux through the cfg rewrite.
+/// The `compile_changes_nothing_in_the_logits` test and the pure `compare_logit_files` with its
+/// Linux unit tests. The module is `cfg(test)` like `decode_timing` and `graph_count`, and the
+/// pure parts carry Linux unit tests. The ignored Mac-only real-checkpoint test inside carries
+/// `tool_forward`'s own native cfg. Thus pf-typecheck.sh compile-checks it on Linux through the
+/// cfg rewrite.
 #[cfg(test)]
 mod compile_logits;
 /// The load-time compile warm-up decision: pure, with the same cfg as this module, so its unit
@@ -69,23 +70,22 @@ mod compile_plan;
     target_arch = "aarch64",
 ))]
 mod compile_probe;
-/// The compiled decode blocks behind `qwen36.compile`: Mac-only like
-/// the blocks it wraps, and production code —
-/// `delta::step` and `moe::step_device` call it when the setting is on.
+/// The compiled decode blocks behind `qwen36.compile`: Mac-only like the blocks it wraps,
+/// and production code. `delta::step` and `moe::step_device` call it with the setting on.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod compiled;
-/// The decode-vs-prefill KL gate, the standard check of every KV8/quant/fusion change.
-/// `cfg(test)` like `long_context`: the pure comparison and
-/// verdict carry Linux unit tests, and the model-touching arms and gates live in a `mac`
-/// module behind the native cfg, like that module's `mac` harness.
+/// The decode-vs-prefill KL gate, the standard check of every KV8/quant/fusion change. The module
+/// is `cfg(test)` like `long_context`, and the pure comparison and verdict carry Linux unit tests.
+/// The model-touching arms and gates live in a `mac` module behind the native cfg, like
+/// that module's `mac` harness.
 #[cfg(test)]
 mod decode_prefill_kl;
-/// The decode-phase timing diagnostic of the served Q36 decode path. The module is `cfg(test)`
-/// like the tests around it so its PURE parts (the `DT_DEPTHS` list parser with the default
-/// depth list, the nearest-rank percentile, the host argmax, the ids-source parse, the
-/// ids-file parse, and the required-activation parse) run their unit tests on Linux too; the
-/// ignored Mac-only real-checkpoint test inside carries `tool_forward`'s own native cfg, so
-/// it compiles exactly where the loader helpers it reuses do.
+/// The decode-phase timing diagnostic of the served Q36 decode path. The module is `cfg(test)` like
+/// the tests around it, so its PURE parts run their unit tests on Linux too. Those parts are the
+/// `DT_DEPTHS` list parser with the default depth list, the nearest-rank percentile, and the host
+/// argmax. They also include the ids-source parse, the ids-file parse, and the required-activation
+/// parse. The ignored Mac-only real-checkpoint test inside carries `tool_forward`'s own native cfg.
+/// Thus it compiles exactly where the loader helpers it reuses do.
 #[cfg(test)]
 mod decode_timing;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
@@ -96,11 +96,10 @@ mod delta;
 mod dense_stage;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(super) mod executor;
-/// The primitive-histogram diagnostic. `cfg(test)` like `route_parity`:
-/// the pure parts (the `mlx_print_graph` parser and the id and activation readers) carry Linux
-/// unit tests, and the one ignored Mac run (`decode_graph_primitives`) is additionally gated on
-/// the native feature pair, so pf-typecheck.sh compile-checks it on Linux through the cfg
-/// rewrite.
+/// The primitive-histogram diagnostic is `cfg(test)` like `route_parity`. Its pure parts (the
+/// `mlx_print_graph` parser and the id and activation readers) carry Linux unit tests. The one
+/// ignored Mac run (`decode_graph_primitives`) is additionally gated on the native feature pair.
+/// Thus pf-typecheck.sh compile-checks it on Linux through the cfg rewrite.
 #[cfg(test)]
 mod graph_count;
 #[cfg(all(
@@ -117,17 +116,16 @@ mod load_timing;
 /// carry Linux unit tests, and the Mac harness inside carries the native cfg.
 #[cfg(test)]
 mod long_context;
-/// The M3 quality gate: frozen EXL3-vs-GGUF and chunked-vs-one-token margins
-/// over the frozen M3 layout. `cfg(test)` like `decode_prefill_kl`: the pure
-/// metric core (paired document-clustered bootstrap bounds) carries Linux
-/// unit tests; the model arms join behind the native cfg once the
-/// registration is approved.
+/// The M3 quality gate covers frozen EXL3-vs-GGUF and chunked-vs-one-token margins over the frozen
+/// M3 layout. The module is `cfg(test)` like `decode_prefill_kl`. The pure metric core (paired
+/// document-clustered bootstrap bounds) carries Linux unit tests. The model arms join behind the
+/// native cfg after the registration is approved.
 #[cfg(test)]
 // Widened to the family: the flash_next quality arm reuses this frozen core.
 pub(in crate::family) mod m3_quality;
-/// Pure host math for the frozen gate's device loops; test-only like its only
-/// caller (`m3_run`), so the production lib and the release binary stay
-/// main-identical (Phase B integration criterion).
+/// Pure host math for the frozen gate's device loops. It is test-only like its only caller
+/// (`m3_run`), so the production lib and the release binary stay main-identical (Phase B
+/// integration criterion).
 #[cfg(test)]
 pub(super) mod m3_rows;
 #[cfg(test)]
@@ -159,10 +157,11 @@ mod real;
     target_arch = "aarch64"
 ))]
 mod route_parity;
-/// The router-trace capture: one ignored Mac-only run over the real checkpoint that records the
-/// expert ids and gates of every layer and token through the production Record step. Gated like
-/// `real` and `tool_forward`, because the whole module is the one run and every helper it reuses
-/// sits behind this gate (`prefill/timing.rs` gets the same gate transitively from its parent).
+/// The router-trace capture is one ignored Mac-only run over the real checkpoint. It records the
+/// expert ids and gates of every layer and token through the production Record step. It is gated
+/// like `real` and `tool_forward`, because the whole module is the one run. Also, every helper it
+/// reuses sits behind this gate (`prefill/timing.rs` gets the same gate transitively
+/// from its parent).
 #[cfg(all(
     test,
     feature = "native-mlx",
@@ -193,13 +192,13 @@ mod tool_forward;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod weights;
 
-/// The shared parity bounds and the per-dtype within-mode rule of the chunk gates. `parity` and
-/// `prefill/parity` are Mac-gated, but this module compiles on Linux in test builds, so
-/// `within_mode_passes` — the rule gate 2 asks per row — has a portable unit test. `passes` and
-/// `MIN_COSINE` are the exact cosine gate that the decode parity asserted before; `rel_passes`
-/// and `MAX_REL_ERROR` are the F32 relative-error bound. `env_number`, `min_with_index`, and
-/// `write_f32s` live here rather than in `prefill/parity.rs` (they need no native code), so each
-/// keeps one definition with its own unit test next to it.
+/// The shared parity bounds and the per-dtype within-mode rule of the chunk gates. `parity`
+/// and `prefill/parity` are Mac-gated, but this module compiles on Linux in test builds.
+/// Thus `within_mode_passes` (the rule gate 2 asks per row) has a portable unit test. `passes`
+/// and `MIN_COSINE` are the exact cosine gate that the decode parity asserted before. `rel_passes`
+/// and `MAX_REL_ERROR` are the F32 relative-error bound. `env_number`, `min_with_index`,
+/// and `write_f32s` live here rather than in `prefill/parity.rs` (they need no native code).
+/// Thus each keeps one definition with its own unit test next to it.
 #[cfg(test)]
 mod within_mode {
     use super::super::settings::{Activation, NO_BUDGET_PIECE};

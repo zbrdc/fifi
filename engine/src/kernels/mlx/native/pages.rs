@@ -4,28 +4,28 @@
 //!
 //! - `PageStorage` owns one anonymous mapping. `HostPages` holds one `Arc` share of it. Every
 //!   imported array holds one more share, passed to MLX as the deleter payload (`Arc::into_raw`).
-//!   The deleter `release_share` rebuilds that share with `Arc::from_raw` and drops it. It takes
-//!   no lock and calls no MLX function. A panic inside it (for example a failed `munmap` check in
+//!   The deleter `release_share` rebuilds that share with `Arc::from_raw` and drops it. It takes no
+//!   lock and calls no MLX function. A panic inside it (for example a failed `munmap` check in
 //!   `memmap2`) aborts the process, which is not unsound. MLX may call it on a Metal completion
 //!   thread, so `PageStorage` is `Send + Sync` (it holds only a `memmap2::MmapRaw`).
-//! - MLX calls the deleter when the last reference to the array's data drops: Rust handles after
-//!   the retire-list flush, graph inputs after evaluation, and the completion handler's buffer set.
-//!   That is after the GPU work that read the pages completes.
+//! - MLX calls the deleter after the last reference to the array's data drops. Those references are
+//!   Rust handles after the retire-list flush, graph inputs after evaluation, and the completion
+//!   handler's buffer set. That happens after the GPU work that read the pages completes.
 //! - `HostPages` also pins every resident that it lent: it keeps one more handle to each imported
 //!   array until `release` or its own drop. While a pin exists, the array is never the only
-//!   reference that a pending graph holds, so MLX cannot donate the lent buffer to an output
-//!   (Z0 case S9 showed that MLX donates a managed input that only a graph holds). The pins are
-//!   ordinary resident shares, so they retire and free through the adapter's retire list.
+//!   reference that a pending graph holds. Thus MLX cannot donate the lent buffer to an output. Z0
+//!   case S9 showed that MLX donates a managed input that only a graph holds. The pins are ordinary
+//!   resident shares, so they retire and free through the adapter's retire list.
 //! - Only `release` and the drop of `HostPages` remove pins. Both are allowed at any time for
-//!   memory safety. If a consuming graph is still unevaluated, MLX may then write into the pages,
-//!   so the caller forfeits their contents.
+//!   memory safety. For a consuming graph that is still unevaluated, MLX may then write into the
+//!   pages, so the caller forfeits their contents.
 //! - `try_write` never removes pins. It returns `None` while a pin exists, and otherwise uses
-//!   `Arc::get_mut`. It succeeds only when no MLX share exists, which is after every reference and
-//!   every completion handler is gone. So no host write overlaps a GPU read, and no page is
+//!   `Arc::get_mut`. It succeeds only while no MLX share exists, which is after every reference
+//!   and every completion handler is gone. Thus no host write overlaps a GPU read, and no page is
 //!   unmapped while MLX uses it.
-//! - After a terminal failure, residents and pins never release their arrays, so the shares
-//!   never drop and `try_write` returns `None` until process exit. A failed import whose
-//!   deleter state is unknown keeps its share.
+//! - After a terminal failure, residents and pins never release their arrays, so the shares never
+//!   drop and `try_write` returns `None` until process exit. A failed import whose deleter state is
+//!   unknown keeps its share.
 //! - `HostPages` holds resident shares, so it is neither `Send` nor `Sync`.
 
 #[cfg(feature = "native-fault-qualification")]
@@ -52,7 +52,7 @@ use crate::{
 #[cfg(feature = "native-fault-qualification")]
 static PAGE_COPIES: AtomicU64 = AtomicU64::new(0);
 
-/// One anonymous mapping. It unmaps when the last share drops, on any thread.
+/// One anonymous mapping. It unmaps as the last share drops, on any thread.
 struct PageStorage {
     map: MmapRaw,
 }
@@ -63,11 +63,12 @@ struct PageStorage {
 /// each imported resident until `release` or drop, so MLX never writes into lent pages.
 ///
 /// The pin list grows with every import and is unbounded until `release`. Each pin is a resident
-/// share, so it holds its adapter's retire list and lease: pages with pins that outlive their
+/// share, so it holds its adapter's retire list and lease. Thus pages with pins that outlive their
 /// `MlxKernels` keep that adapter slot, and a third adapter cannot start.
 ///
-/// Dropping `HostPages` drops its pins, like `release`. That is memory-safe at any time, but if a
-/// consuming graph is still unevaluated, MLX may write into the pages and their contents are lost.
+/// Dropping `HostPages` drops its pins, like `release`. That is memory-safe at any time.
+/// However, with a consuming graph still unevaluated, MLX may write into the pages and their
+/// contents are lost.
 pub struct HostPages {
     storage: Arc<PageStorage>,
     /// A never-touched read-only twin of the same length. Packed-layout checks build metadata-only
@@ -88,7 +89,7 @@ struct CheckedRange {
 }
 
 impl HostPages {
-    /// The OS page size (16,384 B on the target Mac), or 0 when the query fails.
+    /// The OS page size (16,384 B on the target Mac), or 0 on a failed query.
     pub fn page_size() -> usize {
         // SAFETY: the shim takes no arguments, only queries `sysconf`, and cannot throw.
         unsafe { ffi::inference_page_size() }
@@ -159,8 +160,9 @@ impl HostPages {
     /// Mutable bytes, only while no MLX array uses the pages.
     ///
     /// It never removes pins. It returns `None` while a pin exists (see `release`) and while MLX
-    /// still holds a share: retired handles before the next synchronization, pending graphs, and
-    /// unfinished GPU work. After a terminal native failure it returns `None` for good.
+    /// still holds a share. MLX holds a share for retired handles before the next synchronization,
+    /// pending graphs, and unfinished GPU work. After a terminal native failure, this method
+    /// returns `None` for good.
     pub fn try_write(&mut self) -> Option<&mut [u8]> {
         if !self.pins.get_mut().is_empty() {
             return None;
@@ -263,7 +265,7 @@ fn as_bad_request(error: EngError) -> EngError {
 /// The MLX deleter of a page import: drops the share that the import passed as `payload`.
 ///
 /// It may run on any thread. It takes no lock and calls no MLX function. Dropping the last share
-/// unmaps the pages. `memmap2` ignores the `munmap` status; any panic here would abort the process
+/// unmaps the pages. `memmap2` ignores the `munmap` status. Any panic here would abort the process
 /// at the `extern "C"` boundary, which is not unsound.
 unsafe extern "C" fn release_share(payload: *mut c_void) {
     // SAFETY: `payload` came from `Arc::into_raw` in `State::import_range`, and MLX calls the

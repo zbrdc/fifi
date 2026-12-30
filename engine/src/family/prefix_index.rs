@@ -102,15 +102,15 @@ impl Children {
 }
 
 struct Node<V> {
-    /// Backing token slice owned by an inserted key; `edge[edge_start..edge_end]` is this edge.
+    /// Backing token slice owned by an inserted key. `edge[edge_start..edge_end]` is this edge.
     edge: Arc<[u32]>,
     edge_start: usize,
     edge_end: usize,
     /// Total token depth from root to the end of this node's edge (`0` for root).
     depth: usize,
-    /// Maximum key length among all live terminal values in this subtree (`0` if none).
+    /// Maximum key length among all live terminal values in this subtree (`0` with none).
     max_key_len: usize,
-    /// Arena index of a terminal node achieving `max_key_len` (`0` when `max_key_len == 0`).
+    /// Arena index of a terminal node achieving `max_key_len` (`0` for `max_key_len == 0`).
     max_leaf_node: usize,
     children: Children,
     values: Vec<V>,
@@ -152,10 +152,10 @@ impl<V> Node<V> {
 ///
 /// Edge labels borrow directly from inserted `Arc<[u32]>` keys with zero token copying on insert,
 /// split, or path-compression collapse. Each node maintains `(max_key_len, max_leaf_node)` across
-/// its subtree so exact lookup, longest/all prefix lookup, and longest-common-prefix lookup run in
-/// `O(match_len)` without scanning unrelated keys or sibling subtrees. If a caller inserts multiple
-/// values under an identical key, `get`/`longest_prefix` return `values.first()`, `best_lcp`
-/// returns `values.last()`, and `remove_matching` uses `swap_remove`.
+/// its subtree. Thus exact lookup, longest/all prefix lookup, and longest-common-prefix lookup run
+/// in `O(match_len)` without scanning unrelated keys or sibling subtrees. For multiple values
+/// inserted by a caller under an identical key, `get`/`longest_prefix` return `values.first()`,
+/// `best_lcp` returns `values.last()`, and `remove_matching` uses `swap_remove`.
 pub(crate) struct TokenPrefixIndex<V> {
     nodes: Vec<Node<V>>,
     free: Vec<usize>,
@@ -357,7 +357,7 @@ impl<V> TokenPrefixIndex<V> {
         (!self.nodes[cur].values.is_empty()).then_some(cur)
     }
 
-    /// Returns the first value stored under exact `key`, if any.
+    /// Returns the first value stored under exact `key`, or none for a missing key.
     pub(crate) fn get(&self, key: &[u32]) -> Option<&V> {
         let idx = self.walk_exact(key)?;
         self.nodes[idx].values.first()

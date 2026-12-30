@@ -15,57 +15,58 @@
 //! that reads it.
 //!
 //! Context limit: `Q36Rules::context_limit` is the first position that the decoder refuses. A
-//! prompt of that many tokens or more fails with `ContextLimit`, and a job ends with `Length` when
-//! its next feed would need that position. The caller sets it: the default is 32,768
-//! (`settings.rs`). A larger limit needs a larger `session_cap`: `from_parts` rejects a limit
-//! whose cache growth (`bytes per position * context_limit`) exceeds the cap with `MemoryPlan`,
-//! before it imports any weight. The decoder charges the same growth to its `SessionBudget`. With
-//! concurrent sessions the cap is aggregate: other live contexts and snapshots can deny growth
-//! below an individual session's context limit.
+//! prompt of that many tokens or more fails with `ContextLimit`. A job whose next feed would need
+//! that position ends with `Length`. The caller sets it: the default is 32,768 (`settings.rs`). A
+//! larger limit needs a larger `session_cap`. `from_parts` rejects a limit whose cache growth
+//! (`bytes per position * context_limit`) exceeds the cap with `MemoryPlan`, before it imports any
+//! weight. The decoder charges the same growth to its `SessionBudget`. With concurrent sessions the
+//! cap is aggregate: other live contexts and snapshots can deny growth below an individual
+//! session's context limit.
 //!
 //! Failure handling and teardown follow the Flash-Next executor: a native failure returns
-//! `EngError::Backend` unchanged, and the worker marks the engine `NativeFailed`. The session
-//! drops before the executor, and the decoder waits for GPU completion when it drops.
+//! `EngError::Backend` unchanged, and the worker marks the engine `NativeFailed`. The session drops
+//! before the executor. At drop, the decoder waits for GPU completion.
 //!
-//! Batched prefill: the chunk path is off until `plan_prefill` stores a chunk size, and then every
-//! prompt row except the last token is fed in chunks through `ResidentDecoder::prefill` in `Prompt`
-//! mode. Without a size, every row is a one-token `Prompt` step, as before, and the results are bit
-//! for bit those of the earlier code. The executor owns the one chunk size. `plan_prefill` picks
-//! the largest candidate whose workspace (`chunk_plan::ChunkCost`) fits the engine budget after the
-//! weights and the session reserve, at most the largest chunk (`Q36Settings::prefill_chunk`). The
-//! worker piece is the planned chunk, or 16 (`NO_BUDGET_PIECE`) when no chunk is planned, so one
-//! `prefill` call never feeds more rows than a piece. It writes the size to the executor and to the
-//! decoder (`ResidentDecoder::chunk_rows`) in one place, `apply_chunk`, so the decoder never splits
-//! a chunk again and no other code sets either value. The decoder default of 512 rows serves
-//! decoder tests only. A run of one row is a one-token step, as in the Flash-Next executor, and a
-//! chunk equals the steps within the chunk-parity tolerance, not bit for bit. A chunk routes as its
-//! decoder holds (`Routing::Device`, the default, routes on the device; `Routing::Host` keeps the
-//! host-routed reference), and a decode step routes as the decoder holds too. A decoder whose routed
-//! experts are staged from disk holds `Routing::Host` for every chunk and step. The disk-staged dense path
-//! can append the pending token to an admitted final chunk after the worker's last prefix save; the first
-//! decode still owns sampling and publication. A Q36 chunk has no page set,
-//! so the Flash-Next rule that opens page sets once has no counterpart here.
+//! Batched prefill: the chunk path is off until `plan_prefill` stores a chunk size.
+//! After that, `ResidentDecoder::prefill` feeds every prompt row except the last token in chunks in
+//! `Prompt` mode. Without a size, every row is a one-token `Prompt` step, as before. The results
+//! are bit for bit those of the earlier code. The executor owns the one chunk size. `plan_prefill`
+//! picks the largest candidate whose workspace (`chunk_plan::ChunkCost`) fits the engine budget
+//! after the weights and the session reserve. The chosen size is at most the largest chunk
+//! (`Q36Settings::prefill_chunk`). The worker piece is the planned chunk, or 16 (`NO_BUDGET_PIECE`)
+//! without a planned chunk. Thus one `prefill` call never feeds more rows than a piece.
+//! `apply_chunk` writes the size to the executor and to the decoder (`ResidentDecoder::chunk_rows`)
+//! in one place. Thus the decoder never splits a chunk again, and no other code sets either value.
+//! The decoder default of 512 rows serves decoder tests only. A run of one row is a one-token step,
+//! as in the Flash-Next executor. A chunk equals the steps within the chunk-parity tolerance, not
+//! bit for bit. A chunk routes as its decoder holds. `Routing::Device`, the default, routes on the
+//! device. `Routing::Host` keeps the host-routed reference. A decode step also routes as its
+//! decoder holds. A decoder whose routed experts are staged from disk holds `Routing::Host` for
+//! every chunk and step. The disk-staged dense path can append the pending token to an admitted
+//! final chunk after the worker's last prefix save. The first decode still owns sampling
+//! and publication. A Q36 chunk has no page set, so the Flash-Next rule that opens page sets once
+//! has no counterpart here.
 //!
 //! A failed prefill: a denied growth permit or a bad token in chunk k leaves chunks 1 to k - 1
-//! published (the decoder rules), and the shared session has already taken its pending token. The
+//! published (the decoder rules). The shared session has already taken its pending token. The
 //! history and the state can then disagree, on the chunk path and on the one-token path alike. The
-//! executor does not reset after an error. The caller must reset the session before it reuses it,
-//! and the engine worker (`sched/worker.rs`) is that caller: it resets after every `prefill` error
-//! that is not `Backend`. A `Backend` error ends the engine (the worker makes no further call), so
-//! no native call follows it.
+//! executor does not reset after an error. The caller must reset the session before it reuses the
+//! session. The engine worker (`sched/worker.rs`) is that caller: it resets after every `prefill`
+//! error that is not `Backend`. A `Backend` error ends the engine (the worker makes no further
+//! call), so no native call follows it.
 //!
 //! Prefix reuse: `save_prefix` snapshots the state after the held prompt, and `restore_prefix`
-//! gives it back after a reset. The executor keeps its entries in a `PrefixStore`, declared first
-//! so its arrays drop before the decoder does. The store takes its limits from
-//! `Q36Rules::prefix_store`: an engine started with `prefix_reuse` keeps the reuse set (two pinned
-//! roots, six LRU entries), and every other engine keeps the tip store (zero roots, one entry), so
-//! the worker saves the tip only there. Each entry carries the `PrefillPath` that built it, so an
-//! entry restores only under its own path: a restore under `Chunked(n)` matches a full recompute
-//! only within the chunk-parity tolerance, and only the `Steps` path is bitwise.
+//! gives it back after a reset. The executor keeps its entries in a `PrefixStore`. The struct
+//! declares the store first so its arrays drop before the decoder does. The store takes its limits
+//! from `Q36Rules::prefix_store`. An engine started with `prefix_reuse` keeps the reuse set (two
+//! pinned roots, six LRU entries). Every other engine keeps the tip store (zero roots, one entry),
+//! so the worker saves the tip only there. Each entry carries the `PrefillPath` that built it,
+//! so an entry restores only under its own path. A restore under `Chunked(n)` matches a full
+//! recompute only within the chunk-parity tolerance, and only the `Steps` path is bitwise.
 //! `DecodeSession::save_prefix` and `DecodeSession::restore_prefix` own the rules, and the executor
 //! passes the two decoder calls `snapshot` and `restore`. A `MemoryPlan` from the save evicts
-//! entries, retries, and reports `false` when no victim is left; a `MemoryPlan` from the restore
-//! drops that entry and tries the next candidate.
+//! entries, retries, and reports `false` with no victim left. A `MemoryPlan` from the restore drops
+//! that entry and tries the next candidate.
 
 mod kv_tier;
 
@@ -133,32 +134,32 @@ pub(crate) struct Q36Rules {
     /// activation-dtype scales and biases. The config member `kv_dtype` defaults to `f32`.
     pub(crate) kv_dtype: KvDtype,
     /// `mlx_compile` on the DeltaNet and device-routed MoE decode blocks: the `qwen36.compile`
-    /// member, default false. When true, the decoder warms both blocks once at load, so a trace
-    /// failure fails the load instead of a request.
+    /// member, default false. With a true value, the decoder warms both blocks once at load, so a
+    /// trace failure fails the load instead of a request.
     pub(crate) compile: bool,
     pub(crate) compile_program_limit: crate::kernels::compile_key::ProgramLimit,
     /// The admitted concurrent sessions. One preserves the legacy solo lifecycle.
     pub(crate) max_seqs: usize,
-    /// The limits of this executor's prefix store: the start maps the `prefix_reuse` flag to two
-    /// pinned roots and six LRU entries - or the operator's exact `prefix_store_entries` override -
-    /// and every other caller keeps the tip store (zero roots, one entry), so the existing tests
-    /// keep their meaning. `from_parts` builds the store with these limits and `prefix_limits`
-    /// reports them.
+    /// The limits of this executor's prefix store. The start maps the `prefix_reuse` flag to two
+    /// pinned roots and six LRU entries - or the operator's exact `prefix_store_entries`
+    /// override. Every other caller keeps the tip store (zero roots, one entry), so the existing
+    /// tests keep their meaning. `from_parts` builds the store with these limits
+    /// and `prefix_limits` reports them.
     pub(crate) prefix_store: StoreLimits,
 }
 
 /// The executor of one Q36 model. It lives on the engine thread.
 pub(crate) struct Q36Executor {
-    /// The saved prefix. It is declared first, so its arrays drop before the decoder does: a
-    /// Flash-parity invariant that no test can observe on this build, because every resident array
-    /// shares the retire core, which holds the process lease and outlives the decoder.
+    /// The saved prefix. The struct declares it first so its arrays drop before the decoder does.
+    /// This is a Flash-parity invariant that no test can observe on this build. Every resident
+    /// array shares the retire core, which holds the process lease and outlives the decoder.
     prefix: PrefixSlot<ResidentSnapshot, PrefillPath>,
-    /// The on-disk tier behind the prefix store, when it runs. Declared beside the store so its
-    /// write queue, which holds host copies only, drops before the decoder does.
+    /// The on-disk tier behind the prefix store, while it runs. The struct declares it beside the
+    /// store so its write queue, which holds host copies only, drops before the decoder does.
     disk: Option<crate::family::kv_disk::HostStoreDisk>,
     /// Whether the on-disk tier uses canonical `step-state-v2` (`FIFI_MLX_CANONICAL_SNAPSHOT=1`).
     canonical_disk: bool,
-    /// Load-constant `PageChunk` frame height when incremental persistence is active.
+    /// Load-constant `PageChunk` frame height with active incremental persistence.
     framed_disk_rows: Option<usize>,
     resource_ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     /// The tier facts of the last restore, for `prefix_report`.
@@ -173,24 +174,24 @@ pub(crate) struct Q36Executor {
     chunk: Option<u32>,
     fuse_final_prefill: bool,
     mlx_plan: Option<MlxExecutionPlan>,
-    /// The bytes the saved prefixes may hold beyond the live session under a device budget: what
-    /// remains after the weights, the session reserve and the planned prefill piece. A save that
-    /// would pass it evicts older entries and, when none is left, is refused, so a saved prefix
-    /// never takes the memory of the prefill piece. `None` (no device budget) leaves the store
-    /// to the session cap alone.
+    /// The bytes the saved prefixes may hold beyond the live session under a device budget.
+    /// That limit equals what remains after the weights, the session reserve, and the planned
+    /// prefill piece. A save that would pass the limit evicts older entries. With no entry left,
+    /// the store refuses the save, so a saved prefix never takes the memory of the prefill piece.
+    /// `None` (no device budget) leaves the store to the session cap alone.
     prefix_room: Option<u64>,
-    /// The device budget the engine runs under, when it has one: it bounds the host memory the
-    /// disk tier lets stored entries take.
+    /// The optional device budget that the engine runs under. It bounds the host memory the disk
+    /// tier lets stored entries take.
     tier_cap: Option<u64>,
     /// The kind of the entry that the last `restore_prefix` call restored, for `prefix_report`.
     /// `Miss` until a restore takes an entry, and a reset clears it again, so the report of a job
     /// without a boundary is a miss.
     prefix_hit: PrefixHit,
-    /// The `uncached_shared` count of the last `restore_prefix` call, for `prefix_report`;
-    /// a reset clears it too.
+    /// The `uncached_shared` count of the last `restore_prefix` call, for `prefix_report`. A reset
+    /// clears it too.
     prefix_uncached: u32,
-    /// The shadow block-LCP observation of the last `restore_prefix` call,
-    /// for `prefix_report`; a reset clears it too.
+    /// The shadow block-LCP observation of the last `restore_prefix` call, for `prefix_report`. A
+    /// reset clears it too.
     prefix_shadow: Option<ShadowLcp>,
     /// The engine's drafter, set by `set_speculation` from the settings. `None` (the default)
     /// keeps every decode a one-row step. A verify window runs the chunk path with
@@ -293,10 +294,10 @@ impl TokenStepper for Q36Step<'_> {
     }
 }
 
-/// Probe taps of the verify-window path (`Q36_WINDOW_TAPS=1`, one `eprintln` per committed
-/// window): the wall split of the snapshot, the window prefill (which includes the lazy graph
-/// evaluation of the logits materialization — its readback is the first sync of the call, so
-/// host taps attribute the queued GPU work to it), the host draws, and the commit replay.
+/// Probe taps of the verify-window path (`Q36_WINDOW_TAPS=1`, one `eprintln` per committed window).
+/// They print the wall split of the snapshot, the window prefill, the host draws, and the commit
+/// replay. The window prefill includes the lazy graph evaluation of the logits materialization. Its
+/// readback is the first sync of the call, so host taps attribute the queued GPU work to it.
 #[derive(Default)]
 struct WindowTaps {
     calls: usize,
@@ -337,35 +338,33 @@ fn window_taps_on() -> bool {
     std::env::var_os("Q36_WINDOW_TAPS").is_some_and(|v| v == "1")
 }
 
-/// The parity test overrides the flag through this AtomicBool instead of the
-/// environment, because edition 2024 makes `set_var` unsafe and the crate denies
-/// `unsafe_code`: the test flips it inside the native test lock, and a production build
-/// reads the variable alone. See [`compiled_layer_on`] for what the flag arms.
+/// The parity test overrides the flag through this AtomicBool instead of the environment. The
+/// reason is that edition 2024 makes `set_var` unsafe and the crate denies `unsafe_code`. The test
+/// flips it inside the native test lock, and a production build reads the variable alone. See
+/// [`compiled_layer_on`] for what the flag arms.
 #[cfg(test)]
 pub(super) static COMPILED_LAYER_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Arms the compiled whole-layer chunk closures (`Q36_COMPILED_LAYER=1`): the eligible
-/// layers of a device-routed chunk window with 2 to 15 rows (outside that row window,
-/// `Record` mode, host routing, and the last layer of a `Prompt` chunk stay eager) run
-/// as ONE `mlx_compile`d closure instead of the eager entry storm. A DELTA-mixer layer
-/// with a device-routed MoE becomes one closure (input norm, mixer, both residual adds
-/// and the folded MoE rows sequence); an attention layer becomes a PRE body (input norm,
-/// projections, q/k norms, gate slice) and a POST body (o_proj, mixer residual, the same
-/// folded MoE rows sequence). Both families require `fused_prefill_enabled`, so the
-/// fused-prefill kill switch disarms them together; production dims gate each body.
-/// A closure layer takes no per-layer output `evaluate` (the `EVAL_CADENCE` cadence of
-/// the eager chunk); the delta closure and the attention POST closure each return one
-/// health vector (the attention PRE closure returns none), which joins the chunk-end
-/// stack like an eager layer's. Default off; the eager chunk stays the reference and
-/// the parity oracle. Known limits while off (they block a default flip, not the
-/// flag): the BF16 cache form is excluded from the attention closures' coverage, and
-/// the closure arm borrows the layer state, so `chunk_core` appends through a share -
-/// measured cold at 0.25-0.48 GiB of peak above the eager arm and warm (after a
-/// warm-up window absorbs the one-off compile work) at about 0.05 GiB (8-row Window
-/// steps at 64K F32 fills, MLX on the 36 GB Mac Studio), while the by-value variant
-/// measured worse cold (about 0.81 GiB at a plain append). The source of the
-/// remaining transient is not settled.
+/// Arms the compiled whole-layer chunk closures (`Q36_COMPILED_LAYER=1`). Eligible layers of a
+/// device-routed chunk window with 2 to 15 rows run as ONE `mlx_compile`d closure, not the eager
+/// entry storm. Outside that row window, `Record` mode, host routing, and the last layer of a
+/// `Prompt` chunk stay eager. A DELTA-mixer layer with a device-routed MoE becomes one closure:
+/// input norm, mixer, both residual adds, and the folded MoE rows sequence. An attention layer
+/// becomes a PRE body and a POST body. The PRE body holds input norm, projections, q/k norms,
+/// and gate slice. The POST body holds o_proj, mixer residual, and the same folded MoE rows
+/// sequence. Both families require `fused_prefill_enabled`, so the fused-prefill kill switch
+/// disarms them together. Production dims gate each body. A closure layer takes no per-layer output
+/// `evaluate` (the `EVAL_CADENCE` cadence of the eager chunk). The delta closure and the attention
+/// POST closure each return one health vector, and the attention PRE closure returns none.
+/// That health vector joins the chunk-end stack like an eager layer's. Default off. The eager chunk
+/// stays the reference and the parity oracle. Known limits while off (they block a default flip,
+/// not the flag): the attention closures exclude the BF16 cache form. Also, the closure arm borrows
+/// the layer state, so `chunk_core` appends through a share. That measured cold at 0.25-0.48 GiB of
+/// peak above the eager arm. Warm (after a warm-up window absorbs the one-off compile work), it
+/// measured about 0.05 GiB. Those figures are for 8-row Window steps at 64K F32 fills, MLX on the
+/// 36 GB Mac Studio. The by-value variant measured worse cold (about 0.81 GiB at a plain append).
+/// The source of the remaining transient is not settled.
 pub(super) fn compiled_layer_on() -> bool {
     #[cfg(test)]
     if COMPILED_LAYER_TEST.load(std::sync::atomic::Ordering::Relaxed) {
@@ -375,13 +374,13 @@ pub(super) fn compiled_layer_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("Q36_COMPILED_LAYER").is_some_and(|v| v == "1"))
 }
 
-/// Arms the step-window verify path (`Q36_SPEC_STEP_WINDOW`): each window row runs as ONE
-/// compiled `Logits` step instead of the eager Window chunk. `=1` takes one pre-window
-/// snapshot - the chunk window's exact charge contract - and commit replays the kept rows as
-/// compiled steps. `=2` checkpoints before every row and commit adopts the checkpoint at the
-/// kept boundary, trading T snapshot charges for zero replay; a mid-window charge refusal
-/// restores the base, drops the checkpoints (releasing their charges), and falls back to the
-/// chunk path. Default off (the chunk window stays the reference).
+/// Arms the step-window verify path (`Q36_SPEC_STEP_WINDOW`). Each window row runs as ONE compiled
+/// `Logits` step instead of the eager Window chunk. `=1` takes one pre-window snapshot - the chunk
+/// window's exact charge contract - and commit replays the kept rows as compiled steps. `=2`
+/// checkpoints before every row and commit adopts the checkpoint at the kept boundary, trading T
+/// snapshot charges for zero replay. A mid-window charge refusal restores the base, drops the
+/// checkpoints (releasing their charges), and falls back to the chunk path. Default off (the chunk
+/// window stays the reference).
 fn step_window() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -397,12 +396,12 @@ fn checkpoint_window() -> bool {
 }
 
 /// The verify-window model of one speculative decode call: the solo step plus the pending window.
-/// `run_window` feeds every row as ONE chunk (`StepMode::Window`), so a window of `k + 1` rows
+/// `run_window` feeds every row as ONE chunk (`StepMode::Window`). Thus a window of `k + 1` rows
 /// costs one chunk pass, not `k + 1` steps. The rollback is the shared-handle snapshot of
-/// `ResidentState` (no array copy, no host round trip): a partial accept restores it and replays
-/// the kept rows in `Prompt` mode, and the KV cells above the rewound position stay written but
-/// unreachable. A failure after rows ran leaves the state advanced past the session's pending
-/// token, so the error must fail the job: the worker's reset is the only sound recovery.
+/// `ResidentState` (no array copy, no host round trip). A partial accept restores it and replays
+/// the kept rows in `Prompt` mode. The KV cells above the rewound position stay written
+/// but unreachable. A failure after rows ran leaves the state advanced past the session's pending
+/// token, so the error must fail the job. The worker's reset is the only sound recovery.
 struct Q36WindowStep<'a> {
     step: Q36Step<'a>,
     context_limit: usize,
@@ -503,7 +502,7 @@ impl Q36WindowStep<'_> {
 }
 
 impl Q36WindowStep<'_> {
-    /// The host checks of one verify window: the state step-invariants and the context-limit
+    /// The host validation of one verify window: the state step-invariants and the context-limit
     /// fit, before any snapshot or native call.
     fn window_fits(&self, inputs: &[u32]) -> Result<()> {
         let Q36Step { decoder, state, .. } = &self.step;
@@ -520,13 +519,13 @@ impl Q36WindowStep<'_> {
         Ok(())
     }
 
-    /// The step window: one compiled `Logits` step per row. `=1` takes one pre-window
-    /// snapshot (the chunk window's exact charge contract); `=2` checkpoints before every row
-    /// so commit adopts the kept boundary. Returns `Ok(Some(()))` when the window ran, and
-    /// `Ok(None)` when a `MemoryPlan` refusal sent it back to the chunk path with the state
-    /// restored to the pre-window base and every checkpoint charge released. Any other error
-    /// propagates: a native step failure poisons the state, and the worker's reset is the only
-    /// sound recovery, as in the chunk path's contract.
+    /// The step window: one compiled `Logits` step per row. `=1` takes one pre-window snapshot (the
+    /// chunk window's exact charge contract). `=2` checkpoints before every row so commit adopts
+    /// the kept boundary. Returns `Ok(Some(()))` for a window that ran. Returns `Ok(None)` for a
+    /// `MemoryPlan` refusal that sent it back to the chunk path. In that case, it restores the
+    /// state to the pre-window base and releases every checkpoint charge. Any other error
+    /// propagates: a native step failure poisons the state. The worker's reset is the only sound
+    /// recovery, as in the chunk path's contract.
     fn run_window_steps(&mut self, inputs: &[u32]) -> Result<Option<()>> {
         let started = std::time::Instant::now();
         let Q36Step { decoder, state, .. } = &mut self.step;
@@ -817,9 +816,9 @@ fn open_checkpoint(dir: &Path, positioned: bool) -> Result<StreamedCheckpoint> {
 }
 
 /// The cache bytes that one position adds over all attention layers, in the cache form `kv` with
-/// scales of the activation dtype `act`. The admission rule calls it with the rules' own form and
-/// activation, so a Q8 engine admits its sessions by the 8-bit bytes (4,096 * layers F32, 1,088 *
-/// layers at Q8/BF16 on the real model).
+/// scales of the activation dtype `act`. The admission rule calls it with the rules' own form
+/// and activation. Thus a Q8 engine admits its sessions by the 8-bit bytes (4,096 * layers F32,
+/// 1,088 * layers at Q8/BF16 on the real model).
 fn growth_per_position(shape: &HostShape, kv: KvDtype, act: Activation) -> Result<u64> {
     let layers = shape
         .kinds
@@ -859,8 +858,8 @@ fn fixed_session_bytes(shape: &HostShape) -> Result<u64> {
 }
 
 /// Whether a start runs its one-row products through the tiled kernel a window of rows takes. A
-/// start that admits more than one session is always a compiled MoE start (`admit`, and the
-/// settings before it, refuse windows without compile and for the dense family), so a row of a
+/// start that admits more than one session is always a compiled MoE start. `admit`, and the
+/// settings before it, refuse windows without compile and for the dense family. Thus a row of a
 /// window and the same row alone meet the same kernel.
 fn tiles_one_row_products(shape: &HostShape, rules: &Q36Rules) -> bool {
     rules.compile && shape.dense_inter.is_none()
@@ -886,8 +885,8 @@ fn context_cache_bytes(shape: &HostShape, rules: &Q36Rules) -> Result<u64> {
         .ok_or_else(|| EngError::MemoryPlan("cache bytes at the limit overflow u64".to_string()))
 }
 
-/// Resolves the global automatic session target to the count the aggregate session cap funds:
-/// one full context stays available and each extra session costs its fixed recurrent state.
+/// Resolves the global automatic session target to the count the aggregate session cap funds. One
+/// full context stays available, and each extra session costs its fixed recurrent state.
 fn mlx_funded_session_count(shape: &HostShape, rules: &Q36Rules) -> Result<usize> {
     if shape.dense_inter.is_some() || !rules.compile {
         return Ok(1);
@@ -904,7 +903,7 @@ fn mlx_funded_session_count(shape: &HostShape, rules: &Q36Rules) -> Result<usize
     Ok(usize::try_from(available / per).unwrap_or(1).max(1))
 }
 
-/// Checks the rules against the model before any weight is imported.
+/// Inspects the rules against the model before importing any weight.
 fn admit(shape: &HostShape, rules: &Q36Rules) -> Result<()> {
     if shape.dense_inter.is_some() && rules.max_seqs > 1 {
         return Err(EngError::BadRequest(
@@ -1087,7 +1086,7 @@ impl Q36Executor {
         Ok((executor, session))
     }
 
-    /// Builds the executor from loaded parts. The rules are checked again before the import, so a
+    /// Builds the executor from loaded parts. It inspects the rules again before the import, so a
     /// caller that skips `open` cannot skip them.
     #[cfg(test)]
     pub(crate) fn from_parts(
@@ -1336,7 +1335,7 @@ impl Q36Executor {
     }
 
     /// The bytes one prefill piece of `rows` rows needs on this placement: its workspace plus the
-    /// expert pages it stages when the experts stream from disk.
+    /// expert pages it stages for disk-streamed experts.
     fn chunk_charge(&self, cost: &ChunkCost, rows: u32) -> Result<u64> {
         let staged = self
             .decoder
@@ -1359,7 +1358,7 @@ impl Q36Executor {
         Ok(())
     }
 
-    /// The bytes the saved prefixes may hold under a device budget, when a plan set them.
+    /// The bytes the saved prefixes may hold under a device budget, for a plan that set them.
     #[cfg(test)]
     pub(crate) fn prefix_room(&self) -> Option<u64> {
         self.prefix_room
@@ -1460,8 +1459,8 @@ impl Q36Executor {
     }
 }
 
-/// The checkpoint keys whose packed payload stays in memory for a placement: every packed
-/// weight except the embedding table, and except the routed expert stacks when they stream.
+/// The checkpoint keys whose packed payload stays in memory for a placement. That set is every
+/// packed weight except the embedding table and any streaming routed expert stacks.
 fn resident_packed_payload(
     spec: &FamilySpec,
     disk_experts: bool,
@@ -1477,9 +1476,10 @@ fn resident_packed_payload(
     }
 }
 
-/// Appends what would make an early memory refusal fit: streaming the routed experts when the
-/// refusal counts them (`experts_streamable`), and a smaller context, or sequence count when
-/// more than one sequence is configured, which the session reserve depends on.
+/// Appends what would make an early memory refusal fit. It suggests streaming the routed experts
+/// for a refusal that counts them (`experts_streamable`). It also suggests a smaller context,
+/// or a smaller sequence count with more than one configured sequence. The session reserve
+/// depends on both.
 fn with_fit_hint(error: EngError, experts_streamable: bool, max_seqs: usize) -> EngError {
     let EngError::MemoryPlan(message) = error else {
         return error;
@@ -1562,7 +1562,7 @@ impl ExecutorOps for Q36Executor {
     }
 
     /// Refuses a prompt that cannot fit before any state changes. The limit is the same number
-    /// that `prefill` enforces chunk by chunk (`Limits::context_limit`), so both checks refuse
+    /// that `prefill` enforces chunk by chunk (`Limits::context_limit`). Thus both guards refuse
     /// the same prompts.
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
         check_prompt(prompt_tokens, self.context_limit())
@@ -1580,9 +1580,9 @@ impl ExecutorOps for Q36Executor {
         self.mlx_plan.as_ref()
     }
 
-    /// The limits of this executor's prefix store: the store this executor was built with
-    /// (`Q36Rules::prefix_store` through `from_parts`), so a `prefix_reuse` engine reports two
-    /// pinned roots and six LRU entries - or the operator's exact `prefix_store_entries` override.
+    /// The limits of this executor's prefix store (`Q36Rules::prefix_store` through `from_parts`).
+    /// Thus a `prefix_reuse` engine reports two pinned roots and six LRU entries - or the
+    /// operator's exact `prefix_store_entries` override.
     fn prefix_limits(&self) -> StoreLimits {
         self.prefix.limits()
     }
@@ -1606,11 +1606,12 @@ impl ExecutorOps for Q36Executor {
         self.disk.as_mut().map(HostStoreDisk::ensure_shared_budget)
     }
 
-    /// The prefix-store report of this executor: the entries the store holds after the job's save
-    /// points and their charged bytes — each `ResidentSnapshot` holds its own growth permit, so the
-    /// executor sums `charged_bytes` over the stored states; the store never sizes a snapshot —
-    /// beside the kind of the entry the job restored and the prompt tokens shared with a stored key
-    /// beyond the restored prefix, both taken at the restore.
+    /// The prefix-store report of this executor. It holds the entries in the store after the job's
+    /// save points and their charged bytes. Each `ResidentSnapshot` holds its own growth permit,
+    /// so the executor sums `charged_bytes` over the stored states. The store never sizes a
+    /// snapshot. The report also holds the kind of the entry the job restored and the prompt
+    /// tokens shared with a stored key beyond the restored prefix. Both restore values come from
+    /// the restore.
     fn prefix_report(&self) -> Option<PrefixReport> {
         let stored = self.prefix.roots_len() + self.prefix.entries_len();
         let entries = u32::try_from(stored).unwrap_or(u32::MAX);
@@ -1652,9 +1653,9 @@ impl ExecutorOps for Q36Executor {
     });
 
     /// Feeds the prompt rows of one piece. After any error the caller must reset the session
-    /// before it reuses it: earlier chunks can stay published and the shared session can have
-    /// taken its pending token, so the history and the state can disagree. The engine worker owns
-    /// this recovery (`sched/worker.rs`). A `Backend` error is final, and no call follows it.
+    /// before reusing it. Earlier chunks can stay published and the shared session can have taken
+    /// its pending token, so the history and the state can disagree. The engine worker owns this
+    /// recovery (`sched/worker.rs`). A `Backend` error is final, and no call follows it.
     fn prefill(&mut self, st: &mut Q36Session, toks: &[u32]) -> Result<()> {
         let before = fed_positions(&st.state);
         let t0 = std::time::Instant::now();
@@ -1761,10 +1762,9 @@ impl ExecutorOps for Q36Executor {
     /// No transient routing or draft state exists: expert routing is computed inside each step.
     fn boundary(&mut self, _st: &mut Q36Session) {}
 
-    /// Shares the resident state as an entry of this executor's prefix store, saved as `kind`
-    /// (a pinned root at the first system message or a tip at the last boundary; the worker
-    /// passes the kind). The session rules decide whether the call is valid. The snapshot
-    /// charges the session budget.
+    /// Shares the resident state as an entry of this executor's prefix store, saved as `kind`. The
+    /// worker passes a pinned root at the first system message or a tip at the last boundary. The
+    /// session rules decide whether the call is valid. The snapshot charges the session budget.
     fn save_prefix(&mut self, st: &Q36Session, key: &[u32], kind: SaveKind) -> Result<bool> {
         let path = self.prefill_path();
         let decoder = &mut self.decoder;
@@ -1794,7 +1794,7 @@ impl ExecutorOps for Q36Executor {
         Ok(saved)
     }
 
-    /// Restores the saved prefix into the reset session when the session rules accept the prompt.
+    /// Restores the saved prefix into the reset session for a prompt that the session rules accept.
     fn restore_prefix(&mut self, st: &mut Q36Session, prompt: &[u32]) -> Result<usize> {
         let path = self.prefill_path();
         // The host store missed or holds a shorter prefix: the disk may hold a longer one.
@@ -1832,7 +1832,7 @@ impl ExecutorOps for Q36Executor {
         self.disk_pending()
     }
 
-    /// Advances pending spill writes at idle pace when no request is active.
+    /// Advances pending spill writes at idle pace with no active request.
     fn background_step(&mut self) {
         self.pump_disk_phase(PumpPhase::Idle);
     }
@@ -1887,14 +1887,14 @@ impl ExecutorOps for Q36Executor {
     }
 
     /// Evicts ONE LRU entry of the engine's store per the incremental denial order of the radix
-    /// compression: dead tips first (they never match the next turn), then redundant single-chain
-    /// interior anchors, then anchor leaves, then branch points (a shared header), oldest within
-    /// each tier, with the denied job's restored anchor (`protect`) last - so one denial cannot
-    /// evict every live lineage - and reports the bytes its snapshot released from the session
-    /// budget: a dropped snapshot's growth permit releases its charge, so a dead or idle
-    /// conversation stops pinning the pool the moment the worker asks. `None` when no LRU entry
-    /// remains (roots stay pinned), so an eviction loop that reaches `None` has freed everything it
-    /// can and the denial stands for classification.
+    /// compression. The order is: dead tips first (they never match the next turn), then redundant
+    /// single-chain interior anchors. Next come anchor leaves, then branch points (a shared
+    /// header). Within each tier, it picks the oldest entry, with the denied job's restored anchor
+    /// (`protect`) last. Thus one denial cannot evict every live lineage. It reports the bytes its
+    /// snapshot released from the session budget. A dropped snapshot's growth permit releases its
+    /// charge, so a dead or idle conversation stops pinning the pool the moment the worker asks. It
+    /// returns `None` with no LRU entry left (roots stay pinned). Thus an eviction loop
+    /// that reaches `None` has freed everything it can and the denial stands for classification.
     fn evict_one_prefix_entry(&mut self, protect: Option<u64>) -> Option<u64> {
         let before = self.decoder.budget.used();
         if !self.prefix.evict_lru_one(protect) {
@@ -1915,16 +1915,17 @@ impl ExecutorOps for Q36Executor {
         self.prefix.restore_candidate(prompt, &self.prefill_path())
     }
 
-    /// The pool-derived prompt ceiling: the free budget plus the session's own permits - which its
-    /// next reset releases - over the per-position KV growth, minus the one position the first
-    /// sampled token needs. Under the geometric law the divisor is TWICE the per-position
-    /// growth: a boundary doubling can charge a whole capacity at once, so positions are
-    /// counted at their worst-case amortised cost - conservative, never under.
+    /// The pool-derived prompt ceiling. Take the free budget plus the session's own permits
+    /// (which its next reset releases), divide by the per-position KV growth, and subtract one
+    /// position. The first sampled token needs that one position. Under the geometric law the
+    /// divisor is TWICE the per-position growth. A boundary doubling can charge a whole capacity
+    /// at once. Thus the rule counts positions at their worst-case amortised cost - conservative,
+    /// never under.
     ///
-    /// shortcut: permits that a still-stored snapshot shares with the session (a pinned
-    /// root this session saved) are counted as releasable, so the ceiling can overstate by
-    /// that root's bytes; upgrade when a client compacting to exactly the ceiling still
-    /// fails in practice, by tracking per-session shared charges.
+    /// shortcut: permits that a still-stored snapshot shares with the session (a pinned root this
+    /// session saved) count as releasable. Thus the ceiling can overstate by that root's bytes. A
+    /// client compacting to exactly the ceiling that still fails in practice warrants an upgrade to
+    /// track per-session shared charges.
     fn pool_prompt_ceiling(&self, st: &Q36Session) -> Option<u64> {
         let session = st.state.charged_bytes().ok()?;
         let growth = super::state::kv_growth_bytes(&self.decoder.weights).ok()?;

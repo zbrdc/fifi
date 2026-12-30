@@ -1,10 +1,10 @@
 //! Stage 1 of the compile seam: one `mlx_compile`d closure around the gated delta kernel.
 //!
 //! `mlx_compile` is off by default. The ignored test below compiles one closure that replays the
-//! gated delta kernel on tiny deterministic operands, applies it twice, and compares both outputs
+//! gated delta kernel on tiny deterministic operands and applies it twice. It compares both outputs
 //! bit for bit with the uncompiled
 //! [`MlxKernels::gated_delta`](crate::kernels::MlxKernels::gated_delta) result. Reaching the
-//! comparison means MLX traced the custom kernel; a native failure at the compiled call means it
+//! comparison means MLX traced the custom kernel. A native failure at the compiled call means MLX
 //! refused, and the probe stops after stage 1.
 //!
 //! ```text
@@ -13,11 +13,11 @@
 //!   family::qwen::qwen36::resident::compile_probe -- --ignored --nocapture
 //! ```
 //!
-//! Mutation check (run on the Mac, then revert exactly): in `inference_mlx_compile_probe` in
-//! `engine/src/kernels/mlx/native/guard.cpp`, swap the two `mlx_vector_array_get` output indices
-//! so `y` receives the state and `state_out` receives `y`. The seam's output validation must
-//! reject the swapped shapes and the test must fail; if it still passes, the test is weak. The
-//! timing fields come from the same code path, so the mutation also covers them.
+//! Mutation check (run on the Mac, then revert exactly). In `inference_mlx_compile_probe` in
+//! `engine/src/kernels/mlx/native/guard.cpp`, swap the two `mlx_vector_array_get` output indices.
+//! Thus `y` receives the state and `state_out` receives `y`. The seam's output validation must
+//! reject the swapped shapes and the test must fail. A test that still passes is weak. The timing
+//! fields come from the same code path, so the mutation also covers them.
 
 use std::time::Instant;
 
@@ -27,8 +27,8 @@ use crate::{
     tensor::{Dtype, ExecutionTensor, Tensor},
 };
 
-/// The required `Q36_OUT_DIR`. Panics when it is unset or when the path exists, before any GPU
-/// work, like the other ignored real-GPU tests.
+/// The required `Q36_OUT_DIR`. Panics before any GPU work for an unset variable or an existing
+/// path, like the other ignored real-GPU tests.
 fn out_dir() -> String {
     let out = std::env::var("Q36_OUT_DIR").unwrap_or_else(|_| panic!("set Q36_OUT_DIR"));
     assert!(

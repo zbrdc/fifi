@@ -1,15 +1,15 @@
-//! Dynamic draft length: an online map from the drafter's confidence in a token to the chance that
-//! the target accepts it, and the stop rule that reads it.
+//! Dynamic draft length uses an online map and a stop rule. The map links the drafter's confidence
+//! in a token to the chance that the target accepts the token. The stop rule reads that map.
 //!
-//! A drafter that can score its own guesses (the MTP head knows the probability of its top
-//! token) reports a score per draft. After each window the verdict labels the scores: the drafts
-//! before the first mismatch were accepted, the first mismatch was rejected, and later drafts say
-//! nothing because the target never judged them on their own merit. Each label lands in a bin of
-//! the score; old labels fade, so the map follows the text. Before enough labels exist the map
-//! has no opinion and the window keeps its full length.
+//! A drafter that can score its own guesses (the MTP head knows the probability of its top token)
+//! reports a score per draft. After each window, the verdict labels the scores. The target accepted
+//! the drafts before the first mismatch and rejected the first mismatch. Later drafts say nothing
+//! because the target never judged them on their own merit. Each label lands in a bin of the score.
+//! Old labels fade, so the map follows the text. Before enough labels exist, the map has no opinion
+//! and the window keeps its full length.
 
 const BINS: usize = 16;
-/// The score of the lowest bin's lower edge; bins are one unit wide.
+/// The score of the lowest bin's lower edge. Bins are one unit wide.
 const FLOOR: f32 = -8.0;
 /// Weight kept per round by every older label.
 const DECAY: f32 = 0.995;
@@ -94,8 +94,8 @@ impl ConfidenceCalibrator {
     }
 }
 
-/// The stop rule of one window: a draft is verified while the product of the acceptance chances
-/// of the drafts so far stays at or above the threshold.
+/// The stop rule of one window. Verifies a draft while the product of acceptance chances so far
+/// stays at or above the threshold.
 pub(crate) struct DraftBudget {
     threshold: f32,
     product: f32,

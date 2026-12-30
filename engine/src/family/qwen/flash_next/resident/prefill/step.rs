@@ -1,17 +1,17 @@
 //! Chunk step assembly.
 //!
-//! `prefill` runs `T` prompt tokens. Up to the dense QSA limit it runs them as one chunk through
-//! `chunk_with_cap`, layer by layer. After the dense limit, the sparse path runs bounded batches
-//! when admitted and one-token steps otherwise. The last row runs in the requested mode. A chunk makes the
+//! `prefill` runs `T` prompt tokens. Up to the dense QSA limit, it runs them as one chunk through
+//! `chunk_with_cap`, layer by layer. After the dense limit, the sparse path runs admitted bounded
+//! batches, or else one-token steps. The last row runs in the requested mode. A chunk makes the
 //! synchronizations of one token: the token-start import, one router readback per layer, and one
-//! `evaluate`. `Generate` and `Record` add the readbacks of the one-token step, for the last row
-//! of the chunk only. Two groups add planned synchronizations on top, and the qualification build
-//! counts them exactly:
+//! `evaluate`. For the last row of the chunk only, `Generate` and `Record` add the one-token step
+//! readbacks. Two groups add planned synchronizations on top, and the qualification build counts
+//! them exactly:
 //!
-//! - DeltaNet sub-chunks. The unrolled recurrence retires about 9 MiB per token and layer at real
-//!   dimensions, so a layer runs over sub-chunks of `s` tokens and evaluates its new state between
-//!   them. That is `delta_layers * (ceil(T / s) - 1)` evaluations. `s` comes from
-//!   `prefill_plan::delta_subchunk`.
+//! - DeltaNet sub-chunks. The unrolled recurrence retires about 9 MiB per token and layer at
+//!   real dimensions. A layer therefore runs over sub-chunks of `s` tokens and evaluates its
+//!   new state between them. That is `delta_layers * (ceil(T / s) - 1)` evaluations. `s` comes
+//!   from `prefill_plan::delta_subchunk`.
 //! - Expert waves: `ChunkStats::waves_extra`, the sum of `waves - 1` over the layers.
 //!
 //! The retire cap of the adapter is a flat 512 MiB while a chunk runs and the previous cap (64 MiB)
@@ -66,11 +66,11 @@ pub(in super::super) struct ChunkStats {
     pub(in super::super) waves_extra: u64,
 }
 
-/// Maps the prefill page sets for chunks of up to `max_tokens` tokens. The union of a chunk runs
-/// in waves of at most `wave_cap` experts; `None` means the expert count of the layer, which is
-/// one wave. The sets hold `ChunkCost::with_wave_cap(wave_cap).set_experts(max_tokens)` experts
-/// (`prefill_plan::prefill_set_experts`). A set that is already open is closed first. Call it once
-/// per prompt, before its first chunk.
+/// Maps the prefill page sets for chunks of up to `max_tokens` tokens. The union of a chunk runs in
+/// waves of at most `wave_cap` experts. `None` means the expert count of the layer, which is one
+/// wave. The sets use `prefill_plan::prefill_set_experts`. Each holds
+/// `ChunkCost::with_wave_cap(wave_cap).set_experts(max_tokens)` experts. This function closes an
+/// already open set first. Call it once per prompt, before its first chunk.
 pub(in super::super) fn open(
     decoder: &mut ResidentDecoder<'_>,
     max_tokens: u32,
@@ -93,7 +93,7 @@ pub(in super::super) fn open(
     Ok(())
 }
 
-/// Releases and drops the prefill page sets. It does nothing when none are open. Call it after the
+/// Releases and drops the prefill page sets. With no sets open, it does nothing. Call it after the
 /// last chunk of a prompt.
 pub(in super::super) fn close(decoder: &mut ResidentDecoder<'_>) {
     if let Some(open) = decoder.prefill_pages.take() {
@@ -132,11 +132,11 @@ fn check_open(decoder: &ResidentDecoder<'_>, rows: u32) -> Result<(), EngError> 
 
 /// Runs `tokens` as a prefill and publishes the state after them. See `ResidentDecoder::prefill`.
 ///
-/// The checks that need no native call come first: a closed or too small set of pages, a poisoned
-/// state, and a prompt that passes `qsa::MAX_POSITIONS` return an error and change nothing. The
-/// tokens that fit the dense QSA limit run as one chunk. The sparse suffix uses the workspace
-/// allowance to bound each batch. The last token runs in `mode`. A failure leaves the earlier
-/// committed chunks published.
+/// The checks that need no native call come first. A closed or too small set of pages returns an
+/// error and changes nothing. A poisoned state or a prompt that passes `qsa::MAX_POSITIONS` does
+/// the same. The tokens that fit the dense QSA limit run as one chunk. The sparse suffix uses the
+/// workspace allowance to bound each batch. The last token runs in `mode`. A failure leaves the
+/// earlier committed chunks published.
 pub(in super::super) fn prefill(
     decoder: &mut ResidentDecoder<'_>,
     state: &mut ResidentState,
@@ -215,7 +215,7 @@ static RETIRE_CAP_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "native-fault-qualification")]
 static SUBCHUNK_CAP_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
-/// The retire cap of a prefill chunk: `PREFILL_RETIRE_CAP`, unless a qualification test overrides it.
+/// The retire cap of a prefill chunk is `PREFILL_RETIRE_CAP` without a qualification test override.
 fn prefill_cap() -> u64 {
     #[cfg(feature = "native-fault-qualification")]
     {
@@ -227,8 +227,8 @@ fn prefill_cap() -> u64 {
     PREFILL_RETIRE_CAP
 }
 
-/// The cap that sizes the DeltaNet sub-chunks of a chunk run with the retire cap `cap`: `cap`,
-/// unless a qualification test overrides it.
+/// The cap that sizes the DeltaNet sub-chunks of a chunk run with the retire cap `cap`. It equals
+/// `cap` without a qualification test override.
 fn subchunk_cap(cap: u64) -> u64 {
     #[cfg(feature = "native-fault-qualification")]
     {
@@ -269,9 +269,9 @@ impl Drop for PrefillCapOverride {
     }
 }
 
-/// Runs the tokens of `tokens` as one dense chunk with the retire cap `cap`. Tests use it to
-/// force sub-chunks and flushes. It returns `ContextLimit` when the last row passes the dense
-/// QSA limit, before any native call.
+/// Runs the tokens of `tokens` as one dense chunk with the retire cap `cap`. Tests use it to force
+/// sub-chunks and flushes. For a last row past the dense QSA limit, it returns `ContextLimit`
+/// before any native call.
 pub(in super::super) fn chunk_with_cap(
     decoder: &mut ResidentDecoder<'_>,
     state: &mut ResidentState,

@@ -9,16 +9,16 @@ use std::{
 use super::super::settings::{Activation, KvDtype};
 use crate::weights::{ShardIo, StreamedCheckpoint};
 
-/// The directory named by the environment variable `name`. Panics when it is not set.
+/// The directory named by the environment variable `name`. Panics for an unset variable.
 pub(super) fn env_path(name: &str) -> PathBuf {
     PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("set {name}")))
 }
 
-/// The decode activation dtype named by `value`, the raw `Q36_ACTIVATION` text:
-/// the words are the setting's own `f32` | `bf16`, parsed by `settings::parse_activation`, so the
-/// knob and the `activation_dtype` config member cannot drift apart. Unset is NOT the config
-/// default here: the knob's unset means the F32 control, so a plain run of the ignored tests is
-/// the frozen F32 gate run of before. Any other text is an error that names the variable.
+/// The decode activation dtype named by `value`, the raw `Q36_ACTIVATION` text. The words are the
+/// setting's own `f32` | `bf16`, parsed by `settings::parse_activation`. Thus the knob and the
+/// `activation_dtype` config member cannot drift apart. Unset is NOT the config default here: unset
+/// means the F32 control. Thus a plain run of the ignored tests is the frozen F32 gate run of
+/// before. Any other text is an error that names the variable.
 pub(super) fn parse_activation(value: Option<&str>) -> Result<Activation, String> {
     match value {
         None => Ok(Activation::F32),
@@ -27,10 +27,10 @@ pub(super) fn parse_activation(value: Option<&str>) -> Result<Activation, String
     }
 }
 
-/// The cache form named by `value`, the raw `Q36_KV_DTYPE` text: the
-/// words are the setting's own `f32` | `q8`, parsed by `settings::parse_kv_dtype`, so the knob
-/// and the `kv_dtype` config member cannot drift apart. Unset is the config default, the F32
-/// control. Any other text is an error that names the variable.
+/// The cache form named by `value`, the raw `Q36_KV_DTYPE` text. The words are the setting's own
+/// `f32` | `q8`, parsed by `settings::parse_kv_dtype`. Thus the knob and the `kv_dtype` config
+/// member cannot drift apart. Unset is the config default, the F32 control. Any other text is an
+/// error that names the variable.
 pub(super) fn parse_kv_dtype(value: Option<&str>) -> Result<KvDtype, String> {
     match value {
         None => Ok(KvDtype::F32),
@@ -53,8 +53,8 @@ pub(super) fn activation_from_env() -> Activation {
         .unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// The text of the environment variable `name`, or `None` when it is unset. A value that is not
-/// UTF-8 panics with the name of the variable.
+/// The text of the environment variable `name`, or `None` for an unset variable. A value that is
+/// not UTF-8 panics with the name of the variable.
 fn env_text(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) => Some(value),

@@ -1,8 +1,9 @@
 //! In-memory packed Flash-Next checkpoint for the resident tests.
 //!
-//! H 64, C 2, W 128, R 32, vocabulary 8; layer 0 DeltaNet, layer 1 QSA, PLE at layer 1. Every packed
-//! tensor is affine 4-bit, group 32. Every payload word is `0x7654_3210`, so element `c` of a row is
-//! `c % 8`. Scales are 1.0. Row `r` (over the flattened leading axes) has bias `BIASES[r % 4]`.
+//! H 64, C 2, W 128, R 32, vocabulary 8. Layer 0 is DeltaNet, layer 1 is QSA, and PLE is at
+//! layer 1. Every packed tensor is affine 4-bit, group 32. Every payload word is `0x7654_3210`,
+//! so element `c` of a row is `c % 8`. Scales are 1.0. Row `r` (over the flattened leading axes)
+//! has bias `BIASES[r % 4]`.
 
 use std::io::Cursor;
 
@@ -19,14 +20,15 @@ const WIDE_SCALE: u16 = 0x4B00;
 
 /// How the synthetic embedding table is built.
 ///
-/// The blocks of this model give residual values near 1e8 (the DeltaNet convolution weights run
-/// from 0 to 511 and the router weights from 0 to 255). Every row of `Flat` is the same pattern
-/// plus a bias of at most 0.75, so a token changes the logits by about one part in 1e7. That is
-/// rounding noise: a host run gives logits that differ in the last bits for two prompts, and the
-/// resident path on the Mac gave bitwise equal logits for the keys [1, 2, 3, 4] and [6, 4, 7, 1].
-/// `TokenDependent` rotates the pattern of row `t` by `t` nibbles and scales the table by 2^23.
-/// The embedding is then as large as the block outputs, and the same two keys differ by about 9
-/// percent in the logits (the portable test `a_token_dependent_embedding_changes_the_logits_by_more_than_rounding`).
+/// The blocks of this model give residual values near 1e8. The DeltaNet convolution weights
+/// run from 0 to 511, and the router weights run from 0 to 255. Every row of `Flat` is the
+/// same pattern plus a bias of at most 0.75. Thus a token changes the logits by about one
+/// part in 1e7. That is rounding noise. A host run gives logits that differ in the last
+/// bits for two prompts. The resident path on the Mac gave bitwise equal logits for the
+/// keys [1, 2, 3, 4] and [6, 4, 7, 1]. `TokenDependent` rotates the pattern of row `t` by
+/// `t` nibbles and scales the table by 2^23. The embedding is then as large as the block
+/// outputs. The same two keys differ by about 9 percent in the logits. See the portable
+/// test `a_token_dependent_embedding_changes_the_logits_by_more_than_rounding`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Embedding {
     /// Every row has the same pattern (the default of all earlier tests).

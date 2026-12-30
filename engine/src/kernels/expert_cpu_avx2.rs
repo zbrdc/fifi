@@ -3,44 +3,43 @@
 //! (the CPU expert tier dispatches to it through `DotBackend`).
 //!
 //! Scope: the repo's second scoped intrinsics module, confined to this file by the
-//! `unsafe_is_confined_to_the_avx2_module` test; the first, the tiered mapped storage,
-//! set the scoped-module pattern. What lives here: two AVX2 row dots
-//! (`q4k_q8k_row_dot_avx2` for the Q8_K grid and `q4k_q8g_row_dot_avx2` for
-//! the 32-value group grid of the device path) plus their safe entry wrappers; the safe
-//! scalar paths in `expert_cpu_q8k` and `expert_cpu_q8g` stay the references and the
-//! fallbacks, and the f32 `expert_forward` remains the overall reference.
+//! `unsafe_is_confined_to_the_avx2_module` test. The first, the tiered mapped storage, set the
+//! scoped-module pattern. What lives here: two AVX2 row dots and their safe entry wrappers.
+//! `q4k_q8k_row_dot_avx2` covers the Q8_K grid, and `q4k_q8g_row_dot_avx2` covers the 32-value
+//! group grid of the device path. The safe scalar paths in `expert_cpu_q8k` and `expert_cpu_q8g`
+//! stay the references and the fallbacks. The f32 `expert_forward` remains the overall reference.
 //!
-//! Numerics: the SIMD part computes only EXACT integers. Per 256-value block, 8 i32
-//! lanes accumulate the scale-weighted partial sums of the 8 sub-blocks: nibbles are
-//! split with `and`/`srli` exactly as the scalar path indexes them, each 32-value
-//! sub-block is dotted with `maddubs` (FIRST operand the unsigned nibbles, SECOND the
-//! signed Q8 bytes; one i16 pair is at most `2 * 15 * 127 = 3810`, inside i16),
-//! widened exactly by `madd` against ones, scaled by the 6-bit sub-block scale with
-//! `mullo_epi32` and added (worst lane `8 * 63 * 4 * 15 * 127 = 3.8M`, far inside
-//! i32); the horizontal lane sum is the exact `sumi`. `summ` and the float tail are
-//! the shared scalar code (`q8k_block_value`), so the scalar and AVX2 paths are
-//! bitwise identical.
+//! Numerics: the SIMD part computes only EXACT integers. Per 256-value block, 8 i32 lanes
+//! accumulate the scale-weighted partial sums of the 8 sub-blocks. Nibbles are split with
+//! `and`/`srli` exactly as the scalar path indexes them. Each 32-value sub-block is dotted with
+//! `maddubs`. The FIRST operand is the unsigned nibbles and the SECOND is the signed Q8 bytes. One
+//! i16 pair is at most `2 * 15 * 127 = 3810`, inside i16. That dot-product output is widened
+//! exactly by `madd` against ones, scaled by the 6-bit sub-block scale with `mullo_epi32`,
+//! and added. The worst lane is
+//! `8 * 63 * 4 * 15 * 127 = 3.8M`, far inside i32. The horizontal lane sum is the exact `sumi`.
+//! `summ` and the float tail are the shared scalar code (`q8k_block_value`), so the scalar and AVX2
+//! paths are bitwise identical.
 //!
-//! The per-32 dot (see `expert_cpu_q8g` for the numerics) computes, per 256-value block, the
-//! eight sub-block sums `isum_j` exactly (`maddubs`/`madd` per sub-block, then a `hadd` tree
-//! over the eight vectors), scales them with `mullo_epi32`, converts to f32 (exact, below
-//! 2^24), multiplies by the group scales (one rounding, as the scalar), and adds the products
-//! in the fixed tree order of `tree8` with two `hadd_ps` and one lane add, so the result
-//! is bitwise the scalar one.
+//! The per-32 dot (see `expert_cpu_q8g` for the numerics) computes the eight sub-block sums
+//! `isum_j` exactly per 256-value block. It uses `maddubs`/`madd` per sub-block, then a `hadd` tree
+//! over the eight vectors. It scales them with `mullo_epi32` and converts to f32 (exact, below
+//! 2^24). It multiplies by the group scales (one rounding, as the scalar). It adds the products in
+//! the fixed tree order of `tree8` with two `hadd_ps` and one lane add. Thus the result is bitwise
+//! the scalar one.
 //!
-//! On x86_64 CPUs that report both AVX2 and F16C, the `FIFI_CPU_Q8G_F16C` path converts the
-//! two weight scales together with F16C by default (`rollback_default_on`; `0`/`false`/`off`/`no`
-//! or any unrecognized value rolls back to the software binary16 path, and non-F16C CPUs stay
-//! on software conversion). Both paths inline the same integer dot and fixed float reduction.
-//! Binary16 conversion is exact, including signed zero, subnormals and quieted NaN payloads
-//! (exhaustively tested across all 65,536 encodings).
+//! On x86_64 CPUs that report both AVX2 and F16C, the `FIFI_CPU_Q8G_F16C` path converts the two
+//! weight scales together with F16C by default (`rollback_default_on`). Values
+//! `0`/`false`/`off`/`no` or any unrecognized value roll back to the software binary16 path.
+//! Non-F16C CPUs stay on software conversion. Both paths inline the same integer dot and fixed
+//! float reduction. Binary16 conversion is exact, including signed zero, subnormals, and quieted
+//! NaN payloads. Tests cover all 65,536 encodings.
 //!
 //! Residual obligations: at most 8 unsafe blocks (the original five, two feature-specific
-//! entries into the shared dot and the exhaustive F16C test), each with a SAFETY proof comment
-//! naming the runtime feature check, the caller's length validation and the in-bounds
-//! unaligned loads; on non-x86_64 targets this module compiles to an empty,
-//! documented stub, where `DotBackend::detect` never reports `Avx2` and the
-//! dispatching matvec falls back to the scalar reference.
+//! entries into the shared dot, and the exhaustive F16C test). Each has a SAFETY proof comment
+//! naming the runtime feature check, the caller's length validation, and the in-bounds unaligned
+//! loads. On non-x86_64 targets, this module compiles to an empty, documented stub. There
+//! `DotBackend::detect` never reports `Avx2`, and the dispatching matvec falls back to the
+//! scalar reference.
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use imp::{q4k_q8g_row_dot, q4k_q8k_row_dot};
@@ -56,10 +55,10 @@ mod imp {
     use crate::kernels::expert_cpu_q8k::{Q8kRow, q4k_q8k_row_dot_scalar, q8k_block_value};
     use std::arch::x86_64::*;
 
-    /// Safe entry to the AVX2 dot: re-checks the runtime feature bit (so no caller
-    /// mistake can run the intrinsics on a CPU without AVX2) and falls back to the
-    /// scalar reference when it is missing. Slice lengths are the caller's contract:
-    /// the dispatching matvec in `expert_cpu_q8k` validates `row` against `xq` first.
+    /// Safe entry to the AVX2 dot. It re-checks the runtime feature bit so no caller mistake can
+    /// run the intrinsics on a CPU without AVX2. With that bit missing, it falls back to the scalar
+    /// reference. Slice lengths are the caller's contract. The dispatching matvec in
+    /// `expert_cpu_q8k` checks `row` against `xq` first.
     pub(crate) fn q4k_q8k_row_dot(row: &[u8], xq: &Q8kRow) -> f32 {
         if !std::is_x86_feature_detected!("avx2") {
             return q4k_q8k_row_dot_scalar(row, xq);
@@ -71,10 +70,10 @@ mod imp {
         unsafe { q4k_q8k_row_dot_avx2(row, xq) }
     }
 
-    /// AVX2 row dot of `n` whole Q4_K blocks with a quantized row: per block, the 8
-    /// i32 lanes hold the scale-weighted partial sums whose exact horizontal sum is
-    /// `sumi`; `summ` and the float tail run in the shared scalar code, so the result
-    /// is bitwise identical to `q4k_q8k_row_dot_scalar`.
+    /// AVX2 row dot of `n` whole Q4_K blocks with a quantized row. Per block, the 8 i32 lanes
+    /// hold the scale-weighted partial sums whose exact horizontal sum is `sumi`. `summ`
+    /// and the float tail run in the shared scalar code. Thus the result is bitwise identical
+    /// to `q4k_q8k_row_dot_scalar`.
     #[target_feature(enable = "avx2")]
     unsafe fn q4k_q8k_row_dot_avx2(row: &[u8], xq: &Q8kRow) -> f32 {
         let mut acc = 0.0f32;
@@ -132,19 +131,18 @@ mod imp {
         acc
     }
 
-    /// `FIFI_CPU_Q8G_NARROW_SUM` rolls the default back through the shared fail-safe
-    /// switch (`env_switch::env_allows_default_on`): absent takes the narrow 16-bit
-    /// lane sums; once set, only the enable words ("1", "true", "on") keep them, and
-    /// every other value — "0", "off", "false", garbage, non-UTF-8 — returns to the
-    /// widened path. Both paths are exact integer sums of the same products and are
-    /// pinned bit-equal by test.
+    /// `FIFI_CPU_Q8G_NARROW_SUM` rolls the default back through the shared fail-safe switch
+    /// (`env_switch::env_allows_default_on`). Absent, it takes the narrow 16-bit lane sums.
+    /// After it is set, only the enable words ("1", "true", "on") keep them. Every other value —
+    /// "0", "off", "false", garbage, non-UTF-8 — returns to the widened path. Both paths are exact
+    /// integer sums of the same products. Tests pin them bit-equal.
     fn narrow_sum_default() -> bool {
         crate::env_switch::env_allows_default_on("FIFI_CPU_Q8G_NARROW_SUM")
     }
 
-    /// Inner dispatch shared by the production and test-forced entries: the narrow
-    /// default from the environment unless a test forces a path. The single unsafe
-    /// block below is the module's only way into the target-feature dot.
+    /// Inner dispatch shared by the production and test-forced entries. It reads the narrow default
+    /// from the environment, except for a test that forces a path. The single unsafe block below is
+    /// the module's only way into the target-feature dot.
     fn q4k_q8g_row_dot_dispatch(row: &[u8], xq: &Q8gRow, forced: Option<bool>) -> f32 {
         static NARROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let narrow = forced.unwrap_or_else(|| *NARROW.get_or_init(narrow_sum_default));
@@ -168,11 +166,11 @@ mod imp {
         }
     }
 
-    /// `FIFI_CPU_Q8G_F16C` rolls hardware F16C binary16 scale conversion back through the
-    /// shared fail-safe switch (`env_switch::rollback_default_on`): absent uses hardware F16C
-    /// whenever the CPU reports F16C; explicit `0`/`false`/`off`/`no` (or any unrecognized
-    /// value, with a one-time warning) rolls back to software binary16 conversion. Both paths
-    /// are pinned bit-equal across all 65,536 binary16 patterns.
+    /// `FIFI_CPU_Q8G_F16C` rolls hardware F16C binary16 scale conversion back through the shared
+    /// fail-safe switch (`env_switch::rollback_default_on`). Absent, it uses hardware F16C on every
+    /// CPU that reports F16C. Explicit `0`/`false`/`off`/`no` (or any unrecognized value, with a
+    /// one-time warning) rolls back to software binary16 conversion. Both paths are pinned
+    /// bit-equal across all 65,536 binary16 patterns.
     pub(crate) fn f16c_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| {
@@ -194,8 +192,8 @@ mod imp {
         )
     }
 
-    /// Safe entry to the per-32 AVX2 dot: the same runtime re-check and scalar fallback as
-    /// [`q4k_q8k_row_dot`]; `row` and `xq` lengths are the dispatching matvec's contract.
+    /// Safe entry to the per-32 AVX2 dot: the same runtime re-check and scalar fallback
+    /// as [`q4k_q8k_row_dot`]. `row` and `xq` lengths are the dispatching matvec's contract.
     pub(crate) fn q4k_q8g_row_dot(row: &[u8], xq: &Q8gRow) -> f32 {
         if !std::is_x86_feature_detected!("avx2") {
             return q4k_q8g_row_dot_scalar(row, xq);
@@ -203,10 +201,10 @@ mod imp {
         q4k_q8g_row_dot_dispatch(row, xq, None)
     }
 
-    /// Test-only forced-path entry for the q8g bit-equality sweep: the same
-    /// runtime AVX2 re-check and scalar fallback as the production entry, with
-    /// the narrow path forced instead of read from the environment. It routes
-    /// through the production dispatch's single unsafe block.
+    /// Test-only forced-path entry for the q8g bit-equality sweep. It uses the same runtime AVX2
+    /// re-check and scalar fallback as the production entry. It forces the narrow path instead
+    /// of reading it from the environment. It routes through the production dispatch's single
+    /// unsafe block.
     #[cfg(test)]
     pub(crate) fn q4k_q8g_row_dot_forced<const NARROW: bool>(row: &[u8], xq: &Q8gRow) -> f32 {
         if !std::is_x86_feature_detected!("avx2") {
@@ -215,9 +213,9 @@ mod imp {
         q4k_q8g_row_dot_dispatch(row, xq, Some(NARROW))
     }
 
-    /// The `isum_j` of the eight sub-blocks of one block as eight exact i32 lanes: per sub-block
-    /// reduce product pairs at either i16 or i32 width, then combine the two 128-bit halves.
-    /// Both trees retain the original group order and compute exact integer sums.
+    /// The `isum_j` of the eight sub-blocks of one block as eight exact i32 lanes. Per sub-block,
+    /// reduce product pairs at either i16 or i32 width. Then combine the two 128-bit halves. Both
+    /// trees retain the original group order and compute exact integer sums.
     #[target_feature(enable = "avx2")]
     unsafe fn sub_block_sums<const NARROW: bool>(blk: &[u8], q8: &[i8]) -> __m256i {
         // SAFETY: called only from `q4k_q8g_row_dot_avx2` after the runtime AVX2 check; `blk`
@@ -287,8 +285,8 @@ mod imp {
         unsafe { q4k_q8g_row_dot_inner::<NARROW, true>(row, xq) }
     }
 
-    /// Inlined into the feature-specific entry so F16C introduces no per-block call.
-    /// Requires AVX2, plus F16C when HARDWARE_SCALES is true, and validated row lengths.
+    /// Inlined into the feature-specific entry so F16C introduces no per-block call. Requires AVX2,
+    /// plus F16C for true HARDWARE_SCALES, and checked row lengths.
     #[inline(always)]
     unsafe fn q4k_q8g_row_dot_inner<const NARROW: bool, const HARDWARE_SCALES: bool>(
         row: &[u8],
@@ -372,6 +370,6 @@ mod imp {
     }
 }
 
-/// Test-only re-exports so sibling q8g tests can force paths and verify F16C switch state.
+/// Test-only re-exports so sibling q8g tests can force paths and check F16C switch state.
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) use imp::{f16c_enabled, q4k_q8g_row_dot_forced};

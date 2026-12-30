@@ -1,33 +1,34 @@
-//! The CPU reference of query-aware sparse KV attention for the full-attention layers (sparse
-//! lane, phase 3): low-rank key sketches, softmax-mass relevance scoring, deterministic top-K
+//! The CPU reference of query-aware sparse KV attention for the full-attention layers (sparse lane,
+//! phase 3). It covers low-rank key sketches, softmax-mass relevance scoring, deterministic top-K
 //! selection with sink/recent retention, and exact attention over the selected subset.
 //!
-//! This module is the numerical backbone the device path must match; it is NOT wired into any
-//! serving path. It mirrors the phase-2 audit of sparsekv-hyperqwen (Apache-2.0) — the algorithm,
-//! not its code: the score of a position is its approximate attention-probability mass (softmax
-//! over the candidate range per query lane, summed over the lanes of one KV head — per-KV-head
-//! selection), candidates exclude the sink prefix and the recent window, and the top-K tie rule
-//! is "the values above the k-th value in ascending index order, then the lowest-index ties"
-//! (the radix-select rule). The union is `[top_k ascending | sinks | window]`, disjoint by
-//! construction because candidates live in `[sink, positions - recent)`.
+//! This module is the numerical backbone the device path must match. It is NOT wired into any
+//! serving path. It mirrors the phase-2 audit of sparsekv-hyperqwen (Apache-2.0), the algorithm
+//! and not its code. The score of a position is its approximate attention-probability mass.
+//! That mass is the softmax over the candidate range per query lane, summed over the lanes of one
+//! KV head (per-KV-head selection). Candidates exclude the sink prefix and the recent window. The
+//! top-K tie rule is "the values above the k-th value in ascending index order, then the
+//! lowest-index ties" (the radix-select rule). The union is `[top_k ascending | sinks | window]`,
+//! disjoint by construction because candidates live in `[sink, positions - recent)`.
 //!
-//! Numerics: sketches are stored F16 (the initial configuration) and read back as F32; scores
-//! and attention accumulate in F64, the convention of `host.rs`. The reference separates (a)
-//! omission error — exact attention over an exact-logit ("oracle") selection versus dense
-//! attention — from (b) sketch error — the same over a rank-r approximate selection. Nothing
-//! here changes weights, rope, scaling or causal semantics; a selection never names a position
-//! at or beyond `positions`.
+//! Numerics: the module stores sketches as F16 (the initial configuration) and reads them back
+//! as F32. Scores and attention accumulate in F64, the convention of `host.rs`. The reference
+//! separates (a) omission error from (b) sketch error. Omission error compares exact attention
+//! over an exact-logit ("oracle") selection against dense attention. Sketch error compares
+//! exact attention over a rank-r approximate selection against dense attention. Nothing here
+//! changes weights, rope, scaling or causal semantics. A selection never names a position at
+//! or beyond `positions`.
 //!
-//! The basis here is a deterministic orthonormal control (`Basis::random_orthonormal`). A
-//! fitted basis (offline Gram/eigh utility, hash-bound artifact) is a later, measured decision;
-//! the reference treats the basis as data so a fitter can supply rows without touching this file.
+//! The basis here is a deterministic orthonormal control (`Basis::random_orthonormal`). A fitted
+//! basis (offline Gram/eigh utility, hash-bound artifact) is a later, measured decision. The
+//! reference treats the basis as data so a fitter can supply rows without touching this file.
 
 use crate::EngError;
 use half::f16;
 
 /// The geometry of one full-attention layer's core, the slice of `MixerGeometry` the sparse
-/// reference needs. Values come from the model's `AttnDims`; the defaults match
-/// `QWEN3_6_35B_A3B` (16 query heads over 2 KV heads of 256, scale 1/16).
+/// reference needs. Values come from the model's `AttnDims`. The defaults match `QWEN3_6_35B_A3B`
+/// (16 query heads over 2 KV heads of 256, scale 1/16).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SparseGeometry {
     pub(crate) heads_q: usize,
@@ -48,7 +49,7 @@ pub(crate) struct SparseConfig {
 }
 
 impl SparseConfig {
-    /// Sparse selection pays only above the full selected count; a short context takes the
+    /// Sparse selection pays only above the full selected count. A short context takes the
     /// dense fallback.
     pub(crate) fn sparse(&self, positions: usize) -> bool {
         positions > self.top_k + self.sink + self.recent
@@ -66,9 +67,9 @@ impl SparseConfig {
     }
 }
 
-/// One selection of one KV head: the union `[top_k (ascending) | sinks | window]` when sparse,
-/// else `0..positions` (the dense fallback of a short context). `count` is the number of valid
-/// entries (`indices.len()`).
+/// One selection of one KV head. Sparse mode gives the union
+/// `[top_k (ascending) | sinks | window]`. Otherwise, the selection is `0..positions` (the dense
+/// fallback of a short context). `count` is the number of valid entries (`indices.len()`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SparseSelection {
     pub(crate) indices: Vec<u32>,
@@ -85,8 +86,8 @@ pub(crate) struct Basis {
 
 impl Basis {
     /// A deterministic orthonormal control basis: Gram-Schmidt over `fixtures::val` hash values,
-    /// so every build fits the same rows. The seed names the basis; a fitted production basis
-    /// loads its own values and never uses this constructor.
+    /// so every build fits the same rows. The seed names the basis. A fitted production basis loads
+    /// its own values and never uses this constructor.
     pub(crate) fn random_orthonormal(
         heads: usize,
         head_dim: usize,
@@ -128,7 +129,7 @@ impl Basis {
     }
 
     /// A basis from fitted rows: `rows[(head * rank + r) * head_dim + d]`. The fitter owns
-    /// orthonormality; this constructor only records the shape.
+    /// orthonormality. This constructor only records the shape.
     pub(crate) fn from_rows(
         heads: usize,
         head_dim: usize,
@@ -168,8 +169,8 @@ impl Basis {
 }
 
 /// The sketch plane of one full-attention layer: one F16 sketch row of `rank` values per KV head
-/// per position, `values[(head * positions + t) * rank + r]`. Built once when keys become
-/// available; every stored value passes through F16, the configured precision.
+/// per position, `values[(head * positions + t) * rank + r]`. Built once after keys become
+/// available. Every stored value passes through F16, the configured precision.
 pub(crate) struct SketchPlane {
     positions: usize,
     heads: usize,
@@ -264,7 +265,7 @@ fn exact_logits(
     logits
 }
 
-/// The relevance score of every candidate position of one KV head: the softmax mass over the
+/// The relevance score of every candidate position of one KV head. It is the softmax mass over the
 /// candidate range `[sink, positions - recent)`, summed over the query lanes of the head.
 /// Non-candidates score `None`.
 fn relevance_scores(logits: &[f64], positions: usize, config: &SparseConfig) -> Vec<Option<f64>> {

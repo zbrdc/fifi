@@ -1,11 +1,10 @@
 //! The primitive histogram of ONE Q36 decode token: fifi against mlx-lm.
 //!
-//! The decode GPU time of the engine sits 2.7 ms per token above mlx-lm at prompt depth 16, and
-//! the cause is not decomposed. Every extra MLX primitive of the token graph costs encode and
-//! dispatch time on the GPU, so this module counts the primitives of the LAZY graph of one decode
-//! step — before it is evaluated — and companion scripts (`mlx_graph_count.py`,
-//! `compare_histograms.py`, scratch only) do the same for mlx-lm and name the top three
-//! contributors to the difference.
+//! The decode GPU time of the engine sits 2.7 ms per token above mlx-lm at prompt depth 16, and the
+//! cause is not decomposed. Every extra MLX primitive of the token graph costs encode and dispatch
+//! time on the GPU. Thus this module counts the primitives of the LAZY graph of one decode step
+//! before evaluation. Companion scripts (`mlx_graph_count.py`, `compare_histograms.py`, scratch
+//! only) do the same for mlx-lm and name the top three contributors to the difference.
 //!
 //! One ignored Mac-only real-checkpoint test, `decode_graph_primitives`, plus the portable unit
 //! tests of the pure parts below it. Inputs by environment (the same variables the decode-phase
@@ -18,47 +17,48 @@
 //! | `REF_JSON` | the reference with the 3 `suffix_ids` and the token counts | required |
 //! | `Q36_ACTIVATION` | the decode activation dtype | required: `bf16` or `f32`, no default |
 //! | `Q36_KV_DTYPE` | the attention cache form: `f32` or `q8` | `f32` |
-//! | `Q36_OUT_DIR` | the output directory; must not exist, created at the start of the run | required |
+//! | `Q36_OUT_DIR` | the output directory. It must not exist and the run creates it at the start | required |
 //!
-//! The run prefills the first 16 ids of the tool prompt (`IDS_FILE` plus the `suffix_ids` of
-//! `REF_JSON`, the 922-id tool prompt of the decode-phase timing harness) through the chunked
-//! prefill in `Prompt` mode, sets the test-only graph probe of the decoder, and runs ONE decode step in
-//! `StepMode::Generate`: the probe dumps `MlxKernels::qualification_graph_text` — the text of
-//! `mlx_print_graph` over the lazy outputs of the step — before the step's single `evaluate`.
-//! The dump evaluates, synchronizes, and releases nothing, so the step's synchronization budget
-//! is the budget of a plain `Generate` step. Both activation dtypes run as two invocations with
-//! a fresh `Q36_OUT_DIR` each; every invocation writes:
+//! The run prefills the first 16 ids of the tool prompt through the chunked prefill in `Prompt`
+//! mode. That prompt is `IDS_FILE` plus the `suffix_ids` of `REF_JSON`, the 922-id tool prompt of
+//! the decode-phase timing harness. The run then sets the test-only graph probe of the decoder
+//! and runs ONE decode step in `StepMode::Generate`. The probe dumps
+//! `MlxKernels::qualification_graph_text` before the step's single `evaluate`. That dump is the
+//! text of `mlx_print_graph` over the lazy outputs of the step. The dump evaluates, synchronizes,
+//! and releases nothing. Thus the step's synchronization budget is the budget of a plain `Generate`
+//! step. Both activation dtypes run as two invocations with a fresh `Q36_OUT_DIR` each. Every
+//! invocation writes:
 //!
-//! - `graph_fifi.txt`, the raw `mlx_print_graph` text;
-//! - `primitive_histogram_fifi.json`, the histogram (name, count, sorted by count), the total
-//!   node count, and the qualification call counters of the one decode step. The engine keeps no
-//!   mlx-c call counter, so the report gives the next-best existing counters: the
-//!   `qualification_timing` import, readback, and evaluate call counts and the
+//! - `graph_fifi.txt`: the raw `mlx_print_graph` text.
+//! - `primitive_histogram_fifi.json`: the histogram (name, count, sorted by count), the total node
+//!   count, and the qualification call counters of the one decode step. The engine keeps no mlx-c
+//!   call counter. Thus the report gives the next-best existing counters: the
+//!   `qualification_timing` import, readback, and evaluate call counts, and the
 //!   `qualification_sync_count` delta of the step.
 //!
-//! The `mlx_print_graph` format the parser below assumes (from the MLX source at the commit the
-//! vendored `mlx-c` pins; the C++ itself is not vendored, and the parser stays tolerant to
-//! spacing): two header lines `Inputs: <arrays>` and `Outputs: <arrays>`, then ONE line per
-//! primitive node, `<primitive> <inputs> -> <outputs>`, where every array prints as
-//! `name [shape, dtype]` with a bracketed shape — so a node line always separates its primitive
+//! The parser below assumes a `mlx_print_graph` format taken from the MLX source at the commit
+//! that the vendored `mlx-c` pins. The C++ itself is not vendored, and the parser stays tolerant to
+//! spacing. The format has two header lines, `Inputs: <arrays>` and `Outputs: <arrays>`. It then
+//! has ONE line per primitive node: `<primitive> <inputs> -> <outputs>`. Every array prints
+//! as `name [shape, dtype]` with a bracketed shape. Thus a node line always separates its primitive
 //! name from the first array with the ` [` of that array's shape. Primitive names are the MLX
-//! primitive class names (`Matmul`, `RMSNorm`, `GatherQMM`); a few carry spaces (`Scatter Sum`),
-//! which the first-array cut handles.
+//! primitive class names (`Matmul`, `RMSNorm`, `GatherQMM`). A few primitive names carry spaces
+//! (`Scatter Sum`), and the first-array cut handles them.
 //!
-//! How MLX prints a compiled region (recorded from the MLX source at the
-//! pinned commit 64ea011c (v0.32.3; the rule is unchanged from 1f8e74e3), `mlx/compile.cpp` `Compiled::name`): a compiled function is ONE
-//! primitive node whose name is `"Compiled"` followed by the concatenated names of every
-//! primitive of its tape, for example
+//! How MLX prints a compiled region comes from `mlx/compile.cpp` `Compiled::name` in the MLX source
+//! at pinned commit 64ea011c. That commit is v0.32.3, and the rule is unchanged from 1f8e74e3. A
+//! compiled function is ONE primitive node. Its name is `"Compiled"` followed by the concatenated
+//! names of every primitive of its tape. For example,
 //! `CompiledQuantizedMatmulMultiplySumAxisAddSigmoid A [[1, 32], float32] -> B [[1, 32], float32]`.
-//! The name carries no space unless an embedded tape primitive carries one, and the inner tape is
-//! not printed, so ONE compiled block call (a whole DeltaNet or MoE decode step) appears as ONE
-//! node line. The parser below needs no change for it — the grammar cut at the first array
-//! reference keeps the whole concatenated name — and the unit test
-//! `a_compiled_region_prints_as_one_node_line` locks that in with a hand-written sample. With
-//! `QWEN36_G2A_COMPILE=1` the dump therefore shows each compiled DeltaNet and MoE block as a
-//! `Compiled...` node; `total_nodes` drops by the fused ops of the block.
+//! The name carries no space except for an embedded tape primitive that carries a space. The inner
+//! tape is not printed. Thus ONE compiled block call (a whole DeltaNet or MoE decode step) appears
+//! as ONE node line. The parser below needs no change for it. The grammar cut at the first array
+//! reference keeps the whole concatenated name. The unit test
+//! `a_compiled_region_prints_as_one_node_line` asserts that rule with a hand-written sample. With
+//! `QWEN36_G2A_COMPILE=1`, the dump therefore shows each compiled DeltaNet and MoE block as a
+//! `Compiled...` node. In that dump, `total_nodes` drops by the fused ops of the block.
 //!
-//! The exact Mac command (placeholders only; no personal path lives in this repository):
+//! The exact Mac command (placeholders only, and no personal path lives in this repository):
 //!
 //! ```text
 //! Q36_CKPT_DIR=<CKPT_DIR> \
@@ -89,9 +89,9 @@
 
 use super::super::settings::{Activation, parse_activation};
 
-/// The activation the run REQUIRES from the raw `Q36_ACTIVATION` text (the rule of the
-/// decode-phase timing harness): the variable must name `bf16` or `f32`, the words
-/// of `settings::parse_activation`, so a plain invocation cannot silently run the f32 control.
+/// The activation the run REQUIRES from the raw `Q36_ACTIVATION` text, using the rule of the
+/// decode-phase timing harness. The variable must name `bf16` or `f32`, the words of
+/// `settings::parse_activation`. Thus a plain invocation cannot silently run the f32 control.
 fn required_activation(raw: Option<&str>) -> Result<Activation, String> {
     match raw {
         None => Err("Q36_ACTIVATION is unset; set it to bf16 or f32".to_string()),
@@ -101,8 +101,8 @@ fn required_activation(raw: Option<&str>) -> Result<Activation, String> {
 }
 
 /// The whole tool prompt: the `ids` field of the ids file plus the `suffix_ids` field of the
-/// reference, checked against `prompt_tokens` and `total_tokens` (the loader rule of the
-/// decode-phase timing harness). Pure, so its checks carry Linux unit tests.
+/// reference. It is checked against `prompt_tokens` and `total_tokens`, following the loader rule
+/// of the decode-phase timing harness. This function is pure, so its checks carry Linux unit tests.
 fn tool_ids(
     ids_value: &serde_json::Value,
     ref_value: &serde_json::Value,
@@ -141,7 +141,7 @@ fn tool_ids(
     Ok(all)
 }
 
-/// The numbers of the array field `name`, or `None` when the field is not an array of small
+/// The numbers of the array field `name`. Returns `None` for a field that is not an array of small
 /// non-negative integers.
 fn id_list(value: &serde_json::Value, name: &str) -> Option<Vec<u32>> {
     let items = value[name].as_array()?;
@@ -155,11 +155,11 @@ fn id_list(value: &serde_json::Value, name: &str) -> Option<Vec<u32>> {
     if ids.is_empty() { None } else { Some(ids) }
 }
 
-/// The primitive histogram of the text of `mlx_print_graph`: one entry per
-/// primitive name with its node count, sorted by count (descending) and then by name, so two
-/// dumps compare row by row and the heaviest primitive comes first. The count is the number of
-/// node lines, one per line that names a primitive; the two header lines of the format count
-/// nothing. The total node count is the sum of the counts.
+/// The primitive histogram of the text of `mlx_print_graph` has one entry per primitive name with
+/// its node count. Entries are sorted by count (descending) and then by name. Thus two dumps
+/// compare row by row and the heaviest primitive comes first. The count is the number of node
+/// lines, one per line that names a primitive. The two header lines of the format count nothing.
+/// The total node count is the sum of the counts.
 pub(super) fn primitive_histogram(text: &str) -> Vec<(String, usize)> {
     let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for name in text.lines().filter_map(primitive_name) {
@@ -170,12 +170,12 @@ pub(super) fn primitive_histogram(text: &str) -> Vec<(String, usize)> {
     histogram
 }
 
-/// The primitive name of one line of the `mlx_print_graph` text, or `None` when the line names no
-/// primitive (empty, or one of the two header lines). The node grammar is
-/// `<primitive> <inputs> -> <outputs>`; the name is the text from the line start to the first
-/// array reference, because every array prints as `name [shape, dtype]` and a shape always opens
-/// a bracket, so the first ` <name> [` in the node part starts the input list. A primitive with
-/// no inputs keeps the whole part before ` -> ` as its name.
+/// The primitive name of one line of the `mlx_print_graph` text. Returns `None` for a line
+/// that names no primitive (empty, or one of the two header lines). The node grammar is
+/// `<primitive> <inputs> -> <outputs>`. The name is the text from the line start to the first array
+/// reference. The reason is that every array prints as `name [shape, dtype]` and a shape always
+/// opens a bracket. Thus the first ` <name> [` in the node part starts the input list. A primitive
+/// with no inputs keeps the whole part before ` -> ` as its name.
 fn primitive_name(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with("Inputs:") || trimmed.starts_with("Outputs:") {
@@ -375,11 +375,11 @@ fn decode_graph_primitives() {
 mod tests {
     use super::*;
 
-    /// A hand-written sample of the `mlx_print_graph` format at the MLX commit the vendored
-    /// `mlx-c` pins: the `Inputs:`/`Outputs:` header lines, then one
-    /// `<primitive> <inputs> -> <outputs>` line per node, every array `name [shape, dtype]`.
-    /// `Scatter Sum` exercises a primitive name with a space; `RandomBits` a node with no
-    /// inputs (two spaces before the arrow).
+    /// A hand-written sample of the `mlx_print_graph` format at the MLX commit that the vendored
+    /// `mlx-c` pins. It has the `Inputs:`/`Outputs:` header lines, then one
+    /// `<primitive> <inputs> -> <outputs>` line per node, with every array
+    /// as `name [shape, dtype]`. `Scatter Sum` exercises a primitive name with a space.
+    /// `RandomBits` exercises a node with no inputs (two spaces before the arrow).
     const SAMPLE: &str = "Inputs: A [[1, 2048], float32], B [[2048], float32]\n\
                           Outputs: E [[1, 8], float32]\n\
                           FastRMSNorm A [[1, 2048], float32], B [[2048], float32] -> C [[1, 2048], float32]\n\
@@ -388,9 +388,9 @@ mod tests {
                           Scatter Sum A [[4], uint32] -> F [[4], float32]\n\
                           RandomBits  -> G [[8], float32]\n";
 
-    /// The histogram counts one node per line that names a primitive, skips the two header
-    /// lines, keeps a spaced name whole, and sorts by count first and name second, so the total
-    /// is the node count of the graph (5 here, against 7 lines of text).
+    /// The histogram counts one node per line that names a primitive, skips the two header lines,
+    /// and keeps a spaced name whole. It sorts by count first and name second. Thus the total is
+    /// the node count of the graph (5 here, against 7 lines of text).
     #[test]
     fn the_histogram_counts_one_node_per_line_that_names_a_primitive() {
         assert_eq!(
@@ -410,8 +410,8 @@ mod tests {
         assert_eq!(total, 5, "one node per node line");
     }
 
-    /// Text without a node line counts no nodes: the empty dump and a dump of the two header
-    /// lines alone both give an empty histogram, so a header-only parse bug cannot hide behind a
+    /// Text without a node line counts no nodes. The empty dump and a dump of the two header lines
+    /// alone both give an empty histogram. Thus a header-only parse bug cannot hide behind a
     /// non-empty text.
     #[test]
     fn header_only_text_counts_no_nodes() {
@@ -422,8 +422,8 @@ mod tests {
         );
     }
 
-    /// An unseen primitive still counts: the parser names a node line by its grammar, not by a
-    /// known-name list, so a new MLX primitive (here the custom Metal kernel) appears in the
+    /// An unseen primitive still counts. The parser names a node line by its grammar, not by a
+    /// known-name list. Thus a new MLX primitive (here the custom Metal kernel) appears in the
     /// histogram instead of being dropped.
     #[test]
     fn an_unknown_primitive_name_still_counts() {
@@ -436,12 +436,13 @@ mod tests {
     }
 
     /// A compiled region prints as ONE node line whose name is "Compiled" plus the concatenated
-    /// names of its tape (recorded from the MLX source at the pinned commit 64ea011c (v0.32.3; the rule is unchanged from 1f8e74e3),
-    /// `mlx/compile.cpp` `Compiled::name`). The parser must keep that whole
-    /// name and count the node once, so the graph dump with `QWEN36_G2A_COMPILE=1` shows each
-    /// compiled DeltaNet and MoE decode block as one `Compiled...` node and `total_nodes` drops by
-    /// the fused ops of the block. Mutation check: make the parser skip lines whose name starts
-    /// with `Compiled` — this test must fail.
+    /// names of its tape. This rule comes from `mlx/compile.cpp` `Compiled::name` in the MLX source
+    /// at pinned commit 64ea011c (v0.32.3). The rule is unchanged from 1f8e74e3. The parser must
+    /// keep that whole name and count the node once. Thus the graph dump with
+    /// `QWEN36_G2A_COMPILE=1` shows each compiled DeltaNet and MoE decode block as one
+    /// `Compiled...` node. In that dump, `total_nodes` drops by the fused ops of the block.
+    /// Mutation check: make the parser skip lines whose name starts with `Compiled`. This test
+    /// must then fail.
     #[test]
     fn a_compiled_region_prints_as_one_node_line() {
         let text = "Inputs: A [[1, 2048], float32], B [[1, 2048], float32]\n\
@@ -463,9 +464,9 @@ mod tests {
         );
     }
 
-    /// `required_activation` refuses an unset variable with the variable's name and its two
-    /// values, accepts exactly the settings words, and names the bad text it refused (a plain
-    /// invocation cannot silently run the f32 control).
+    /// `required_activation` refuses an unset variable with the variable's name and its two values.
+    /// It accepts exactly the settings words and names the bad text it refused. Thus a plain
+    /// invocation cannot silently run the f32 control.
     #[test]
     fn required_activation_requires_one_of_the_two_words() {
         assert_eq!(
@@ -480,9 +481,9 @@ mod tests {
         );
     }
 
-    /// `tool_ids` joins the ids file with the reference suffix and checks every count against
-    /// the reference (`prompt_tokens`, the 3-id suffix, `total_tokens`): the good sample passes,
-    /// and each broken sample fails with the count that disagrees.
+    /// `tool_ids` joins the ids file with the reference suffix and checks every count against the
+    /// reference (`prompt_tokens`, the 3-id suffix, `total_tokens`). The good sample passes. Each
+    /// broken sample fails with the count that disagrees.
     #[test]
     fn tool_ids_checks_the_tool_prompt_fields() {
         let ids_value = serde_json::json!({ "ids": [760, 6511, 314] });

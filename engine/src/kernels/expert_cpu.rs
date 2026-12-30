@@ -1,26 +1,25 @@
 //! Q4_K expert forward on the CPU, safe Rust (the reference and the f32 pool kernel of the CPU
 //! tier).
 //!
-//! One routed expert of Qwen3.6-35B-A3B is three Q4_K matrices (gate/up `inter x hidden`,
-//! down `hidden x inter`) as raw 144-byte ggml blocks; this module computes
-//! `out = down(silu(gate(x)) * up(x))` straight from those byte slices, for experts not
-//! resident in the VRAM bank. Throughput is DRAM-bound, so the inner loops are written for
-//! autovectorization: fixed-size array chunks, no `unsafe`, no intrinsics, no
-//! data-dependent branches.
+//! One routed expert of Qwen3.6-35B-A3B is three Q4_K matrices (gate/up `inter x hidden`, down
+//! `hidden x inter`) as raw 144-byte ggml blocks. This module computes
+//! `out = down(silu(gate(x)) * up(x))` straight from those byte slices for experts not resident in
+//! the VRAM bank. Throughput is DRAM-bound, so the inner loops are written for autovectorization:
+//! fixed-size array chunks, no `unsafe`, no intrinsics, no data-dependent branches.
 //!
 //! Numerics (bit-deterministic, independent of the compiler's vector width):
 //!
-//! * Weights decode per 256-value block exactly as ggml does: `d` and `dmin` are IEEE
-//!   binary16, the 8 sub-blocks of 32 values carry a 6-bit scale `sc` and minimum `m`, and
-//!   `w = (d * sc) * q - (dmin * m)` for nibble `q` (the low nibble of a byte first).
-//! * A sub-block dot uses the factored form `(d * sc) * sum(q_i * x_i) - (dmin * m) *
-//!   sum(x_i)`: each sum fills 8 independent f32 lane accumulators in index order and
-//!   reduces as `((l0+l1)+(l2+l3)) + ((l4+l5)+(l6+l7))`, so the result never depends on
-//!   how the compiler vectorizes the loops. The `sum(x_i)` tables are computed once per
-//!   matvec and shared by every row (identical values for every row, so no change).
-//! * Row results accumulate into 8 lanes keyed by the sub-block index (lane j receives
-//!   every block's sub-block j) and reduce in that same fixed order.
-//! * All arithmetic is f32; `silu(x) = x / (1 + exp(-x))`.
+//! * Weights decode per 256-value block exactly as ggml does: `d` and `dmin` are IEEE binary16. The
+//!   8 sub-blocks of 32 values carry a 6-bit scale `sc` and minimum `m`. Each weight is
+//!   `w = (d * sc) * q - (dmin * m)` for nibble `q` (low nibble of a byte first).
+//! * A sub-block dot uses the factored form `(d * sc) * sum(q_i * x_i) - (dmin * m) * sum(x_i)`.
+//!   Each sum fills 8 independent f32 lane accumulators in index order. It reduces
+//!   as `((l0+l1)+(l2+l3)) + ((l4+l5)+(l6+l7))`, so the result never depends on compiler
+//!   vectorization. The `sum(x_i)` tables are computed once per matvec and shared by every row
+//!   (identical values for every row, so no change).
+//! * Row results accumulate into 8 lanes keyed by the sub-block index (lane j receives every
+//!   block's sub-block j) and reduce in that same fixed order.
+//! * All arithmetic is f32. `silu(x) = x / (1 + exp(-x))`.
 
 /// One ggml Q4_K block in bytes: 2 f16 scales, 12 scale bytes, 128 nibble bytes.
 pub const Q4K_BLOCK_BYTES: usize = 144;
@@ -42,8 +41,8 @@ pub enum ExpertCpuError {
     },
 }
 
-/// Converts IEEE binary16 bits to `f32`, keeping subnormals; a NaN becomes quiet. Q4_K
-/// block scales are binary16 and this module uses no crates, so it decodes them itself.
+/// Converts IEEE binary16 bits to `f32`, keeping subnormals. A NaN becomes quiet. Q4_K block scales
+/// are binary16 and this module uses no crates, so it decodes them itself.
 pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exp = u32::from((bits >> 10) & 0x1f);
@@ -67,8 +66,8 @@ pub(crate) fn scale_min(j: usize, blk: &[u8; Q4K_BLOCK_BYTES]) -> (u8, u8) {
     crate::weights::gguf_dequant::scale_min_k4(j, &blk[4..16])
 }
 
-/// Sums the 8 lane accumulators as `((l0+l1)+(l2+l3)) + ((l4+l5)+(l6+l7))`; that fixed
-/// order is the module's determinism contract, so every reduction uses it.
+/// Sums the 8 lane accumulators as `((l0+l1)+(l2+l3)) + ((l4+l5)+(l6+l7))`. That fixed order is the
+/// module's determinism contract, so every reduction uses it.
 fn reduce8(l: [f32; 8]) -> f32 {
     (l[0] + l[1]) + (l[2] + l[3]) + (l[4] + l[5]) + (l[6] + l[7])
 }
@@ -95,9 +94,9 @@ fn x_sub_sums(x: &[f32], sums: &mut [f32]) {
     }
 }
 
-/// Dots one row of Q4_K blocks (an exact-length slice) with `x`: `row` is
-/// `blocks * Q4K_BLOCK_BYTES` bytes, `x` the matching `blocks * 256` activations and
-/// `sums` their precomputed sub-block sums, all re-sliced to fixed-size arrays so the
+/// Dots one row of Q4_K blocks (an exact-length slice) with `x`. `row` is
+/// `blocks * Q4K_BLOCK_BYTES` bytes, `x` is the matching `blocks * 256` activations, and `sums`
+/// holds their precomputed sub-block sums. All slices are re-sliced to fixed-size arrays so the
 /// inner loops carry no bounds checks.
 fn q4k_row_dot(row: &[u8], x: &[f32], sums: &[f32]) -> f32 {
     let (blocks, _) = row.as_chunks::<Q4K_BLOCK_BYTES>();
@@ -138,9 +137,8 @@ fn q4k_row_dot(row: &[u8], x: &[f32], sums: &[f32]) -> f32 {
     reduce8(acc)
 }
 
-/// The row loop shared by `q4k_matvec` and `expert_forward` once every length check
-/// has passed: fills the shared sub-block sums (`sums` holds `k / 32` entries) and dots
-/// every row in order.
+/// The row loop shared by `q4k_matvec` and `expert_forward` after every length check has passed.
+/// Fills the shared sub-block sums (`sums` holds `k / 32` entries) and dots every row in order.
 fn matvec_rows(w: &[u8], k: usize, x: &[f32], sums: &mut [f32], out: &mut [f32]) {
     x_sub_sums(x, sums);
     let row_bytes = (k / Q4K_BLOCK_VALUES) * Q4K_BLOCK_BYTES;
@@ -152,12 +150,11 @@ fn matvec_rows(w: &[u8], k: usize, x: &[f32], sums: &mut [f32], out: &mut [f32])
 /// Dots `rows` rows of `k` Q4_K weights with the f32 vector `x`, writing `rows` results
 /// to `out`.
 ///
-/// `w` is row-major ggml blocks, so `k` must be a positive multiple of
-/// [`Q4K_BLOCK_VALUES`] and `w` exactly `rows * k / 256 * 144` bytes; `x` must be `k` long
-/// and `out` exactly `rows` long. Every length is checked before any output byte is
-/// touched, so on error `out` is unchanged. A row range needs no separate API: pass `rows`
-/// and the matching sub-slice of `w`. The call allocates one `k / 32` f32 table for the
-/// shared sub-block sums; `expert_forward` reuses its scratch instead.
+/// `w` is row-major ggml blocks, so `k` must be a positive multiple of [`Q4K_BLOCK_VALUES`] and `w`
+/// exactly `rows * k / 256 * 144` bytes. `x` must be `k` long and `out` exactly `rows` long. Every
+/// length is checked before any output byte is touched, so on error `out` is unchanged. A row range
+/// needs no separate API: pass `rows` and the matching sub-slice of `w`. The call allocates one
+/// `k / 32` f32 table for the shared sub-block sums. `expert_forward` reuses its scratch instead.
 pub fn q4k_matvec(
     w: &[u8],
     rows: usize,
@@ -198,11 +195,10 @@ pub fn q4k_matvec(
 }
 
 /// The shape and length contract of the Q4_K x Q8 matvecs: `k` a positive multiple of
-/// [`Q4K_BLOCK_VALUES`], `rows` nonzero, `w` exactly `rows * k / 256 * 144` bytes, `out`
-/// exactly `rows` long. `label` names the matvec in the zero-rows message, and `xq` is the
-/// caller's own length error for its activation row, checked after the overflow check and
-/// before `out` and `w`. Every violation is reported before any output byte is touched, in
-/// that order.
+/// [`Q4K_BLOCK_VALUES`], `rows` nonzero, `w` exactly `rows * k / 256 * 144` bytes, and `out`
+/// exactly `rows` long. `label` names the matvec in the zero-rows message. `xq` is the caller's own
+/// length error for its activation row, checked after the overflow check and before `out` and `w`.
+/// Every violation is reported before any output byte is touched, in that order.
 #[inline]
 pub(crate) fn check_q8_matvec_shape(
     rows: usize,
@@ -243,21 +239,21 @@ pub(crate) fn check_q8_matvec_shape(
 
 /// Geometry of one routed expert: rows/columns of its three matrices.
 ///
-/// `hidden` is the model hidden size (input of gate/up, rows of down) and `inter` the
-/// per-expert intermediate size (rows of gate/up, input of down). Qwen3.6-35B-A3B uses
-/// 2048/512; both must be positive multiples of 256 so every row is whole blocks.
+/// `hidden` is the model hidden size (input of gate/up, rows of down) and `inter` the per-expert
+/// intermediate size (rows of gate/up, input of down). Qwen3.6-35B-A3B uses 2048/512. Both must be
+/// positive multiples of 256 so every row is whole blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertShape {
-    /// Model hidden size in values; also the expert output length.
+    /// Model hidden size in values. Also the expert output length.
     pub hidden: usize,
-    /// Per-expert intermediate size in values; also the gate/up row count.
+    /// Per-expert intermediate size in values. Also the gate/up row count.
     pub inter: usize,
 }
 
 /// The three raw Q4_K slices of one expert, row-major, as stored in the GGUF.
 ///
-/// Each slice is `rows * columns / 256 * 144` bytes; for the Qwen3.6 shape every slice is
-/// exactly 589,824 bytes.
+/// Each slice is `rows * columns / 256 * 144` bytes. For the Qwen3.6 shape every slice is exactly
+/// 589,824 bytes.
 pub struct ExpertSlices<'a> {
     /// Gate projection, `inter` rows over `hidden` inputs.
     pub gate: &'a [u8],
@@ -269,8 +265,8 @@ pub struct ExpertSlices<'a> {
 
 /// Reusable scratch for [`expert_forward`] so a call allocates nothing.
 ///
-/// `gate` and `up` hold the two projections, `act` holds `silu(gate) * up` (all `inter`
-/// long) and `sums` the shared activation sub-block sums; see [`x_sub_sums`].
+/// `gate` and `up` hold the two projections, `act` holds `silu(gate) * up` (all `inter` long)
+/// and `sums` the shared activation sub-block sums. See [`x_sub_sums`].
 pub struct ExpertScratch {
     gate: Vec<f32>,
     up: Vec<f32>,
@@ -336,9 +332,9 @@ impl ExpertActivation {
 
 /// Runs one expert: `out = down(silu(gate(x)) * up(x))`.
 ///
-/// Every length implied by `shape` (slices, `x`, `out`, scratch) is checked before any
-/// computation, so on error `out` is left untouched. The scratch must come from
-/// [`ExpertScratch::new`] with the same shape; with it, a call performs no allocation.
+/// Every length implied by `shape` (slices, `x`, `out`, scratch) is checked before any computation,
+/// so on error `out` is left untouched. The scratch must come from [`ExpertScratch::new`] with the
+/// same shape. With that scratch, a call performs no allocation.
 pub fn expert_forward(
     shape: ExpertShape,
     s: &ExpertSlices<'_>,

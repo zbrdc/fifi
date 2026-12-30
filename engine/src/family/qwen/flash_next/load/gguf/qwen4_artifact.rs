@@ -1,7 +1,7 @@
-//! The published Qwen4-35B-A3B Q4_K shards a probe may open, and the digest check that proves
-//! it. This adds a second, fully verified identity beside the Flash-Next pin; it never relaxes
-//! the first. Every shard the opened model reports is verified, not only the file that was
-//! named, because the largest shard holds most of the weights and the n-gram table.
+//! The published Qwen4-35B-A3B Q4_K shards a probe may open, and the digest check that proves it.
+//! This adds a second, fully checked identity beside the Flash-Next pin. It never relaxes the
+//! first. Every shard the opened model reports is checked, not only the named file. The reason is
+//! that the largest shard holds most of the weights and the n-gram table.
 //!
 //! Identity and tokenization are host concerns: nothing here needs a device, so the prompt a
 //! probe compares can be produced without building the CUDA backend.
@@ -24,8 +24,8 @@ const QWEN4_SHARDS: [(&str, &str); 3] = [
     ),
 ];
 
-/// The digest of a file read in bounded chunks: the largest shard is 28 GB, so it is never held
-/// in memory the way the single-file pin of the Flash-Next artifact is.
+/// The digest of a file read in bounded chunks. The largest shard is 28 GB. Thus the file is never
+/// held in memory the way the single-file pin of the Flash-Next artifact is.
 fn digest_file(path: &Path) -> String {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -45,8 +45,8 @@ fn digest_file(path: &Path) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Refuses any opened file that is not one of the three published shards, and any set that is
-/// not all three of them. `named` is the shard the caller asked for; it must be among them.
+/// Refuses any opened file that is not one of the three published shards, and any set that is not
+/// all three of them. `named` is the shard the caller asked for. It must be among them.
 pub(crate) fn assert_published(paths: &[PathBuf], named: &Path) {
     assert!(
         paths.iter().any(|path| path == named),
@@ -75,7 +75,7 @@ pub(crate) fn assert_published(paths: &[PathBuf], named: &Path) {
 }
 
 /// The prompt a Qwen4 probe compares is the engine's own tokenization, never a literal and never
-/// another implementation's: this writes the ids of `FIFI_QWEN4_PROMPT_TEXT` from the verified
+/// another implementation's. This writes the ids of `FIFI_QWEN4_PROMPT_TEXT` from the checked
 /// published shards, for the oracle dumper to consume.
 #[test]
 #[ignore = "requires the verified published Qwen4 shards"]

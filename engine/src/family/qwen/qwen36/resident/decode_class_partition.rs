@@ -1,34 +1,32 @@
 //! The host-side class partition of the one-token decode step: the Flint class-partition
 //! method ported to Q36, because headless xctrace runs produced zero shader rows.
 //!
-//! One ignored Mac-only real-checkpoint test, `decode_class_partition`, builds the
-//! decoder exactly like `decode_timing` and runs a TEST-ONLY REPLICA of `step.rs::run`'s
-//! layer loop that calls the same resident functions with one counter-bracketed forced
-//! evaluate at every op-class boundary. The bracket is the qualification counter pair the
-//! phase harness already uses (`MlxKernels::qualification_reset_timing` /
-//! `qualification_timing`), so a class's cost is its
+//! One ignored Mac-only real-checkpoint test, `decode_class_partition`, builds the decoder exactly
+//! like `decode_timing`. It runs a TEST-ONLY REPLICA of `step.rs::run`'s layer loop with the same
+//! resident functions. It places one counter-bracketed forced evaluate at every op-class boundary.
+//! The bracket uses the phase harness qualification counter pair
+//! (`MlxKernels::qualification_reset_timing` / `qualification_timing`). Thus a class's cost is its
 //! `evaluate_ns`/`import_ns`/`readback_ns` sums, not a host wall. The classes sum to an
-//! ATTRIBUTION, not a latency: the forced syncs serialize the graph. The empty-sync
-//! control (a bracket holding only the forced evaluate) is measured in the same process
-//! and subtracted per sync.
+//! ATTRIBUTION, not a latency. The forced syncs serialize the graph. The empty-sync control is a
+//! bracket holding only the forced evaluate. The test measures it in the same process and subtracts
+//! it per sync.
 //!
-//! The class boundaries split AROUND the compiled blocks, never inside them:
-//! `delta_block` and `moe_block` time each compiled closure as one entry, and
-//! the forced sync defeats fusion only across boundaries. The compiled
-//! blocks' production cost comes from the non-split compile A/B already
-//! banked in `decode_timing`; this run attributes the EAGER remainder and the
-//! depth scaling of every class.
+//! The class boundaries split AROUND the compiled blocks, never inside them. `delta_block`
+//! and `moe_block` time each compiled closure as one entry. The forced sync defeats fusion only
+//! across boundaries. The compiled blocks' production cost comes from the non-split compile A/B
+//! already banked in `decode_timing`. This run attributes the EAGER remainder and the depth scaling
+//! of every class.
 //!
 //! Classes: `embed`, `input_norm`, `delta_block`, `attn_qkv_proj`,
 //! `attn_core`, `attn_out_proj`, `residual`, `post_norm`, `moe_block`, `head`.
 //!
-//! Practices carried from the Flint method: 128 forwards per depth; all prefill and growth
-//! before the timed window; the FIRST depth of a fresh process is JIT-cold, so a warm-up
-//! depth pass precedes the reported ones; `evaluate_calls` is asserted against the
-//! expected per-step count; when the summed class walls exceed the plain step wall the
-//! overlap is reported, not hidden. Parity gate: the replica's greedy token chain must
-//! equal the plain `ResidentDecoder::step` (`StepMode::Generate`) chain step for step — a
-//! mismatch means the attribution is of a different computation and fails the run.
+//! Practices carried from the Flint method: 128 forwards per depth. All prefill and growth occur
+//! before the timed window. The FIRST depth of a fresh process is JIT-cold. Thus a warm-up depth
+//! pass precedes the reported passes. The test asserts `evaluate_calls` against the expected
+//! per-step count. For summed class walls above the plain step wall, the test reports the overlap
+//! instead of hiding it. Parity gate: the replica's greedy token chain must equal the plain
+//! `ResidentDecoder::step` (`StepMode::Generate`) chain step for step. A mismatch means the
+//! attribution is of a different computation and fails the run.
 //!
 //! Inputs by environment: the `Q36_*`/`DT_*` knobs of `decode_timing`
 //! (`Q36_CKPT_DIR`, `Q36_OUT_DIR`, `Q36_PROMPT_IDS`, `DT_DEPTHS`,
@@ -121,10 +119,9 @@ impl Partitioner {
             .unwrap_or_else(|| panic!("unknown class {class}"))
     }
 
-    /// Forces `outputs`' lazy graph to the device inside a counter bracket and
-    /// charges the counters to `class`. The ancestors of `outputs` were forced
-    /// by their own earlier marks, so the bracket holds this class's slice
-    /// alone; the empty-sync control (the sink bracket of `calibrate`) prices
+    /// Forces `outputs`' lazy graph to the device inside a counter bracket and charges the counters
+    /// to `class`. Earlier marks already forced the ancestors of `outputs`. Thus the bracket holds
+    /// this class's slice alone. The empty-sync control (the sink bracket of `calibrate`) prices
     /// the bare evaluate.
     fn mark(
         &mut self,
@@ -145,8 +142,8 @@ impl Partitioner {
     }
 }
 
-/// Builds the partitioner's resident sink: token 0's embedding row, imported once.
-/// Any resident tensor works as the forced-evaluate sink; this one needs no new API.
+/// Builds the partitioner's resident sink: token 0's embedding row, imported once. Any resident
+/// tensor works as the forced-evaluate sink. This one needs no new API.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(super) fn partitioner_of(decoder: &mut ResidentDecoder<'_>) -> Partitioner {
     let row = stored::read_slice(decoder.ckpt, &decoder.weights.embed, 0)
@@ -216,9 +213,9 @@ impl Partitioner {
     }
 }
 
-/// The replica of `step.rs::run` in Generate mode with one mark per class
-/// occurrence. Calls the same resident functions as the real step; the layer
-/// state handling mirrors it so the graphs are identical.
+/// The replica of `step.rs::run` in Generate mode with one mark per class occurrence. It calls the
+/// same resident functions as the real step. The layer state handling mirrors the real step so the
+/// graphs are identical.
 fn run_marked(
     decoder: &mut ResidentDecoder<'_>,
     state: &mut ResidentState,

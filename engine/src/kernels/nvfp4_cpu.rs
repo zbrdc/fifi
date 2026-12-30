@@ -1,39 +1,41 @@
 #![allow(unsafe_code)]
 //! CPU kernel for the routed experts of a NVFP4 mixture-of-experts layer (Nemotron 3.5 Super).
 //!
-//! WHAT: [`ExpertPool::routed_experts`] computes, for one latent activation row, the weighted
-//! sum of the selected experts' feed-forward blocks, `sum_e w_e * down_e(relu2(up_e(x)))`, with
-//! both projections read straight from NVFP4 bytes (`[rows, cols/2]` packed E2M1 nibbles, one
-//! E4M3FN scale byte per 16 columns, one F32 per-tensor multiplier). [`ExpertPool::routed_experts_batch`]
-//! does the same for 2..=8 rows and reads an expert shared by several rows once. The weights are
-//! borrowed `&[u8]` views (a read-only mmap of the checkpoint): nothing is copied or locked in memory.
+//! WHAT: [`ExpertPool::routed_experts`] computes, for one latent activation row, the weighted sum
+//! of the selected experts' feed-forward blocks: `sum_e w_e * down_e(relu2(up_e(x)))`. It reads
+//! both projections straight from NVFP4 bytes (`[rows, cols/2]` packed E2M1 nibbles, one E4M3FN
+//! scale byte per 16 columns, one F32 per-tensor multiplier).
+//! [`ExpertPool::routed_experts_batch`] does the same for 2..=8 rows and reads an expert shared
+//! by several rows once. The weights are borrowed `&[u8]` views (a read-only mmap of the
+//! checkpoint), so nothing is copied or locked in memory.
 //!
-//! WHY a CPU kernel: the 31 CPU-resident MoE layers stream about 68 MB each per decoded token, so
-//! the work is bound by memory bandwidth, not arithmetic. The kernel therefore spends its effort
-//! on keeping every core's load stream sequential and busy, and on dequantizing cheaply:
-//! an E2M1 code indexes a 16-entry f32 register table with one `vpermps`, the E4M3 group scale
-//! becomes an f32 through an exact f16 bit trick (no table), and activations stay f32, so the
-//! result is as accurate as the engine's host reference (no activation quantization).
+//! WHY a CPU kernel: the 31 CPU-resident MoE layers stream about 68 MB each per decoded token.
+//! Memory bandwidth bounds the work, not arithmetic. The kernel keeps every core's load stream
+//! sequential and busy, and it dequantizes cheaply. An E2M1 code indexes a 16-entry f32 register
+//! table with one `vpermps`. The E4M3 group scale becomes an f32 through an exact f16 bit trick (no
+//! table). Activations stay f32, so the result matches the engine's host reference without
+//! activation quantization.
 //!
-//! Numerics: `row = wss2 * sum_g scale_g * (sum_{i in g} e2m1_i * x_i)`. The engine reference rounds
-//! each weight and each product separately and sums strictly in column order; this kernel sums
-//! 16 lanes per group and 16 lanes across groups, which is at least as accurate (checked
-//! against an f64 reference in the tests). Results do not depend on the thread count or on how
-//! chunks were scheduled: every output element is produced by exactly one thread in a fixed order.
-//! Expert contributions are accumulated in ascending expert index, like the reference.
+//! Numerics: `row = wss2 * sum_g scale_g * (sum_{i in g} e2m1_i * x_i)`. The engine reference
+//! rounds each weight and each product separately and sums strictly in column order. This kernel
+//! sums 16 lanes per group and 16 lanes across groups. That sum is at least as accurate (checked
+//! against an f64 reference in the tests). Results do not depend on the thread count or on chunk
+//! scheduling. Exactly one thread produces each output element in a fixed order. The kernel
+//! accumulates expert contributions in ascending expert index, like the reference.
 //!
 //! Errors mirror `kernels::nvfp4::WeightBlock::matvec`: non-finite activations, negative or NaN
-//! group scales, non-finite weight scales and non-finite projections are refused. Scale bytes are
-//! checked inside the streaming pass (one running maximum), so a refusal can arrive after the
-//! work was done; `out` is unspecified after any error. The scale-product check is conservative:
-//! it refuses a matrix when `6 * max_scale * weight_scale_2` overflows f32, which the reference only
-//! does when a nibble of magnitude 6 sits in a group with that maximal scale.
+//! group scales, non-finite weight scales, and non-finite projections are refused. The streaming
+//! pass checks scale bytes with one running maximum, so a refusal can arrive after the work
+//! finishes. `out` is unspecified after any error. The scale-product check is conservative. It
+//! refuses a matrix for any `6 * max_scale * weight_scale_2` that overflows f32. The reference
+//! refuses that overflow only for a nibble of magnitude 6 in a group with that maximal scale.
 //!
-//! Threading: [`ExpertPool`] owns `threads - 1` persistent workers; the calling thread is the last
+//! Threading: [`ExpertPool`] owns `threads - 1` persistent workers. The calling thread is the last
 //! worker, so a call never pays a hand-off for its own share. A call is a single job split into
-//! chunks (an expert times a block of up-projection rows, then a block of output rows over all
-//! experts) claimed from one atomic counter, so a slow or descheduled thread only delays the
-//! chunk it holds. Idle workers wait per [`WaitPolicy`]: spin, park, or spin for a window then park.
+//! chunks. Each chunk is an expert times a block of up-projection rows, or a block of output rows
+//! over all experts. Workers claim chunks from one atomic counter, so a slow or descheduled thread
+//! only delays the chunk it holds. Idle workers wait per [`WaitPolicy`]: spin, park, or spin for a
+//! window then park.
 //!
 //! Unsafe scope: runtime-detected AVX-512 and AVX2, opt-in Arm NEON, the raw-pointer worker
 //! hand-off, and aligned scratch buffers. Each block carries a SAFETY argument. The
@@ -52,13 +54,13 @@ use std::arch::x86_64::*;
 
 /// Elements sharing one E4M3FN scale byte.
 pub const GROUP_SIZE: usize = 16;
-/// Most activation rows one call may carry (speculative verify).
+/// Most activation rows one call may carry (speculative check).
 pub const MAX_BATCH_ROWS: usize = 8;
 /// Elements per permuted-layout block: two groups.
 const BLOCK: usize = 2 * GROUP_SIZE;
 /// Largest E4M3FN code that is a finite nonnegative scale (0x7f is NaN, 0x80.. are negative).
 const MAX_VALID_SCALE_CODE: u8 = 0x7e;
-/// Activation rows one micro-kernel pass handles; a larger batch runs several passes.
+/// Activation rows one micro-kernel pass handles. A larger batch runs several passes.
 const PASS_ROWS: usize = 4;
 /// Output rows of the up projection per chunk. A multiple of [`BLOCK`], so chunks write disjoint
 /// whole blocks of the permuted intermediate vector (no false sharing).
@@ -101,8 +103,8 @@ fn weights_err(message: impl Into<String>) -> Nvfp4CpuError {
     Nvfp4CpuError::Weights(message.into())
 }
 
-/// One row-major NVFP4 matrix borrowed from the checkpoint mapping: `rows` x `cols`, packed two
-/// E2M1 codes per byte (even column in the low nibble), one E4M3FN scale byte per 16 columns.
+/// One row-major NVFP4 matrix borrowed from the checkpoint mapping (`rows` x `cols`). It packs two
+/// E2M1 codes per byte (even column in the low nibble), with one E4M3FN scale byte per 16 columns.
 #[derive(Clone, Copy, Debug)]
 pub struct Nvfp4Matrix<'a> {
     packed: &'a [u8],
@@ -164,14 +166,14 @@ impl<'a> Nvfp4Matrix<'a> {
     }
 
     /// Single-threaded `y = W x` with the same contract as `WeightBlock::matvec` of the host
-    /// reference (natural-order `x`, finite activations, valid scales). The expert kernels use
-    /// the same row dots; this entry point serves tests and small dense uses.
+    /// reference (natural-order `x`, finite activations, valid scales). The expert kernels use the
+    /// same row dots. This entry point serves tests and small dense uses.
     pub fn matvec(&self, isa: Isa, x: &[f32], y: &mut [f32]) -> Result<(), Nvfp4CpuError> {
         self.matvec_activation(isa, &Activation::new(x)?, y)
     }
 
-    /// [`Self::matvec`] for an activation already validated and permuted, so one row can be
-    /// applied to many matrices without repeating that work.
+    /// [`Self::matvec`] for an activation already checked and permuted, so one row can be applied
+    /// to many matrices without repeating that work.
     pub fn matvec_activation(
         &self,
         isa: Isa,
@@ -225,7 +227,7 @@ pub struct ExpertView<'a> {
     pub down: Nvfp4Matrix<'a>,
 }
 
-/// All routed experts of one MoE layer, indexed by expert id, with the geometry validated once.
+/// All routed experts of one MoE layer, indexed by expert id, with the geometry checked once.
 pub struct LayerExperts<'a> {
     views: Vec<ExpertView<'a>>,
     latent: usize,
@@ -258,7 +260,7 @@ impl<'a> LayerExperts<'a> {
         self.views.len()
     }
 
-    /// The projections of expert `index` (panics when out of range, like slice indexing).
+    /// The projections of expert `index` (panics out of range, like slice indexing).
     pub fn view(&self, index: usize) -> ExpertView<'a> {
         self.views[index]
     }
@@ -285,7 +287,8 @@ pub struct ExpertPick {
     pub weight: f32,
 }
 
-/// An activation row validated (finite) and stored in the kernels' permuted, cache-line-aligned layout.
+/// An activation row checked as finite and stored in the kernels' permuted,
+/// cache-line-aligned layout.
 pub struct Activation {
     data: AlignedBuf,
 }
@@ -365,7 +368,7 @@ impl Isa {
 
 // E4M3FN and E2M1 tables (scalar path and scale validation)
 
-/// E2M1 magnitudes for codes 0..8; bit 3 of a code is the sign.
+/// E2M1 magnitudes for codes 0..8. Bit 3 of a code is the sign.
 const E2M1: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
@@ -440,7 +443,7 @@ fn permute_row(src: &[f32], dst: &mut [f32]) {
 /// One result row: lane `n` is the dot with activation vector `n` of the pass.
 type RowResult = [f32; PASS_ROWS];
 
-/// Dots `rows` of `m` against `NX` permuted activation vectors; `res[i][n]` is row `rows.start+i`
+/// Dots `rows` of `m` against `NX` permuted activation vectors. `res[i][n]` is row `rows.start+i`
 /// dotted with vector `n`, scaled by every group scale and the weight multiplier. Folds the largest
 /// scale code it read into `max_code`. `res` may be longer than `rows`.
 fn dot_rows<const NX: usize>(
@@ -549,9 +552,9 @@ fn group_offsets(k: usize, g: usize) -> (usize, usize) {
 mod avx512 {
     use super::*;
 
-    /// Scale codes of 16 groups to f32 divided by 256: the byte `0eeeemmm` placed at bits 7..13 of an
-    /// f16 is the E4M3FN value / 256 exactly (bias 15 vs 7 gives 2^-8, subnormals line up too).
-    /// Codes above 0x7e are caught by the caller's running maximum, not here.
+    /// Converts scale codes of 16 groups to f32 divided by 256. The byte `0eeeemmm` placed at bits
+    /// 7..13 of an f16 is the E4M3FN value / 256 exactly. Bias 15 vs 7 gives 2^-8, and subnormals
+    /// line up too. The caller's running maximum catches codes above 0x7e, not this function.
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
     #[inline]
     fn scales_div256(codes: __m128i) -> __m512 {
@@ -749,8 +752,9 @@ mod avx2 {
         _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
     }
 
-    /// Row-by-row AVX2 dot, see [`super::dot_rows`]: one 16-element group per step, the 16-entry
-    /// code table split into a positive and a negative 8-entry `vpermps` selected by the sign bit.
+    /// Row-by-row AVX2 dot, see [`super::dot_rows`], stepping one 16-element group at a time. It
+    /// splits the 16-entry code table into a positive and a negative 8-entry `vpermps`, selected by
+    /// the sign bit.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) fn dot_rows<const NX: usize>(
         m: &Nvfp4Matrix<'_>,
@@ -872,8 +876,8 @@ struct Work {
     max_down: AtomicU32,
 }
 
-/// Everything the chunks of one call read and write. Lives on the calling thread's stack; workers
-/// reach it through the type-erased pointer of [`JobCore`] only while the call is waiting.
+/// Everything the chunks of one call read and write. It lives on the calling thread's stack.
+/// Workers reach it through the type-erased pointer of [`JobCore`] only while the call is waiting.
 struct Ctx<'a> {
     isa: Isa,
     layer: &'a LayerExperts<'a>,
@@ -998,8 +1002,8 @@ impl Ctx<'_> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitPolicy {
-    /// Busy-wait forever (yielding the CPU now and then). Fastest wake-up, burns a core when idle,
-    /// and degrades badly when the host is oversubscribed.
+    /// Busy-wait forever (yielding the CPU now and then). This gives the fastest wake-up, burns an
+    /// idle core, and degrades badly on an oversubscribed host.
     Spin,
     /// Block on a condition variable at once. Each call pays the scheduler's wake-up latency.
     Park,
@@ -1013,10 +1017,10 @@ pub struct PoolConfig {
     /// Threads that compute a call, the calling thread included (`threads - 1` are spawned).
     pub threads: usize,
     pub wait: WaitPolicy,
-    /// Force an instruction set; `None` picks the best supported one.
+    /// Force an instruction set. `None` picks the best supported one.
     pub isa: Option<Isa>,
     /// Called once on each spawned worker, with its index in `1..threads`, before it takes work.
-    /// The engine can pin the thread to a core here; the module itself needs no OS binding.
+    /// The engine can pin the thread to a core here. The module itself needs no OS binding.
     pub on_worker_start: Option<fn(usize)>,
 }
 
@@ -1142,9 +1146,11 @@ impl Shared {
         }
     }
 
-    /// Busy-waits for a new epoch up to the policy's window; true when one arrived. The wait yields
-    /// the CPU now and then, so spinning workers cannot starve the calling thread (or any other
-    /// runnable thread) when threads outnumber the cores available to the pool.
+    /// Busy-waits for a new epoch up to the policy's window. It returns true for an arriving epoch,
+    /// and false for no window or on timeout. The wait yields the CPU now and then. Thus spinning
+    /// workers cannot starve the
+    /// calling thread (or any other runnable thread) on a pool with more threads
+    /// than available cores.
     fn spin_for_epoch(&self, seen: u64) -> bool {
         let Some(window) = self.spin_window() else {
             return false;
@@ -1202,7 +1208,7 @@ struct Scratch {
 
 /// A persistent set of worker threads plus the scratch buffers of the call in flight.
 ///
-/// The pool is `Sync`; concurrent calls serialize on the scratch lock. Dropping it joins the
+/// The pool is `Sync`. Concurrent calls serialize on the scratch lock. Dropping it joins the
 /// workers. It holds no reference to any weight view between calls.
 pub struct ExpertPool {
     shared: Arc<Shared>,
@@ -1298,8 +1304,8 @@ impl ExpertPool {
         self.routed_experts_batch(layer, x, &[picks], out)
     }
 
-    /// 1..=[`MAX_BATCH_ROWS`] rows; row `t` of `xs`/`out` (each `latent` wide) uses `picks[t]`.
-    /// An expert chosen by several rows is read from memory once.
+    /// 1..=[`MAX_BATCH_ROWS`] rows. Row `t` of `xs`/`out` (each `latent` wide) uses `picks[t]`. An
+    /// expert chosen by several rows is read from memory once.
     pub fn routed_experts_batch<P: AsRef<[ExpertPick]>>(
         &self,
         layer: &LayerExperts<'_>,
@@ -1382,7 +1388,7 @@ impl Drop for ExpertPool {
     }
 }
 
-/// Validates the picks and fills `scratch.works`: one entry per distinct expert, ascending.
+/// Checks the picks and fills `scratch.works`: one entry per distinct expert, ascending.
 fn plan<P: AsRef<[ExpertPick]>>(
     layer: &LayerExperts<'_>,
     picks: &[P],

@@ -2,15 +2,15 @@
 //! Persistent generic closure worker pool for CPU kernels.
 //!
 //! WHAT: [`CpuPool::run`] executes `chunks` independent calls of one closure, `f(0)` to
-//! `f(chunks - 1)`, across the calling thread and `threads - 1` persistent workers, and returns
-//! when the last one finished. Chunks are claimed from one atomic counter, so a descheduled
+//! `f(chunks - 1)`, across the calling thread and `threads - 1` persistent workers. It returns
+//! after the last call finishes. Chunks are claimed from one atomic counter, so a descheduled
 //! worker only delays the chunk it holds.
 //!
-//! WHY a pool of its own: CPU kernels and attention passes run short fine-grained chunks where a
-//! call cannot pay thread spawn overhead, so hand-off spins briefly on an epoch counter. The NVFP4
-//! expert pool in `nvfp4_cpu` uses the same wake-up design, but its job record carries that
-//! kernel's two-phase chunk schedule; this pool dispatches a plain closure. Idle workers wait per
-//! the shared [`WaitPolicy`].
+//! WHY a pool of its own: CPU kernels and attention passes run short fine-grained chunks. In those
+//! chunks, a call cannot pay thread spawn overhead, so hand-off spins briefly on an epoch counter.
+//! The NVFP4 expert pool in `nvfp4_cpu` uses the same wake-up design. Its job record carries
+//! that kernel's two-phase chunk schedule. By contrast, this pool dispatches a plain closure.
+//! Idle workers wait per the shared [`WaitPolicy`].
 //!
 //! Unsafe scope: one lifetime-erased closure pointer. `run` does not return before every claimed
 //! chunk finished, so the pointee outlives every dereference. Confined to this file by the
@@ -104,8 +104,8 @@ impl Shared {
         }
     }
 
-    /// Busy-waits for a new epoch within the policy window. The spin yields the CPU now and
-    /// then, so workers cannot starve the caller when threads outnumber the available cores.
+    /// Busy-waits for a new epoch within the policy window. The spin yields the CPU now and then,
+    /// so workers cannot starve the caller for thread counts above the available cores.
     fn spin_for_epoch(&self, seen: u64) {
         let Some(window) = self.spin_window() else {
             return;
@@ -150,7 +150,7 @@ fn worker_main(shared: Arc<Shared>) {
     }
 }
 
-/// A persistent set of worker threads; dropping it joins them.
+/// A persistent set of worker threads. Dropping it joins them.
 pub struct CpuPool {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
@@ -202,8 +202,8 @@ impl CpuPool {
         self.threads
     }
 
-    /// Runs `f(0..chunks)` across the pool and returns when all chunks finished. Chunks must
-    /// write disjoint memory. A panic inside a chunk is re-raised here after the others finish.
+    /// Runs `f(0..chunks)` across the pool and returns after all chunks finish. Chunks must write
+    /// disjoint memory. A panic inside a chunk is re-raised here after the others finish.
     pub fn run<F: Fn(usize) + Sync>(&self, chunks: usize, f: F) {
         if chunks == 0 {
             return;

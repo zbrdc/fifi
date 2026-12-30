@@ -103,8 +103,8 @@ pub(super) fn tsv_columns(top_k: usize) -> String {
 }
 
 impl RouteRow {
-    /// The `trace.tsv` line: prompt, mode, position, layer, the ids in rank order, the raw
-    /// probabilities of the ids, and the gates, each value with 9 significant digits.
+    /// The `trace.tsv` line holds prompt, mode, position, layer, the ids in rank order, their raw
+    /// probabilities, and the gates. Each value has 9 significant digits.
     pub(super) fn tsv(&self) -> Result<String, String> {
         let mut fields = vec![
             self.step.prompt.to_string(),
@@ -125,9 +125,10 @@ impl RouteRow {
     }
 }
 
-/// The checks of one step's rows: one row per layer in layer order, all of `step`; each row has
-/// `top_k` distinct ids below the expert count, finite probabilities, the exact selection of
-/// `moe::select` on its own probabilities, and gates that sum to 1 when the selection renormalizes.
+/// The checks of one step's rows: one row per layer in layer order, all of `step`. Each row has
+/// `top_k` distinct ids below the expert count and finite probabilities. Each row has the exact
+/// selection of `moe::select` on its own probabilities. For a renormalizing selection, the gates
+/// sum to 1.
 pub(super) fn check_step(
     rows: &[RouteRow],
     shape: &MoeShape,
@@ -436,10 +437,10 @@ mod native {
     const LAYER0_ROUTER: &str = "language_model.model.layers.0.mlp.gate.weight";
     const LAYER1_ROUTER: &str = "language_model.model.layers.1.mlp.gate.weight";
 
-    /// The fixture with two known routers `[4, 64]`. Layer 0: rows 0 and 1 are zero, row 2 is all
-    /// ones, and row 3 is all minus ones, so the logits are `[0, 0, s, -s]` for an input sum `s`
-    /// and the selection is experts 2 and 0 (`s > 0`) or 3 and 0 (`s < 0`). Layer 1: all zero, so
-    /// the probabilities are uniform and the selection is experts 0 and 1 with gates 0.5.
+    /// The fixture with two known routers `[4, 64]`. In layer 0, rows 0 and 1 are zero, row 2 is
+    /// all ones, and row 3 is all minus ones. Thus the logits are `[0, 0, s, -s]` for an input sum
+    /// `s`. The selection is experts 2 and 0 (`s > 0`) or 3 and 0 (`s < 0`). In layer 1, all rows
+    /// are zero, so the probabilities are uniform. The selection is experts 0 and 1 with gates 0.5.
     fn trace_entries() -> Vec<Entry> {
         let mut out = tensors();
         for (name, _, _, bytes) in &mut out {

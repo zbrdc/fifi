@@ -8,9 +8,9 @@
 //!    `[anchor, mask_token * (block_size - 1)]` (parallel mask-suffix mode) or single-token shallow
 //!    early-exit (zero-adapter feasibility mode).
 //! 2. **Deep prefix KV cache reuse**: mapping every shallow visit to its corresponding final-pass
-//!    full-depth KV/state slot (`ShallowPassPlan::deep_prefix_slots`) so the shallow drafter reads
-//!    full-depth prefix context without maintaining duplicate caches or mutating committed prefix
-//!    state.
+//!    full-depth KV/state slot (`ShallowPassPlan::deep_prefix_slots`). Thus the shallow drafter
+//!    reads full-depth prefix context without maintaining duplicate caches or mutating committed
+//!    prefix state.
 //! 3. **Optional low-rank adapters (LoRA)**: applying lightweight drafting-only adapters
 //!    (`y += (alpha / rank) * B * (A * x)`) during shallow drafting while leaving full-depth
 //!    verification weights untouched.
@@ -124,9 +124,10 @@ impl LoopedTopology {
         self.shallow_plan_with(shallow_passes, KvSlotAlignment::DeepFinalPass)
     }
 
-    /// Builds a shallow draft schedule with pass-aligned core KV slots (`0..prelude + p*core`) and
-    /// full-depth coda KV slots (`full_coda_start..full_visits`), matching looped architectures
-    /// that keep one distinct KV slot per pass-visit and cross-pass message banks (e.g. Inkling 2).
+    /// Builds a shallow draft schedule with pass-aligned core KV slots (`0..prelude + p*core`)
+    /// and full-depth coda KV slots (`full_coda_start..full_visits`). This matches looped
+    /// architectures that keep one distinct KV slot per pass-visit and cross-pass message banks
+    /// (e.g. Inkling 2).
     pub(crate) fn shallow_plan_pass_aligned(
         &self,
         shallow_passes: usize,
@@ -404,7 +405,7 @@ pub(crate) struct FloodgatesConfig {
     pub(crate) max_passes: usize,
     /// Number of parallel draft tokens proposed per round (`block_size - 1`).
     pub(crate) draft_tokens: usize,
-    /// Optional mask token id appended for parallel mask-suffix drafting; `None` selects
+    /// Optional mask token id appended for parallel mask-suffix drafting. `None` selects
     /// single-step zero-adapter shallow early-exit mode.
     pub(crate) mask_token_id: Option<u32>,
     /// Enable elastic pass-count adjustment between `min_passes..=max_passes`.
@@ -516,9 +517,9 @@ impl ElasticPassController {
 /// positions `< prefix_len` from `plan.deep_prefix_slots` and never mutating committed target
 /// KV/recurrent state.
 pub(crate) trait ShallowLoopDraft {
-    /// Runs one shallow-loop pass over `inputs` (`[anchor]` for early-exit or
-    /// `[anchor, mask * k]` for parallel mask-suffix) using `plan` and optional `lora`, returning
-    /// draft token ids (one per position to propose, up to `room`) and optional per-token scores.
+    /// Runs one shallow-loop pass over `inputs` (`[anchor]` for early-exit or `[anchor, mask * k]`
+    /// for parallel mask-suffix) using `plan` and optional `lora`. Returns draft token ids (one per
+    /// position to propose, up to `room`) and optional per-token scores.
     fn draft_shallow(
         &mut self,
         inputs: &[u32],

@@ -1,72 +1,70 @@
 //! The tool-forward diagnostic: the next-token distribution of the 922-token tool prompt on
 //! the product `activation_dtype` setting, with the format-token gate.
 //!
-//! The mlx-lm 0.31.0 reference on the same int4 weights gives P("\\n") = 0.999555 after the 919
-//! prompt ids of `IDS_FILE` plus the 3 suffix ids of `"</think>\\n\\n<tool_call>"` (922 ids), but
-//! the served engine gave "\\n" 0.418 and "=read" 0.370. Prompt
-//! rendering and the sampler are cleared, so the number is a property of the forward path. This
-//! test measures the serve path itself on the real checkpoint, one mode per fresh session (each
-//! mode resets the same loaded decoder, as the engine worker resets the session between jobs):
+//! The mlx-lm 0.31.0 reference on the same int4 weights gives P("\\n") = 0.999555. The prompt is
+//! the 919 prompt ids of `IDS_FILE` plus the 3 suffix ids of `"</think>\\n\\n<tool_call>"` (922
+//! ids). By contrast, the served engine gave "\\n" 0.418 and "=read" 0.370. Prompt rendering
+//! and the sampler are cleared, so the number is a property of the forward path. This test
+//! measures the serve path itself on the real checkpoint, one mode per fresh session. Each mode
+//! resets the same loaded decoder, as the engine worker resets the session between jobs:
 //!
-//! - M1 `m1_serving_path`: the serving path as the executor plans it for the activation of the
-//!   run (`Q36Executor::plan_prefill` on the shipped config
-//!   `engine/config/qwen36-mac-studio-36gb.json`: `prefill_budget_bytes` 32,212,254,720,
-//!   `prefill_session_reserve_bytes` 8,286,699,520, `cache_limit_bytes` 4,294,967,296), then
-//!   the final decode step in `StepMode::Logits`. The largest chunk is NOT a copied constant:
-//!   `serve_chunk_setting` below reads it through the same `Q36Settings` path the server uses,
-//!   so it follows the `prefill_chunk` member of the config and otherwise
-//!   `DEFAULT_PREFILL_CHUNK`/`BF16_DEFAULT_PREFILL_CHUNK` of `settings.rs` (256 for both
-//!   activations today). The chunk path is dtype aware (`chunked_prefill_allowed` holds for F32
-//!   and BF16), so a bf16 run plans and runs the same chunks as an f32 run; only a budget that
-//!   keeps every chunk out leaves the serving path token by token with the `NO_BUDGET_PIECE`
-//!   piece.
+//! - M1 `m1_serving_path`: the serving path as the executor plans it for the run activation, then
+//!   the final decode step in `StepMode::Logits`. The plan calls `Q36Executor::plan_prefill` on
+//!   `engine/config/qwen36-mac-studio-36gb.json`. That shipped config sets `prefill_budget_bytes`
+//!   32,212,254,720, `prefill_session_reserve_bytes` 8,286,699,520, and `cache_limit_bytes`
+//!   4,294,967,296. The largest chunk is NOT a copied constant. `serve_chunk_setting` below reads
+//!   it through the same `Q36Settings` path the server uses. Thus it follows the `prefill_chunk`
+//!   member of the config. Otherwise it uses `DEFAULT_PREFILL_CHUNK`/`BF16_DEFAULT_PREFILL_CHUNK`
+//!   of `settings.rs` (256 for both activations today). The chunk path is dtype aware
+//!   (`chunked_prefill_allowed` holds for F32 and BF16). Thus a bf16 run plans and runs the same
+//!   chunks as an f32 run. Only a budget that keeps every chunk out leaves the serving path token
+//!   by token with the `NO_BUDGET_PIECE` piece.
 //! - M2 `m2_chunk_16`: the same with a largest chunk of 16, in both activations.
-//! - M3 `m3_token_by_token`: no chunked prefill (no planned chunk): every prompt token is a
+//! - M3 `m3_token_by_token`: no chunked prefill (no planned chunk). Every prompt token is a
 //!   one-token step through the resident decode path, as the engine runs without a prefill budget.
 //! - M4 `m4_host_reference`: the host forward of the crate, only with `Q36_HOST_REF=1`.
-//!   `Q36_HOST_REF` accepts unset, 0, or 1 (an earlier defect rejected a set `0`).
-//!   It is skipped by default: 922 CPU forward steps are not known to finish in reasonable time
-//!   on the Mac.
+//!   `Q36_HOST_REF` accepts unset, 0, or 1 (an earlier defect rejected a set `0`). The test skips
+//!   it by default: 922 CPU forward steps are not known to finish in reasonable time on the Mac.
 //! - M5 (chunk 256 with the custom gated delta kernel disabled) does not exist: no switch in the
-//!   crate disables that kernel. `resident/delta.rs` (the decode step) and
-//!   `resident/prefill/delta.rs` (the prefill chunk) call `MlxKernels::gated_delta`
-//!   unconditionally, so the fallback cannot be selected.
+//!   crate disables that kernel. `resident/delta.rs` (the decode step)
+//!   and `resident/prefill/delta.rs` (the prefill chunk) call `MlxKernels::gated_delta`
+//!   unconditionally, so nothing can select the fallback.
 //!
-//! The modes differ only by the chunk setting: each loads one checkpoint the way the server does
-//! (`real::open` plus `HostWeights::load`, `MlxKernels::set_cache_limit`, the product constructor
-//! of `scale_knob::new_decoder`, and the session cap that `Q36Executor::from_parts` sets) and ends
-//! with one `StepMode::Logits` step over the pending token. The step side of `Q36Executor` is
-//! private to `resident::executor`, so the harness mirrors `Q36Step::feed`, `feed_rows`, and
-//! `logits` line for line and drives the real `DecodeSession` with the worker's piece split
-//! (`sched/worker.rs::start` resets the session, `prefill_chunks` feeds pieces of the planned
-//! chunk, and `decode` runs the logits step of the pending token).
+//! The modes differ only by the chunk setting. Each mode loads one checkpoint the way the server
+//! does. It runs `real::open` plus `HostWeights::load`, `MlxKernels::set_cache_limit`, the product
+//! constructor of `scale_knob::new_decoder`, and the session cap from `Q36Executor::from_parts`.
+//! Each mode ends with one `StepMode::Logits` step over the pending token. The step side of
+//! `Q36Executor` is private to `resident::executor`. Thus the harness mirrors `Q36Step::feed`,
+//! `feed_rows`, and `logits` line for line. It drives the real `DecodeSession` with the worker's
+//! piece split. `sched/worker.rs::start` resets the session, `prefill_chunks` feeds pieces of the
+//! planned chunk, and `decode` runs the logits step of the pending token.
 //!
-//! The activation comes from `Q36_ACTIVATION` through the product constructor: `bf16` keeps the
-//! stored BF16 scales and the converted norms, `f32` keeps F32 scales. The variable is
-//! REQUIRED here, in the bank run below, and in `decode_timing` — one rule for the whole chain:
-//! an unset run panics before the load with a message that names the variable and its two
-//! accepted values, `bf16` and `f32`. The F32 control must equal the recorded results: "\\n"
-//! 0.418 (m1, chunk 256), 0.490 (m2, chunk 16), 0.490 (m3, token by token); a bf16 run plans the
-//! same chunks today (the serving chunk 256 in m1, 16 in m2) and its rows are read from the
-//! report.
+//! The activation comes from `Q36_ACTIVATION` through the product constructor. `bf16` keeps the
+//! stored BF16 scales and the converted norms, and `f32` keeps F32 scales. The variable is REQUIRED
+//! here, in the bank run below, and in `decode_timing`, as one rule for the whole chain. An unset
+//! run panics before the load with a message naming the variable and its two accepted values,
+//! `bf16` and `f32`. The F32 control must equal the recorded results: "\\n" 0.418 (m1, chunk 256),
+//! 0.490 (m2, chunk 16), and 0.490 (m3, token by token). A bf16 run plans the same chunks today
+//! (the serving chunk 256 in m1, 16 in m2), and the report supplies its rows.
 //!
-//! Output in `Q36_OUT_DIR` (which must not exist yet): `report.json` and `logits-<mode>.f32`, the
-//! full next-token row of each resident mode as little-endian f32. The report holds, per mode, the
-//! top 20 ids with decoded strings, temperature-1.0 probabilities, and raw logits, the probability
-//! of the format token (`FORMAT_TOKEN_ID`, the parameter of the gate, default 198: the token id
-//! after the 922-token prompt), the difference against the raw logits of `REF_JSON` where the
-//! reference lists the id, the max absolute difference and the cosine of the full row against the
-//! M3 row, the elapsed seconds, `fed_row_runs` — the row counts each call fed, in order, the
-//! output of `within_mode::run_pieces` (the pending-token shift of `DecodeSession::prefill`, the
-//! chunk split of a long run, and the final one-token logits step included; the counts sum to
-//! the prompt length) — and, for the chunk-shaped modes, `requested_chunk` and
-//! `effective_chunk` (the planner admits the largest candidate of at most the request, so
-//! `x_chunk_100` runs 64) with `fallback: "token_by_token"` when the plan admits none.
+//! Output goes to `Q36_OUT_DIR`, which must not exist yet. The outputs are `report.json`
+//! and `logits-<mode>.f32`, the full next-token row of each resident mode as little-endian f32.
+//! For each mode, the report holds the top 20 ids with decoded strings, temperature-1.0
+//! probabilities, and raw logits. It also holds the probability of the format token
+//! (`FORMAT_TOKEN_ID`, the gate parameter, default 198: the token id after the 922-token prompt).
+//! It holds the difference against the raw logits of `REF_JSON` where the reference lists the id.
+//! It holds the max absolute difference and cosine of the full row against the M3 row, plus the
+//! elapsed seconds. It holds
+//! `fed_row_runs`, the row counts each call fed in order, from `within_mode::run_pieces`. Those
+//! counts include the pending-token shift of `DecodeSession::prefill`, the chunk split of a long
+//! run, and the final one-token logits step. The counts sum to the prompt length. For the
+//! chunk-shaped modes, the report holds `requested_chunk` and `effective_chunk`. The planner admits
+//! the largest candidate of at most the request, so `x_chunk_100` runs 64. With no admitted
+//! candidate, the report records `fallback: "token_by_token"`.
 //!
-//! With `Q36_FORMAT_GATE=<probability>` the test asserts, as its last step, that the serving mode
-//! (M1) gives P(format token) at or above the gate, panicking with the numbers otherwise. The
-//! panic marks the shared native owner failed, so run this test in its own process with
-//! `--exact`.
+//! With `Q36_FORMAT_GATE=<probability>`, the test asserts as its last step that the serving mode
+//! (M1) gives P(format token) at or above the gate. Otherwise it panics with the numbers. The panic
+//! marks the shared native owner failed, so run this test in its own process with `--exact`.
 //!
 //! ```text
 //! Q36_CKPT_DIR=<CKPT_DIR> \
@@ -80,8 +78,8 @@
 //!   family::qwen::qwen36::resident::tool_forward -- --ignored --nocapture
 //! ```
 //!
-//! The bf16 gate run is the same command with a fresh `Q36_OUT_DIR`, `Q36_ACTIVATION=bf16`, and
-//! `Q36_FORMAT_GATE=0.95`; the f32 control run above sets no gate:
+//! The bf16 gate run is the same command with a fresh `Q36_OUT_DIR`, `Q36_ACTIVATION=bf16`,
+//! and `Q36_FORMAT_GATE=0.95`. The f32 control run above sets no gate:
 //!
 //! ```text
 //! Q36_CKPT_DIR=<CKPT_DIR> \
@@ -96,36 +94,35 @@
 //!   family::qwen::qwen36::resident::tool_forward -- --ignored --exact --nocapture
 //! ```
 //!
-//! The ids of `IDS_FILE` come from the field `ids` (the fifi render dump), and the 3 suffix ids
-//! come from the field `suffix_ids` of `REF_JSON`; the lengths are checked against `prompt_tokens`
+//! The ids of `IDS_FILE` come from the field `ids` (the fifi render dump). The 3 suffix ids come
+//! from the field `suffix_ids` of `REF_JSON`. The loader checks the lengths against `prompt_tokens`
 //! and `total_tokens` of `REF_JSON`.
 //!
-//! The second ignored test, `bank_format_token_by_config`, runs the same
-//! measurement over a BANK of prompts instead of the one 922-token prompt: it reads
-//! `Q36_BANK_FILE`, a JSON bank file of rendered prompts (one `ids` list per prompt, built
-//! outside this repository) with the schema
-//! `{"prompts": [{"ids": [<token ids>], "source": "<file name>", "index": <number>}, ...]}`
-//! — every `ids` list ends with the 3 suffix ids 248069, 271, 248058 — and runs every
-//! configuration of `Q36_BANK_CONFIGS` (a comma list of `steps`, `chunkN`, `tailN`; the default
-//! `steps,chunk256,chunk64,tail8,tail20,tail40,tail60,tail100,tail150,tail300`) on every prompt
-//! from a fresh session, writing `bank-fifi.json` into `Q36_OUT_DIR` (created after every
-//! input is validated, right before the load): per prompt and config the probability of the
-//! format token 198 at temperature 1,
-//! the top-1 id and whether it IS the format token, the format-token logit, the seconds, and the
-//! `fed_row_runs` of the config. `steps` feeds every prompt token as its own one-token step;
-//! `chunkN` runs the serving prefill with the chunk the planner admits for N (the largest
-//! candidate of at most N); `tailT` feeds the first N - T ids in head chunks of the serving
-//! chunk plus the last T ids as one piece. `within_mode::run_pieces` is the authority for the
-//! rows each config feeds: the pending-token shift of `DecodeSession::prefill` (the first head
-//! chunk feeds 255 rows at a 256 chunk, then 256, 256, ...), the split of a fed run at the
-//! chunk (a tail longer than the serving chunk is NOT one call: `tail300` at chunk 256 feeds
-//! 256 + 44 rows), and the final one-token logits step of the last pending id. Every chunk row
-//! records `requested_chunk` and `effective_chunk` (null when none is admitted) with
-//! `fallback: "token_by_token"` when the plan admits none; a tail at least as long as the
-//! prompt, or any chunk or tail config when the plan admits no serving chunk at all, is skipped
-//! and recorded as `null`. The checkpoint loads once (`Q36_CKPT_DIR`), the activation dtype
-//! comes from `Q36_ACTIVATION` as above, and the per-prompt state frees before the next prompt.
-//! The exact Mac commands:
+//! The second ignored test, `bank_format_token_by_config`, runs the same measurement over a BANK of
+//! prompts instead of the one 922-token prompt. It reads `Q36_BANK_FILE`, a JSON bank file of
+//! rendered prompts (one `ids` list per prompt, built outside this repository). The schema is
+//! `{"prompts": [{"ids": [<token ids>], "source": "<file name>", "index": <number>}, ...]}`. Every
+//! `ids` list ends with the 3 suffix ids 248069, 271, 248058. The test runs every configuration of
+//! `Q36_BANK_CONFIGS` on every prompt from a fresh session. That variable is a comma list of
+//! `steps`, `chunkN`, and `tailN`. Its default is
+//! `steps,chunk256,chunk64,tail8,tail20,tail40,tail60,tail100,tail150,tail300`. The test writes
+//! `bank-fifi.json` into `Q36_OUT_DIR`, created after checking every input and right before the
+//! load. For each prompt and config, the row holds the probability of the format token 198 at
+//! temperature 1. It also holds the top-1 id and whether it IS the format token, the format-token
+//! logit, the seconds, and the `fed_row_runs` of the config. `steps` feeds every prompt token
+//! as its own one-token step. `chunkN` runs the serving prefill with the chunk the planner admits
+//! for N (the largest candidate of at most N). `tailT` feeds the first N - T ids in head chunks of
+//! the serving chunk plus the last T ids as one piece. `within_mode::run_pieces` is the authority
+//! for the rows each config feeds. First comes the pending-token shift of `DecodeSession::prefill`:
+//! the first head chunk feeds 255 rows at a 256 chunk, then 256, 256, ... Second comes the split of
+//! a fed run at the chunk. A tail longer than the serving chunk is NOT one call: `tail300` at chunk
+//! 256 feeds 256 + 44 rows. Third comes the final one-token logits step of the last pending id.
+//! Every chunk row records `requested_chunk` and `effective_chunk` (null for no admitted chunk).
+//! For a plan that admits no chunk, the row sets `fallback: "token_by_token"`. The test skips a
+//! tail at least as long as the prompt. With no serving chunk admitted, it skips any chunk or tail
+//! config. Each skipped config gets `null`. The checkpoint loads once (`Q36_CKPT_DIR`), the
+//! activation dtype comes from `Q36_ACTIVATION` as above, and the per-prompt state frees before the
+//! next prompt. The exact Mac commands:
 //!
 //! ```text
 //! Q36_CKPT_DIR=<CKPT_DIR> \
@@ -200,14 +197,13 @@ const TOP_K: usize = 20;
 /// The ids of the whole tool prompt of the finding: 919 render ids plus the 3 suffix ids.
 /// Shared with `decode_timing`.
 pub(super) const TOTAL_IDS: usize = 922;
-/// The format token of the finding: the token id 198 after the 922-token
-/// tool prompt. The parameter of the `format_token` report rows and of the `Q36_FORMAT_GATE`
-/// assert; the default is the captured id and every gate asserts on it. Shared with
-/// `long_context`.
+/// The format token of the finding: the token id 198 after the 922-token tool prompt. The parameter
+/// of the `format_token` report rows and of the `Q36_FORMAT_GATE` assert. The default is the
+/// captured id, and every gate asserts on it. Shared with `long_context`.
 pub(super) const FORMAT_TOKEN_ID: u32 = 198;
 
-/// The required `Q36_OUT_DIR`. Panics when it is unset or when the path exists, before the long run.
-/// Shared with `decode_timing`.
+/// The required `Q36_OUT_DIR`. Panics for an unset variable or an existing path before the long
+/// run. Shared with `decode_timing`.
 pub(super) fn out_dir_must_be_new() -> String {
     let out = std::env::var("Q36_OUT_DIR").unwrap_or_else(|_| panic!("set Q36_OUT_DIR"));
     assert!(
@@ -217,23 +213,22 @@ pub(super) fn out_dir_must_be_new() -> String {
     out
 }
 
-/// Creates `out` after every input of the run is validated, so a configuration error leaves
-/// no empty directory behind that blocks the rerun, and a missing parent or a write error
-/// stops the run before the load, not after hours of measurement. Shared with
-/// `decode_timing`.
+/// Creates `out` after checking every input of the run. Thus a configuration error leaves no empty
+/// directory behind that blocks the rerun. A missing parent or a write error stops the run
+/// before the load, not after hours of measurement. Shared with `decode_timing`.
 pub(super) fn create_out_dir(out: &str) -> PathBuf {
     std::fs::create_dir(out).unwrap_or_else(|error| panic!("create Q36_OUT_DIR {out}: {error}"));
     Path::new(out).to_path_buf()
 }
 
-/// The largest serving chunk of the run, read through the same `Q36Settings` path the server
-/// uses: the `qwen36` object of the shipped config
-/// `engine/config/qwen36-mac-studio-36gb.json` parsed as `Q36Options`, with the run's
-/// `Q36_ACTIVATION` in place of the config's `activation_dtype` member (the lever this harness
-/// varies), through `Q36Settings::new`, whose `prefill_chunk` is the config member when the
-/// config sets one and otherwise `DEFAULT_PREFILL_CHUNK` (f32) or `BF16_DEFAULT_PREFILL_CHUNK`
-/// (bf16) of `settings.rs`. No copied constant remains, so a re-pin of either default keeps the
-/// `serving` label of M1 true. Shared with `decode_timing`.
+/// The largest serving chunk of the run, read through the same `Q36Settings` path the server uses.
+/// The loader parses the `qwen36` object of `engine/config/qwen36-mac-studio-36gb.json`
+/// as `Q36Options`. It substitutes the run's `Q36_ACTIVATION` for the config's `activation_dtype`
+/// member (the lever this harness varies). It passes those options to `Q36Settings::new`. Its
+/// `prefill_chunk` uses the config member for a config that sets one. Otherwise it uses
+/// `DEFAULT_PREFILL_CHUNK` (f32) or `BF16_DEFAULT_PREFILL_CHUNK` (bf16) of `settings.rs`. No copied
+/// constant remains, so a re-pin of either default keeps the `serving` label of M1 true. Shared
+/// with `decode_timing`.
 pub(super) fn serve_chunk_setting(activation: Activation) -> u32 {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/qwen36-mac-studio-36gb.json");
     let config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -324,8 +319,8 @@ fn reference_top(ref_value: &serde_json::Value) -> HashMap<u32, (f64, f64)> {
         .collect()
 }
 
-/// True when `Q36_HOST_REF` asks for the M4 host reference. Unset, `0`, and `1` are accepted
-/// (an earlier defect rejected a set `0`); any other value panics.
+/// True for a `Q36_HOST_REF` value asking for the M4 host reference. Unset, `0`, and `1` are
+/// accepted (an earlier defect rejected a set `0`). Any other value panics.
 fn host_ref_requested() -> bool {
     match std::env::var("Q36_HOST_REF") {
         Err(std::env::VarError::NotPresent) => false,
@@ -349,9 +344,9 @@ fn format_gate() -> Option<f64> {
     }
 }
 
-/// The `(logit, temperature-1.0 probability)` of `FORMAT_TOKEN_ID` in the full logits row, with
-/// the head width checked first: the parameter is assert-able, and a head that does not cover it
-/// fails with its own message instead of indexing past the row.
+/// The `(logit, temperature-1.0 probability)` of `FORMAT_TOKEN_ID` in the full logits row. The
+/// function checks the head width first, so the parameter is assert-able. A head that does not
+/// cover it fails with its own message instead of indexing past the row.
 fn format_token_value(logits: &[f32]) -> (f32, f64) {
     let index = usize::try_from(FORMAT_TOKEN_ID)
         .unwrap_or_else(|_| panic!("FORMAT_TOKEN_ID exceeds the platform size"));
@@ -363,9 +358,9 @@ fn format_token_value(logits: &[f32]) -> (f32, f64) {
 }
 
 /// The model side of one serve-path call: a line-for-line mirror of the executor's private
-/// `Q36Step` (`resident/executor.rs`), so the test drives the real `DecodeSession` and the real
-/// `ResidentDecoder` exactly as the engine worker does. Shared with `decode_timing`, which
-/// drives the same serving prefill.
+/// `Q36Step` (`resident/executor.rs`). Thus the test drives the real `DecodeSession` and the real
+/// `ResidentDecoder` exactly as the engine worker does. Shared with `decode_timing`, which drives
+/// the same serving prefill.
 pub(super) struct ServeStep<'a, 'c> {
     pub(super) decoder: &'a mut ResidentDecoder<'c>,
     pub(super) state: &'a mut ResidentState,
@@ -387,8 +382,9 @@ impl TokenStepper for ServeStep<'_, '_> {
         Ok(())
     }
 
-    /// Feeds `tokens` as `Prompt` rows: with a planned chunk size, each run of that many rows is
-    /// one chunk and a single row is a one-token step; without one, every row is a step.
+    /// Feeds `tokens` as `Prompt` rows. With a planned chunk size, each run of that many rows is
+    /// one chunk, and a single row is a one-token step. Without a planned chunk size, every row is
+    /// a step.
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {
         let Some(size) = self.chunk.filter(|&size| size > 1) else {
             return tokens.iter().try_for_each(|&token| self.feed(token));
@@ -450,10 +446,10 @@ struct ExtraMode {
     run: ModeRun,
 }
 
-/// One resident mode from a fresh session: reset the state, apply the chunk like
-/// `Q36Executor::apply_chunk`, feed the worker pieces through the real `DecodeSession`
-/// (`prefill_chunks` of `sched/worker.rs`), then take the `StepMode::Logits` step of the pending
-/// token, which is what `DecodeSession::decode` does before the sampler draws.
+/// Runs one resident mode from a fresh session. It resets the state and applies the chunk like
+/// `Q36Executor::apply_chunk`. It feeds the worker pieces through the real `DecodeSession`
+/// (`prefill_chunks` of `sched/worker.rs`). It then takes the `StepMode::Logits` step of the
+/// pending token, as `DecodeSession::decode` does before the sampler draws.
 fn serve_run(
     decoder: &mut ResidentDecoder<'_>,
     state: &mut ResidentState,
@@ -465,9 +461,9 @@ fn serve_run(
     serve_run_pieces(decoder, state, ids.len(), &pieces, chunk)
 }
 
-/// `serve_run` over explicit pieces: the pieces are fed in order, so a short
-/// piece after full ones is a short chunk appended to a cached state, as a tool result is in a
-/// multi-turn session. `total` is the number of ids in all pieces.
+/// `serve_run` over explicit pieces, fed in order. A short piece after full ones is a short chunk
+/// appended to a cached state, as a tool result is in a multi-turn session. `total` is the number
+/// of ids in all pieces.
 fn serve_run_pieces(
     decoder: &mut ResidentDecoder<'_>,
     state: &mut ResidentState,
@@ -548,8 +544,8 @@ impl ChunkLabel {
     }
 }
 
-/// The host reference over `ids`: a second weight load (the resident import consumed the
-/// first), one CPU step per id, and the logits row of the step after the last id.
+/// The host reference over `ids`. It runs a second weight load (the resident import consumed the
+/// first) and one CPU step per id. It returns the logits row of the step after the last id.
 fn host_reference_run(real: &RealCheckpoint, ids: &[u32]) -> (Vec<f32>, f64, f64) {
     let started = Instant::now();
     let host = HostWeights::load(&real.ckpt, &QWEN3_6_35B_A3B, &real.config).unwrap();
@@ -597,12 +593,13 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// The report row of one mode: the top 20 ids with decoded strings, temperature-1.0 probabilities,
-/// and raw logits, the probability of the format token (`FORMAT_TOKEN_ID`), the difference against
-/// the raw logits of the reference where it lists the id, and the max absolute difference and
-/// cosine of the full row against the M3 row. The caller adds the `activation_dtype` label of the
-/// run; a chunk-shaped mode carries its requested and effective chunk in `label`, and a
-/// requested chunk the plan cannot admit is marked `fallback: "token_by_token"`.
+/// The report row of one mode. It holds the top 20 ids with decoded strings, temperature-1.0
+/// probabilities, and raw logits, plus the probability of the format token (`FORMAT_TOKEN_ID`). It
+/// also holds the difference against the raw logits of the reference where it lists the id. It
+/// includes the max absolute difference and cosine of the full row against the M3 row. The caller
+/// adds the `activation_dtype` label of the run. A chunk-shaped mode carries its requested
+/// and effective chunk in `label`. A requested chunk that the plan cannot admit gets
+/// `fallback: "token_by_token"`.
 fn mode_row(
     name: &str,
     label: ChunkLabel,
@@ -1085,8 +1082,8 @@ fn next_token_logits_by_forward_path_on_the_922_token_tool_prompt() {
     }
 }
 
-/// The `Q36_BANK_CONFIGS` of the bank run: the parsed variable when set (any parse error
-/// panics with the variable named), the default list of the eval run when unset.
+/// The `Q36_BANK_CONFIGS` of the bank run. A set variable parses directly (any parse error panics
+/// with the variable named). An unset variable uses the default list of the eval run.
 fn bank_configs() -> Vec<BankConfig> {
     match std::env::var("Q36_BANK_CONFIGS") {
         Ok(text) => parse_bank_configs(&text).unwrap_or_else(|error| panic!("{error}")),
@@ -1095,12 +1092,12 @@ fn bank_configs() -> Vec<BankConfig> {
     }
 }
 
-/// The result row of one bank (prompt, config) run: the probability of the
-/// format token at temperature 1, the top-1 id and whether it IS the format token, the
-/// format-token logit, the seconds of the run, the `fed_row_runs` of the config, and, for a
-/// chunk-shaped config, `requested_chunk` with `effective_chunk` and the `fallback` marker of a
-/// request the plan cannot admit. The caller drops the `ModeRun` (its logits row)
-/// right after, so the per-prompt state frees before the next prompt.
+/// The result row of one bank (prompt, config) run. It holds the probability of the format token at
+/// temperature 1, the top-1 id, and whether it IS the format token. It also holds the format-token
+/// logit, the seconds of the run, and the `fed_row_runs` of the config. For a chunk-shaped config,
+/// it holds `requested_chunk`, `effective_chunk`, and the `fallback` marker of a request the plan
+/// cannot admit. The caller drops the `ModeRun` (its logits row) right after, so the per-prompt
+/// state frees before the next prompt.
 fn bank_row(run: &ModeRun, requested: Option<u32>, effective: Option<u32>) -> serde_json::Value {
     let (logit_format, p_format) = format_token_value(&run.logits);
     let (top1_id, _) = top_k(&run.logits)[0];

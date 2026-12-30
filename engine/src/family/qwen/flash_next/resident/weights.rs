@@ -107,7 +107,7 @@ impl Imported {
     fn plain(&mut self) -> Result<ExecutionTensor, EngError> {
         self.plain.next().ok_or_else(short_import)
     }
-    /// Fails when a queued tensor was not taken: the queue and take orders differ.
+    /// Fails for a queued tensor that was not taken: the queue and take orders differ.
     fn finish(mut self) -> Result<(), EngError> {
         if self.packed.next().is_some() || self.plain.next().is_some() {
             return Err(short_import());
@@ -275,7 +275,7 @@ impl RQsa {
     }
 }
 
-/// MoE weights: `router_t` `[H, E]` F32; expert stacks stay streamed.
+/// MoE weights: `router_t` `[H, E]` F32. Expert stacks stay streamed.
 pub(super) struct RMoe {
     pub(super) router_t: ExecutionTensor,
     pub(super) shared_gate: ResidentPackedWeight,
@@ -332,7 +332,8 @@ impl RMoe {
     }
 }
 
-/// PLE weights: norms `[C, H]` hold `1 + w`; `conv_taps` `[W, PCK - 1]`, `conv_last` `[W]`; tables stay streamed.
+/// PLE weights: norms `[C, H]` hold `1 + w`. `conv_taps` is `[W, PCK - 1]` and `conv_last` is
+/// `[W]`. Tables stay streamed.
 pub(super) struct RPle {
     pub(super) multipliers: Vec<i64>,
     pub(super) vocab: Vec<i64>,
@@ -421,7 +422,8 @@ pub(super) struct ResidentWeights {
 }
 
 impl ResidentWeights {
-    /// Imports with `layers + 2` synchronizations: head, mixer, and PLE; one per layer; the constants.
+    /// Imports with `layers + 2` synchronizations: one for head, mixer, and PLE, one per layer,
+    /// and one for the constants.
     pub(super) fn import(
         kernels: &mut MlxKernels,
         weights: &FlashWeights,

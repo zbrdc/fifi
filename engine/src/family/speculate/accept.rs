@@ -1,12 +1,11 @@
 //! The acceptance rule of a verify window.
 //!
-//! The window fed the pending token and `k` drafts, so it holds `k + 1` logits rows: row `i`
-//! is the model's view after `i` drafts. The job's sampler draws one token per row, in row
-//! order. Draft `i + 1` is accepted exactly when it equals the draw of row `i`; the first row
-//! whose draw differs from the next draft ends the run, and that draw is the bonus token. The
-//! committed tokens are the draws themselves, so they are the tokens a one-row run would have
-//! drawn with the same sampler state: the rule holds for greedy and for any sampler, and needs
-//! no rejection sampling.
+//! The window fed the pending token and `k` drafts, so it holds `k + 1` logits rows. Row `i` is the
+//! model's view after `i` drafts. The job's sampler draws one token per row, in row order. The rule
+//! accepts draft `i + 1` only for equality with the draw of row `i`. The first row whose draw
+//! differs from the next draft ends the run. That draw is the bonus token. The committed tokens are
+//! the draws themselves. Thus they match the tokens of a one-row run with the same sampler state.
+//! The rule holds for greedy and for any sampler, and needs no rejection sampling.
 //!
 //! Rows are drawn lazily and in order. A row after the run's end is never drawn, so a seeded
 //! sampler advances exactly as far as a one-row run would have advanced it.
@@ -18,7 +17,7 @@ use crate::EngError;
 pub(crate) struct Accepted {
     /// The draws of rows `0..tokens.len()`: the accepted drafts, then one token the model chose.
     pub(crate) tokens: Vec<u32>,
-    /// True when the last token stops the job (the caller's stop test said so).
+    /// True for a stopping last token (the caller's stop test said so).
     pub(crate) stopped: bool,
 }
 
@@ -35,10 +34,10 @@ impl Accepted {
     }
 }
 
-/// Runs the rule. `drafts` are the guesses after the pending token; `draw(row)` draws the token
-/// of a row and may fail; `stops(token)` says whether a token ends the job; `limit` is the
-/// number of tokens the job may still emit (at least 1). The run never emits more than `limit`
-/// tokens and never draws past a stop token.
+/// Runs the rule. `drafts` are the guesses after the pending token. `draw(row)` draws the token of
+/// a row and may fail. `stops(token)` says whether a token ends the job. `limit` is the number of
+/// tokens the job may still emit (at least 1). The run never emits more than `limit` tokens
+/// and never draws past a stop token.
 pub(crate) fn accept_run(
     drafts: &[u32],
     limit: usize,

@@ -26,8 +26,8 @@ pub enum Router {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionKind {
     Full,
-    /// Windowed attention over the last `FamilySpec::sliding_window` tokens. The
-    /// layer stores its own K/V, like `Full`; only the reachable context differs.
+    /// Windowed attention over the last `FamilySpec::sliding_window` tokens. The layer stores its
+    /// own K/V, like `Full`. Only the reachable context differs.
     Sliding,
     DeltaNet,
     Qsa,
@@ -125,17 +125,17 @@ pub struct DenseMlp {
     pub context_limit: u32,
 }
 
-/// The geometry of an indexer-scored sparse attention's indexer, read from the checkpoint
+/// The geometry of an indexer-scored sparse attention's indexer. It is read from the checkpoint
 /// configuration (`indexer_n_heads`, `indexer_kv_heads`, `indexer_head_dim`,
 /// `indexer_compress_ratio`, `indexer_budget`). The indexer pools the keys of every `ratio`
-/// positions, scores the pools against its `heads` normed and roped queries and keeps the
-/// positions of the best `budget / ratio` pools; a `Qsa` visit then attends over those
-/// positions and the open tail.
+/// positions and scores the pools against its `heads` normed and roped queries. It keeps the
+/// positions of the best `budget / ratio` pools. A `Qsa` visit then attends over those positions
+/// and the open tail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexerGeometry {
     /// Query heads of the indexer.
     pub heads: u32,
-    /// Key heads of the indexer. The reference pools one key head; more are refused.
+    /// Key heads of the indexer. The reference pools one key head. More key heads are refused.
     pub key_heads: u32,
     /// Width of one indexer head.
     pub head_dim: u32,
@@ -200,8 +200,8 @@ pub struct FamilySpec {
     pub top_k: u32,
     pub moe_inter: u32,
     pub shared_inter: u32,
-    /// Leading layers with a dense feed-forward of width `leading_dense_inter`, before the
-    /// routed layers. Zero when every layer shares the family's feed-forward.
+    /// Leading layers with a dense feed-forward of width `leading_dense_inter`, before the routed
+    /// layers. Zero for a family whose layers all share one feed-forward.
     pub leading_dense: u32,
     pub leading_dense_inter: u32,
     /// Affine bit width the checkpoint must declare. Zero, with `quant_group` zero, means the
@@ -214,18 +214,18 @@ pub struct FamilySpec {
     pub router: Router,
     pub mtp: bool,
     pub layers_attention: &'static [AttentionKind],
-    /// Reachable context of `AttentionKind::Sliding` layers. Zero when the family
-    /// has no sliding layers.
+    /// Reachable context of `AttentionKind::Sliding` layers. Zero for a family with no
+    /// sliding layers.
     pub sliding_window: u32,
-    /// Count of trailing layers that store no K/V of their own and instead attend
-    /// into the cache slot of the last physical layer of the same attention kind.
-    /// Zero when every layer stores its own K/V.
+    /// Count of trailing layers that store no K/V of their own. They instead attend into the cache
+    /// slot of the last physical layer of the same attention kind. Zero for every layer storing its
+    /// own K/V.
     pub kv_shared_layers: u32,
-    /// Required when any layer uses `AttentionKind::DeltaNet`.
+    /// Required for any layer using `AttentionKind::DeltaNet`.
     pub linear: Option<LinearAttention>,
     pub hyper: Option<HyperConnection>,
-    /// The geometry of the indexer of `AttentionKind::Qsa` layers when the family fixes it
-    /// here; `None` for a family that reads it from its checkpoint.
+    /// The geometry of the indexer of `AttentionKind::Qsa` layers, as a family-fixed value.
+    /// `None` for a family that reads it from its checkpoint.
     pub indexer: Option<IndexerGeometry>,
 }
 
@@ -243,8 +243,8 @@ impl FamilySpec {
         self.layers.saturating_sub(self.kv_shared_layers)
     }
 
-    /// The head dimension of a `Full` layer: `global_head_dim` when non-zero,
-    /// otherwise `head_dim`. The single resolver of the zero-selects-head_dim rule.
+    /// The head dimension of a `Full` layer: non-zero `global_head_dim`, otherwise `head_dim`. The
+    /// single resolver of the zero-selects-head_dim rule.
     pub fn full_head_dim(&self) -> u32 {
         if self.global_head_dim != 0 {
             self.global_head_dim
@@ -253,8 +253,8 @@ impl FamilySpec {
         }
     }
 
-    /// The key/value head count of a `Full` layer: `global_heads_kv` when non-zero,
-    /// otherwise `heads_kv`. The single resolver of the zero-selects-heads_kv rule.
+    /// The key/value head count of a `Full` layer: non-zero `global_heads_kv`, otherwise
+    /// `heads_kv`. The single resolver of the zero-selects-heads_kv rule.
     pub fn full_heads_kv(&self) -> u32 {
         if self.global_heads_kv != 0 {
             self.global_heads_kv
@@ -397,7 +397,7 @@ const fn dense_27b_attention() -> [AttentionKind; 64] {
 const QWEN3_8_27B_DENSE_LAYERS: [AttentionKind; 64] = dense_27b_attention();
 
 /// Portable descriptor for the Qwen3.8-27B checkpoint at any affine bit width and group size
-/// the shared quantized matmul supports; the pack's `quantization` block declares them.
+/// supported by the shared quantized matmul. The pack's `quantization` block declares them.
 ///
 /// Attention uses output gating and untied embeddings, as checked by `check_config`.
 /// The checkpoint also declares RoPE partial factor 0.25, `mrope_interleaved: true`,
@@ -555,7 +555,7 @@ pub fn qwen3_8_flash_next() -> FamilySpec {
     QWEN3_8_FLASH_NEXT
 }
 
-/// Ten QSA (sparse full-attention) layers at indices 3, 7, ..., 39; the rest DeltaNet.
+/// Ten QSA (sparse full-attention) layers at indices 3, 7, ..., 39. The rest are DeltaNet.
 const QWEN4_35B_A3B_LAYERS: [AttentionKind; 40] = qwen4_attention();
 
 const fn qwen4_attention() -> [AttentionKind; 40] {
@@ -568,16 +568,16 @@ const fn qwen4_attention() -> [AttentionKind; 40] {
     kinds
 }
 
-/// Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`), model type `qwen4_moe`: the Flash-Next shape in
-/// Qwen3.6's dimensions, pinned by `tests/fixtures/qwen4_35b_a3b_config.json`. Forty layers of
-/// DeltaNet with a QSA layer every fourth, four hyper-connection branches of rank 256, a
-/// 3-gram embedding at layer index 1, MoE of 256 experts (top 8, intermediate 512) beside one
-/// shared expert, 16 query and 2 key/value heads of width 256, DeltaNet with 16 key and 32 value
-/// heads of width 128. The configuration names the root model type `qwen4_moe` and the
+/// Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`), model type `qwen4_moe`: the Flash-Next shape in Qwen3.6's
+/// dimensions, pinned by `tests/fixtures/qwen4_35b_a3b_config.json`. It has forty layers of
+/// DeltaNet with a QSA layer every fourth, and four hyper-connection branches of rank 256. It has a
+/// 3-gram embedding at layer index 1, and MoE of 256 experts (top 8, intermediate 512) beside one
+/// shared expert. It has 16 query and 2 key/value heads of width 256. DeltaNet has 16 key
+/// and 32 value heads of width 128. The configuration names the root model type `qwen4_moe` and the
 /// `text_config` type `qwen4_moe_text`. Its GGUF carries the Flash-Next architecture `qwen4exp`.
 ///
 /// The quantization fields are zero: no pack of this model exists yet, so the family fixes no
-/// width. Trained to 1,048,576 positions; the served context is the executor's limit.
+/// width. Trained to 1,048,576 positions. The served context is the executor's limit.
 pub const QWEN4_35B_A3B: FamilySpec = FamilySpec {
     name: "qwen4_35b_a3b",
     layers: 40,
@@ -669,7 +669,7 @@ pub const CHAT_TEMPLATE_FALLBACKS: &[TemplateFallback] = &[TemplateFallback {
     template: include_str!("../../testdata/gemma4/chat_template.jinja"),
 }];
 
-/// The row for a `general.architecture`, if a spec names a template for it.
+/// The row for a `general.architecture` with a spec template.
 pub fn chat_template_fallback(architecture: &str) -> Option<&'static TemplateFallback> {
     CHAT_TEMPLATE_FALLBACKS
         .iter()
@@ -680,20 +680,19 @@ pub fn chat_template_fallback(architecture: &str) -> Option<&'static TemplateFal
 /// `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`, model type `gemma4` (text
 /// `gemma4_text`), served through the base Gemma 4 architecture.
 ///
-/// The first 24 layers are physical attention layers that store their own K/V;
-/// the last 18 (`kv_shared_layers`) have no K/V projections and attend into the
-/// cache slot of the last physical layer of the same kind: layer 22 for sliding
-/// layers, layer 23 for full-attention layers. Sliding layers use a 512-token
-/// window and 256-dim heads; full-attention layers use 512-dim heads
-/// (`global_head_dim`).
+/// The first 24 layers are physical attention layers that store their own K/V. The last 18
+/// (`kv_shared_layers`) have no K/V projections. They attend into the cache slot of the last
+/// physical layer of the same kind: layer 22 for sliding layers, layer 23 for full-attention
+/// layers. Sliding layers use a 512-token window and 256-dim heads. Full-attention layers use
+/// 512-dim heads (`global_head_dim`).
 ///
-/// The descriptor does not carry these checkpoint properties: rope per kind
-/// (sliding: full rotary, theta 10,000, carried by `rope_theta`; full attention:
-/// proportional rotary, partial factor 0.25, theta 1,000,000), final logit
-/// softcapping 30.0, a per-layer input projection (vocabulary 262,144 to hidden
-/// 256), query/key/value RMS norms, attention without 1/sqrt(d) scaling, tied
-/// embeddings, and `use_double_wide_mlp: false`. The quantization fields are
-/// zero: the BF16 source carries no affine quantization.
+/// The descriptor does not carry these checkpoint properties: Sliding rope uses full rotary, theta
+/// 10,000, carried by `rope_theta`. Full-attention rope uses proportional rotary, partial
+/// factor 0.25, theta 1,000,000. Other missing properties are final logit softcapping 30.0 and a
+/// per-layer input projection (vocabulary 262,144 to hidden 256). The descriptor also omits
+/// query/key/value RMS norms, attention without 1/sqrt(d) scaling, tied embeddings,
+/// and `use_double_wide_mlp: false`. The quantization fields are zero: the BF16 source carries no
+/// affine quantization.
 pub const NEMOTRON_BOLT_E4B: FamilySpec = FamilySpec {
     name: "nemotron_bolt_e4b",
     layers: 42,
@@ -731,11 +730,10 @@ pub const NEMOTRON_BOLT_E4B: FamilySpec = FamilySpec {
     indexer: None,
 };
 
-/// Google's Gemma 4 31B-it text stack. The fifty sliding layers have sixteen KV
-/// heads of width 256 (`heads_kv`, `head_dim`); the ten full layers have four KV
-/// heads of width 512 (`global_heads_kv`, `global_head_dim`). The planner and the
-/// admission formulas read both geometries through `full_heads_kv` and
-/// `full_head_dim`.
+/// Google's Gemma 4 31B-it text stack. The fifty sliding layers have sixteen KV heads of width 256
+/// (`heads_kv`, `head_dim`). The ten full layers have four KV heads of width 512
+/// (`global_heads_kv`, `global_head_dim`). The planner and the admission formulas read both
+/// geometries through `full_heads_kv` and `full_head_dim`.
 pub const GEMMA4_31B_IT: FamilySpec = FamilySpec {
     name: "gemma4_31b_it",
     layers: 60,
@@ -774,10 +772,9 @@ pub const GEMMA4_31B_IT: FamilySpec = FamilySpec {
 
 const MINICPM5_LAYERS: [AttentionKind; 28] = [AttentionKind::Full; 28];
 
-/// MiniCPM5-15B-A2.5B: every layer attends with an output gate, layer 0 is dense and the 27
-/// routed layers score 160 experts by sigmoid plus a correction bias. The architecture values are
-/// the published Q4_K_M record's ([`MINICPM5_15B_A2B5`]), which the GGUF reader checks a file
-/// against.
+/// MiniCPM5-15B-A2.5B: every layer attends with an output gate. Layer 0 is dense, and the 27 routed
+/// layers score 160 experts by sigmoid plus a correction bias. The architecture values are the
+/// published Q4_K_M record's ([`MINICPM5_15B_A2B5`]), which the GGUF reader checks a file against.
 pub const MINICPM5_15B_A2_5B: FamilySpec = FamilySpec {
     name: "minicpm5_15b_a2_5b",
     layers: MINICPM5_15B_A2B5.layers as u32,

@@ -1,10 +1,10 @@
 //! Resident DeltaNet step of the Q36 family.
 //!
 //! The graph follows `flash_next/resident/deltanet.rs` with the rules of
-//! `qwen36/host.rs::delta_step`: the output gate is `silu(z)` (Flash-Next: `sigmoid(z)`), and the
-//! query and key norm adds `key_dim * 1e-6` to the sum of squares (Flash-Next: `1e-6`). The delta
-//! rule itself runs in the gated delta kernel, which takes the key heads without repetition and
-//! keeps the state as `[VH, VD, KD]`, the layout of the host reference.
+//! `qwen36/host.rs::delta_step`. The output gate is `silu(z)` (Flash-Next: `sigmoid(z)`). The query
+//! and key norm adds `key_dim * 1e-6` to the sum of squares (Flash-Next: `1e-6`). The delta rule
+//! itself runs in the gated delta kernel. This kernel takes the key heads without repetition
+//! and keeps the state as `[VH, VD, KD]`, the layout of the host reference.
 //!
 //! The step only builds lazy graph nodes. It never reads back or evaluates.
 
@@ -36,10 +36,10 @@ fn overflow() -> EngError {
 /// `Consts`.
 const NORM_EPS: f32 = 1.0e-6;
 
-/// Builds one DeltaNet decode step over the raw residual stream `x` (`hidden` elements) and
-/// the old `rec` and `ring`, folding the input RMS norm and the output residual add around
-/// the block: `x` meets `in_norm` first (the same `rms_norm` the loop used to run), the block
-/// runs exactly as before, and the returned `out` is the residual sum `x + mixed`.
+/// Builds one DeltaNet decode step over the raw residual stream `x` (`hidden` elements) and the old
+/// `rec` and `ring`. This folds the input RMS norm and the output residual add around the block.
+/// First, `x` meets `in_norm` (the same `rms_norm` the loop used to run). The block runs exactly
+/// as before. The returned `out` is the residual sum `x + mixed`.
 ///
 /// It performs no synchronization. The caller replaces its state with the returned `rec` and `ring`.
 /// A state shape error returns `BadRequest` before the first native call.
@@ -121,28 +121,27 @@ pub(super) fn check_state_shapes(
     Ok(())
 }
 
-/// Whether the fused decode middle kernel replaces the op sequence. Default OFF until the
-/// parity gates pass; `Q36_FUSED_DECODE=1` is the opt-in. Read per call so the compiled facts
-/// and the traced body never disagree with the eager step.
+/// Whether the fused decode middle kernel replaces the op sequence. Default OFF until the parity
+/// gates pass. `Q36_FUSED_DECODE=1` is the opt-in. Read per call. Thus compiled facts and the
+/// traced body never disagree with the eager step.
 pub(super) fn fused_decode_enabled() -> bool {
     std::env::var_os("Q36_FUSED_DECODE").is_some_and(|v| v == "1")
 }
 
-/// Whether the fused `delta_middle` kernel applies to a block of these dimensions: the flag
-/// on, a three-tap ring, and head widths of at most 128 (the kernel tiles one head's channels
-/// across `yv[4]` per simdgroup, so a wider `kd` or `vd` would write out of bounds). The eager
-/// step, the compiled facts, and both seam arg builders must agree, so the whole rule lives
-/// here — the eager path falls back to the op sequence for anything wider.
+/// Whether the fused `delta_middle` kernel applies to a block of these dimensions: the flag on, a
+/// three-tap ring, and head widths of at most 128. The kernel tiles one head's channels across
+/// `yv[4]` per simdgroup, so a wider `kd` or `vd` would write out of bounds. The eager step, the
+/// compiled facts, and both seam arg builders must agree, so the whole rule lives here. The eager
+/// path falls back to the op sequence for anything wider.
 pub(super) fn fused_middle_applicable(taps: u32, kd: u32, vd: u32) -> bool {
     fused_decode_enabled() && taps == 3 && kd <= 128 && vd <= 128
 }
 
-/// Everything between the projections and the out-projection: the F32 promote
-/// of `bb`, the causal convolution over each slot's own ring, the q/k/v split,
-/// the decay/beta gates, the gated-delta recurrence and the silu(z) gate. Takes
-/// the RAW projection outputs (each `[1, N]`); returns the gated output as ONE
-/// flat `[1, VH * VD]` row BEFORE `w.out`, the new recurrence and the new ring -
-/// so the batched path can stack all rows and project once.
+/// Everything between the projections and the out-projection. This covers the F32 promote of `bb`,
+/// the causal convolution over each slot's own ring, and the q/k/v split. It also covers the
+/// decay/beta gates, the gated-delta recurrence and the silu(z) gate. Takes the RAW projection
+/// outputs (each `[1, N]`). Returns the gated output as ONE flat `[1, VH * VD]` row BEFORE `w.out`,
+/// the new recurrence and the new ring. Thus the batched path can stack all rows and project once.
 pub(super) fn step_projected(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,

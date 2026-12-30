@@ -1,101 +1,102 @@
 //! Where the wall of one deep Q36 prefill goes, by stage (Mac, ignored, real checkpoint).
 //!
-//! The question: at 65K to 131K prompt depth, which stage of the prefill chunk step dominates
-//! the wall? `decode_timing` splits the DECODE step with the process-wide qualification
-//! counters, but a chunk step builds one lazy graph across its layers, so those counters cannot
-//! attribute a chunk to its stages. This harness reaches the stages directly: it mirrors the
-//! private wiring of `prefill::step::run` (as `tool_forward` mirrors the private `Q36Step`) and
-//! puts a wall clock around the REAL stage calls — `attn::chunk`, `delta::chunk`, and
-//! `moe::chunk`/`moe::chunk_device` — never a copy of their bodies. The MoE seam is the one
-//! exception and it is explicit: the phased mirror `chunk_device_phased` lives in `moe.rs`,
-//! beside its original, and splits the stage into routing, expert GEMMs, and tail.
+//! The question: at 65K to 131K prompt depth, which stage of the prefill chunk step dominates the
+//! wall? `decode_timing` splits the DECODE step with the process-wide qualification counters.
+//! However, a chunk step builds one lazy graph across its layers, so those counters cannot
+//! attribute a chunk to its stages. This harness reaches the stages directly and mirrors the
+//! private wiring of `prefill::step::run`, as `tool_forward` mirrors the private `Q36Step`. It puts
+//! a wall clock around the REAL stage calls (`attn::chunk`, `delta::chunk`,
+//! and `moe::chunk`/`moe::chunk_device`), never a copy of their bodies. The MoE seam is the one
+//! exception, and it is explicit. The phased mirror `chunk_device_phased` lives in `moe.rs` beside
+//! its original. It splits the stage into routing, expert GEMMs, and tail.
 //!
 //! Inputs by environment, the contract of `decode_timing`:
 //!
 //! | Variable | Meaning | Default |
 //! | --- | --- | --- |
 //! | `Q36_CKPT_DIR` | the pinned checkpoint directory | required |
-//! | `Q36_OUT_DIR` | the output directory; created after every input is validated, right before the load | required |
+//! | `Q36_OUT_DIR` | the output directory. Created after the run checks every input, right before the load | required |
 //! | `Q36_ACTIVATION` | the activation dtype: `bf16` or `f32` | required |
 //! | `Q36_KV_DTYPE` | the attention cache form: `f32` or `q8` | `f32` |
 //! | `DT_IDS_SOURCE` | must be `file`: this harness reads `Q36_PROMPT_IDS`, the only source deep enough | required `file` |
 //! | `Q36_PROMPT_IDS` | a file of little-endian `u32` ids, the format `route_parity` reads | required |
-//! | `DT_DEPTHS` | comma list of prompt depths in tokens; each depth is prefilled from token 0 | `16,<ids of the source>` |
-//! | `PT_CHUNK` | the chunk rows the plan may admit, overriding the shipped config's `prefill_chunk`; at least 2 and one of the admitted chunk sizes | the shipped setting |
+//! | `DT_DEPTHS` | comma list of prompt depths in tokens. Each depth prefills from token 0 | `16,<ids of the source>` |
+//! | `PT_CHUNK` | the chunk rows the plan may admit, overriding the shipped config's `prefill_chunk`. Must be at least 2 and one of the admitted chunk sizes | the shipped setting |
 //!
-//! A depth must fit the ids source and the context limit (262,144), and the ids file must hold
-//! at least as many ids as the largest depth.
+//! A depth must fit the ids source and the context limit (262,144). The ids file must hold at least
+//! as many ids as the largest depth.
 //!
-//! How one depth runs: a fresh state, then the prompt in worker pieces of the planned chunk (or
-//! one row at a time when the plan admits no chunk), each piece split into chunk parts by
-//! `kv_plan::depth_ranges` under the production `prefill_score_bound` — unbounded under flash
-//! prefill with Q8 KV, so the planned chunk holds at every depth exactly as the serving path
-//! splits it; the F32 KV cache still halves deep chunks past 16,384, and the per-depth
-//! `chunk_schedule_valid` flag makes any halving visible instead of silent. Every part
-//! runs the timed chunk step below in `Prompt` mode, the mode of the serving prefill. The
-//! harness does not reproduce the one-token pending shift of `DecodeSession` (the first serving
-//! piece feeds one row less), which moves piece boundaries by one token and leaves the stage
-//! shares unchanged.
+//! How one depth runs: start with a fresh state, then feed the prompt in worker pieces of the
+//! planned chunk. For plans that admit no chunk, this harness feeds one row at a time.
+//! `kv_plan::depth_ranges` splits each piece into chunk parts under the production
+//! `prefill_score_bound`. That bound is unbounded under flash prefill with Q8 KV. Thus the planned
+//! chunk holds at every depth exactly as the
+//! serving path splits it. The F32 KV cache still halves deep chunks past 16,384. The per-depth
+//! `chunk_schedule_valid` flag makes any halving visible instead of silent. Every part runs the
+//! timed chunk step below in `Prompt` mode, the mode of the serving prefill. The harness does not
+//! reproduce the one-token pending shift of `DecodeSession` (the first serving piece feeds one row
+//! less). That shift moves piece boundaries by one token and leaves the stage shares unchanged.
 //!
-//! The timed chunk step mirrors `prefill::step::run` for the `Prompt` path: the same embed read,
-//! the same layer loop, the same last-layer MoE skip, the same health readback and commit. The
-//! mirror omits the `Record` head and the state dtype guards (host-only checks) and subsumes
-//! the production cadence evaluate (`EVAL_CADENCE` 1) into the stage barriers. Embedding
-//! calls the production `step::embed_rows` helper directly, including its validation.
+//! The timed chunk step mirrors `prefill::step::run` for the `Prompt` path. It uses the same embed
+//! read, layer loop, last-layer MoE skip, health readback, and commit. The mirror omits the
+//! `Record` head and the state dtype guards (host-only checks). It also subsumes the production
+//! cadence evaluate (`EVAL_CADENCE` 1) into the stage barriers. Embedding calls the production
+//! `step::embed_rows` helper directly, including its validation.
 //!
-//! THE BARRIER: every stage clock closes with an `evaluate` of the stage's outputs, so the GPU
+//! THE BARRIER: every stage clock closes with an `evaluate` of the stage's outputs. Thus the GPU
 //! work of a stage completes inside the stage being timed. The barrier inflates each stage
-//! slightly — it adds one stream synchronization per stage where the serving chunk makes one per
-//! layer, and it also flushes the small graph built since the previous barrier (the norms and
-//! the residual adds). The numbers RANK stages; they do not sum to the true total wall of the
-//! serving chunk. `other` is the residual of the chunk wall minus the measured stages.
+//! slightly. It adds one stream synchronization per stage where the serving chunk makes one per
+//! layer. It also flushes the small graph built since the previous barrier (the norms and the
+//! residual adds). The numbers RANK stages. They do not sum to the true total wall of the serving
+//! chunk. `other` is the residual of the chunk wall minus the measured stages.
 //!
-//! THE CONV STAGE CANNOT BE TIMED without a production change: the causal convolution is built
-//! INSIDE `delta::chunk` (`prefill/conv.rs::causal_conv` is its entry point), so its graph cannot
-//! be separated from the projections and the recurrence without splitting that function or
-//! duplicating its body. `conv_s` is therefore `null` in every row and line, and `delta_s`
+//! THE CONV STAGE CANNOT BE TIMED without a production change. `delta::chunk` builds the causal
+//! convolution inside itself (`prefill/conv.rs::causal_conv` is its entry point). Its graph cannot
+//! be separated from the projections and the recurrence without splitting that function
+//! or duplicating its body. `conv_s` is therefore `null` in every row and line, and `delta_s`
 //! INCLUDES the convolution. Splitting `delta::chunk` at the conv boundary is the smallest
 //! production change that would fill the column.
 //!
-//! The fine stages: the clocks also bracket the embedding read, both RMS norms of a layer,
-//! both residual adds of a layer, and the chunk tail (the health stack, the final evaluate,
-//! the readback, the commit) — each closed by its own barrier evaluate. The extra barriers are
-//! about four per layer (two norms, two residual adds); the depth loop MEASURES the inflation
-//! they cause instead of estimating it: one unbarriered reference pass per depth (same ids,
-//! same parts, every stage barrier off, the production per-layer cadence evaluate standing
-//! in for the stage barriers) provides `reference_wall_s` and the reported `barrier_wall_ratio`.
-//! `other_s` shrinks to the mirror overhead: the growth permit, `begin`, the retire-cap switch,
-//! and the dtype checks, asserted under 5% of the wall.
+//! The fine stages: the clocks also bracket the embedding read, both RMS norms of a layer, and both
+//! residual adds of a layer. They also bracket the chunk tail (the health stack, the final
+//! evaluate, the readback, and the commit). A separate barrier evaluate closes each fine stage. The
+//! extra barriers are about four per layer (two norms, two residual adds). The depth loop MEASURES
+//! the inflation they cause instead of estimating it. It runs one unbarriered reference pass per
+//! depth with the same ids, the same parts, and every stage barrier off. In that pass, the
+//! production per-layer cadence evaluate replaces the stage barriers. That pass provides
+//! `reference_wall_s` and the reported `barrier_wall_ratio`. `other_s` shrinks to the mirror
+//! overhead: the growth permit, `begin`, the retire-cap switch, and the dtype checks. That overhead
+//! is asserted under 5% of the wall.
 //!
 //! Which finer splits stay closed, and the smallest production change that would open each:
-//! `attn::chunk` is one production entry (projections, core, output projection), so attention
-//! cannot split into qkv/core/out without exposing those finer callables; the splits stay inside
+//! `attn::chunk` is one production entry (projections, core, output projection). Thus attention
+//! cannot split into qkv/core/out without exposing those finer callables. The splits stay inside
 //! their stage exactly as the convolution stays inside `delta_s`. The MoE stage is the one
-//! exception and it is explicit: the phased mirror `chunk_device_phased` (defined in
-//! `moe.rs`, beside its original) splits it into routing, expert GEMMs, and tail with one barrier per phase.
+//! exception, and it is explicit. The phased mirror `chunk_device_phased` (defined in `moe.rs`,
+//! beside its original) splits it into routing, expert GEMMs, and tail with one barrier per phase.
 //!
-//! What the stages are expected to show lives with the roofline analysis and the receipts of
-//! the runs (the report JSON), not in this doc: expectations here would drift stale.
+//! Expected stage results live with the roofline analysis and the receipts of the runs (the report
+//! JSON), not in this doc. Expectations here would drift stale.
 //!
-//! The session budget covers the deepest requested depth: the shipped cap of 4 GiB charges only
-//! 104,857 positions of the F32 cache (a 131,072-position F32 run charges about 5.4 GB; a Q8 run
-//! about 1.4 GB), the charge is the same LOGICAL function the serving admission uses with
-//! `Q36_KV_GEOMETRIC` unset (under the geometric law the first row charges a whole quantum),
-//! and the report records
-//! the cap the run used.
+//! The session budget covers the deepest requested depth. The shipped cap of 4 GiB charges only
+//! 104,857 positions of the F32 cache. A 131,072-position F32 run charges about 5.4 GB, and a Q8
+//! run charges about 1.4 GB. The charge is the same LOGICAL function the serving admission uses
+//! with `Q36_KV_GEOMETRIC` unset. Under the geometric law, the first row charges a whole quantum.
+//! The report records the cap the run used.
 //!
-//! Output: `prefill_stage_breakdown.json` in `Q36_OUT_DIR` — per depth the chunk count, one row
-//! per chunk (start position, row count, stage seconds, wall), the stage aggregate in seconds
-//! and as a share of the measured stage time, the raw `stage_sum_s`, the unbarriered
-//! `reference_wall_s` with the `barrier_wall_ratio`, and the `chunk_schedule_valid` flag —
-//! plus one printed line per depth with the same stage fields. The test asserts that each
-//! depth completes (the state reaches the depth, in both the timed and the reference pass),
-//! that the stage clocks are live (attention, delta, moe all positive), that `other_s` stays
-//! under 5% of the wall, that a `PT_CHUNK` request actually holds (the admitted chunk equals
-//! the requested size), and that the measured stages sum to at most the chunk wall plus a
-//! small margin (1 percent, a
-//! clock-nesting sanity check — the stage clocks nest inside the chunk wall, so it cannot see
-//! the barrier inflation; the reference ratio measures that); it asserts no speed bound.
+//! Output: `prefill_stage_breakdown.json` in `Q36_OUT_DIR`. For each depth, it records the chunk
+//! count and one row per chunk (start position, row count, stage seconds, wall). It also records
+//! the stage aggregate in seconds and as a share of the measured stage time. Other per-depth fields
+//! are the raw `stage_sum_s`, the unbarriered `reference_wall_s` with `barrier_wall_ratio`, and the
+//! `chunk_schedule_valid` flag. It also prints one line per depth with the same stage fields. The
+//! test asserts that each depth completes in both the timed and the reference pass (the state
+//! reaches the depth). It asserts that the stage clocks are live (attention, delta, moe all
+//! positive). It asserts that `other_s` stays under 5% of the wall. It asserts that a `PT_CHUNK`
+//! request holds (the admitted chunk equals the requested size). It asserts that the measured
+//! stages sum to at most the chunk wall plus a small margin (1 percent). That margin is a
+//! clock-nesting sanity check. Because the stage clocks nest inside the chunk wall, the check
+//! cannot see the barrier inflation. The reference ratio measures that inflation. The test asserts
+//! no speed bound.
 //!
 //! The exact Mac command (the ids file must hold at least 131,072 ids for this depth list):
 //!
@@ -150,11 +151,12 @@ fn bad(message: &str) -> EngError {
     EngError::BadRequest(message.into())
 }
 
-/// The stage clocks of one chunk, each closed by its barrier evaluate: the wall spent inside
-/// `attn::chunk`, `delta::chunk`, and `moe::chunk`/`moe::chunk_device`; the embedding read
-/// (`step::embed_rows`); both RMS norms and both residual adds of every layer; and the chunk
-/// tail (health stack, final evaluate, readback, commit). The `wall_s` spans `timed_chunk`
-/// whole (the growth permit, `begin`, the retire-cap switch, the graph, the tail).
+/// The stage clocks of one chunk, each closed by its barrier evaluate. They measure the wall spent
+/// inside `attn::chunk`, `delta::chunk`, and `moe::chunk`/`moe::chunk_device`. They also measure
+/// the embedding read (`step::embed_rows`), both RMS norms and both residual adds of every layer,
+/// and the chunk tail. The chunk tail covers the health stack, final evaluate, readback,
+/// and commit. The `wall_s` spans `timed_chunk` whole (the growth permit, `begin`, the retire-cap
+/// switch, the graph, the tail).
 struct StageTimes {
     embed_s: f64,
     attention_s: f64,
@@ -190,9 +192,9 @@ fn require_file_ids_source() {
     }
 }
 
-/// Parses `DT_DEPTHS` exactly as `decode_timing::parse_depths` does (that helper is private and
-/// `decode_timing.rs` is frozen for this task, so the contract is mirrored here): a comma list
-/// of depths from 1 to `max_depth`, entries trimmed, no duplicates.
+/// Parses `DT_DEPTHS` exactly as `decode_timing::parse_depths` does. That helper is private
+/// and `decode_timing.rs` is frozen for this task, so the contract is mirrored here. The format is
+/// a comma list of depths from 1 to `max_depth`, with trimmed entries and no duplicates.
 fn parse_depths(text: &str, max_depth: usize) -> Result<Vec<usize>, String> {
     if text.trim().is_empty() {
         return Err("DT_DEPTHS must name at least one depth".to_string());
@@ -233,9 +235,9 @@ fn depths_from_env(total_ids: usize) -> Vec<usize> {
     parse_depths(&text, max).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// The chunk-rows override of `PT_CHUNK`: when set, it replaces the shipped config's
-/// `prefill_chunk` as the largest chunk the plan may admit. The admission itself keeps the
-/// budget rule unchanged. Unset uses the shipped setting.
+/// The chunk-rows override of `PT_CHUNK`. A set value replaces the shipped config's `prefill_chunk`
+/// as the largest chunk the plan may admit. The admission itself keeps the budget rule unchanged.
+/// Unset uses the shipped setting.
 fn chunk_setting_from_env(shipped: u32) -> u32 {
     match std::env::var("PT_CHUNK") {
         Ok(text) => {
@@ -255,8 +257,8 @@ fn chunk_setting_from_env(shipped: u32) -> u32 {
     }
 }
 
-/// The share of `stage` of the measured stage time: `stage / measured` when anything was
-/// measured, zero otherwise, so the shares of a degenerate run stay finite.
+/// The share of `stage` of the measured stage time. Returns `stage / measured` for positive
+/// measured time, or zero otherwise. Thus the shares of a degenerate run stay finite.
 fn share_of(stage: f64, measured: f64) -> f64 {
     if measured > 0.0 {
         stage / measured
@@ -278,9 +280,9 @@ fn repeat_count(shape: &HostShape) -> u64 {
 
 /// One timed chunk: `prefill::step::chunk_with_cap` with clocks. The per-chunk check, the growth
 /// permit, `begin`, the `PREFILL_RETIRE_CAP` switch, the run, and the cap restore mirror the
-/// production function line for line. The whole-prompt bound of `prefill` needs no own check
-/// here: the `DT_DEPTHS` parse bounds every depth by the context limit, and the per-chunk check
-/// below refuses any chunk that would pass it.
+/// production function line for line. The whole-prompt bound of `prefill` needs no own check here.
+/// The `DT_DEPTHS` parse bounds every depth by the context limit. The per-chunk check below refuses
+/// any chunk that would pass that limit.
 fn timed_chunk(
     decoder: &mut ResidentDecoder<'_>,
     state: &mut ResidentState,
@@ -311,12 +313,11 @@ fn timed_chunk(
     }
 }
 
-/// The `Prompt`-mode mirror of `prefill::step::run` with a wall clock around every stage call.
-/// The stage calls are the production ones; only the wiring is mirrored (see the module doc).
-/// With `barriers` false the stage evaluates and clocks vanish and the production
-/// per-layer cadence evaluate stands in for them (the schedule the serving chunk runs):
-/// that is the unbarriered reference pass the depth loop uses
-/// to measure the barrier inflation as a wall ratio.
+/// The `Prompt`-mode mirror of `prefill::step::run` with a wall clock around every stage call. The
+/// stage calls are the production ones. Only the wiring is mirrored (see the module doc). With
+/// `barriers` false, the stage evaluates and clocks vanish. In that mode, the production per-layer
+/// cadence evaluate replaces them (the schedule the serving chunk runs). That is the unbarriered
+/// reference pass the depth loop uses to measure the barrier inflation as a wall ratio.
 fn run_timed(
     decoder: &mut ResidentDecoder<'_>,
     state: &mut ResidentState,
@@ -521,9 +522,9 @@ fn commit_timed(
     Ok(())
 }
 
-/// The stage breakdown of the deep prefill: one ignored Mac-only run over the real checkpoint,
-/// one row per chunk, one aggregate and one printed line per depth, one JSON report. See the
-/// module doc for the environment contract, the barrier caveat, and the conv limitation.
+/// The stage breakdown of the deep prefill: one ignored Mac-only run over the real checkpoint. It
+/// records one row per chunk, one aggregate and one printed line per depth, and one JSON report.
+/// See the module doc for the environment contract, the barrier caveat, and the conv limitation.
 #[test]
 #[ignore = "needs the real checkpoint on the Mac; run with --ignored"]
 fn prefill_stage_breakdown() {

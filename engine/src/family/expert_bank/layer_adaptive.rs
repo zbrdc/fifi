@@ -6,9 +6,9 @@
 //! manager or family-specific residency policy.
 //!
 //! Core optimization objective: **marginal exposed reload latency reduction per byte of VRAM**
-//! (`ΔE_l(c) / (Δc * B_l)`), rather than aggregate hit rate alone, where `E_l(c)` weights each
-//! exposed reload beyond the intra-layer overlap window (`m > overlap_hidden`) by the layer's
-//! actual physical reload latency `B_l / pcie_bytes_per_us`.
+//! (`ΔE_l(c) / (Δc * B_l)`), rather than aggregate hit rate alone. `E_l(c)` weights each exposed
+//! reload beyond the intra-layer overlap window (`m > overlap_hidden`) by the layer's actual
+//! physical reload latency `B_l / pcie_bytes_per_us`.
 
 #![cfg_attr(
     not(test),
@@ -149,8 +149,8 @@ impl LayerCapacityPlan {
 /// (`(E_l(c) - E_l(c_next)) / ((c_next - c) * B_l)`).
 ///
 /// `shrink_toward_uniform` in `[0.0, 1.0]` blends the raw marginal-optimal allocation toward the
-/// maximum feasible uniform allocation (`0.0` = pure marginal optimal, `1.0` = uniform) while
-/// re-enforcing the exact physical byte budget; non-zero shrinkage guards against overfitting a
+/// maximum feasible uniform allocation (`0.0` = pure marginal optimal, `1.0` = uniform). Blending
+/// also re-enforces the exact physical byte budget. Non-zero shrinkage guards against overfitting a
 /// single calibration trace across shifting request topics.
 pub(crate) fn solve_static_marginal_per_byte(
     curves: &LayerResponseCurves,
@@ -271,10 +271,10 @@ pub(crate) fn solve_static_marginal_per_byte(
     })
 }
 
-/// Fine-grained `step = 1` refinement of [`solve_static_marginal_per_byte`]: given coarse
-/// response curves (e.g. `step = 8` or `16`), linearly interpolates to `step = 1` and packs any
-/// remaining physical VRAM headroom strictly within one expert record (`used <= total_vram_bytes`)
-/// after applying `regularize_shrink` toward uniform capacity.
+/// Fine-grained `step = 1` refinement of [`solve_static_marginal_per_byte`]. For coarse response
+/// curves (e.g. `step = 8` or `16`), the function linearly interpolates to `step = 1`.
+/// After applying `regularize_shrink` toward uniform capacity, this function packs any remaining
+/// physical VRAM headroom strictly within one expert record (`used <= total_vram_bytes`).
 pub(crate) fn solve_static_marginal_per_byte_step1(
     curves: &LayerResponseCurves,
     total_vram_bytes: u64,
@@ -498,9 +498,9 @@ impl OnlineShadowCapacityTracker {
         }
     }
 
-    /// If an epoch has elapsed, plans up to `max_shifts` byte-budget-conserving capacity transfers
+    /// After an epoch elapses, plans up to `max_shifts` byte-budget-conserving capacity transfers
     /// from lowest marginal exposed-latency-loss/byte donors to highest marginal gain/byte
-    /// receivers, subject to `min_net_gain_us` hysteresis.
+    /// receivers. Transfers stay subject to `min_net_gain_us` hysteresis.
     pub(crate) fn maybe_plan_epoch_shifts(&mut self, max_shifts: usize) -> Vec<CapacityShift> {
         if self.epoch_passes < self.epoch_len {
             return Vec::new();
@@ -601,9 +601,10 @@ impl OnlineShadowCapacityTracker {
     }
 }
 
-/// Per-layer adaptive prefetch depth controller (MoE-CORE + Bevy): disables speculative prefetch
-/// (`depth = 0`) whenever wasted PCIe bandwidth and cache-pollution penalty outweigh exposed-stall
-/// reduction, or when concurrent-request runahead already hides demand misses cleanly.
+/// Per-layer adaptive prefetch depth controller (MoE-CORE + Bevy). It disables speculative
+/// prefetch (`depth = 0`) in two cases. First, wasted PCIe bandwidth and cache-pollution penalty
+/// outweigh exposed-stall reduction. Second, concurrent-request runahead already hides demand
+/// misses cleanly.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PrefetchGateConfig {
     /// Maximum speculative prefetch candidates evaluated per layer.
@@ -625,9 +626,10 @@ impl Default for PrefetchGateConfig {
     }
 }
 
-/// Decides the optimal speculative prefetch depth (`0` = disabled) for one layer given its
-/// empirical cache hit rate, per-depth router recall (`recall_at_k[k-1]` for `k = 1..=max_depth`),
-/// `top_k`, and whether concurrent-request runahead (Bevy) is already hiding demand misses.
+/// Decides the optimal speculative prefetch depth (`0` = disabled) for one layer. Inputs are the
+/// layer's empirical cache hit rate, per-depth router recall (`recall_at_k[k-1]`
+/// for `k = 1..=max_depth`), and `top_k`. Another input states whether concurrent-request runahead
+/// (Bevy) is already hiding demand misses.
 pub(crate) fn choose_layer_prefetch_depth(
     cfg: PrefetchGateConfig,
     cache_hit_rate: f64,

@@ -51,7 +51,7 @@ impl From<Home> for ResidencyTier {
 /// Ordering applied to emitted [`ExpertTile`] descriptors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TileOrder {
-    /// Ascending tier (when tiered), then ascending `expert_id`, then chunk order.
+    /// Ascending tier (for tiered plans), then ascending `expert_id`, then chunk order.
     #[default]
     ExpertAsc,
     /// Longest Processing Time first: descending `count`, tie-breaking by ascending `expert_id`
@@ -65,7 +65,7 @@ pub(crate) struct GroupPlanConfig {
     /// Maximum columns per emitted [`ExpertTile`]. `None` emits one tile per non-empty expert.
     pub(crate) tile_m: Option<u32>,
     pub(crate) order: TileOrder,
-    /// When `true` and `order == TileOrder::LptDesc`, LPT sorting runs independently within each
+    /// For `true` with `order == TileOrder::LptDesc`, LPT sorting runs independently within each
     /// [`ResidencyTier`] partition so tiers remain contiguous in `tiles`.
     pub(crate) keep_tiers_contiguous: bool,
 }
@@ -109,8 +109,8 @@ pub(crate) struct ExpertGroupPlan {
     pub(crate) total_active: usize,
     /// Number of distinct experts with at least one active pair.
     pub(crate) unique_experts: usize,
-    /// Prefix sums (length `n_experts + 1`): bucket `b` owns `expert_bounds[b]..expert_bounds[b+1]`.
-    /// When untiered, bucket `b == expert_id`.
+    /// Prefix sums (length `n_experts + 1`): bucket `b` owns
+    /// `expert_bounds[b]..expert_bounds[b+1]`. For untiered plans, bucket `b == expert_id`.
     pub(crate) expert_bounds: Vec<u32>,
     /// Compact col `c` -> original flat pair `token * top_k + slot`.
     pub(crate) pair_of_col: Vec<u32>,
@@ -124,13 +124,14 @@ pub(crate) struct ExpertGroupPlan {
     pub(crate) tier_buckets: [Range<usize>; ResidencyTier::COUNT],
     /// Per-tier compact column ranges into `0..total_active`.
     pub(crate) tier_cols: [Range<usize>; ResidencyTier::COUNT],
-    /// Per-tier tile ranges into `0..tiles.len()` (contiguous when `ExpertAsc` or `keep_tiers_contiguous`).
+    /// Per-tier tile ranges into `0..tiles.len()` (contiguous for `ExpertAsc`
+    /// or `keep_tiers_contiguous`).
     pub(crate) tier_tiles: [Range<usize>; ResidencyTier::COUNT],
 }
 
 impl ExpertGroupPlan {
     /// Builds a dense untiered plan from flat `i32` expert picks (`len == n_tokens * top_k`).
-    /// Returns `Err(EngError::ModelOutput)` if any pick lies outside `0..n_experts`.
+    /// Returns `Err(EngError::ModelOutput)` for any pick outside `0..n_experts`.
     pub(crate) fn build_dense(
         &mut self,
         scratch: &mut ExpertGroupScratch,

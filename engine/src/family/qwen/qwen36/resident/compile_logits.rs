@@ -1,28 +1,28 @@
-//! `compile_changes_nothing_in_the_logits`: the compiled decode blocks against the uncompiled
-//! ones on the REAL checkpoint (a test-only measurement gate; it never runs in production).
+//! `compile_changes_nothing_in_the_logits`: the compiled decode blocks against the uncompiled ones
+//! on the REAL checkpoint. This is a test-only measurement gate. It never runs in production.
 //!
-//! The tiny-model parity tests cannot see a numerics drift of the whole 40-layer stack, and the
+//! The tiny-model parity tests cannot see a numerics drift of the whole 40-layer stack. The
 //! real-checkpoint parity gates compare against the F32 host reference, not against the engine
-//! itself. This test therefore runs the same 8 greedy decode steps twice on the real checkpoint —
-//! once with `QWEN36_G2A_COMPILE` unset (the control) and once with `QWEN36_G2A_COMPILE=1` — and
-//! writes the logits rows `[8, 248320]` as one f32 file per run into `Q36_OUT_DIR`, so the
-//! caller compares the two files with `compare_logit_files` (two decoders in one process do
-//! not fit in memory, so each run is its own process). The 922-token tool prompt (the `ids` field
-//! of `IDS_FILE` plus the `suffix_ids` of `REF_JSON`, the same reader as `tool_forward`) is
-//! prefilled through the serving chunk of the shipped config; the 8 steps then run in
-//! `StepMode::Logits` with a host argmax between them, exactly the greedy chain of the
-//! decode-timing harness.
+//! itself. This test therefore runs the same 8 greedy decode steps twice on the real checkpoint. It
+//! runs once with `QWEN36_G2A_COMPILE` unset (the control) and once with `QWEN36_G2A_COMPILE=1`. It
+//! writes the logits rows `[8, 248320]` as one f32 file per run into `Q36_OUT_DIR`. So the caller
+//! compares the two files with `compare_logit_files`. Two decoders in one process do not fit in
+//! memory, so each run is its own process. The 922-token tool prompt is prefilled through the
+//! serving chunk of the shipped config. The prompt uses the `ids` field of `IDS_FILE` plus the
+//! `suffix_ids` of `REF_JSON`, the same reader as `tool_forward`. The 8 steps then run in
+//! `StepMode::Logits`
+//! with a host argmax between them, exactly the greedy chain of the decode-timing harness.
 //!
-//! `compare_logit_files` is pure and carries Linux unit tests with hand-derived expectations
-//! (bit equality, the maximum absolute difference, the top-5 overlap per row, and the
-//! Kullback-Leibler divergence `KL(a||b)` per row over the softmax of each row).
+//! `compare_logit_files` is pure and carries Linux unit tests with hand-derived expectations. These
+//! test bit equality, the maximum absolute difference, and the top-5 overlap per row. They also
+//! test the Kullback-Leibler divergence `KL(a||b)` per row over the softmax of each row.
 //!
 //! | Variable | Meaning | Default |
 //! | --- | --- | --- |
 //! | `Q36_CKPT_DIR` | the pinned checkpoint directory | required |
 //! | `IDS_FILE` | the fifi render dump with the 919 prompt ids | required |
 //! | `REF_JSON` | the reference with the 3 `suffix_ids` and the token counts | required |
-//! | `Q36_OUT_DIR` | the output directory; must not exist, created at the start of the run | required |
+//! | `Q36_OUT_DIR` | output directory. Must not exist. Created at the start of the run | required |
 //! | `Q36_ACTIVATION` | the decode activation dtype | `f32` |
 //! | `QWEN36_G2A_COMPILE` | the compile switch of the run: `1` names the file `on` | unset (`off`) |
 //!
@@ -50,15 +50,15 @@
 //! cargo test --release --lib family::qwen::qwen36::resident::compile_logits::print_a_comparison -- --ignored --exact --nocapture
 //! ```
 //!
-//! Mutation checks of the comparison (run on Linux, then revert exactly): make
-//! `compare_logit_rows` compute the UNWEIGHTED sum of log ratios instead of `KL(a||b)` — the
-//! hand-derived row must fail; make `top_k` take the `k - 1` largest values, or sort ascending —
-//! the overlap expectations must fail (row 3 of the hand-derived set pins the descending rule:
-//! an ascending top-5 gives it an overlap of 5 against the expected 4); pin `bits_equal` to
-//! `true` — the file test must fail; disable the partial-row check — the width test must fail.
-//! The Mac test's own mutation check is the one of `compiled.rs` (`in.values[25]` read for
-//! `in.values[24]` in the delta closure body): with `QWEN36_G2A_COMPILE=1` the logits rows must
-//! stop matching the control run.
+//! Mutation checks of the comparison (run on Linux, then revert exactly): Make
+//! `compare_logit_rows` compute the UNWEIGHTED sum of log ratios instead of `KL(a||b)`. Then the
+//! hand-derived row must fail. Make `top_k` take the `k - 1` largest values, or sort ascending.
+//! Then the overlap expectations must fail. Row 3 of the hand-derived set pins the descending
+//! rule: an ascending top-5 gives it an overlap of 5 against the expected 4. Pin `bits_equal` to
+//! `true`. Then the file test must fail. Disable the partial-row check. Then the width test must
+//! fail. The Mac test's own mutation check is the one of `compiled.rs` (`in.values[25]` read
+//! for `in.values[24]` in the delta closure body). With `QWEN36_G2A_COMPILE=1`, the logits rows
+//! must stop matching the control run.
 
 use std::path::Path;
 
@@ -78,8 +78,8 @@ pub(super) struct LogitComparison {
     /// For each row, how many of the 5 largest logits of `a` are among the 5 largest of `b`
     /// (0 to 5).
     pub(super) top5_overlap: Vec<usize>,
-    /// For each row, `KL(a||b)` over the softmax of the two rows (0 when the rows are equal;
-    /// f64 accumulation).
+    /// For each row, `KL(a||b)` over the softmax of the two rows. Uses f64 accumulation. Equal rows
+    /// give 0.
     pub(super) kl_divergence: Vec<f64>,
 }
 
@@ -109,9 +109,9 @@ fn top_k(logits: &[f32], k: usize) -> Vec<usize> {
     ranked.into_iter().take(k).map(|r| r.0).collect()
 }
 
-/// `KL(p||q)` over the softmax of two logits rows, accumulated in f64: with `p` and `q` the
-/// softmax probabilities of `a` and `b`, the value is `sum_i p_i * ln(p_i / q_i)`; the softmax
-/// is computed against the row maximum, so equal rows give exactly 0.
+/// `KL(p||q)` over the softmax of two logits rows, accumulated in f64. Let `p` and `q` be the
+/// softmax probabilities of `a` and `b`. The value is `sum_i p_i * ln(p_i / q_i)`. The softmax is
+/// computed against the row maximum, so equal rows give exactly 0.
 pub(super) fn kl_divergence(a: &[f32], b: &[f32]) -> Result<f64, String> {
     let (max_a, max_b) = (
         a.iter().copied().fold(f32::MIN, f32::max),
@@ -182,8 +182,8 @@ pub(super) fn compare_logit_rows(
     })
 }
 
-/// Compares two logits files of `[rows, VOCAB]` little-endian f32 values (the output of the
-/// ignored Mac test): bit equality, the maximum absolute difference, the top-5 overlap per row,
+/// Compares two logits files of `[rows, VOCAB]` little-endian f32 values (the output of the ignored
+/// Mac test). It reports bit equality, the maximum absolute difference, the top-5 overlap per row,
 /// and `KL(a||b)` per row. The row width is the Q36 vocabulary, so the files must hold a whole
 /// number of rows.
 pub(super) fn compare_logit_files(a: &Path, b: &Path) -> Result<LogitComparison, String> {
@@ -402,10 +402,10 @@ fn argmax_lowest(row: &[f32]) -> u32 {
 }
 
 /// Writes the logits rows `[8, VOCAB]` of the run as one f32 file into `Q36_OUT_DIR`, with the
-/// run's small report beside it: 8 greedy decode steps after the 922-token tool prompt, with the
-/// compile switch of THIS process (unset names `off`, `1` names `on`). Two decoders in one
-/// process do not fit in memory, so the off and the on run are two processes and the reader
-/// of the two output files compares them. See the module doc for the commands.
+/// run's small report beside it. It runs 8 greedy decode steps after the 922-token tool prompt. It
+/// uses the compile switch of THIS process (unset names `off`, `1` names `on`). Two decoders in one
+/// process do not fit in memory. So the off and the on run are two processes, and the reader of the
+/// two output files compares them. See the module doc for the commands.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 #[test]
 #[ignore = "needs the real checkpoint on the Mac; run with --ignored, once per switch value"]

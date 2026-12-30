@@ -1,7 +1,7 @@
-//! Host geometry of the CUDA path: the [`HostShape`] the shared device planning
-//! (state layout, kernel scratch, step plan) consumes, built from the model's own
-//! [`LoopShape`] and [`LoopPlan`] instead of a `FamilySpec` — the trunk's 56 visits
-//! over 32 physical weight sets have no spec representation.
+//! Host geometry of the CUDA path: the [`HostShape`] that shared device planning (state layout,
+//! kernel scratch, step plan) consumes. This module builds that shape from the model's own
+//! [`LoopShape`] and [`LoopPlan`] instead of a `FamilySpec`. The trunk's 56 visits over 32 physical
+//! weight sets have no spec representation.
 //!
 //! Pure host arithmetic, portable across builds.
 
@@ -11,9 +11,9 @@ use crate::family::AttentionKind;
 use crate::family::host_shape::{AttnDims, DeltaDims, HostShape, MoeDims};
 use crate::family::step::loop_shape::{LoopShape, RopePlan};
 
-/// The attention kind of every PHYSICAL layer, in physical order. A revisit carries
-/// the kind of the weight set it shares; the plan constructor already rejects a visit
-/// whose kind disagrees with its physical layer.
+/// The attention kind of every PHYSICAL layer, in physical order. A revisit carries the kind of the
+/// weight set it shares. The plan constructor already rejects a visit whose kind disagrees with its
+/// physical layer.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "only this module's tests read it today")
@@ -30,10 +30,9 @@ pub(crate) fn physical_kinds(plan: &LoopPlan) -> Vec<AttentionKind> {
         .collect()
 }
 
-/// The shared host shape of one resident step: dense FFN (`dense_inter` set, the MoE
-/// dims zeroed), DeltaNet and attention dims from the model, rotary width and base
-/// from the rope plan. `check()` inside validates the kernel contract (head ratio,
-/// conv kernel, nonzero dims).
+/// The shared host shape of one resident step. It uses dense FFN (`dense_inter` set, the MoE dims
+/// zeroed) and DeltaNet and attention dims from the model. Rotary width and base come from the rope
+/// plan. `check()` inside validates the kernel contract (head ratio, conv kernel, nonzero dims).
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "only this module's tests read it today")
@@ -75,9 +74,8 @@ pub(crate) fn host_shape(
     Ok(host)
 }
 
-/// The YaRN descriptor the rope generalization needs beyond `theta` + `rotary_dim`:
-/// the shared kernels bake plain NTK-style rotary; SenseNova scales by `factor` from
-/// `original_context`.
+/// The YaRN descriptor the rope generalization needs beyond `theta` + `rotary_dim`. The shared
+/// kernels bake plain NTK-style rotary. SenseNova scales by `factor` from `original_context`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(
     not(test),

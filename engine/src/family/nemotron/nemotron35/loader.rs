@@ -44,7 +44,7 @@ pub struct ExpertScaleFacts {
 pub struct ProjectionRanges {
     pub packed: Range<usize>,
     pub scales: Range<usize>,
-    /// Four bytes of little-endian F32; the mapping caller validates the value.
+    /// Four bytes of little-endian F32. The mapping caller validates the value.
     pub weight_scale_2: Range<usize>,
     pub rows: usize,
     pub columns: usize,
@@ -72,12 +72,13 @@ struct ExpertKey {
     which: ExpertProjection,
 }
 
-/// The cache bounds decoded F32 tensor entries, not caller-retained clones or shard metadata.
-/// Each entry retains D = rows * columns * 4 payload bytes. Clones share that storage.
-/// A miss evicts before decoding. Its temporary payload peak is at most 2*D + packed + group scales,
-/// including the codec's Vec-to-Arc copy. Add other cached entries and caller-retained tensors.
-/// Scalar buffers, allocator overhead, index, and lazily retained shard headers are additional.
-/// Shapes are checked structurally; callers must check full architecture geometry through the descriptor.
+/// The cache bounds decoded F32 tensor entries, not caller-retained clones or shard metadata. Each
+/// entry retains D = rows * columns * 4 payload bytes. Clones share that storage. A miss evicts
+/// before decoding. Its temporary payload peak is at most 2*D + packed + group scales, including
+/// the codec's Vec-to-Arc copy. Add other cached entries and caller-retained tensors. Scalar
+/// buffers, allocator overhead, index, and lazily retained shard headers are additional. The
+/// loader validates shapes structurally. Callers must validate full architecture geometry through
+/// the descriptor.
 pub struct NemotronLoader {
     directory: PathBuf,
     index: NemotronIndex,
@@ -186,9 +187,9 @@ impl NemotronLoader {
         }
     }
 
-    /// Reads one dense weight in stored form: BF16 and F8_E4M3 stay packed
-    /// codes; F32 stays F32. Shapes are checked structurally against the
-    /// header exactly as `dense_weight` checks them.
+    /// Reads one dense weight in stored form. BF16 and F8_E4M3 stay packed codes, and F32 stays
+    /// F32. The loader validates shapes structurally against the header exactly as `dense_weight`
+    /// validates them.
     pub fn dense_stored(&mut self, name: &str) -> Result<StoredWeight, EngError> {
         self.spec.key_plan(name)?;
         let metadata = self.metadata(name)?;
@@ -365,9 +366,9 @@ impl NemotronLoader {
         })
     }
 
-    /// Locates the packed bytes, group scales and per-tensor scale of every routed expert of
-    /// `layer` inside the shard file that holds them, without reading any payload. The layer's
-    /// experts must share one shard; the up and down shapes must match the MoE geometry.
+    /// Locates the packed bytes, group scales, and per-tensor scale of every routed expert of
+    /// `layer` inside the shard file that holds them. This reads no payload. The layer's experts
+    /// must share one shard. The up and down shapes must match the MoE geometry.
     pub fn expert_layer_mapping(&mut self, layer: usize) -> Result<ExpertLayerMapping, EngError> {
         let moe = self.spec.moe_geometry();
         let intermediate = to_usize(moe.moe_intermediate_size)?;

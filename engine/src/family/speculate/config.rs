@@ -1,9 +1,9 @@
 //! The speculation settings of one engine entry.
 //!
 //! The member names follow the TabbyAPI / exllamav3 draft keys: `draft_mode`, `num_draft_tokens`,
-//! `dynamic_draft_tokens`, `draft_confidence`, `draft_max_rows`, `hybrid_draft_tokens` and
-//! `ngram_match_min`. `mtp_model_dir` names the directory that holds the MTP head. Everything is
-//! off unless `draft_mode` says otherwise.
+//! `dynamic_draft_tokens`, `draft_confidence`, `draft_max_rows`, `hybrid_draft_tokens`
+//! and `ngram_match_min`. `mtp_model_dir` names the directory that holds the MTP head. Everything
+//! stays off except for a `draft_mode` setting that says otherwise.
 
 use crate::EngError;
 use std::path::PathBuf;
@@ -51,19 +51,20 @@ pub(crate) fn draft_mode_name(mode: DraftMode) -> &'static str {
 /// The `spec.price` decision: whether an arm prices its draft depth against ordinary decoding with
 /// the shared [`super::planner::VerifyCostModel`] instead of always spending the whole window room.
 ///
-/// Technical reason: an arm that never prices `k = 0` cannot stand down when drafting costs more
-/// than it saves. `Speculator::decode` already prices `k = 0` as a first-class candidate and falls
-/// back to the plain one-row step when it wins, so this decision only says whether the pricer runs.
+/// Technical reason: drafting can cost more than it saves, and an arm that never prices `k = 0`
+/// cannot stand down in that case. `Speculator::decode` already prices `k = 0` as a first-class
+/// candidate and falls back to the plain one-row step on that candidate's win. Thus this decision
+/// only says whether the pricer runs.
 /// Qualification scope: none. No arm carries a measured profitability receipt, so the qualified
 /// default is `false` and every arm keeps its current behaviour.
-/// Expansion criteria: per model x hardware profile, once that profile passes the R3 gates (token
-/// identity with speculation on and off, net decode gain on the code-edit set, no chat regression,
-/// verify-window state byte-equal).
+/// Expansion criteria: per model x hardware profile, after that profile passes the R3 gates. Those
+/// gates are token identity with speculation on and off, net decode gain on the code-edit set, no
+/// chat regression, and verify-window state byte-equal.
 pub(crate) const SPEC_PRICE_VAR: &str = "FIFI_SPEC_PRICE";
 
 /// Tri-state override of [`SPEC_PRICE_VAR`]: `Some(true)` opts in, `Some(false)` is the explicit
-/// rollback, `None` follows the qualified default. An unset or blank value is `None`; a malformed
-/// value is refused, so a typo never reads as consent.
+/// rollback, and `None` follows the qualified default. An unset or blank value is `None`. A
+/// malformed value is refused, so a typo never reads as consent.
 pub(crate) fn spec_price_override(raw: Option<&str>) -> Result<Option<bool>, EngError> {
     match raw {
         Some(value) if !value.trim().is_empty() => {
@@ -107,13 +108,13 @@ pub(crate) struct SpecOptions {
 }
 
 impl SpecOptions {
-    /// True when no member is set.
+    /// True with no member set.
     pub(crate) fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 }
 
-/// The checked settings.
+/// The settings after validation.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SpecConfig {
     pub(crate) mode: DraftMode,
@@ -125,7 +126,7 @@ pub(crate) struct SpecConfig {
     pub(crate) confidence: f32,
     /// The most rows of one window, the pending token included.
     pub(crate) max_rows: usize,
-    /// A verbatim match of at least this many tokens drafts that many tokens at once; 0 is off.
+    /// A verbatim match of at least this many tokens drafts that many tokens at once. 0 is off.
     pub(crate) hybrid_tokens: usize,
     /// The shortest tail that an n-gram draft needs to find earlier in the context.
     pub(crate) ngram_match_min: usize,
@@ -174,7 +175,7 @@ fn ranged(
     Ok(value as usize)
 }
 
-/// Parses `draft_mode` by exact match; absent is `disabled`.
+/// Parses `draft_mode` by exact match. An absent value parses as `disabled`.
 pub(crate) fn draft_mode_of(text: Option<&str>) -> Result<DraftMode, EngError> {
     match text {
         None | Some("disabled") => Ok(DraftMode::Disabled),
@@ -199,8 +200,9 @@ fn confidence_of(value: Option<f64>) -> Result<f32, EngError> {
 }
 
 impl SpecConfig {
-    /// Checks the members. Members of a disabled entry are still range-checked, so a typo shows
-    /// before the mode is switched on; `mtp` needs `mtp_model_dir`, and the other modes refuse it.
+    /// Runs validation on the members. For a disabled entry, this constructor still enforces member
+    /// ranges, so a typo shows before the mode turns on. `mtp` needs `mtp_model_dir`, and the other
+    /// modes refuse it.
     pub(crate) fn new(options: &SpecOptions) -> Result<Self, EngError> {
         let mode = draft_mode_of(options.draft_mode.as_deref())?;
         let ngram_match_min = ranged(
@@ -279,7 +281,7 @@ impl SpecConfig {
         Ok(config)
     }
 
-    /// True when a step may run a window.
+    /// Reports whether a step may run a window.
     pub(crate) fn enabled(&self) -> bool {
         self.mode != DraftMode::Disabled
     }

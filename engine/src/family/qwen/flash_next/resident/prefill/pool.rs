@@ -1,14 +1,14 @@
 //! Prefill expert page pool.
 //!
-//! A prefill allocates one pool when it starts and drops it after its last chunk. The pool holds
-//! two page sets. A set holds one wave of a layer, in this order: the gate, up, and down stacks of
+//! A prefill allocates one pool at start and drops it after its last chunk. The pool holds two page
+//! sets. A set holds one wave of a layer in this order. First come the gate, up, and down stacks of
 //! the wave's experts (`SetLayout`), then the route page. The route page holds the U32 wave-local
-//! rank, the U32 token row, and the F32 gate of each pair of the wave, and the U32 inverse
-//! permutation of the chunk (the last wave of a layer only). The pairs of a wave arrive sorted by
-//! local rank (`prefill_plan::split_waves`), and `import_wave` proves that order with
-//! `require_sorted_ranks` before any page write, because the expert products of the wave run
+//! rank, the U32 token row, and the F32 gate of each wave pair. On the last wave of a layer only,
+//! the route page also holds the U32 inverse permutation of the chunk. The pairs of a wave arrive
+//! sorted by local rank (`prefill_plan::split_waves`). `import_wave` proves that order with
+//! `require_sorted_ranks` before any page write. The reason is that the wave's expert products run
 //! `gather_qmm_sorted` with MLX's `sorted_indices` flag. The release rule of the decode pool is
-//! unchanged: the last set of a layer is released after the router readback of the next layer
+//! unchanged. The last set of a layer is released after the router readback of the next layer
 //! (`release_lent`), and `acquire` never waits. A wave before the last is released right after the
 //! `evaluate` that covers its graph.
 //!
@@ -59,9 +59,9 @@ impl PrefillLayout {
     /// Places `experts` stacked experts of `w`, then four route ranges of room for `pairs` words
     /// each. A call shortens the shapes to the words it writes.
     ///
-    /// The route ranges start after the stacks of `experts`, so their offsets move with the
-    /// expert count of the wave. Every range ends inside `end`, and `end` does not exceed the
-    /// set size of the pool when `experts` is at most `set_experts`.
+    /// The route ranges start after the stacks of `experts`, so their offsets move with the expert
+    /// count of the wave. Every range ends inside `end`. For `experts` at most `set_experts`, `end`
+    /// does not exceed the set size of the pool.
     pub(super) fn new(
         ckpt: &StreamedCheckpoint,
         w: &RMoe,
@@ -111,7 +111,7 @@ pub(super) struct WavePages {
     pub(super) tokens: ExecutionTensor,
     /// The gate of each pair of the wave, F32 `[pairs]`.
     pub(super) gates: ExecutionTensor,
-    /// The inverse permutation of the chunk, U32 `[chunk pairs]`, when the caller asked for it.
+    /// The inverse permutation of the chunk, U32 `[chunk pairs]`, for callers that asked for it.
     pub(super) inverse: Option<ExecutionTensor>,
 }
 
@@ -166,9 +166,10 @@ impl PrefillPool {
         self.slots.byte_len()
     }
 
-    /// Releases every lent set. Call it only after an evaluation that covers every graph that
-    /// reads those sets, or when those graphs are dropped and will never be evaluated: right
-    /// after the router readback of the next layer, and after the final `evaluate` of a chunk.
+    /// Releases every lent set. Call it only after an evaluation that covers every graph
+    /// reading those sets. Another valid point is after those graphs are dropped and will never
+    /// be evaluated. Use it right after the next layer's router readback, and after a chunk's
+    /// final `evaluate`.
     pub(super) fn release_lent(&mut self) {
         self.slots.release_lent();
     }
@@ -184,16 +185,16 @@ impl PrefillPool {
     /// the inverse permutation of the chunk. The layout is that of the wave's expert count, so the
     /// route ranges move with it and stay inside the set.
     ///
-    /// The checks run before any page changes and return `BadRequest`: more experts than
-    /// `set_experts`, more pairs than the pool was sized for, lists of different lengths, and
-    /// local ranks that fall (`require_sorted_ranks`, the non-decreasing order that
-    /// `gather_qmm_sorted` requires; this is the gate that runs before any device work of the
-    /// wave, because this import is the single entry point that writes and imports the wave
-    /// buffers, whichever caller built the plan). The check runs once per wave at its own import,
-    /// so a multi-wave layer may already have imported and run its earlier waves when a later
-    /// wave is rejected; that cannot happen while `split_waves` is the only producer of waves,
-    /// because it only emits waves with sorted ranks. When no set is free it returns `Backend`
-    /// (a release was missed).
+    /// The checks run before any page changes and return `BadRequest`. They reject more experts
+    /// than `set_experts`, more pairs than the pool's pair capacity, lists of different lengths,
+    /// and local ranks that fall. `require_sorted_ranks` enforces the non-decreasing order
+    /// that `gather_qmm_sorted` requires. This gate runs before any device work of the wave. The
+    /// reason is that this import is the single entry point writing and importing wave buffers,
+    /// regardless of who built the plan. The check runs once per wave at that wave's own import.
+    /// Thus a multi-wave layer may already have imported and run earlier waves before rejecting a
+    /// later wave. That cannot happen while `split_waves` is the only producer of waves, because it
+    /// emits only waves with sorted ranks. With no free set, the call returns `Backend` (a release
+    /// was missed).
     pub(super) fn import_wave(
         &mut self,
         kernels: &mut MlxKernels,

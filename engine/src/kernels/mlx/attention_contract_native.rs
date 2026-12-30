@@ -1,9 +1,9 @@
-//! The native contract tests of the shared attention API (the mistral.rs study):
-//! the sink-drop guard (MLX 0.32.2's sdpa_vector_2pass_1_gqa has NO sink support -
-//! a silently dropped sink makes sinked == sinkless, which FAILS loudly here), the
-//! 513 window edge, the per-query-head sink contract on the REAL kernels (a KV fold
-//! must fail), and the per-format tolerance cells against the portable f64 oracle.
-//! Ignore-gated tiny GPU tests, no model weights - the explicit-allocation class.
+//! The native contract tests of the shared attention API (the mistral.rs study). The suite covers
+//! the sink-drop guard, because MLX 0.32.2's sdpa_vector_2pass_1_gqa has NO sink support. A
+//! silently dropped sink makes sinked == sinkless, which FAILS loudly here. It also covers the 513
+//! window edge and the per-query-head sink contract on the REAL kernels, where a KV fold must fail.
+//! Finally, it covers the per-format tolerance cells against the portable f64 oracle. Ignore-gated
+//! tiny GPU tests, no model weights - the explicit-allocation class.
 
 use super::*;
 use crate::{
@@ -134,9 +134,9 @@ fn absent_float_sink_survives_empty_window_tiles() {
     }
 }
 
-/// The SINK-DROP GUARD: at k_len > 1024 with GQA (the shape that routes MLX 0.32.2
-/// to sdpa_vector_2pass_1_gqa, which has NO sink support), a strong sink MUST
-/// change the output - identical outputs mean the sink vanished.
+/// The SINK-DROP GUARD applies at k_len > 1024 with GQA. That shape routes MLX 0.32.2 to
+/// sdpa_vector_2pass_1_gqa, which has NO sink support. A strong sink MUST change the output.
+/// Identical outputs mean the sink vanished.
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; no model weights"]
 fn a_sink_survives_the_long_gqa_float_path() {
@@ -169,8 +169,8 @@ fn a_sink_survives_the_long_gqa_float_path() {
     );
 }
 
-/// The 513 EDGE: at W = 513 a query at p sees [p-512, p] - the key at exactly
-/// p-512 is VISIBLE, the one at p-513 is MASKED - checked against the oracle.
+/// The 513 EDGE tests W = 513, where a query at p sees [p-512, p]. The key at exactly p-512 is
+/// VISIBLE, and the key at p-513 is MASKED. The test checks both against the oracle.
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; no model weights"]
 fn the_window_edge_is_exactly_513_on_the_float_path() {
@@ -220,11 +220,11 @@ fn the_window_edge_is_exactly_513_on_the_float_path() {
     }
 }
 
-/// PER QUERY HEAD sinks on the REAL float kernel, DETERMINISTIC closed form:
-/// ZERO Q and K (every score exactly 0) and CONSTANT V, so without a sink every
-/// head outputs mean(V); a raw sink s_h changes only the denominator
-/// (S + exp(s_h)). Heads within a GQA group get DIFFERENT sinks -> different
-/// outputs; a KV-head fold (one sink per group) makes them EQUAL -> fails.
+/// PER QUERY HEAD sinks on the REAL float kernel use a DETERMINISTIC closed form. Q and K are ZERO
+/// (every score is exactly 0) and V is CONSTANT, so without a sink every head outputs mean(V). A
+/// raw sink s_h changes only the denominator (S + exp(s_h)). Heads within a GQA group get DIFFERENT
+/// sinks and produce different outputs. A KV-head fold (one sink per group) makes them EQUAL
+/// and fails.
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; no model weights"]
 fn per_head_sinks_differ_on_the_float_path() {
@@ -403,12 +403,14 @@ fn bf16_batch_rows_match_the_rounded_oracle() {
     }
 }
 
-/// #4's COMPANION cell (the P-narrowing guard): GQA 8, T=7 (forced flash), zero Q,
-/// K = BF16 2^17, V = BF16 2^30, raw sink 30*ln2. The analytic output per row is
-/// EXACTLY its visible-key count (S_visible = 1..7): every score is 0, the sink
-/// takes m to ~30 (log2), each key's probability is 2^-30 - which UNDERFLOWS half
-/// to zero (O collapses to 0 if P stages as half) but survives F32 staging. Small
-/// integers are exact in bf16, so the expectation is exact.
+/// #4's COMPANION cell is the P-narrowing guard.
+/// It uses GQA 8, T=7 (forced flash), zero Q, K = BF16 2^17, V = BF16 2^30,
+/// and raw sink 30*ln2.
+/// The analytic output per row is EXACTLY its visible-key count (S_visible = 1..7).
+/// Every score is 0, and the sink takes m to ~30 (log2).
+/// Each key's probability is 2^-30, which UNDERFLOWS half to zero but survives F32 staging.
+/// Staging P as half collapses O to 0.
+/// Small integers are exact in bf16, so the expectation is exact.
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; no model weights"]
 fn flash_bf16_tiny_probabilities_survive_the_pt_staging() {
@@ -461,14 +463,17 @@ fn flash_bf16_tiny_probabilities_survive_the_pt_staging() {
     }
 }
 
-/// #4's LOUD W513 boundary cell (the sharp geometry detector diffuse randoms
-/// cannot be): zero Q and K (every score 0 -> uniform attention over exactly the
-/// visible keys), GQA 8, T=7 on the FLASH arm, p0 = origin + 512, S = 519, and V
-/// = 512 ONLY at union index 0 (0 elsewhere). W513: the key at origin is exactly
-/// 512 behind the first query row - INSIDE the window - so each row's output is
-/// V's one-hot mass: expected [1, 0, .., 0] per head. W512: that key falls OUT -
-/// the output is exactly 0. A one-key window error moves the output by 1.0, not
-/// 1/513.
+/// #4's LOUD W513 boundary cell is the sharp geometry detector diffuse randoms
+/// cannot be.
+/// It sets zero Q and K, giving every score 0 and uniform attention over exactly
+/// the visible keys.
+/// It uses GQA 8, T=7 on the FLASH arm, p0 = origin + 512, and S = 519.
+/// V = 512 ONLY at union index 0 (0 elsewhere).
+/// At W513, the key at origin is exactly 512 behind the first query row, INSIDE
+/// the window.
+/// Thus each row's output is V's one-hot mass: expected [1, 0, .., 0] per head.
+/// At W512, that key falls OUT, so the output is exactly 0.
+/// A one-key window error moves the output by 1.0, not 1/513.
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; no model weights"]
 fn the_w513_boundary_is_loud_not_diffuse() {
@@ -526,11 +531,11 @@ fn the_w513_boundary_is_loud_not_diffuse() {
     }
 }
 
-/// PER-QUERY-HEAD sinks ON THE FLASH ARM: GQA 8, T=7, zero Q/K, V = BF16 2^30,
-/// sink_h = (30 + h%4)*ln2 per head. Expected EXACT: out[h][i][c] = (i+1) *
-/// 2^(-(h%4)) - row i sees i+1 keys, each key's mass 2^-(30+h%4) against the
-/// sink's 1, times V = 2^30 leaves (i+1)/2^(h%4), exact in bf16 (small integers
-/// scaled by binary powers).
+/// PER-QUERY-HEAD sinks ON THE FLASH ARM use GQA 8, T=7, zero Q/K, V = BF16 2^30,
+/// and sink_h = (30 + h%4)*ln2 per head. The EXACT expected output is out[h][i][c] = (i+1) *
+/// 2^(-(h%4)). Row i sees i+1 keys. Each key has mass 2^-(30+h%4) against the sink's 1. Multiplying
+/// by V = 2^30 leaves (i+1)/2^(h%4), which is exact in bf16 (small integers scaled by
+/// binary powers).
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; no model weights"]
 fn per_head_sinks_on_the_flash_arm() {
@@ -700,10 +705,9 @@ fn shared_sinks_refuse_before_import_and_leave_owner_usable() {
     }
 }
 
-/// First greedy-step shapes after a 2K prefix: raw F32 sinks must not be
-/// rounded to BF16 just to satisfy the vendor SDPA dtype check. Since the
-/// sink-exactness gate: unarmed, a raw-F32 publisher keeps the flash route
-/// (exact F32 handling); armed, these non-BF16-exact ln2-multiple sinks
+/// First greedy-step shapes after a 2K prefix must not round raw F32 sinks to BF16 just to satisfy
+/// the vendor SDPA dtype check. With the sink-exactness gate unarmed, a raw-F32 publisher keeps the
+/// flash route (exact F32 handling). With the gate armed, these non-BF16-exact ln2-multiple sinks
 /// make the vendor promotion REFUSE loudly instead of rounding.
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; no model weights"]
@@ -771,14 +775,12 @@ fn small_bf16_float_keeps_raw_f32_sinks() {
     }
 }
 
-/// Flagged-path sink-dtype gate: with FIFI_FLINT_MLX_DECODE_ATTN=1 the
-/// vendor decode arm takes sinks in the OUTPUT dtype. BF16-stored sinks
-/// (the flagged model's storage) pass through; a raw-F32 publisher is
-/// PROMOTED only when every value is BF16-exact (API-side readback) and
-/// NON-exact values REFUSE with BadRequest. Pinned through the real
-/// dispatch with the route counters; the no-sink arm proves the sink
-/// mass still moves the output. Armed by default (a =0 process skips
-/// this).
+/// Flagged-path sink-dtype gate: with FIFI_FLINT_MLX_DECODE_ATTN=1, the vendor decode arm takes
+/// sinks in the OUTPUT dtype. BF16-stored sinks (the flagged model's storage) pass through. With
+/// API-side readback, a raw-F32 publisher is PROMOTED only for values that are all BF16-exact.
+/// NON-exact values REFUSE with BadRequest. The real dispatch and route counters pin this test. The
+/// no-sink arm proves the sink mass still moves the output. It runs armed by default (a =0 process
+/// skips this).
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; armed by default, =0 skips it"]
 fn flagged_sink_dtype_gates_decode_vendor() {
@@ -880,12 +882,10 @@ fn flagged_sink_dtype_gates_decode_vendor() {
     );
 }
 
-/// GQA4 promotion pin (flagged route): float flash refuses hq/hkv != 8,
-/// so a one-row BF16 call at GQA 4 with raw F32 sinks has NO flash
-/// route - the API-side exactness-checked promotion is what keeps this
-/// geometry executable. Exact values ride the vendor arm and match
-/// stored-BF16 sinks bitwise; non-exact values refuse with zero
-/// dispatches. Runs armed (the default).
+/// GQA4 promotion pin (flagged route): float flash refuses hq/hkv != 8. Thus a one-row BF16 call at
+/// GQA 4 with raw F32 sinks has NO flash route. The API-side exactness-checked promotion keeps this
+/// geometry executable. Exact values ride the vendor arm and match stored-BF16 sinks bitwise.
+/// Non-exact values refuse with zero dispatches. This test runs armed (the default).
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; armed by default, =0 skips it"]
 fn gqa4_sink_promotion_keeps_vendor_route() {
@@ -982,13 +982,11 @@ fn gqa4_sink_promotion_keeps_vendor_route() {
     );
 }
 
-/// The FLASH arm's BF16-sink storage up-cast (flagged route): multi-row
-/// flash calls and the capacity-plane fallback both take the flash kernel,
-/// which up-casts BF16-stored sinks to F32 exactly. BF16-REPRESENTABLE
-/// published values must produce BITWISE identical outputs either way -
-/// storage must not perturb the flash arm's sink mass. Runs armed (the
-/// default); the unflagged API refuses BF16 sinks outright (pinned
-/// elsewhere).
+/// The FLASH arm's BF16-sink storage up-cast (flagged route): multi-row flash calls and the
+/// capacity-plane fallback both take the flash kernel. That kernel up-casts BF16-stored sinks to
+/// F32 exactly. BF16-REPRESENTABLE published values must produce BITWISE identical outputs either
+/// way. Storage must not perturb the flash arm's sink mass. This test runs armed (the default). The
+/// unflagged API refuses BF16 sinks outright (pinned elsewhere).
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; runs armed by default, =0 skips it"]
 fn flash_route_bf16_sink_storage_upcasts_exactly() {
@@ -1164,10 +1162,10 @@ fn large_f32_d256_respects_device_threadgroup_memory() {
     assert_eq!(readback_f32(&mut k, &sinks), raw);
 }
 
-/// The SHORT-PREFIX regression (the first-block rule): T=512, S=512, p0=origin=0,
-/// W513 - the window exceeds the prefix, which must RETAIN ALL keys (the safety
-/// fix; this used to be a BadRequest). Zero Q/K, V=1 everywhere: row i's output
-/// is the uniform mean over its i+1 visible keys = exactly 1.
+/// The SHORT-PREFIX regression tests the first-block rule at T=512, S=512, p0=origin=0, and W513.
+/// The window exceeds the prefix, so the kernel must RETAIN ALL keys. That is the safety fix,
+/// because this case used to return a BadRequest. With zero Q/K and V=1 everywhere, row i's output
+/// is the uniform mean over its i+1 visible keys, which equals exactly 1.
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; no model weights"]
 fn the_first_block_short_prefix_w513_is_valid() {
@@ -1214,10 +1212,9 @@ fn the_first_block_short_prefix_w513_is_valid() {
     }
 }
 
-/// THE PREFLIGHT PROOFS: every typed rejection returns BadRequest (never a
-/// panic, never a poisoning Backend error), and a VALID operation still
-/// works on the same adapter right after each rejection - the resident owner
-/// stays usable.
+/// THE PREFLIGHT PROOFS: every typed rejection returns BadRequest (never a panic, never a poisoning
+/// Backend error). A VALID operation still works on the same adapter right after each rejection.
+/// Thus the resident owner stays usable.
 #[test]
 #[ignore = "requires an explicit Mac GPU allocation; no model weights"]
 fn rejections_are_bad_requests_and_the_owner_stays_usable() {

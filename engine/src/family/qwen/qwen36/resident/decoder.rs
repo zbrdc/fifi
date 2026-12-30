@@ -34,9 +34,9 @@ pub(super) enum StepMode {
     Prompt,
     /// `Generate` plus the logits, for a sampler.
     Logits,
-    /// A verify window of speculative decoding: the head runs on EVERY row and the logits of
-    /// each row are read back. No token is drawn on the device; the sampler draws on the host
-    /// from `window_logits`. Only `ResidentDecoder::prefill` takes this mode.
+    /// A check window of speculative decoding: the head runs on EVERY row and the logits of each
+    /// row are read back. No token is drawn on the device. The sampler draws on the host from
+    /// `window_logits`. Only `ResidentDecoder::prefill` takes this mode.
     Window,
     /// Parity runs only: `Logits` plus the residual stream after every layer.
     Record,
@@ -87,7 +87,8 @@ pub(super) struct ResidentDecoder<'c> {
     /// The most rows of one prefill chunk. `prefill` splits a longer prompt, and a chunk at
     /// a great depth is split again into smaller chunks (`kv_plan::depth_ranges`).
     pub(super) chunk_rows: u32,
-    /// How the layers pick their experts. `Device` unless a parity run asks for `Host`.
+    /// How the layers pick their experts. The value is `Device` by default. A parity run can ask
+    /// for `Host`.
     pub(super) routing: Routing,
     /// `mlx_compile` on the DeltaNet, device-routed MoE, and attention pre-RoPE decode
     /// blocks: the `qwen36.compile` setting, false until `set_compile` turns it on. `step`
@@ -102,10 +103,10 @@ pub(super) struct ResidentDecoder<'c> {
     /// The calling thread's cache generation and the prepared B2/4/8 bit mask.
     prepared_compiled_rows: Option<(u64, u8)>,
     /// A test-only probe that runs after the token graph is built and before the step's single
-    /// `evaluate`: the graph dump of `decode_graph_primitives` reads the lazy outputs there without
-    /// evaluating them. `None` unless a test sets it, so every other build and test runs the same
-    /// step as before; the probe makes no native call of its own except through the kernels handle
-    /// it receives.
+    /// `evaluate`. The graph dump of `decode_graph_primitives` reads the lazy outputs there without
+    /// evaluating them. The value is `None` outside tests that set it. Thus every other build
+    /// and test runs the same step as before. The probe makes no native call of its own except
+    /// through the kernels handle it receives.
     #[cfg(test)]
     pub(super) graph_probe: Option<GraphProbe>,
 }
@@ -208,15 +209,15 @@ impl<'c> ResidentDecoder<'c> {
     /// Builds the decoder for `activation`, the one setting that pairs the scale storage with the
     /// activation dtype. `Activation::F32` is the qualification control and equals `new`.
     /// `Activation::Bf16` keeps the stored BF16 scales and biases, then lets the adapter take BF16
-    /// operands, converts the 100 layer norms to BF16 with one synchronization, and sets
-    /// `Consts::act`; the key-value cache, the DeltaNet state and ring, the router, the final norm,
+    /// operands. It also converts the 100 layer norms to BF16 with one synchronization and sets
+    /// `Consts::act`. The key-value cache, the DeltaNet state and ring, the router, the final norm,
     /// and the logits stay F32. `ensure_scale_pairing` refuses a mismatched scale pair before any
     /// of that. The chunked prefill runs the same activation dtype (the chunk blocks cast at their
     /// boundaries and guard their dtypes).
     ///
-    /// The head keeps an F32 activation over BF16 scales (documented, not changed): the final norm
-    /// promotes the BF16 hidden state against the F32 final-norm weight, so the `lm_head` qmm runs
-    /// F32 over the stored BF16 scales, and MLX casts the scales per token (about 64 MB of
+    /// The head keeps an F32 activation over BF16 scales (documented, not changed). The final norm
+    /// promotes the BF16 hidden state against the F32 final-norm weight. Thus the `lm_head` qmm
+    /// runs F32 over the stored BF16 scales, and MLX casts the scales per token (about 64 MB of
     /// temporaries). A speed-table row for the Mac run.
     pub(super) fn new_with_activation(
         kernels: MlxKernels,
@@ -240,12 +241,12 @@ impl<'c> ResidentDecoder<'c> {
         )
     }
 
-    /// Builds the decoder for the cache form `kv`: `KvDtype::F32` is the control and equals
-    /// `new_with_activation`, and `KvDtype::Q8` keeps the attention cache as 8-bit affine codes
-    /// beside scales and biases of the activation dtype - the new K and V rows stay in the
-    /// activation dtype and `quantize_rows` packs them, so BF16 activations give BF16 scales (1,088
-    /// bytes per layer and position on the real model) and F32 activations give F32 scales (1,152).
-    /// A Q8 engine whose `head_dim` is not a multiple of the group (64) is refused at load with
+    /// Builds the decoder for the cache form `kv`. `KvDtype::F32` is the control and equals
+    /// `new_with_activation`. `KvDtype::Q8` keeps the attention cache as 8-bit affine codes beside
+    /// scales and biases of the activation dtype. The new K and V rows stay in the activation
+    /// dtype, and `quantize_rows` packs them. Thus BF16 activations give BF16 scales (1,088 bytes
+    /// per layer and position on the real model). F32 activations give F32 scales (1,152). The load
+    /// refuses a Q8 engine whose `head_dim` is not a multiple of the group (64). It returns
     /// `BadRequest` naming the setting, before any weight imports.
     #[cfg(test)]
     pub(super) fn new_with_kv(
@@ -281,8 +282,9 @@ impl<'c> ResidentDecoder<'c> {
     }
 
     /// The test form of `new_with_activation`: the scale import follows the `Q36_SCALE_DTYPE` knob
-    /// instead of `activation`, which is the only way to drive the mismatched pair that
-    /// `ensure_scale_pairing` refuses, because the product constructor cannot build it.
+    /// instead of `activation`. This is the only way to drive the mismatched pair
+    /// that `ensure_scale_pairing` refuses. The reason is that the product constructor cannot build
+    /// that pair.
     #[cfg(test)]
     pub(super) fn new_with_scale_override(
         kernels: MlxKernels,
@@ -303,10 +305,11 @@ impl<'c> ResidentDecoder<'c> {
         )
     }
 
-    /// The one constructor body: it imports the scales in the `f32_scales` form, then refuses a
-    /// pair that does not match `activation` before anything else changes. The cache form `kv`
-    /// is checked against the head dimension BEFORE any import (a Q8 cache needs a multiple of
-    /// the group of 64) and lands on the weights, where `zero_with` reads it for every cache.
+    /// The one constructor body imports the scales in the `f32_scales` form. It then refuses a
+    /// pair that does not match `activation` before anything else changes. The cache form `kv` is
+    /// checked against the head dimension BEFORE any import. A Q8 cache needs a multiple of the
+    /// group of 64. The cache form then lands on the weights, where `zero_with` reads it for
+    /// every cache.
     #[allow(
         clippy::too_many_arguments,
         reason = "test-only scale override and startup placement"
@@ -449,9 +452,9 @@ impl<'c> ResidentDecoder<'c> {
                 })
     }
 
-    /// Explicitly warms B2/4/8 without changing the default B1 load lifecycle.
-    /// Validates the whole request and model before imports, traces, or readiness changes.
-    /// Publishes readiness only after every distinct block and every output has evaluated.
+    /// Explicitly warms B2/4/8 without changing the default B1 load lifecycle. Checks the whole
+    /// request and model before imports, traces, or readiness changes. Publishes readiness only
+    /// after every distinct block and every output has evaluated.
     pub(super) fn prepare_compiled_rows(&mut self, sizes: &[usize]) -> Result<(), EngError> {
         use super::compile_plan::{DeltaLayerFacts, MoeLayerFacts};
         use super::ops::{dim, zeros};
@@ -606,12 +609,12 @@ impl<'c> ResidentDecoder<'c> {
         Ok(())
     }
 
-    /// The load-time compile warm-up: the plan over ALL layers decides which programs the model
-    /// needs (nothing when the setting is off), and each needed program is traced once on zero
-    /// tensors — the layer input, the recurrent state, and the convolution ring of the first
-    /// DeltaNet layer of that program — through the compiled seam, then evaluated so the trace
-    /// and its first evaluation happen at load. The outputs are dropped; no state of any request
-    /// sees them.
+    /// The load-time compile warm-up uses the plan over ALL layers to decide which programs the
+    /// model needs (nothing with the setting off). Each needed program is traced once on zero
+    /// tensors through the compiled seam. Those zero tensors are the layer input, the recurrent
+    /// state, and the convolution ring of the first DeltaNet layer of that program. Each needed
+    /// program is then evaluated, so the trace and its first evaluation happen at load. The outputs
+    /// are dropped. No state of any request sees them.
     fn warm_compile(&mut self) -> Result<(), EngError> {
         // The facts of every layer, then the admission: a model the seam cannot compile refuses
         // the load HERE, before any trace.
@@ -918,12 +921,13 @@ impl<'c> ResidentDecoder<'c> {
     /// The host checks of the whole prompt (a poisoned state, an empty prompt, and the context
     /// limit) run first and change nothing on error. Each chunk repeats the host checks and takes
     /// its growth permit before it marks the state poisoned. A failed check or a denied permit
-    /// (`MemoryPlan`) in a later chunk leaves the state clean: the chunks before it stay
-    /// published, `state.pos()` is the position after the last of them, and the session budget
+    /// (`MemoryPlan`) in a later chunk leaves the state clean. The chunks before it stay
+    /// published, and `state.pos()` is the position after the last of them. The session budget
     /// holds their charge. A caller that retries must continue from `state.pos()` or `reset` the
-    /// state. An error after the state is marked poisoned (a native failure, or a token outside
-    /// the vocabulary, which the read of the embedding rows finds) poisons the state, drops its
-    /// layer states, and releases the permit of that chunk. Only `reset` recovers a poisoned state.
+    /// state. An error after the state is marked poisoned poisons the state, drops its layer
+    /// states, and releases the permit of that chunk. Examples of such an error are a native
+    /// failure and a token outside the vocabulary, which the read of the embedding rows finds.
+    /// Only `reset` recovers a poisoned state.
     pub(super) fn prefill(
         &mut self,
         state: &mut ResidentState,

@@ -1,33 +1,32 @@
-//! The `mlx_compile` seam of the adapter: the compiled DeltaNet and device-routed MoE decode
-//! steps behind the engine setting `qwen36.compile` (default false), and the teardown clear
-//! of the thread-local MLX compile cache (MLX keeps one cache per thread, so the clear
-//! empties the dropping thread's cache). The stage 1 probe (`compile_probe_gated_delta`) and
-//! the measurement harness around it stay test-only.
+//! The `mlx_compile` seam of the adapter holds the compiled DeltaNet and device-routed MoE decode
+//! steps behind the engine setting `qwen36.compile` (default false). It also clears the
+//! thread-local MLX compile cache at teardown. MLX keeps one cache per thread, so the clear empties
+//! the dropping thread's cache. The stage 1 probe (`compile_probe_gated_delta`) and the measurement
+//! harness around it stay test-only.
 //!
 //! Each B=1 compiled step replays the uncompiled op sequence call for call, including every dtype
-//! cast (the `bb` cast to F32, the F32 recurrence state and ring, the `to_act` before the out
-//! projection, the ONE `mlx_minimum` clamp of the expert ids) — so a B=1 compiled run and an
-//! uncompiled run issue the same MLX calls in the same order in both activation dtypes.
-//! Activation and packed-weight scale dtypes belong to the compile cache key
-//! (`kernels::compile_key`), keeping the F32 and BF16 decoders on distinct baked keys. One
-//! adapter context admits its configured budget (default 8 keys) before any native call; its registry dies
-//! with it. B>1 MoE vectorizes its sequence. Staged B>1 DeltaNet batches
-//! five projections and keeps one recurrence/ring core per slot; taps<=1 stays B1-only.
-//! Each block key permits B=1/2/4/8 where supported: the default budget permits up to 32 key/batch
-//! pairs. This is not a per-thread or global bound: other contexts can admit other keys, and
-//! cache clears or other threads can cause further closure-body entries.
+//! cast. Those casts include the `bb` cast to F32 and the F32 recurrence state and ring. They also
+//! include the `to_act` before the out projection and the ONE `mlx_minimum` clamp of the expert
+//! ids. A B=1 compiled run and an uncompiled run thus issue the same MLX calls in the same order in
+//! both activation dtypes. Activation and packed-weight scale dtypes belong to the compile cache
+//! key (`kernels::compile_key`). This keeps the F32 and BF16 decoders on distinct baked keys. One
+//! adapter context admits its configured budget (default 8 keys) before any native call. Its
+//! registry dies with it. B>1 MoE vectorizes its sequence. Staged B>1 DeltaNet batches five
+//! projections and keeps one recurrence/ring core per slot. The taps<=1 case stays B1-only. Each
+//! block key permits B=1/2/4/8 where supported. The default budget permits up to 32 key/batch
+//! pairs. This is not a per-thread or global bound: other contexts can admit other keys. Cache
+//! clears or other threads can also cause further closure-body entries.
 //!
-//! Every wrapper runs under the dispatch guard, validates before the first native call
-//! (`check_operand` and the F32 rule on every input, `check_owner` plus the logical shapes on
-//! every packed weight), and marks the adapter terminal on any native failure. The rows C
+//! Every wrapper runs under the dispatch guard and validates before the first native call.
+//! Validation applies `check_operand` and the F32 rule to every input, and `check_owner` plus the
+//! logical shapes to every packed weight. Any native failure marks the adapter terminal. The rows C
 //! wrapper releases partial lazy outputs before returning a failure. Legacy B1 instead returns
-//! partial handles to Rust, whose terminal policy retains them without further native calls;
-//! successful handles with invalid metadata follow that retention policy too.
-//! There is NO fallback to the uncompiled
-//! path: after the engine turned the setting on, a failure of the compiled step is a native
-//! failure, because a silent fallback would change the numerics between two tokens of one
-//! request. The fault hooks of the qualification build (call failure, null output, output
-//! mismatch) select the two block calls like every other resident operation.
+//! partial handles to Rust, whose terminal policy retains them without further native calls.
+//! Successful handles with invalid metadata follow that retention policy too. There is NO fallback
+//! to the uncompiled path. After the engine turned the setting on, a failure of the compiled step
+//! is a native failure. The reason is that a silent fallback would change the numerics between two
+//! tokens of one request. The fault hooks of the qualification build (call failure, null output,
+//! output mismatch) select the two block calls like every other resident operation.
 
 use super::super::ResidentPackedWeight;
 use super::{
@@ -45,9 +44,8 @@ use crate::{
     tensor::{Dtype, ExecutionTensor},
 };
 
-/// The fixed compile-cache key of the stage 1 probe closure, kept distinct from every block
-/// key, so a probe run cannot collide with a block run in one thread. Test builds only, like
-/// its only caller.
+/// The fixed compile-cache key of the stage 1 probe closure, distinct from every block key. Thus a
+/// probe run cannot collide with a block run in one thread. Test builds only, like its only caller.
 #[cfg(test)]
 const PROBE_FUN_ID: u64 = 0x0036_5147_a5a0_0001;
 /// Cache key of the tiny-add-chain compile probe (per-kernel floor calibration).
@@ -66,9 +64,10 @@ fn check_float(label: &'static str, dtype: Dtype) -> Result<(), EngError> {
     )))
 }
 
-/// The quantization of one packed weight as the three ints the native seam bakes: the mode (0
-/// affine, 1 mxfp4, 2 mxfp8) and the group size and bits, each -1 when the mode has none. The
-/// load-time compile plan reads the same triple for its cache keys.
+/// The quantization of one packed weight as the three ints that the native seam bakes. These are
+/// the mode (0 affine, 1 mxfp4, 2 mxfp8), the group size, and the bits. Each unused group size
+/// or bits value is -1 for a mode without one. The load-time compile plan reads the same triple for
+/// its cache keys.
 pub(crate) fn quant_triple(weight: &ResidentPackedWeight) -> Result<[i32; 3], EngError> {
     let spec = weight.quantization();
     let (mode, group, bits) = match spec.mode {
@@ -104,8 +103,8 @@ pub(crate) fn quant_triple(weight: &ResidentPackedWeight) -> Result<[i32; 3], En
 }
 
 /// The quantization triples of `weights`, one `[mode, group, bits]` per packed weight, in the
-/// caller's weight order: the native payload, the cache key, and the load-time warm-up plan read
-/// them.
+/// caller's weight order. The native payload, the cache key, and the load-time warm-up plan
+/// read them.
 pub(crate) fn quant_triples<const N: usize>(
     weights: [&ResidentPackedWeight; N],
 ) -> Result<[[i32; 3]; N], EngError> {
@@ -119,8 +118,8 @@ pub(crate) fn quant_triples<const N: usize>(
 /// The flat input list and the baked constants of one compiled DeltaNet decode step. Every
 /// tensor must belong to this adapter.
 pub(crate) struct CompileDeltaArgs<'a> {
-    /// The raw residual stream `[1, H]` for the step seam or `[B, H]` for staged rows: the
-    /// closure folds the input RMS norm and the output residual add around the block.
+    /// The raw residual stream `[1, H]` for the step seam or `[B, H]` for staged rows. The closure
+    /// folds the input RMS norm and the output residual add around the block.
     pub(crate) x: &'a ExecutionTensor,
     /// The input RMS norm weight `[H]` of the folded head norm.
     pub(crate) in_norm: &'a ExecutionTensor,
@@ -132,17 +131,16 @@ pub(crate) struct CompileDeltaArgs<'a> {
     pub(crate) packed: [&'a ResidentPackedWeight; 5],
     /// conv_taps, conv_last, neg_exp_a_log, dt_bias, norm.
     pub(crate) plain: [&'a ExecutionTensor; 5],
-    /// zero, then the `[kd]` query and key norm weights (`1 / kd` and `1 / sqrt(kd)`); in the
-    /// fused mode (`Q36_FUSED_DECODE=1`, taps 3) the two norm slots carry the `qk_eps` and
-    /// `sqrt_kd` scalars instead, and the empty shape is the mode marker for the key and the
-    /// traced body.
+    /// zero, then the `[kd]` query and key norm weights (`1 / kd` and `1 / sqrt(kd)`). In the fused
+    /// mode (`Q36_FUSED_DECODE=1`, taps 3), the two norm slots carry the `qk_eps` and `sqrt_kd`
+    /// scalars instead. The empty shape is the mode marker for the key and the traced body.
     pub(crate) consts: [&'a ExecutionTensor; 3],
     pub(crate) hidden: u32,
     /// kh, kd, vh, vd, cd, taps.
     pub(crate) dims: [u32; 6],
     pub(crate) eps: f32,
-    /// The activation dtype of the step: the dtype of the layer input and of the block output
-    /// (`to_act` before the out projection), and part of the compile cache key.
+    /// The activation dtype of the step, which is the dtype of the layer input and the block output
+    /// (`to_act` before the out projection). It is also part of the compile cache key.
     pub(crate) act: Dtype,
 }
 
@@ -167,8 +165,8 @@ pub(crate) struct CompiledDeltaRows {
 /// The flat input list and the baked constants of one compiled device-routed MoE decode
 /// step. Every tensor must belong to this adapter.
 pub(crate) struct CompileMoeArgs<'a> {
-    /// The raw residual stream `[B, H]` (pre-norm), with `B` in 1, 2, 4, or 8: the closure
-    /// folds the post-attention RMS norm and the output residual add around the block.
+    /// The raw residual stream `[B, H]` (pre-norm), with `B` in 1, 2, 4, or 8. The closure folds
+    /// the post-attention RMS norm and the output residual add around the block.
     pub(crate) x: &'a ExecutionTensor,
     /// The post-attention RMS norm weight `[H]` of the folded head norm.
     pub(crate) post_norm: &'a ExecutionTensor,
@@ -188,8 +186,8 @@ pub(crate) struct CompileMoeArgs<'a> {
     pub(crate) renorm: bool,
     /// The RMS norm epsilon of the folded post-attention norm.
     pub(crate) eps: f32,
-    /// The activation dtype of the step: the dtype of the layer input and of the block output
-    /// (the final `to_act`), and part of the compile cache key.
+    /// The activation dtype of the step, which is the dtype of the layer input and the block output
+    /// (the final `to_act`). It is also part of the compile cache key.
     pub(crate) act: Dtype,
 }
 
@@ -197,9 +195,9 @@ pub(crate) struct CompileMoeArgs<'a> {
 pub(crate) struct CompiledMoe {
     /// Layer output `[B, H]`.
     pub(crate) out: ExecutionTensor,
-    /// The chosen experts `[B, k]` (U32) in per-row rank order; `[k]` for B=1.
+    /// The chosen experts `[B, k]` (U32) in per-row rank order. The shape is `[k]` for B=1.
     pub(crate) ids: ExecutionTensor,
-    /// The gates `[B, k, 1, 1]` (F32); `[k, 1, 1]` for B=1.
+    /// The gates `[B, k, 1, 1]` (F32). The shape is `[k, 1, 1]` for B=1.
     pub(crate) gates: ExecutionTensor,
     /// The sums of the whole probability rows `[B]` (F32).
     pub(crate) health: ExecutionTensor,
@@ -208,8 +206,8 @@ pub(crate) struct CompiledMoe {
 /// The flat input list and baked constants of one compiled whole-layer DeltaNet chunk step
 /// (B1). Every tensor must belong to this adapter.
 pub(crate) struct CompileDeltaLayerArgs<'a> {
-    /// The raw residual stream `[T, H]`, `T >= 2`: the closure folds the input RMS norm, the
-    /// mixer residual, the post norm, the MoE rows sequence, and the output residual add.
+    /// The raw residual stream `[T, H]`, `T >= 2`. The closure folds the input RMS norm, the mixer
+    /// residual, the post norm, the MoE rows sequence, and the output residual add.
     pub(crate) x: &'a ExecutionTensor,
     /// The window's recurrent state `[VH, VD, KD]` and convolution ring `[CD, taps]`.
     pub(crate) rec: &'a ExecutionTensor,
@@ -279,9 +277,9 @@ pub(crate) struct CompileAttnPreLayerArgs<'a> {
     pub(crate) act: Dtype,
 }
 
-/// The outputs of one compiled attention-layer pre closure, all lazy: the normed q and the
-/// new k/v, batched to `[1, heads, T, width]` for the eager window attention core that
-/// follows (it reads the position-dependent prefix length), plus the output gate.
+/// The lazy outputs of one compiled attention-layer pre closure. They are the normed q, the new k/v
+/// batched to `[1, heads, T, width]` for the eager window attention core, and the output gate.
+/// That attention core follows and reads the position-dependent prefix length.
 pub(crate) struct CompiledAttnPreLayer {
     /// The normed queries `[1, heads, T, width]` in the activation dtype.
     pub(crate) q: ExecutionTensor,
@@ -359,10 +357,10 @@ pub(crate) struct CompileAttnPreArgs<'a> {
     pub(crate) act: Dtype,
 }
 
-/// The outputs of one compiled attention pre-RoPE step, all lazy: the q/k/v tensors after the
-/// projections, the q/gate split, and the q/k RMS norms, with the q/k reshaped to `[1, heads,
-/// 1, D]` for the eager RoPE that follows. RoPE, the cache append, and the attention core stay
-/// eager (position-dependent).
+/// The lazy outputs of one compiled attention pre-RoPE step. They are the q/k/v tensors after the
+/// projections, the q/gate split, and the q/k RMS norms. The q/k tensors reshape to
+/// `[1, heads, 1, D]` for the eager RoPE that follows. RoPE, the cache append, and the attention
+/// core stay eager (position-dependent).
 pub(crate) struct CompiledAttnPre {
     /// The normed query `[1, heads, 1, width]` in the activation dtype.
     pub(crate) q: ExecutionTensor,
@@ -400,12 +398,12 @@ pub(crate) struct CompiledAttnPost {
     pub(crate) out: ExecutionTensor,
 }
 
-/// Checks one flat input list of a compiled block before admission. Every tensor must belong
-/// to `adapter`. `x` must carry the activation dtype of the step exactly, and the adapter must
-/// take that dtype — BF16 needs `allow_bf16`, the rule of the uncompiled `cast`. The F32
-/// operands must be F32 exactly, because their bytes reach the traced kernels raw (the F32 rule
-/// of the uncompiled `gated_delta`: the Metal kernel reads plain F32 bytes). The packed payloads
-/// keep their stored dtype.
+/// Validates one flat input list of a compiled block before admission. Every tensor must belong to
+/// `adapter`. `x` must carry the activation dtype of the step exactly, and the adapter must take
+/// that dtype. BF16 needs `allow_bf16`, the rule of the uncompiled `cast`. The F32 operands must be
+/// F32 exactly, because their bytes reach the traced kernels raw. This follows the F32 rule of the
+/// uncompiled `gated_delta`: the Metal kernel reads plain F32 bytes. The packed payloads keep their
+/// stored dtype.
 fn check_block_inputs(
     label: &'static str,
     adapter: &super::State,
@@ -444,9 +442,9 @@ fn check_block_inputs(
     Ok(())
 }
 
-/// Checks one folded norm weight of a compiled block before admission: a rank-1 `[hidden]`
-/// tensor of the activation dtype that belongs to this adapter. The eager blocks meet the
-/// same weight through the adapter's own rms_norm validation; the compiled seam refuses a
+/// Validates one folded norm weight of a compiled block before admission. It must be a rank-1
+/// `[hidden]` tensor of the activation dtype that belongs to this adapter. The eager blocks meet
+/// the same weight through the adapter's own rms_norm validation. The compiled seam refuses a
 /// foreign or misshapen operand before the first native call.
 fn check_norm_operand(
     label: &'static str,
@@ -466,10 +464,10 @@ fn check_norm_operand(
     Ok(())
 }
 
-/// Checks the logical shape of one packed weight of a compiled block against `want`, a
-/// rank-and-dimension match, before admission: a stack that disagrees with the baked
-/// `experts` or a projection of the wrong width would otherwise fail inside the traced closure
-/// (a terminal Backend) or gather out of range on the device.
+/// Validates the logical shape of one packed weight of a compiled block against `want`, a
+/// rank-and-dimension match, before admission. Otherwise, a stack that disagrees with the baked
+/// `experts` or a projection of the wrong width is invalid. Such a weight would fail inside
+/// the traced closure (a terminal Backend) or gather out of range on the device.
 fn check_logical(
     label: &'static str,
     what: &str,
@@ -489,14 +487,13 @@ fn native_dim(label: &'static str, value: u32) -> Result<i32, EngError> {
     i32::try_from(value).map_err(|_| EngError::BadRequest(format!("{label} dimension exceeds i32")))
 }
 
-/// The native attention post-layer body's fixed input order, one tag per caller input.
-/// The wrapper (`Context::compiled_attn_post_layer`) builds its inputs as (tag, array)
-/// pairs and asserts the pushed tag sequence against this list before the native call,
-/// which catches a reordered or missing push (it does not check that a tag labels the
-/// right array). The pure test below pins THIS list against a hand-checked copy of
-/// the native index map - it never reads guard.cpp, so it catches edits to this
-/// list, not edits to the native map. The test compiles wherever this module does
-/// (macOS aarch64 with native-mlx), not on other hosts.
+/// The native attention post-layer body's fixed input order, one tag per caller input. The wrapper
+/// (`Context::compiled_attn_post_layer`) builds its inputs as (tag, array) pairs. It asserts the
+/// pushed tag sequence against this list before the native call. This catches a reordered
+/// or missing push, but it does not validate that a tag labels the right array. The pure test below
+/// pins THIS list against a hand-reviewed copy of the native index map. It never reads guard.cpp,
+/// so it catches edits to this list, not edits to the native map. The test compiles wherever this
+/// module does (macOS aarch64 with native-mlx), not on other hosts.
 pub(in crate::kernels::mlx) fn attn_post_layer_input_tags() -> [&'static str; 24] {
     [
         "att",
@@ -527,11 +524,11 @@ pub(in crate::kernels::mlx) fn attn_post_layer_input_tags() -> [&'static str; 24
 }
 
 impl Context {
-    /// Stage 1 of the compile seam, kept as the measurement probe it was: runs the gated delta
-    /// kernel through one `mlx_compile`d closure and returns `y` `[B, T, Hv, Dv]` and the new
-    /// state `[B, Hv, Dv, Dk]`, both lazy, exactly as [`Context::gated_delta`] does. The closure
-    /// is compiled with the fixed cache key [`PROBE_FUN_ID`] and `shapeless = false`, so the
-    /// second call hits the compile cache and the first call is the compile. A native failure is
+    /// Stage 1 of the compile seam, kept as the measurement probe it was. It runs the gated delta
+    /// kernel through one `mlx_compile`d closure. It returns `y` `[B, T, Hv, Dv]` and the new state
+    /// `[B, Hv, Dv, Dk]`, both lazy, exactly as [`Context::gated_delta`] does. MLX compiles the
+    /// closure with the fixed cache key [`PROBE_FUN_ID`] and `shapeless = false`. Thus the first
+    /// call is the compile and the second call hits the compile cache. A native failure is
     /// terminal, as for every resident operation. Test builds only: the probe answered the first
     /// compile question and no production path calls it.
     #[cfg(test)]
@@ -599,33 +596,33 @@ impl Context {
         ))
     }
 
-    /// Runs one DeltaNet decode step (`delta.rs` `step`) through one `mlx_compile`d closure and
-    /// returns the layer output, the new recurrent state, and the new ring, all lazy — the same
-    /// three tensors, shapes, and dtypes that the uncompiled step returns.
+    /// Runs one DeltaNet decode step (`delta.rs` `step`) through one `mlx_compile`d closure. It
+    /// returns the layer output, the new recurrent state, and the new ring, all lazy. These are the
+    /// same three tensors, shapes, and dtypes that the uncompiled step returns.
     ///
-    /// Inputs: `x` `[1, H]` in the activation dtype, the F32 recurrent state `rec`
-    /// `[VH, VD, KD]`, the F32 convolution `ring` `[CD, CK - 1]`, the five packed weights
-    /// (qkv, z, b, a, out) with their stored scale and bias dtypes and logical shapes
-    /// `[CD, H]`, `[VH*VD, H]` (three), and `[H, VH*VD]`, the five plain tensors
-    /// (conv_taps, conv_last, neg_exp_a_log, dt_bias, norm), and the rank-0 `zero` plus the
-    /// two `[kd]` head-norm weights. Every tensor must belong to this adapter; `check_operand`, the
-    /// F32 rule, and `check_owner` plus the logical shapes reject anything else before the
-    /// first native call.
+    /// Inputs are `x` `[1, H]` in the activation dtype, the F32 recurrent state `rec`
+    /// `[VH, VD, KD]`, and the F32 convolution `ring` `[CD, CK - 1]`. The five packed weights (qkv,
+    /// z, b, a, out) keep their stored scale and bias dtypes. Their logical shapes are `[CD, H]`,
+    /// `[VH*VD, H]` (three), and `[H, VH*VD]`. The five plain tensors are conv_taps, conv_last,
+    /// neg_exp_a_log, dt_bias, and norm. The remaining inputs are the rank-0 `zero` and the two
+    /// `[kd]` head-norm weights. Every tensor must belong to this adapter. Before the first native
+    /// call, `check_operand`, the F32 rule, and `check_owner` plus the logical shapes reject
+    /// anything else.
     ///
-    /// Baked constants: the hidden width, the six block dimensions, `kw` and `kw2`, the RMS norm
-    /// epsilon, the activation dtype, and per packed weight the scale dtype and the quantization
-    /// triple. They form the compile cache key (`compile_key::delta_fun_id`), so every layer with
-    /// the same constants shares one compiled program, and the per-adapter registry admits the
-    /// key BEFORE any native call: a sixth distinct key of one adapter is `BadRequest`.
+    /// Baked constants are the hidden width, the six block dimensions, `kw` and `kw2`, the RMS norm
+    /// epsilon, and the activation dtype. Per packed weight, they also include the scale dtype
+    /// and the quantization triple. They form the compile cache key (`compile_key::delta_fun_id`),
+    /// so every layer with the same constants shares one compiled program. The per-adapter registry
+    /// admits the key BEFORE any native call. A sixth distinct key of one adapter is `BadRequest`.
     ///
-    /// Dtype rules: the block output carries the activation dtype (the block ends in `to_act`);
-    /// the recurrence state and the ring stay F32; the closure mirrors every cast of the
-    /// uncompiled step, so both activation dtypes build the same computation as their uncompiled
-    /// counterparts.
+    /// Dtype rules: the block output carries the activation dtype (the block ends in `to_act`).
+    /// The recurrence state and the ring stay F32. The closure mirrors every cast of the
+    /// uncompiled step. Both activation dtypes thus build the same computation as their
+    /// uncompiled counterparts.
     ///
-    /// No fallback: a failure is a native failure. The call runs under the dispatch guard, every
-    /// temporary is freed on every path, a native error makes the adapter terminal (decision
-    /// 0032/0023), the adapter stays thread-confined like the whole resident interface, and the
+    /// No fallback: a failure is a native failure. The call runs under the dispatch guard,
+    /// and every path frees every temporary. A native error makes the adapter terminal (decision
+    /// 0032/0023). The adapter stays thread-confined like the whole resident interface. The
     /// qualification fault hooks select the call (call failure, null output, output mismatch)
     /// like `gated_delta`.
     pub(in crate::kernels::mlx) fn compiled_delta_step(
@@ -645,9 +642,9 @@ impl Context {
         })
     }
 
-    /// Staged B2/4/8 seam: `args.rec`/`ring` are slot zero; `extra_states` supplies the rest
-    /// in row order. All states are live closure operands. Only projections are batched.
-    /// B specializes the nonshapeless input signature, never the baked id or registry policy.
+    /// Staged B2/4/8 seam: `args.rec`/`ring` are slot zero. `extra_states` supplies the rest in row
+    /// order. All states are live closure operands. Only projections are batched. B specializes the
+    /// nonshapeless input signature, never the baked id or registry policy.
     #[cfg_attr(not(test), allow(dead_code))] // No resident wiring or implicit multirow warm-up.
     pub(in crate::kernels::mlx) fn compiled_delta_rows(
         &mut self,
@@ -1023,34 +1020,35 @@ fn finish_delta_outputs(
 }
 
 impl Context {
-    /// Runs one device-routed MoE decode step (`moe.rs` `step_device`, `route_device`, and
-    /// `combine`) through one `mlx_compile`d closure and returns the layer output with the route
-    /// (ids, gates, health), all lazy. B=1 retains the uncompiled step's shapes and op sequence.
-    /// B=2/4/8 vectorizes routing, shared projections, and gathered expert products by row.
-    /// The ids are once-clamped; callers can wrap them with `BoundedIndices::from_clamped`.
+    /// Runs one device-routed MoE decode step (`moe.rs` `step_device`, `route_device`,
+    /// and `combine`) through one `mlx_compile`d closure. It returns the layer output with the
+    /// route (ids, gates, health), all lazy. B=1 retains the uncompiled step's shapes and op
+    /// sequence. B=2/4/8 vectorizes routing, shared projections, and gathered expert products by
+    /// row. The ids are once-clamped. Callers can wrap them with `BoundedIndices::from_clamped`.
     ///
-    /// Inputs: `x` `[B, H]` in the activation dtype, the F32 `router_t` `[H, E]`, the three
-    /// shared packed weights, the F32 `shared_scalar_t` `[H, 1]`, and the two expert stacks
-    /// with the logical shapes `[E, 2I, H]` (the stacked gate/up operand) and `[E, H, I]`
-    /// (down). Every tensor must
-    /// belong to this adapter; `check_operand`, the F32 rule, and `check_owner` plus the expert
-    /// count and the widths of the logical shapes reject anything else before the first native
-    /// call (an out-of-range device gather is not bounds-checked by MLX).
+    /// Inputs are `x` `[B, H]` in the activation dtype, the F32 `router_t` `[H, E]`, and the
+    /// three shared packed weights. They also include the F32 `shared_scalar_t` `[H, 1]` and the
+    /// two expert stacks. The stack logical shapes are `[E, 2I, H]` (the stacked gate/up
+    /// operand) and `[E, H, I]` (down). Every tensor must belong to this adapter. Before the
+    /// first native call, `check_operand`, the F32 rule, `check_owner`, the expert count,
+    /// and the widths of the logical shapes reject anything else. MLX does not bounds-guard an
+    /// out-of-range device gather.
     ///
-    /// Baked constants: the hidden width, the expert count, the routing width, the renormalization
-    /// flag, the clamp bound `experts - 1` (the ONE `mlx_minimum` clamp per layer), the activation
-    /// dtype, and per packed weight the scale dtype and the quantization triple. They form the
-    /// compile cache key (`compile_key::moe_fun_id`); the per-adapter registry admits it BEFORE
-    /// any native call, and a sixth distinct key of one adapter is `BadRequest`. B is not baked;
-    /// the nonshapeless MLX cache specializes input shapes under the same key.
+    /// Baked constants are the hidden width, expert count, routing width, and renormalization flag.
+    /// They also include the clamp bound `experts - 1` (the ONE `mlx_minimum` clamp per layer)
+    /// and the activation dtype. Per packed weight, they also include the scale dtype and the
+    /// quantization triple. They form the compile cache key (`compile_key::moe_fun_id`). The
+    /// per-adapter registry admits it BEFORE any native call. A sixth distinct key of one adapter
+    /// is `BadRequest`. B is not baked. The nonshapeless MLX cache specializes input shapes under
+    /// the same key.
     ///
-    /// Dtype rules: the block output carries the activation dtype (the final `to_act`); the
-    /// router arithmetic, the gates, and the health row stay F32; the ids stay U32.
+    /// Dtype rules: the block output carries the activation dtype (the final `to_act`). The router
+    /// arithmetic, the gates, and the health row stay F32. The ids stay U32.
     ///
-    /// No fallback: a failure is a native failure, with the same discipline as
-    /// [`Context::compiled_delta_step`] (dispatch guard, ownership checks, temporaries freed on
-    /// every path, terminal on a native error, thread confinement, and the qualification fault
-    /// hooks).
+    /// No fallback: a failure is a native failure, with the same discipline
+    /// as [`Context::compiled_delta_step`]. That discipline covers the dispatch guard, ownership
+    /// validation, temporaries freed on every path, terminal on a native error, thread confinement,
+    /// and the qualification fault hooks.
     pub(in crate::kernels::mlx) fn compiled_moe_step(
         &mut self,
         args: &CompileMoeArgs<'_>,
@@ -1293,19 +1291,19 @@ impl Context {
         })
     }
 
-    /// Runs ONE whole DELTA-mixer layer of the chunk prefill through one `mlx_compile`d
-    /// closure (B1): the input RMS norm, the four projections, the fused `gdn_prep` kernel,
-    /// the gated-delta chunk recurrence, the fused `gdn_post` gate, the out projection, the
-    /// mixer residual, and the folded device-routed MoE rows sequence (post norm, router,
-    /// gathered experts, shared expert, output residual). The eager chunk spends ~395
-    /// uncompiled dispatches per layer; this closure is ONE native entry. `T` (the row count
-    /// of `x`) is an input shape the nonshapeless MLX cache specializes under the one key,
-    /// and the gather row-index operands are appended natively per window.
+    /// Runs ONE whole DELTA-mixer layer of the chunk prefill through one `mlx_compile`d closure
+    /// (B1). It runs the input RMS norm, the four projections, the fused `gdn_prep` kernel, and the
+    /// gated-delta chunk recurrence. It continues through the fused `gdn_post` gate, the out
+    /// projection, and the mixer residual. It also runs the folded device-routed MoE rows sequence
+    /// (post norm, router, gathered experts, shared expert, output residual). The eager chunk
+    /// spends ~395 uncompiled dispatches per layer. This closure is ONE native entry. `T` (the row
+    /// count of `x`) is an input shape that the nonshapeless MLX cache specializes under the one
+    /// key. The gather row-index operands are appended natively per window.
     ///
-    /// Every tensor must belong to this adapter; `check_block_inputs`, the F32 rule on the
-    /// plain delta operands, and `check_norm_operand` on the three norm weights reject
-    /// anything else before the first native call. No fallback: after the caller turned the
-    /// flag on, a failure is a native failure.
+    /// Every tensor must belong to this adapter. Before the first native call,
+    /// `check_block_inputs`, the F32 rule on the plain delta operands, and `check_norm_operand` on
+    /// the three norm weights reject anything else. No fallback: after the caller turned the flag
+    /// on, a failure is a native failure.
     pub(in crate::kernels::mlx) fn compiled_delta_layer(
         &mut self,
         args: &CompileDeltaLayerArgs<'_>,
@@ -1515,18 +1513,18 @@ impl Context {
         })
     }
 
-    /// Runs the PRE head of one attention layer of the chunk prefill (window attention closure) through one
-    /// `mlx_compile`d closure: the input RMS norm, the q, k, v projections, the q/k head
-    /// norms, and the gate slice. Returns the normed q and the new k/v, batched to
-    /// `[1, heads, T, width]` for the eager window attention core (it reads the
-    /// position-dependent prefix length), plus the gate `[T, heads, width]`. T (the row count
-    /// of `x`) is an input shape the nonshapeless MLX cache specializes under the one key.
+    /// Runs the PRE head of one attention layer of the chunk prefill (window attention closure)
+    /// through one `mlx_compile`d closure. It runs the input RMS norm, the q, k, v projections,
+    /// the q/k head norms, and the gate slice. It returns the normed q and the new k/v, batched
+    /// to `[1, heads, T, width]` for the eager window attention core. That core reads the
+    /// position-dependent prefix length. It also returns the gate `[T, heads, width]`. T (the
+    /// row count of `x`) is an input shape that the nonshapeless MLX cache specializes under the
+    /// one key.
     ///
-    /// Every tensor must belong to this adapter; `check_block_inputs`, `check_logical` on the
-    /// three projections, and `check_norm_operand` on the input norm reject anything else
-    /// before the first native call. No fallback: after the caller turned the flag on, a
-    /// failure is a native failure, with the same discipline as
-    /// [`Context::compiled_delta_layer`].
+    /// Every tensor must belong to this adapter. Before the first native call,
+    /// `check_block_inputs`, `check_logical` on the three projections, and `check_norm_operand` on
+    /// the input norm reject anything else. No fallback: after the caller turned the flag on, a
+    /// failure is a native failure, with the same discipline as [`Context::compiled_delta_layer`].
     pub(in crate::kernels::mlx) fn compiled_attn_pre_layer(
         &mut self,
         args: &CompileAttnPreLayerArgs<'_>,
@@ -1738,21 +1736,20 @@ impl Context {
         })
     }
 
-    /// Runs the POST tail of one attention layer of the chunk prefill (window attention closure) through one
-    /// `mlx_compile`d closure: the composite gate chain, the output projection, the mixer
-    /// residual, and the folded device-routed MoE rows sequence (post norm, router, gathered
-    /// experts, shared expert, output residual) — the same fold as
-    /// [`Context::compiled_delta_layer`]. Inputs are the eager window attention core's
-    /// output `[1, heads, T, width]`, the pre closure's gate, and the layer's residual
-    /// stream; the row count rides on the residual operand's shape, and the wrapper builds
-    /// the gather row-index operands natively per window. Outputs: the layer output `[T, H]`
+    /// Runs the POST tail of one attention layer of the chunk prefill (window attention closure)
+    /// through one `mlx_compile`d closure. It runs the composite gate chain, the output
+    /// projection, the mixer residual, and the folded device-routed MoE rows sequence. That MoE
+    /// sequence covers the post norm, router, gathered experts, shared expert, and output
+    /// residual, the same fold as [`Context::compiled_delta_layer`]. Inputs are the eager window
+    /// attention core's output `[1, heads, T, width]`, the pre closure's gate, and the layer's
+    /// residual stream. The row count rides on the residual operand's shape. The wrapper builds
+    /// the gather row-index operands natively per window. Outputs are the layer output `[T, H]`
     /// and the router health `[T]`.
     ///
-    /// Every tensor must belong to this adapter; `check_block_inputs`, `check_logical` on the
-    /// output projection, and `check_norm_operand` on the post norm reject anything else
-    /// before the first native call. No fallback: after the caller turned the flag on, a
-    /// failure is a native failure, with the same discipline as
-    /// [`Context::compiled_delta_layer`].
+    /// Every tensor must belong to this adapter. Before the first native call,
+    /// `check_block_inputs`, `check_logical` on the output projection, and `check_norm_operand` on
+    /// the post norm reject anything else. No fallback: after the caller turned the flag on, a
+    /// failure is a native failure, with the same discipline as [`Context::compiled_delta_layer`].
     pub(in crate::kernels::mlx) fn compiled_attn_post_layer(
         &mut self,
         args: &CompileAttnPostLayerArgs<'_>,
@@ -1999,24 +1996,24 @@ impl Context {
         })
     }
 
-    /// Runs the pre-RoPE head of one attention decode step (`attn.rs` `step` projections plus
-    /// the head of `step_projected`: the q, k, v projections, the q/gate split, the q/k RMS
-    /// norms) through one `mlx_compile`d closure and returns the normed q/k and the raw v,
-    /// reshaped to `[1, heads, 1, D]`, plus the gate, all lazy. RoPE, the cache append, the
-    /// attention core, and the sigmoid gate stay eager (position- or cache-length-dependent).
-    /// B = 1 only; the batched path stays eager.
+    /// Runs the pre-RoPE head of one attention decode step through one `mlx_compile`d closure.
+    /// That head covers the `attn.rs` `step` projections plus the head of `step_projected`: the q,
+    /// k, v projections, the q/gate split, and the q/k RMS norms. It returns the normed q/k and the
+    /// raw v, reshaped to `[1, heads, 1, D]`, plus the gate, all lazy. RoPE, the cache append, the
+    /// attention core, and the sigmoid gate stay eager (position- or cache-length-dependent). B =
+    /// 1 only. The batched path stays eager.
     ///
-    /// Inputs: `x` `[1, H]` in the activation dtype, the q, k, v packed weights with the logical
-    /// shapes `[heads*2*D, H]`, `[kv*D, H]`, `[kv*D, H]`, and the q and k norm weights `[D]`
-    /// (rank 1, broadcast over the heads by the norm) in the activation dtype. Every tensor
-    /// must belong to this adapter; `check_operand` plus the logical shapes reject anything
-    /// else before the first native call.
+    /// Inputs include `x` `[1, H]` in the activation dtype and the q, k, v packed weights. Their
+    /// logical shapes are `[heads*2*D, H]`, `[kv*D, H]`, and `[kv*D, H]`. Inputs also include the q
+    /// and k norm weights `[D]` (rank 1, broadcast over the heads by the norm) in the activation
+    /// dtype. Every tensor must belong to this adapter. Before the first native call,
+    /// `check_operand` plus the logical shapes reject anything else.
     ///
-    /// Baked constants: the four dimensions, the RMS norm epsilon, the activation dtype, and per
-    /// packed weight the scale dtype and the quantization triple. They form the compile cache
-    /// key (`compile_key::attn_pre_fun_id`); the per-adapter registry admits it BEFORE any
-    /// native call. No fallback: a failure is a native failure, with the same discipline as
-    /// [`Context::compiled_delta_step`].
+    /// Baked constants are the four dimensions, the RMS norm epsilon, and the activation dtype. Per
+    /// packed weight, they also include the scale dtype and the quantization triple. They form the
+    /// compile cache key (`compile_key::attn_pre_fun_id`). The per-adapter registry admits it
+    /// BEFORE any native call. No fallback: a failure is a native failure, with the same discipline
+    /// as [`Context::compiled_delta_step`].
     pub(in crate::kernels::mlx) fn compiled_attn_pre_step(
         &mut self,
         args: &CompileAttnPreArgs<'_>,
@@ -2194,9 +2191,9 @@ impl Context {
     }
 
     /// The attention post-core step as one compiled closure under a fixed cache key
-    /// (`compile_key::attn_post_fun_id`); the per-adapter registry admits it BEFORE any
-    /// native call. No fallback: a failure is a native failure, with the same discipline as
-    /// [`Context::compiled_delta_step`].
+    /// (`compile_key::attn_post_fun_id`). The per-adapter registry admits it BEFORE any native
+    /// call. No fallback: a failure is a native failure, with the same discipline
+    /// as [`Context::compiled_delta_step`].
     pub(in crate::kernels::mlx) fn compiled_attn_post_step(
         &mut self,
         args: &CompileAttnPostArgs<'_>,
@@ -2345,7 +2342,7 @@ impl Context {
     /// Clears the calling thread's MLX compile cache and counts it, so the first compiled call
     /// after the clear is a clean compile. The MLX compile cache is thread-local, so the clear
     /// covers the adapters of THIS thread. The measurement harness of the test builds uses this
-    /// between runs; the adapter teardown clears through [`teardown_clear`] on its own path.
+    /// between runs. The adapter teardown clears through [`teardown_clear`] on its own path.
     #[cfg(test)]
     pub(in crate::kernels::mlx) fn compile_clear_cache(&mut self) -> Result<(), EngError> {
         use super::guard::check;
@@ -2359,13 +2356,13 @@ impl Context {
     }
 }
 
-/// Reads the process-wide counts of compiled closure-body entries per block kind from the
-/// native seam: the authoritative trace counts, because the body of a compiled closure runs
-/// once per trace (and on every call when MLX returns the uncompiled function), while a cache
-/// hit replays the compiled tape without entering the body. `compile_stats` reads them at every
-/// counter read, so a retrace that the Rust-side key comparison cannot see (a shape or dtype
-/// drift under one key, `MLX_DISABLE_COMPILE`, a second engine thread's own thread-local
-/// cache) still shows in `traces`.
+/// Reads the process-wide counts of compiled closure-body entries per block kind from the native
+/// seam. These are the authoritative trace counts, because the body of a compiled closure runs once
+/// per trace. It also runs on every call for an uncompiled function returned by MLX. A cache hit
+/// replays the compiled tape without entering the body. `compile_stats` reads them at every counter
+/// read. Thus a retrace invisible to the Rust-side key comparison still shows in `traces`. Examples
+/// are a shape or dtype drift under one key, `MLX_DISABLE_COMPILE`, or a second engine thread's own
+/// thread-local cache.
 pub(in crate::kernels::mlx) fn native_trace_counts() -> (u64, u64, u64) {
     let (mut delta, mut moe, mut attn) = (0u64, 0u64, 0u64);
     // Safe on any thread: the counts are static atomics in the native seam and the pointers
@@ -2374,21 +2371,21 @@ pub(in crate::kernels::mlx) fn native_trace_counts() -> (u64, u64, u64) {
     (delta, moe, attn)
 }
 
-/// Zeroes the native closure-body entry counts. Test builds only: `compile_stats::reset` calls
-/// this with its own reset, so a test that reads `traces` sees its own traces and not the body
-/// entries of the tests before it.
+/// Zeroes the native closure-body entry counts. Test builds only: `compile_stats::reset` calls this
+/// with its own reset. A test that reads `traces` thus sees its own traces and not the body entries
+/// of the tests before it.
 #[cfg(test)]
 pub(in crate::kernels::mlx) fn native_trace_reset() {
     unsafe { ffi::mlx_compile_reset_trace_counts() };
 }
 
-/// Clears the calling thread's MLX compile cache at adapter teardown. `Context::drop` calls
-/// this after its synchronize completed every pending evaluation and the retire list is
-/// drained, and before the stream and the device are released; the caller already holds the
-/// dispatch guard. The MLX compile cache is thread-local, so the clear covers this adapter's
-/// thread and its compiled programs die with it. The clear is idempotent — it empties a
-/// possibly empty cache — and a failure changes no completion state of the dying adapter, so it
-/// only goes uncounted: the programs of the cache stay until the thread exits.
+/// Clears the calling thread's MLX compile cache at adapter teardown. `Context::drop` calls this
+/// after its synchronize completed every pending evaluation and the retire list drained. It runs
+/// before the stream and device release. The caller already holds the dispatch guard. The MLX
+/// compile cache is thread-local, so the clear covers this adapter's thread and its compiled
+/// programs die with it. The clear is idempotent — it empties a possibly empty cache. A failure
+/// changes no completion state of the dying adapter and only goes uncounted. The programs of the
+/// cache stay until the thread exits.
 pub(in crate::kernels::mlx) fn teardown_clear() {
     if unsafe { ffi::mlx_compile_clear_cache() } == 0 {
         super::super::compile_stats::counted_clear();
@@ -2396,10 +2393,10 @@ pub(in crate::kernels::mlx) fn teardown_clear() {
 }
 
 impl Context {
-    /// Graph-cache timing probe (test builds only): compiles the fixed-shape
-    /// rows=1 Flint layer-subgraph stand-in with the fixed cache key
-    /// [`FLINT_LAYER_PROBE_FUN_ID`] (shapeless false, so a same-shape replay is
-    /// a cache hit) and applies it once to the 10 operands; the output is lazy.
+    /// Graph-cache timing probe (test builds only): compiles the fixed-shape rows=1 Flint
+    /// layer-subgraph stand-in with the fixed cache key [`FLINT_LAYER_PROBE_FUN_ID`]. Shapeless is
+    /// false, so a same-shape replay is a cache hit. It applies the closure once to the 10
+    /// operands. The output is lazy.
     #[cfg(all(test, feature = "native-fault-qualification"))]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::kernels::mlx) fn compile_probe_flint_layer(
@@ -2463,10 +2460,9 @@ impl Context {
 }
 
 impl Context {
-    /// Test-only per-kernel floor calibration: compiles a chain of `m`
-    /// back-to-back adds on `x` with the fixed cache key
-    /// [`ADD_CHAIN_PROBE_FUN_ID`] (shapeless false) and applies it once; the
-    /// output is lazy. Same-shape replays are cache hits.
+    /// Test-only per-kernel floor calibration: compiles a chain of `m` back-to-back adds on `x`
+    /// with the fixed cache key [`ADD_CHAIN_PROBE_FUN_ID`] (shapeless false). It applies the
+    /// closure once, and the output is lazy. Same-shape replays are cache hits.
     #[cfg(all(test, feature = "native-fault-qualification"))]
     pub(in crate::kernels::mlx) fn compile_probe_add_chain(
         &mut self,
@@ -2523,16 +2519,16 @@ pub(crate) struct FlintTailArgs<'a> {
 }
 
 impl Context {
-    /// The Flint decode tail (graph-cache slice 1) as one `mlx_compile`d closure: the
-    /// post-attention residual add, the RMS norm, and the dense SwiGLU FFN, replayed from the
-    /// thread-local MLX compile cache. The closure body calls the same `inference_mlx_*`
-    /// entries the eager tail calls, in the same order, so a replay is bit-identical to the
-    /// eager op sequence at the same shapes and dtypes. The compile cache key
-    /// (`kernels::compile_key::flint_tail_fun_id`) covers the row count, the hidden width, the
-    /// eps bits, the activation dtype, and the scale dtype and quantization triple of each
-    /// packed weight, and the per-adapter registry admits it before any native call. There is
-    /// NO fallback to the uncompiled path once the caller routed here: a failure of the
-    /// compiled call is a native failure.
+    /// The Flint decode tail (graph-cache slice 1) runs as one `mlx_compile`d closure replayed from
+    /// the thread-local MLX compile cache. It covers the post-attention residual add, the RMS norm,
+    /// and the dense SwiGLU FFN. The closure body calls the same `inference_mlx_*` entries as the
+    /// eager tail, in the same order. A replay is thus bit-identical to the eager op sequence at
+    /// the same shapes and dtypes. The compile cache key
+    /// (`kernels::compile_key::flint_tail_fun_id`) covers the row count, the hidden width, the eps
+    /// bits, and the activation dtype. It also covers the scale dtype and quantization triple of
+    /// each packed weight. The per-adapter registry admits it before any native call. There is NO
+    /// fallback to the uncompiled path after the caller routes here: a failure of the compiled call
+    /// is a native failure.
     pub(in crate::kernels::mlx) fn flint_compiled_tail(
         &mut self,
         args: &FlintTailArgs<'_>,

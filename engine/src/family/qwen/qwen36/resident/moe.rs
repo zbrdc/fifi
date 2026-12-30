@@ -4,20 +4,21 @@
 //! `gather_qmm` reads the selected experts in place.
 //!
 //! `Routing::Host` reads the 256 probabilities once and selects the top 8 experts with
-//! `route_experts`, the function that the host reference uses (the lowest index wins a tie; the
-//! gates renormalize over the selection). The selected indices and gates then go to the device with
+//! `route_experts`. The host reference uses the same function. The lowest index wins a tie. The
+//! gates renormalize over the selection. The selected indices and gates then go to the device with
 //! one `import_many`. One call synchronizes twice: the probability readback and the index import.
 //! This mode is the parity reference.
 //!
-//! `Routing::Device` builds softmax, a stable `argsort` of the negated probabilities, a slice to the
-//! first `top_k` indices, a `take` of their probabilities, and the renormalization as lazy graph
-//! nodes. It makes no synchronization. An equal pair of probabilities keeps the lower index, as the
-//! host rule does, because `argsort` is stable. The call also returns the sum of the whole
-//! probability row (the health). A softmax row sums to 1, so a NaN or infinite entry makes the sum
-//! non-finite. The step adds the sums of all layers and checks the total at the token readback.
-//! The expert ids are clamped below the expert count ONCE per layer (`bound_indices`): the
-//! top-probability take and the stacked and down products of the layer share the one clamp
-//! node, and the values stay bit for bit the values of the per-operation clamps.
+//! `Routing::Device` builds the route as lazy graph nodes. It builds softmax, a stable `argsort`
+//! of the negated probabilities, and a slice to the first `top_k` indices. It then builds a
+//! `take` of their probabilities and the renormalization. It makes no synchronization. An equal
+//! pair of probabilities keeps the lower index, as the host rule does, because `argsort` is
+//! stable. The call also returns the sum of the whole probability row (the health). A softmax row
+//! sums to 1, so a NaN or infinite entry makes the sum non-finite. The step adds the sums of all
+//! layers and checks the total at the token readback. The layer clamps the expert ids below the
+//! expert count ONCE (`bound_indices`). The top-probability take and the stacked and down
+//! products of the layer share that one clamp node. The values stay bit for bit the values of the
+//! per-operation clamps.
 
 use super::ops::{Ctx, dim, f32_tensor, short_import, to_act, u32_tensor, values};
 use super::stream_timing::ForwardTiming;
@@ -46,9 +47,9 @@ pub(super) enum Routing {
 /// and the router probabilities `[E]` that the selection read.
 pub(super) type Selection = (Vec<(u32, f32)>, Vec<f32>);
 
-/// Dense SwiGLU on `[T, H]`, without routing or a shared-expert scalar gate. The block folds
-/// the post-attention norm and the output residual add around the FFN: `x` is the raw residual
-/// stream, the norm runs first, and the returned row is the residual sum `x + ffn(norm(x))`.
+/// Dense SwiGLU on `[T, H]`, without routing or a shared-expert scalar gate. The block folds the
+/// post-attention norm and the output residual add around the FFN. `x` is the raw residual stream,
+/// and the norm runs first. The returned row is the residual sum `x + ffn(norm(x))`.
 pub(super) fn dense_rows(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -65,15 +66,15 @@ pub(super) fn dense_rows(
     ctx.kernels.binary(BinaryOp::Add, x, &out)
 }
 
-/// Whether the fused prefill kernels replace the composite ops. Default ON after their gate
-/// passed; `Q36_FUSED_PREFILL=0` / `false` / `off` / `no` is the kill switch.
+/// Whether the fused prefill kernels replace the composite ops. Default ON after their gate passed.
+/// `Q36_FUSED_PREFILL=0` / `false` / `off` / `no` is the kill switch.
 pub(super) fn fused_prefill() -> bool {
     super::prefill::fused_prefill_enabled()
 }
 
-/// The shared expert of one row `[1, H]` or of a whole row stack `[B, H]`: the
-/// three dense weights (gate, up, down) meet the rows in ONE qmm each
-/// (`linear_rows`), and the scalar factor broadcasts `[B, 1]` over the stack.
+/// The shared expert of one row `[1, H]` or of a whole row stack `[B, H]`. The three dense weights
+/// (gate, up, down) meet the rows in ONE qmm each (`linear_rows`). The scalar factor broadcasts
+/// `[B, 1]` over the stack.
 pub(super) fn shared(
     ctx: &mut Ctx<'_>,
     w: &RMoe,
@@ -162,10 +163,9 @@ pub(super) fn step_with_checkpoint(
     Ok((out, (selection, host)))
 }
 
-/// The routing of one row `x` `[1, H]`: the router probabilities read back
-/// once, the host top-k selection, the `[k]` ids (U32, clamped once) and
-/// `[k, 1, 1]` gates (F32) imported in ONE call, plus the
-/// `Selection` tail of the solo step. Batched routing uses `route_rows`.
+/// The routing of one row `x` `[1, H]`. It reads back the router probabilities once and selects the
+/// top-k on the host. One call imports the `[k]` ids (U32, clamped once) and `[k, 1, 1]` gates
+/// (F32). It also builds the `Selection` tail of the solo step. Batched routing uses `route_rows`.
 fn route_row(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -202,11 +202,12 @@ fn import_selection(
         .map_err(|_| short_import())
 }
 
-/// The selected experts and the shared expert on `x` `[1, H]`: gate and up on the shared input,
-/// SwiGLU, down per expert, the gate-weighted sum over the once-clamped `ids` `[k]` (U32,
-/// `BoundedIndices`) and `gates` `[k, 1, 1]` (F32), and the shared expert.
-/// Returns `[1, H]`. It makes no synchronization and builds ONE clamp node for the expert ids,
-/// the clamp that every gathered product of the layer shares.
+/// It runs the selected experts and the shared expert on `x` `[1, H]`. It runs gate and up on the
+/// shared input, SwiGLU, and down per expert. It then computes the gate-weighted sum over the
+/// once-clamped `ids` `[k]` (U32, `BoundedIndices`) and `gates` `[k, 1, 1]` (F32). It adds the
+/// shared expert.
+/// Returns `[1, H]`. It makes no synchronization. It builds ONE clamp node for the expert ids,
+/// and every gathered product of the layer shares that clamp.
 fn combine(
     ctx: &mut Ctx<'_>,
     shape: &HostShape,
@@ -275,12 +276,11 @@ fn combine_core(
     ctx.kernels.reduce(ReduceOp::Sum, &weighted, 0, false)
 }
 
-/// Slice 4 - the batched router of a whole window: ONE router matmul over the
-/// `[B, H]` row stack, ONE softmax, ONE probability readback of all B rows,
-/// the host top-k selection per slot, and ONE import of the `[B * k]` pair
-/// ids (U32) and `[B * k, 1, 1]` gates (F32). The pair layout is slot-major:
-/// pair `s * k + j` is slot `s`'s j-th selected expert. This collapses the
-/// per-slot router syncs of the window (B readbacks + B imports) to two.
+/// Slice 4 - the batched router of a whole window. It runs ONE router matmul over the `[B, H]` row
+/// stack, ONE softmax, and ONE probability readback of all B rows. It selects the top-k on the host
+/// for each slot. It makes ONE import of the `[B * k]` pair ids (U32) and `[B * k, 1, 1]` gates
+/// (F32). The pair layout is slot-major: pair `s * k + j` is slot `s`'s j-th selected expert. This
+/// collapses the per-slot router syncs of the window (B readbacks + B imports) to two.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "M1 batch path is staged flag-off")
@@ -326,11 +326,11 @@ pub(super) fn route_rows(
     Ok((bounded, gates, top_k))
 }
 
-/// Slice 4 - the union gather over the window: ONE gathered product per weight
-/// for ALL `B * k` (slot, expert) pairs - each slot's row meets exactly its
-/// own k selected experts - the fused act, the down gather, and the per-slot
-/// gate-weighted sum over the pair axis `[B, H]`. No synchronization: the
-/// readback and the import happened once in `route_rows`.
+/// Slice 4 - the union gather over the window. It runs ONE gathered product per weight
+/// for ALL `B * k` (slot, expert) pairs. Each slot's row meets exactly its own k selected
+/// experts. It then runs the fused act, the down gather, and the per-slot gate-weighted sum
+/// over the pair axis `[B, H]`. It makes no synchronization: the readback and the import
+/// happened once in `route_rows`.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "M1 batch path is staged flag-off")
@@ -384,15 +384,15 @@ pub(super) fn combine_rows(
 
 /// The lazy outcome of device routing for one probability row.
 pub(super) struct DeviceRoute {
-    /// The chosen experts `[k]` (U32) in rank order, clamped below the expert count ONCE: the
+    /// The chosen experts `[k]` (U32) in rank order, clamped below the expert count ONCE. The
     /// top-probability take and every gathered product of the layer read this same clamped
-    /// resident, so the layer builds one `Minimum` node for its ids.
+    /// resident. Thus the layer builds one `Minimum` node for its ids.
     pub(super) ids: BoundedIndices,
-    /// The gates `[k, 1, 1]` (F32): the chosen probabilities, renormalized over the selection when
-    /// the family asks for it.
+    /// The gates `[k, 1, 1]` (F32): the chosen probabilities, renormalized over the selection for a
+    /// family that asks for it.
     pub(super) gates: ExecutionTensor,
-    /// The sum of the whole probability row `[1]` (F32). It is 1 within rounding for a softmax row
-    /// and not finite when the row holds a NaN or an infinite value.
+    /// The sum of the whole probability row `[1]` (F32). It is 1 within rounding for a softmax row.
+    /// It is not finite for a row with a NaN or an infinite value.
     pub(super) health: ExecutionTensor,
 }
 
@@ -400,7 +400,7 @@ pub(super) struct DeviceRoute {
 /// rank order, the lowest index first on equal values. It builds graph nodes only and makes no
 /// synchronization.
 ///
-/// `BadRequest` when the row is not `[1, E]` or `top_k` is not between 1 and `E`. A non-finite row
+/// `BadRequest` for a row other than `[1, E]` or a `top_k` below 1 or above `E`. A non-finite row
 /// is not an error here: the sum in `health` carries it to the token readback.
 pub(super) fn route_device(
     ctx: &mut Ctx<'_>,
@@ -467,7 +467,7 @@ pub(super) fn route_op_chain(
 }
 
 /// Runs one resident MoE step on `x` `[1, H]` with device routing and returns `[1, H]` with the
-/// route. It makes no synchronization: the caller checks `health` when it reads the token back.
+/// route. It makes no synchronization. The caller checks `health` at the token readback.
 ///
 /// A router output with a count other than the expert count returns `BadRequest`. A NaN or infinite
 /// router row returns `Ok` and shows in `health`.

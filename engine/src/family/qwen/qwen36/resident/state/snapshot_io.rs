@@ -1,11 +1,11 @@
 //! A resident snapshot as bytes, for the disk tier: one object per layer, in model order.
 //!
-//! A DeltaNet layer is its recurrent state then its convolution ring, both F32. An attention
-//! layer is its cache tensors in the order `KvCache::tensors` lists them (keys then values; in the
-//! 8-bit form codes, scales, biases of each side), each cut to the valid positions: for every key
-//! value head the first `len` rows. The capacity slack is not written; a snapshot read back gets
-//! a capacity of the next growth quantum and zeroed slack, exactly what a state that had grown
-//! to `len` holds.
+//! A DeltaNet layer is its recurrent state then its convolution ring, both F32. An attention layer
+//! is its cache tensors in the order `KvCache::tensors` lists them. The order is keys then values,
+//! or codes, scales, and biases of each side in the 8-bit form. The snapshot cuts each tensor to
+//! the valid positions: the first `len` rows for every key value head. The snapshot does not write
+//! the capacity slack. A snapshot read back gets a capacity of the next growth quantum and zeroed
+//! slack. That matches exactly what a state that grew to `len` holds.
 
 use super::super::{
     attn::{KvBuffers, KvCache, Q8Tensor},
@@ -239,10 +239,10 @@ impl ResidentSnapshot {
         Ok(self.host.set_rc(snapshot.hold()))
     }
 
-    /// Incremental canonical host copy: when `skip_prefix_rows == 0`, returns the full canonical
-    /// host copy; when `skip_prefix_rows > 0`, uses MLX GPU `slice` to extract only fixed DeltaNet
-    /// state and attention rows `skip_prefix_rows..fed`, skipping all GPU readback and host RAM
-    /// allocation for immutable prefix frames already persisted on disk.
+    /// Incremental canonical host copy. For `skip_prefix_rows == 0`, this method returns the full
+    /// canonical host copy. For `skip_prefix_rows > 0`, it uses MLX GPU `slice` to extract only
+    /// fixed DeltaNet state and attention rows `skip_prefix_rows..fed`. That skips all GPU readback
+    /// and host RAM allocation for immutable prefix frames already persisted on disk.
     pub(in crate::family::qwen::qwen36::resident) fn make_incremental_canonical_host_copy(
         &self,
         kernels: &mut MlxKernels,
@@ -333,9 +333,10 @@ impl ResidentSnapshot {
         Ok(Rc::new(SparseCanonicalSlot::new(segments)?))
     }
 
-    /// The snapshot's host copy: the one a queued write already holds, or one read back from the
-    /// device now into a single buffer sized by the layout the weights give a snapshot of this
-    /// length. Reads every array back, so it synchronizes.
+    /// The snapshot's host copy. It returns the copy that a queued write already holds, or reads
+    /// one back from the device now. A new copy uses a single buffer sized by the layout the
+    /// weights give a snapshot of this length. This method reads every array back,
+    /// so it synchronizes.
     pub(in crate::family::qwen::qwen36::resident) fn make_host_copy(
         &self,
         kernels: &mut MlxKernels,
@@ -361,7 +362,7 @@ impl ResidentSnapshot {
         Ok(self.host.set(bytes))
     }
 
-    /// The host copy a write holds, if there is one.
+    /// The handle to the host copy that a write holds. It can be empty.
     pub(in crate::family::qwen::qwen36::resident) fn host_copy(&self) -> &HostCopy {
         &self.host
     }
@@ -514,7 +515,7 @@ impl ResidentSnapshot {
     }
 }
 
-/// What a snapshot read back from disk needs of the live state it will restore into: how its
+/// The live-state rules that a snapshot read back from disk needs for restore. They cover how its
 /// attention caches grow and what a position charges.
 #[derive(Clone, Copy)]
 pub(crate) struct LoadShape {
@@ -812,7 +813,7 @@ impl LoadShape {
 
     /// A snapshot read from `objects` (the bytes `to_objects` wrote for `positions`), charged to
     /// `budget` like one taken from a live state. The caches get the capacity this state's growth
-    /// rule gives `positions`; the slack is zero.
+    /// rule gives `positions`. The slack is zero.
     pub(in crate::family::qwen::qwen36::resident) fn snapshot_from_objects(
         &self,
         kernels: &mut MlxKernels,

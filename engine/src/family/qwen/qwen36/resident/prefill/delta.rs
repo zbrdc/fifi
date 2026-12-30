@@ -5,18 +5,17 @@
 //! steps of `delta::step`. The rules are those of `delta.rs`: the output gate is `silu(z)`, and the
 //! query and key norm adds `key_dim * 1e-6` to the sum of squares.
 //!
-//! The activation dtype: the projections over `x` run in the activation
-//! dtype, while the recurrence, its state, and the convolution ring stay F32, as the decode step
-//! of `delta.rs` keeps them. `bb` converts to F32 before its sigmoid because the gated delta
-//! kernel takes an F32 `beta`; the query, the key, the value, and the decay meet an F32 constant
-//! or the F32 state first and promote on their own. The block output converts back to the
-//! activation dtype at the out-projection.
+//! The projections over `x` run in the activation dtype. The recurrence, its state, and the
+//! convolution ring stay F32, as the decode step of `delta.rs` keeps them. `bb` converts to F32
+//! before its sigmoid because the gated delta kernel takes an F32 `beta`. The query, the key, the
+//! value, and the decay meet an F32 constant or the F32 state first. Thus they promote on
+//! their own. The block output converts back to the activation dtype at the out-projection.
 //!
-//! `gated_delta_recurrence` is the one seam of this file. The normalized query and key, the value,
-//! the write strength `beta`, the decay factor `g`, and the state go in; the readout of every token
-//! and the new state come out. It is one call of the gated delta kernel adapted from mlx-lm 0.31.0,
-//! which loops over the tokens inside the kernel. The recurrent state is `[VH, VD, KD]`, the layout
-//! of the kernel and of the host reference.
+//! `gated_delta_recurrence` is the one seam of this file. Inputs are the normalized query and key,
+//! the value, the write strength `beta`, the decay factor `g`, and the state. Outputs are the
+//! readout of every token and the new state. It is one call of the gated delta kernel adapted from
+//! mlx-lm 0.31.0, which loops over the tokens inside the kernel. The recurrent state is
+//! `[VH, VD, KD]`, the layout of the kernel and of the host reference.
 
 use super::super::ops::{Ctx, dim, to_act};
 use super::super::weights::RDelta;
@@ -72,19 +71,19 @@ fn l2_den(
     m.unary(UnaryOp::Sqrt, &sum)
 }
 
-/// Whether the flash-delta gated rule replaces the recurrent kernel. DEFAULT ON
-/// since the gates passed (cohort: dNLL -0.000281, top-1 98.534%, KL 0.003540; robust
-/// depths: KL 2-4e-6, top-1 8/8; the T >= 16 threshold keeps decode identical): set
-/// `Q36_FLASH_DELTA=0` / `false` / `off` / `no` as the kill switch. The chunked WY-form kernel
-/// (4.1x) runs for T >= 16; the recurrent kernel serves decode.
+/// Whether the flash-delta gated rule replaces the recurrent kernel. It is DEFAULT ON because the
+/// gates passed. The cohort results are dNLL -0.000281, top-1 98.534%, and KL 0.003540. The
+/// robustness depths give KL 2-4e-6 and top-1 8/8. The T >= 16 threshold keeps decode identical.
+/// Set `Q36_FLASH_DELTA=0` / `false` / `off` / `no` as the kill switch. The chunked WY-form kernel
+/// (4.1x) runs for T >= 16. The recurrent kernel serves decode.
 fn flash_delta_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::env_switch::rollback_default_on("Q36_FLASH_DELTA"))
 }
 
-/// Whether the fused prefill kernels replace the composite ops. Default ON (every kernel is
-/// bit-exact in isolation, and all gates passed); `Q36_FUSED_PREFILL=0` / `false` / `off` / `no`
-/// is the kill switch.
+/// Whether the fused prefill kernels replace the composite ops. Default ON: every kernel is
+/// bit-exact in isolation, and all gates passed. `Q36_FUSED_PREFILL=0` / `false` / `off` / `no` is
+/// the kill switch.
 pub(in crate::family::qwen::qwen36::resident) fn fused_prefill_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::env_switch::rollback_default_on("Q36_FUSED_PREFILL"))

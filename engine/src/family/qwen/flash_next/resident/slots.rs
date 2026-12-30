@@ -1,14 +1,14 @@
 //! The fixed pool of expert page sets of the resident decoder.
 //!
 //! One set holds a layer's gate, up, and down expert stacks and its gate weights. The pool is
-//! allocated once with the decoder and never grows. A set is lent when its stacks are imported,
-//! and released after the evaluation that consumes them (`release_lent`):
+//! allocated once with the decoder and never grows. Importing a set's stacks lends that set,
+//! and `release_lent` releases the set after the evaluation that consumes the stacks:
 //!
-//! - Layer `L`'s routed graph is an ancestor of layer `L + 1`'s router, so `moe::step_paged` releases
-//!   every lent set right after its router readback.
-//! - The step releases the rest when it returns. `Generate` and `Record` have evaluated the last
-//!   layer's graph by then. In `Prompt`, and after an error, the remaining graphs are dropped
-//!   unevaluated, so no evaluation can read or write the pages any more.
+//! - Layer `L`'s routed graph is an ancestor of layer `L + 1`'s router, so `moe::step_paged`
+//!   releases every lent set right after its router readback.
+//! - On return, the step releases the rest. By then, `Generate` and `Record` have evaluated the
+//!   last layer's graph. In `Prompt`, and after an error, the remaining graphs are dropped
+//!   unevaluated. Thus no evaluation can read or write the pages any more.
 //!
 //! A released set becomes writable again only after the next successful synchronization on the
 //! engine thread frees its residents. `acquire` therefore does not wait: nothing else can free a
@@ -113,8 +113,8 @@ impl ExpertSlots {
         })
     }
 
-    /// Records a hint only. Staging is a later slice; demand never reads this record.
-    /// This does not read storage, wait, reserve pages, reorder demand, or influence routing.
+    /// Records a hint only. Staging is a later slice. Demand never reads this record. This does not
+    /// read storage, wait, reserve pages, reorder demand, or influence routing.
     pub(super) fn admit_hint(&mut self, hint: ExpertHint) {
         self.hints.admit(hint);
     }
@@ -134,8 +134,8 @@ impl ExpertSlots {
 
     /// Returns the first set whose pages are writable, without waiting.
     ///
-    /// Only a synchronization on this thread frees released sets, so a wait cannot help. When no
-    /// set is free it returns `Backend` at once: a release was missed, or the pool is too small.
+    /// Only a synchronization on this thread frees released sets, so a wait cannot help. With no
+    /// free set, it returns `Backend` at once: a release was missed, or the pool is too small.
     pub(super) fn acquire(&mut self) -> Result<usize, EngError> {
         self.sets
             .iter_mut()
@@ -173,8 +173,8 @@ impl ExpertSlots {
         }
     }
 
-    /// Releases every lent set. Call it only after an evaluation that covers every graph that
-    /// reads them, or when those graphs are dropped and will never be evaluated.
+    /// Releases every lent set. Call it only after an evaluation covering every graph that reads
+    /// them, or after those graphs are dropped unevaluated.
     pub(super) fn release_lent(&mut self) {
         for index in self.lent.drain(..) {
             if let Some(set) = self.sets.get_mut(index) {

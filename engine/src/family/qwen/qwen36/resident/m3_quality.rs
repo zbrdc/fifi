@@ -1,24 +1,20 @@
 //! The M3 quality gate: teacher-forced EXL3-vs-GGUF and chunked-vs-one-token
 //! margins over the frozen M3 layout (registration v4).
 //!
-//! The pure core in this file is metric math only: paired differences, the
-//! document-clustered bootstrap, and the one-sided bounds. It carries Linux
-//! unit tests like `decode_prefill_kl`'s core; the model arms (the GGUF and
-//! EXL3 loaders, the teacher-forced loops, the streamed sidecar writer) live
-//! in the harness module added with the v4 registration.
+//! The pure core in this file is metric math only. It covers paired differences, the
+//! document-clustered bootstrap, and the one-sided bounds. It carries Linux unit tests like
+//! `decode_prefill_kl`'s core. The model arms (GGUF and EXL3 loaders, teacher-forced loops,
+//! and streamed sidecar writer) live in the harness module added with the v4 registration.
 //!
-//! Frozen numbers (registration §3): NLL UB +0.02 nats, top-1 LB -0.5 pp,
-//! copy-probe LB -1.0 pp, retrieval LB -2.0 pp; bootstrap B=10,000, seed
-//! 20261031 (each bound re-seeds it, correlating the gates' draws — valid,
-//! disclosed), one-sided 95% percentile, document clusters as the resample
-//! unit. Every row of every arm is teacher-forced on the identical frozen id
-//! stream; arms differ in weights, KV dtype, and prefill path per the
-//! per-comparison pins.
+//! Frozen numbers (registration §3): NLL UB +0.02 nats, top-1 LB -0.5 pp, copy-probe LB -1.0 pp,
+//! and retrieval LB -2.0 pp. Bootstrap uses B=10,000, seed 20261031, one-sided 95% percentile,
+//! and document clusters as the resample unit. Each bound re-seeds the RNG, correlating the gates'
+//! draws (valid and disclosed). Every row of every arm is teacher-forced on the identical frozen id
+//! stream. Arms differ in weights, KV dtype, and prefill path per the per-comparison pins.
 
-/// The four gate margins of one comparison. All are candidate-minus-reference
-/// differences; the NLL bound is a ceiling, the rest are floors (negative
-/// floors tolerate a small drop, matching the registered quality standard
-/// of 30 Oct 2026, recorded in `doc/explanation/status.md`).
+/// The four gate margins of one comparison. All margins are candidate-minus-reference differences.
+/// The NLL bound is a ceiling, and the rest are floors. Negative floors tolerate a small drop,
+/// matching the registered quality standard of 30 Oct 2026 in `doc/explanation/status.md`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in super::super) struct Margins {
     pub nll_ub: f64,
@@ -40,10 +36,9 @@ impl Margins {
     }
 }
 
-/// One scored position of one arm, as the streamed sidecar hands it to the
-/// core. `logprob_true` is the natural log-probability of the frozen true
-/// token (always <= 0; the receipt refuses a positive one), `top1_correct`
-/// is the greedy argmax equality on the true token.
+/// One scored position of one arm, as the streamed sidecar hands it to the core. `logprob_true` is
+/// the natural log-probability of the frozen true token. It is always <= 0, and the receipt refuses
+/// a positive value. `top1_correct` is the greedy argmax equality on the true token.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::family) struct PositionRow {
     pub cluster: u32,
@@ -51,8 +46,8 @@ pub(in crate::family) struct PositionRow {
     pub top1_correct: bool,
 }
 
-/// One probe of one arm: all-token exact (copy continuations and retrieval
-/// marker spans alike; v6 probes are all-token-exact by definition).
+/// One probe of one arm, using all-token exact matching for copy continuations and retrieval marker
+/// spans alike. v6 probes are all-token-exact by definition.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in super::super) struct ProbeRow {
     pub cluster: u32,
@@ -73,7 +68,7 @@ impl Rng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// A resample index in `[0, n)`; rejection keeps the uniform law exact.
+    /// A resample index in `[0, n)`. Rejection keeps the uniform law exact.
     fn below(&mut self, n: u64) -> u64 {
         assert!(n > 0 && n < (1 << 32), "cluster count out of range");
         let zone = (u64::MAX / n) * n;
@@ -86,12 +81,11 @@ impl Rng {
     }
 }
 
-/// The paired, document-clustered bootstrap bound of `metric(candidate) -
-/// metric(reference)`. `metric` maps one arm's rows to its per-row statistic
-/// (a mean NLL, an accuracy share); the bootstrap resamples clusters with
-/// replacement and re-extracts the paired difference each draw. `upper`
-/// picks the side: the one-sided 95% percentile of the draw distribution,
-/// upper for the NLL ceiling, lower for the accuracy floors.
+/// The paired, document-clustered bootstrap bound of `metric(candidate) - metric(reference)`.
+/// `metric` maps one arm's rows to its per-row statistic, such as a mean NLL or an accuracy share.
+/// The bootstrap resamples clusters with replacement and re-extracts the paired difference each
+/// draw. `upper` picks the side of the one-sided 95% percentile: upper for the NLL ceiling, lower
+/// for the accuracy floors.
 pub(in crate::family) fn bootstrap_bound(
     candidate: &[f64],
     reference: &[f64],
@@ -135,11 +129,10 @@ pub(in crate::family) fn bootstrap_bound(
     }
 }
 
-/// The NLL rows of one arm: the per-row statistic is the true-token NLL
-/// (negated logprob, higher = worse), so the paired difference of means is
-/// the mean NLL delta and the +0.02-nat ceiling reads correctly. A positive
-/// logprob row is refused (the receipt semantics: true log-probabilities are
-/// always <= 0).
+/// The NLL rows of one arm. The per-row statistic is the true-token NLL (negated logprob,
+/// where higher is worse). Thus the paired difference of means is the mean NLL delta, and the
+/// +0.02-nat ceiling reads correctly. The function refuses a positive logprob row because receipt
+/// semantics require true log-probabilities <= 0.
 pub(in crate::family) fn nll_rows(rows: &[PositionRow]) -> Result<Vec<f64>, String> {
     rows.iter()
         .map(|row| {
@@ -178,8 +171,8 @@ pub(in super::super) struct Comparison {
 }
 
 impl Comparison {
-    /// Grouped args would hide the cand/ref pairing the registration pins;
-    /// the seven data args ARE the frozen protocol.
+    /// Grouped args would hide the cand/ref pairing that the registration pins. The seven data args
+    /// are the frozen protocol.
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn evaluate(
         cand_pos: &[PositionRow],
@@ -262,8 +255,8 @@ impl Comparison {
         }
     }
 
-    /// All four gates must hold (registration §3); conjunctions need no alpha
-    /// correction, and no gate is dropped after results.
+    /// All four gates must hold (registration §3). Conjunctions need no alpha correction, and no
+    /// gate is dropped after results.
     pub(in super::super) fn passes(&self, margins: &Margins) -> bool {
         self.nll_ub <= margins.nll_ub
             && self.top1_lb >= margins.top1_lb
@@ -291,7 +284,7 @@ pub(in super::super) enum Registration {
 }
 
 impl Registration {
-    /// `"v6"` or `"v7"`; anything else is an error (fail closed).
+    /// `"v6"` or `"v7"`. Anything else is an error (fail closed).
     pub(in super::super) fn parse(text: &str) -> Result<Self, String> {
         match text {
             "v6" => Ok(Registration::V6),
@@ -323,11 +316,11 @@ impl Registration {
     }
 }
 
-/// One probe of one arm with every per-token statistic the sidecar supports:
-/// the all-token-exact flag (v6 gate, v7 secondary), the share of span
-/// tokens whose argmax matched (secondary), and the mean true-token NLL over
-/// the span (v7 gate). Each is a probe-level value; the bootstrap pools them
-/// probe-weighted (every probe counts once, however long its span).
+/// One probe of one arm with every per-token statistic the sidecar supports. It holds the
+/// all-token-exact flag (v6 gate, v7 secondary) and the share of span tokens whose argmax matched
+/// (secondary). It also holds the mean true-token NLL over the span (v7 gate). Each is a
+/// probe-level value. The bootstrap pools them probe-weighted, so every probe counts once
+/// regardless of span length.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in super::super) struct SpanRow {
     pub cluster: u32,
@@ -372,11 +365,10 @@ impl SpanRow {
     }
 }
 
-/// The v7 gate margins. NLL and top-1 are the v6 values unchanged; the two
-/// probe gates are ceilings on the probe-span NLL difference (nats). The
-/// tolerated harm stays 0.02 nats; the 0.019 ceiling at the 95% bound keeps
-/// the size at that harm at or below 0.05 (the percentile bootstrap
-/// undercovers slightly at a 0.02 ceiling).
+/// The v7 gate margins. NLL and top-1 stay at the v6 values unchanged. The two probe gates are
+/// ceilings on the probe-span NLL difference (nats). The tolerated harm stays 0.02 nats. The 0.019
+/// ceiling at the 95% bound keeps the size at that harm at or below 0.05. The reason is that the
+/// percentile bootstrap undercovers slightly at a 0.02 ceiling.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in super::super) struct MarginsV7 {
     pub nll_ub: f64,
@@ -510,7 +502,7 @@ impl ComparisonV7 {
         }
     }
 
-    /// All four v7 gates must hold; the secondary statistics are not gates.
+    /// All four v7 gates must hold. The secondary statistics are not gates.
     pub(in super::super) fn passes(&self, margins: &MarginsV7) -> bool {
         self.nll_ub <= margins.nll_ub
             && self.top1_lb >= margins.top1_lb

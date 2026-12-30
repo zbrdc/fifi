@@ -1,16 +1,14 @@
-//! Shared pure-host storage of the M3 harness (registration v5): the
-//! frozen layout with sha verification against the REGISTERED constants,
-//! the per-window sidecar chunk, and the compare step that feeds
-//! `m3_quality::Comparison::evaluate`.
+//! Shared pure-host storage of the M3 harness (registration v5). It holds the frozen layout with
+//! sha verification against the REGISTERED constants. It also holds the per-window sidecar chunk
+//! and the compare step that feeds `m3_quality::Comparison::evaluate`.
 //!
-//! No device types here: the CUDA leg (`cuda::m3_run`) writes sidecars
-//! through this module, and `m3_compare` runs on any host from two sidecar
-//! sets. The sidecar chunk is a 67-byte header (magic `M3R\x02`, window,
-//! lo, score_lo, hi, n_rows as u64s, the 3-byte arm id — gguf, kv-q8,
-//! chunked — and the 20-byte git build sha) + `(logprob_true f32,
-//! top1_correct u8, top1_id u32)` per scored position + the sha256 of
-//! everything before it: every chunk self-describes the arm and build that
-//! produced it.
+//! No device types live here. The CUDA leg (`cuda::m3_run`) writes sidecars through this module,
+//! and `m3_compare` runs on any host from two sidecar sets. The sidecar chunk has three parts: a
+//! 67-byte header, one record per scored position, and a trailing digest. The header holds magic
+//! `M3R\x02`, window, lo, score_lo, hi, and n_rows as u64s. It also holds the 3-byte arm id (gguf,
+//! kv-q8, chunked) and the 20-byte git build sha. Each scored position holds
+//! `(logprob_true f32, top1_correct u8, top1_id u32)`. The trailing sha256 covers everything
+//! before it, so every chunk self-describes the arm and build that produced it.
 
 use super::m3_quality::{ArmRowsRef, PositionRow, Registration, SpanRow, score};
 use serde_json::Value;
@@ -123,9 +121,8 @@ fn u64_of(v: &Value, key: &str) -> Result<u64, String> {
         .ok_or_else(|| err(&format!("{key} is not a u64")))
 }
 
-/// Loads the layout directory and re-verifies every registered digest the
-/// way check_v4.py does: the layout sha recipe, and the ids and cluster
-/// bins against the layout's own fields.
+/// Loads the layout directory and re-verifies every registered digest the way check_v4.py does. It
+/// verifies the layout sha recipe, and the ids and cluster bins against the layout's own fields.
 pub(in super::super) fn load_layout(dir: &Path) -> Result<Layout, String> {
     let text = std::fs::read_to_string(dir.join("m3_layout_v5.json"))
         .map_err(|e| err(&format!("the layout json does not read: {e}")))?;
@@ -428,14 +425,12 @@ fn arm_rows(dir: &Path, layout: &Layout) -> Result<ArmRows, String> {
     })
 }
 
-/// The frozen comparisons of two sidecar sets. `M3_COMPARE=P1:cand:ref`
-/// or `O1:cand:ref` (plus M3_LAYOUT_DIR and `M3_REGISTRATION=v6|v7`, which
-/// has no default: every verdict names its registration version): the
-/// pair's expected sidecar
-/// identities are registered HERE, so a swapped or mismatched pair aborts
-/// before any math, and the two arms must be scored on the SAME build.
-/// Writes the four margins and the verdict to stdout and panics on any
-/// incomplete or mismatching arm (crash rule).
+/// The frozen comparisons of two sidecar sets. Inputs are `M3_COMPARE=P1:cand:ref`
+/// or `O1:cand:ref`, plus M3_LAYOUT_DIR and `M3_REGISTRATION=v6|v7`. The registration variable has
+/// no default because every verdict names its registration version. The pair's expected sidecar
+/// identities are registered HERE, so a swapped or mismatched pair aborts before any math. The two
+/// arms must be scored on the SAME build. Writes the four margins and the verdict to stdout
+/// and panics on any incomplete or mismatching arm (crash rule).
 #[test]
 #[ignore = "needs two complete arm sidecar sets: M3_COMPARE=P1|O1:cand_dir:ref_dir M3_REGISTRATION=v6|v7 M3_LAYOUT_DIR=dir"]
 fn m3_compare() {
@@ -450,10 +445,9 @@ fn m3_compare() {
     assert!(verdict, "the registered margins failed: {line}");
 }
 
-/// The comparison behind `m3_compare`, with its inputs passed explicitly so
-/// the version rule is testable: the registration version is resolved FIRST
-/// (no default; unset or unknown is an error naming the valid values) and
-/// nothing is read from disk before that succeeds.
+/// The comparison behind `m3_compare`, with its inputs passed explicitly so the version rule is
+/// testable. It resolves the registration version FIRST, with no default. An unset or unknown
+/// version is an error naming the valid values. Nothing is read from disk before that succeeds.
 fn run_compare(
     spec: &str,
     registration: Option<&str>,

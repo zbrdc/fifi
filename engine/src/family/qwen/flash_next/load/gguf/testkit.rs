@@ -1,7 +1,7 @@
-//! Synthetic Flash-Next GGUF files for the tests: the metadata and the tensor table of the
-//! real model at full size, written sparse (a tensor of 28 GB costs a hole in the file), and
-//! optionally split over several shard files in the layout split models are published in (shard 1 holds the
-//! metadata and no tensors).
+//! Synthetic Flash-Next GGUF files for the tests. They contain the metadata and the tensor table of
+//! the real model at full size. The files are written sparse (a tensor of 28 GB costs a hole in the
+//! file). They are optionally split over several shard files in the layout of published split
+//! models. Shard 1 holds the metadata and no tensors.
 
 use std::{
     fs::File,
@@ -98,7 +98,7 @@ impl TensorSpec {
     }
 }
 
-/// Writes one GGUF file; returns its length.
+/// Writes one GGUF file and returns its length.
 pub(super) fn write_gguf(path: &Path, kvs: &[Vec<u8>], tensors: &[TensorSpec]) -> u64 {
     let mut head = b"GGUF".to_vec();
     head.extend_from_slice(&3u32.to_le_bytes());
@@ -248,11 +248,12 @@ impl Spec {
     }
 }
 
-/// The geometry a synthetic file is written for: every value of the `qwen4exp` metadata that
-/// differs between the models. The constants the real models share (convolution kernels of 4, a
-/// state of 128, a QSA layer closing every group of four, 64 rotary values in sections 11/11/10
-/// at base 10^7, four hyper-connection streams, an indexer of 128 values and ratio 4, n-grams of
-/// 3 tokens over 8 heads) stay constants here.
+/// The geometry a synthetic file is written for. It holds every value of the `qwen4exp` metadata
+/// that differs between the models. The constants shared by the real models stay constants here.
+/// These are convolution kernels of 4, a state of 128, and a QSA layer closing every group of four.
+/// They also include 64 rotary values in sections 11/11/10 at base 10^7 and four hyper-connection
+/// streams. Finally, they include an indexer of 128 values and ratio 4, and n-grams of 3 tokens
+/// over 8 heads.
 #[derive(Clone)]
 pub(in crate::family::qwen::flash_next) struct Geometry {
     /// The stem of the file names the full-size writer uses.
@@ -334,9 +335,9 @@ impl Geometry {
     }
 
     /// Qwen4-35B-A3B as the published Q4_K file carries it (`hf/gguf_header.py` over
-    /// `ggml-org/Qwen4-35B-A3B-GGUF`, sha `5582a44e`): every expert tensor of every layer Q4_K
-    /// (the header script's type table had BF16 at code 2 until 2026-12-04; the expert code 12
-    /// is Q4_K, as the engine's `GgufType` and the file's name say).
+    /// `ggml-org/Qwen4-35B-A3B-GGUF`, sha `5582a44e`). Every expert tensor of every layer is Q4_K.
+    /// The header script's type table had BF16 at code 2 until 2026-12-04. The expert code 12 is
+    /// Q4_K, as the engine's `GgufType` and the file's name say.
     pub(in crate::family::qwen::flash_next) fn qwen4() -> Self {
         Self {
             file_stem: "qwen4",
@@ -532,11 +533,12 @@ pub(super) fn flash_tensors(spec: &Spec, config: &GgufConfig) -> Vec<TensorSpec>
     out
 }
 
-/// The tensor list of an apart layout as the fused layout writes it: every pair the inventory
-/// gives a fused tensor for (`tensors::fused_of`) becomes one tensor, named as the fused one,
-/// `[inputs, the rows of both]`, with the first member's type for both and the second member's
-/// rows after the first's. A pair left incomplete by `omit` panics, as does a pair whose members
-/// have different types. Tensors outside a pair keep their place and order.
+/// The tensor list of an apart layout as the fused layout writes it. Every pair that the inventory
+/// gives a fused tensor for (`tensors::fused_of`) becomes one tensor. That tensor takes the fused
+/// name and shape `[inputs, the rows of both]`. It uses the first member's type for both and puts
+/// the second member's rows after the first's. A pair left incomplete by `omit` panics. A pair
+/// whose members have different types also panics. Tensors outside a pair keep their place
+/// and order.
 pub(super) fn fuse(tensors: Vec<TensorSpec>, config: &GgufConfig) -> Vec<TensorSpec> {
     use std::collections::{BTreeMap, BTreeSet};
     // The fused tensor's name -> its members in row order (the apart name, the first row).
@@ -642,7 +644,7 @@ pub(crate) fn write_flash(spec: &Spec) -> Written {
     write_full(spec, &Geometry::flash_next())
 }
 
-/// [`write_flash`] for any geometry; the files carry the geometry's stem.
+/// [`write_flash`] for any geometry. The files carry the geometry's stem.
 pub(in crate::family::qwen::flash_next) fn write_full(spec: &Spec, geometry: &Geometry) -> Written {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = {
