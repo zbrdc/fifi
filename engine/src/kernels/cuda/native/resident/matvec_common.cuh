@@ -131,8 +131,10 @@ __device__ __forceinline__ uint32_t ld_u32_ldg_opt(const uint32_t *p, bool evict
     return evict_first ? fifi_l2::ld_u32_nc_evict_first(p) : __ldg(p);
 }
 
-/* Branchless 8-byte load from a 2-byte-aligned address strictly within [p, p + 8):
- * emits one aligned u32 load plus two u16 loads instead of four u16 loads. */
+/* Branchless little-endian 8-byte load from a 2-byte-aligned global address strictly within
+ * [p, p + 8): emits one aligned u32 load plus two u16 loads instead of four u16 loads.
+ * Global-memory evict_first/__ldg counterpart to gguf_decode.cuh::load_words<2> (which must
+ * accept __shared__ pointers for gemm_dq.cu where ld.global.nc is invalid). */
 __device__ __forceinline__ void load_u32x2_align2_ldg_opt(const unsigned char *p, uint32_t &q0,
                                                           uint32_t &q1, bool evict_first) {
     const uintptr_t off2 = reinterpret_cast<uintptr_t>(p) & 2u;

@@ -1919,9 +1919,10 @@ fn verify_expert_matvec_modes(
 }
 
 #[test]
-fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
+fn inhouse_expert_matvec_matches_reference_across_all_default_types() {
     use crate::kernels::cuda::resident::matvec_gguf_f32::tests::fixture;
-    if !testkit::device_present("inhouse_expert_matvec_matches_reference_across_all_ten_types") {
+    if !testkit::device_present("inhouse_expert_matvec_matches_reference_across_all_default_types")
+    {
         return;
     }
     let ctx = CudaContext::new().expect("context");
@@ -2008,10 +2009,10 @@ fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
 }
 
 #[test]
-fn window_expert_fused_swiglu_matches_reference_across_all_eight_types() {
+fn window_expert_fused_swiglu_matches_reference_across_all_window_types() {
     use crate::kernels::cuda::resident::matvec_gguf_f32::tests::fixture;
     if !testkit::device_present(
-        "window_expert_fused_swiglu_matches_reference_across_all_eight_types",
+        "window_expert_fused_swiglu_matches_reference_across_all_window_types",
     ) {
         return;
     }
@@ -2625,7 +2626,8 @@ fn inhouse_expert_bench() {
             .expect("launch");
         };
         let ours_us = bench(&ctx, &stream, 200, &|| launch(ExpertKernel::InHouse));
-        let read_bytes = ty.weight_bytes(rows * n_used, k).expect("size") as f64;
+        let read_bytes = ty.weight_bytes(rows * n_used, k).expect("size") as f64
+            * if has_gate { 2.0 } else { 1.0 };
         let gbs = read_bytes / (f64::from(ours_us) * 1000.0);
         if matches!(
             ty,
@@ -2647,6 +2649,86 @@ fn inhouse_expert_bench() {
         } else {
             println!("{label:16} {ty:?}: inhouse {ours_us:6.2} us ({gbs:5.0} GB/s)");
         }
+    }
+}
+
+#[test]
+#[ignore = "timing only, run on the device with --ignored"]
+fn iq3s_inhouse_vs_window_median_bench() {
+    if !testkit::device_present("iq3s_inhouse_vs_window_median_bench") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    const ROUNDS: usize = 5;
+    const ITERS: usize = 200;
+    let ty = QuantType::Iq3S;
+    let cases: [(&str, usize, usize, usize, usize, bool, bool); 3] = [
+        ("gu_2304x2304", 128, 8, 2304, 2304, false, false),
+        ("gu_glu_2304x2304", 128, 8, 2304, 2304, false, true),
+        ("down_2304x1024", 128, 8, 2304, 1024, true, false),
+    ];
+    for (label, n_expert, n_used, rows, k, x_per_slot, has_gate) in cases {
+        let w_bytes = ty.weight_bytes(rows * n_expert, k).expect("w");
+        let w = testkit::upload_filled(&ctx, 0x3C, w_bytes);
+        let g = has_gate.then(|| testkit::upload_filled(&ctx, 0x3C, w_bytes));
+        let ids_vec: Vec<i32> = (0..n_used)
+            .map(|i| ((i * 31 + 7) % n_expert) as i32)
+            .collect();
+        let ids = ids_buffer(&ctx, &ids_vec);
+        let x_bytes = q8_1_bytes(k, if x_per_slot { n_used } else { 1 }).expect("x");
+        let x = testkit::upload_filled(&ctx, 0x11, x_bytes);
+        let y_bytes = n_used * rows * 4;
+        let y = testkit::upload_filled(&ctx, 0, y_bytes);
+        let launch = |kernel| {
+            ctx.matvec_expert_on(
+                &stream,
+                ExpertMatvecCall {
+                    ty,
+                    w_stack: w.range(0, w_bytes).expect("w"),
+                    ids: ids.range(0, n_used * 4).expect("ids"),
+                    x_q8: x.range(0, x_bytes).expect("x"),
+                    x_per_slot,
+                    y: y.range(0, y_bytes).expect("y"),
+                    y_slot_stride: rows,
+                    k,
+                    rows,
+                    n_expert,
+                    n_used,
+                    glu_gate: g.as_ref().map(|buf| buf.range(0, w_bytes).expect("g")),
+                },
+                kernel,
+            )
+            .expect("launch");
+        };
+        let mut ih = [0.0_f32; ROUNDS];
+        let mut win = [0.0_f32; ROUNDS];
+        for r in 0..ROUNDS {
+            if r % 2 == 0 {
+                ih[r] = bench(&ctx, &stream, ITERS, &|| launch(ExpertKernel::InHouse));
+                win[r] = bench(&ctx, &stream, ITERS, &|| launch(ExpertKernel::Window));
+            } else {
+                win[r] = bench(&ctx, &stream, ITERS, &|| launch(ExpertKernel::Window));
+                ih[r] = bench(&ctx, &stream, ITERS, &|| launch(ExpertKernel::InHouse));
+            }
+            println!(
+                "round {r} {label:16} {ty:?}: inhouse {:6.2} us | window {:6.2} us (ratio {:.3})",
+                ih[r],
+                win[r],
+                ih[r] / win[r]
+            );
+        }
+        ih.sort_by(f32::total_cmp);
+        win.sort_by(f32::total_cmp);
+        let ih_med = ih[ROUNDS / 2];
+        let win_med = win[ROUNDS / 2];
+        let read_bytes = ty.weight_bytes(rows * n_used, k).expect("size") as f64
+            * if has_gate { 2.0 } else { 1.0 };
+        let gbs = read_bytes / (f64::from(ih_med) * 1000.0);
+        println!(
+            "MEDIAN  {label:16} {ty:?}: inhouse {ih_med:6.2} us ({gbs:5.0} GB/s) | window {win_med:6.2} us (ratio {:.3})",
+            ih_med / win_med
+        );
     }
 }
 
@@ -3417,6 +3499,120 @@ fn verify_candidate_scatter_padded_and_graph(
                 assert!(
                     raw[base..base + rows * 4].iter().all(|&b| b == 0xA5),
                     "candidate {ty:?} scatter {stag} skipped rank {r} touched"
+                );
+            }
+        }
+    }
+
+    // Combined invalid expert ids paired with valid out_slots alongside miss skips (-1).
+    let mixed_ids: [i32; 6] = [-1, 99, 11, N_EXPERT as i32, 15, 7];
+    let mixed_ids_dev = ids_buffer(ctx, &mixed_ids);
+    for (stag, x_per_slot, has_gate) in [
+        ("shared", false, false),
+        ("per_slot", true, false),
+        ("glu", false, true),
+    ] {
+        let (x_buf, x_len) = if x_per_slot {
+            (&x_slots, x_slots_bytes)
+        } else {
+            (&x_shared, x_shared_bytes)
+        };
+        let got_y = testkit::upload_filled(ctx, 0xA5, y_bytes + 16);
+        ctx.matvec_expert_routed_on(
+            stream,
+            ExpertMatvecCall {
+                ty,
+                w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+                ids: mixed_ids_dev.range(0, n_used * 4).expect("ids"),
+                x_q8: x_buf.range(0, x_len).expect("x"),
+                x_per_slot,
+                y: got_y.range(4, y_bytes).expect("y"),
+                y_slot_stride: stride,
+                k,
+                rows,
+                n_expert: N_EXPERT,
+                n_used,
+                glu_gate: has_gate.then(|| g_stack.range(0, g_bytes.len()).expect("g")),
+            },
+            ExpertKernel::InHouse,
+            Some(out_slots_dev.range(0, n_used * 4).expect("out_slots")),
+            y_slots_total,
+        )
+        .unwrap_or_else(|err| panic!("candidate {ty:?} scatter invalid-id {stag}: {err:?}"));
+        stream.synchronize().expect("drain");
+        let raw = testkit::read_bytes(ctx, &got_y, y_bytes + 16);
+        assert_eq!(&raw[..4], &[0xA5; 4], "left redzone {ty:?} {stag}");
+        assert_eq!(
+            &raw[y_bytes + 4..],
+            &[0xA5; 12],
+            "right redzone {ty:?} {stag}"
+        );
+        let mut touched = [false; 8];
+        for (slot, &rank) in scatter.iter().enumerate() {
+            if rank < 0 {
+                continue;
+            }
+            let r = rank as usize;
+            touched[r] = true;
+            let off = 4 + r * stride * 4;
+            if r + 1 < y_slots_total {
+                let gap_off = off + rows * 4;
+                assert!(
+                    raw[gap_off..off + stride * 4].iter().all(|&b| b == 0xA5),
+                    "candidate {ty:?} scatter invalid-id {stag} rank {r} gap modified"
+                );
+            }
+            let id = mixed_ids[slot];
+            if id < 0 || id >= N_EXPERT as i32 {
+                for &chunk in raw[off..off + rows * 4].as_chunks::<4>().0 {
+                    assert_eq!(
+                        u32::from_le_bytes(chunk),
+                        NAN_BITS,
+                        "candidate {ty:?} scatter invalid-id {stag} slot {slot} rank {r} expected quiet NaN"
+                    );
+                }
+            } else {
+                let single_id = ids_buffer(ctx, &[id]);
+                let ref_y = testkit::upload_filled(ctx, 0x5A, rows * 4);
+                let ref_x = if x_per_slot {
+                    x_slots.range(r * x_row_bytes, x_row_bytes).expect("ref x")
+                } else {
+                    x_shared.range(0, x_shared_bytes).expect("ref x")
+                };
+                ctx.matvec_expert_on(
+                    stream,
+                    ExpertMatvecCall {
+                        ty,
+                        w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+                        ids: single_id.range(0, 4).expect("id"),
+                        x_q8: ref_x,
+                        x_per_slot: false,
+                        y: ref_y.range(0, rows * 4).expect("ref y"),
+                        y_slot_stride: rows,
+                        k,
+                        rows,
+                        n_expert: N_EXPERT,
+                        n_used: 1,
+                        glu_gate: has_gate.then(|| g_stack.range(0, g_bytes.len()).expect("g")),
+                    },
+                    ExpertKernel::InHouse,
+                )
+                .expect("single ref");
+                stream.synchronize().expect("drain");
+                assert_eq!(
+                    &raw[off..off + rows * 4],
+                    testkit::read_bytes(ctx, &ref_y, rows * 4).as_slice(),
+                    "candidate {ty:?} scatter invalid-id {stag} rank {r} mismatch"
+                );
+            }
+        }
+        for (r, &hit) in touched.iter().enumerate() {
+            if !hit {
+                let base = 4 + r * stride * 4;
+                let span = if r + 1 < y_slots_total { stride } else { rows };
+                assert!(
+                    raw[base..base + span * 4].iter().all(|&b| b == 0xA5),
+                    "candidate {ty:?} scatter invalid-id {stag} skipped rank {r} touched"
                 );
             }
         }

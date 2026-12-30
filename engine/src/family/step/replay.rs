@@ -397,6 +397,7 @@ impl<T: Copy> Replay<T> {
                 Ok((left, false))
             }
             State::Warm => {
+                ctx.ensure_iq_expert_tables()?;
                 holds.push(ctx.workspace_hold()?);
                 let plan = CapturePlan { pins: &[], holds };
                 match ctx.capture(stream, plan, || run_capture_guarded(|| body(state))) {
@@ -922,6 +923,7 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplayTable<K, T> {
                 Ok((body()?, VerifyStepKind::EagerWarm))
             }
             Some(TableSlot::Warm) => {
+                ctx.ensure_iq_expert_tables()?;
                 let plan = CapturePlan {
                     pins: &[],
                     holds: vec![ctx.workspace_hold()?],
@@ -1437,5 +1439,127 @@ mod tests {
         assert!(set.armed());
         set.disarm();
         assert!(!set.armed());
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn step_replay_warms_iq_expert_tables_before_first_capture() {
+        use crate::kernels::cuda::device_present;
+        use crate::kernels::cuda::resident::matvec_expert::{ExpertKernel, ExpertMatvecCall};
+        use crate::kernels::cuda::resident::matvec_q::QuantType;
+        use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
+        use crate::kernels::cuda::testkit;
+
+        if !device_present("step_replay_warms_iq_expert_tables_before_first_capture") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("cuda stream");
+        let (k, rows, n_expert, n_used) = (256_usize, 16_usize, 4_usize, 2_usize);
+        let ty = QuantType::Iq3Xxs;
+        let w_bytes = ty.weight_bytes(rows * n_expert, k).expect("w_bytes");
+        let expert_bytes = ty.weight_bytes(rows, k).expect("expert_bytes");
+        let x_bytes = q8_1_bytes(k, 1).expect("x_bytes");
+        let y_bytes = n_used * rows * 4;
+        // Distinct per-expert fill bytes (finite positive f16 scales 0x3838..0x3B3B) so rewriting
+        // `ids` before graph replay catches any baked expert pointer.
+        let mut w_host = Vec::with_capacity(w_bytes);
+        for e in 0..n_expert {
+            w_host.extend(std::iter::repeat_n(0x38_u8 + e as u8, expert_bytes));
+        }
+        let w = ctx.upload(&w_host).expect("upload w");
+        let x = testkit::upload_filled(&ctx, 0x11, x_bytes);
+        let ids_init: Vec<u8> = [0_i32, 1_i32]
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
+        let ids = ctx.upload(&ids_init).expect("upload ids");
+        let cap_y = testkit::upload_filled(&ctx, 0xAA, y_bytes);
+        let eager_y = testkit::upload_filled(&ctx, 0x55, y_bytes);
+
+        let mut replay: Replay<()> = Replay::default();
+        // Cold pass skips matvec_expert (simulates a cold expert bank miss). Relies on default
+        // `CUDA_MODULE_LOADING=EAGER` (set by `smoke.cu` before `main`, overwrite=0) so module
+        // load does not trigger during capture; under `LAZY`, callers must warm kernels first.
+        let ((), replayed_cold) = replay
+            .run_with_holds_hooked(&ctx, &stream, Vec::new(), || {}, || Ok(()))
+            .expect("cold pass");
+        assert!(!replayed_cold);
+
+        // Warm pass captures IQ3_XXS InHouse on a fresh context without prior matvec_expert call.
+        let ((), replayed_warm) = replay
+            .run_with_holds_hooked(
+                &ctx,
+                &stream,
+                Vec::new(),
+                || panic!("capture should not be refused after IQ table warmup"),
+                || {
+                    ctx.matvec_expert_on(
+                        &stream,
+                        ExpertMatvecCall {
+                            ty,
+                            w_stack: w.range(0, w_bytes).expect("w"),
+                            ids: ids.range(0, n_used * 4).expect("ids"),
+                            x_q8: x.range(0, x_bytes).expect("x"),
+                            x_per_slot: false,
+                            y: cap_y.range(0, y_bytes).expect("y"),
+                            y_slot_stride: rows,
+                            k,
+                            rows,
+                            n_expert,
+                            n_used,
+                            glu_gate: None,
+                        },
+                        ExpertKernel::InHouse,
+                    )
+                },
+            )
+            .expect("warm capture");
+        assert!(!replayed_warm);
+        assert!(replay.recorded());
+        assert!(!replay.is_refused());
+
+        let ids_rot: Vec<u8> = [3_i32, 2_i32]
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
+        ids.write_at(&stream, 0, &ids_rot).expect("rewrite ids");
+        let ((), replayed_hit) = replay
+            .run_with_holds_hooked(
+                &ctx,
+                &stream,
+                Vec::new(),
+                || panic!("replay should not trigger on_retry"),
+                || panic!("recorded replay must skip body"),
+            )
+            .expect("replay launch");
+        assert!(replayed_hit);
+        stream.synchronize().expect("drain replay");
+
+        ctx.matvec_expert_on(
+            &stream,
+            ExpertMatvecCall {
+                ty,
+                w_stack: w.range(0, w_bytes).expect("w"),
+                ids: ids.range(0, n_used * 4).expect("ids"),
+                x_q8: x.range(0, x_bytes).expect("x"),
+                x_per_slot: false,
+                y: eager_y.range(0, y_bytes).expect("y"),
+                y_slot_stride: rows,
+                k,
+                rows,
+                n_expert,
+                n_used,
+                glu_gate: None,
+            },
+            ExpertKernel::InHouse,
+        )
+        .expect("eager ref");
+        stream.synchronize().expect("drain eager");
+        assert_eq!(
+            testkit::read_bytes(&ctx, &cap_y, y_bytes),
+            testkit::read_bytes(&ctx, &eager_y, y_bytes),
+            "recorded IQ3_XXS replay output differed from eager launch"
+        );
     }
 }

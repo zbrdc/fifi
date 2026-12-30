@@ -2177,6 +2177,7 @@ impl<'a> QwenResidentStep<'a> {
     /// eagerly in the same token (re-recording any events) and sets the sticky refusal. Every other
     /// error goes back to the caller to fail on.
     fn capture_once(&mut self, admit_pos: usize, entered: &mut usize) -> Result<HowRan, EngError> {
+        self.context.ensure_iq_expert_tables()?;
         let holds = vec![self.res.arena.hold(), self.context.workspace_hold()?];
         crate::family::mem::alloc_sampler::sample_once("q36_graph_before");
         let attempt = self.context.capture(

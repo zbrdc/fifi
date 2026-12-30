@@ -1,8 +1,7 @@
 /*
  * In-house routed-expert q8_1 matvec for thirteen native GGUF formats (Q4_K, Q5_0, Q6_K, Q8_0,
- * IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS). No vendored headers and no
- * constant-bank or static device lookup tables. No shared memory or block-level barriers except the
- * 2 KiB IQ3_S grid table staged in expert_iq3s_plain and expert_iq3s_glu.
+ * IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS). No vendored headers, no
+ * shared memory, no block-level barriers, and no constant-bank or static device lookup tables.
  *
  * Geometry:
  * - Standard quantized formats (Q4_K, Q5_0, Q6_K, Q8_0) run 4 warps per CTA (128 threads) with
@@ -1393,6 +1392,8 @@ __device__ __forceinline__ float iq4xs_win_dot(const unsigned char *blk, int sub
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
+        /* IQ4_XS super-block size is 136 bytes (136 % 4 == 0), so blk + 8 + 16 * sub8 + 4 * i
+         * stays 4-byte aligned whenever w_stack is 4-byte aligned. */
         const int2 v = iq4nl_lookup8(fifi_matvec::ld_u32_ldg_opt(
             reinterpret_cast<const uint32_t *>(blk + 8 + 16 * sub8 + 4 * i), EvictFirst));
         sumi = __dp4a(v.x, a[i], sumi);
@@ -1557,35 +1558,48 @@ expert_iq3xxs(const unsigned char *__restrict__ w_stack,
     finish_row<8, HasGate>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
 }
 
+struct Iq3sWinRaw {
+    float d;
+    uint32_t q0;
+    uint32_t q1;
+    uint32_t qh;
+    uint32_t signs_w;
+    int ls;
+};
+
 template <bool EvictFirst>
-__device__ __forceinline__ float iq3s_win_dot(const unsigned char *blk, int sub8,
-                                              const uint32_t *__restrict__ s_grid,
-                                              const int (&a)[8], float dx) {
-    const float d = half_at(blk);
-    uint32_t q0, q1;
-    fifi_matvec::load_u32x2_align2_ldg_opt(blk + 2 + 8 * sub8, q0, q1, EvictFirst);
-    const uint32_t qh = static_cast<uint32_t>(__ldg(&blk[66 + sub8]));
-    const uint32_t signs_w = fifi_matvec::u32_align2_ldg_opt(blk + 74 + 4 * sub8, EvictFirst);
+__device__ __forceinline__ Iq3sWinRaw iq3s_load_raw(const unsigned char *blk, int sub8) {
+    Iq3sWinRaw r;
+    r.d = half_at(blk);
+    fifi_matvec::load_u32x2_align2_ldg_opt(blk + 2 + 8 * sub8, r.q0, r.q1, EvictFirst);
+    r.qh = static_cast<uint32_t>(__ldg(&blk[66 + sub8]));
+    r.signs_w = fifi_matvec::u32_align2_ldg_opt(blk + 74 + 4 * sub8, EvictFirst);
     const uint32_t sc_byte = static_cast<uint32_t>(__ldg(&blk[106 + (sub8 >> 1)]));
-    const int ls = static_cast<int>(2u * ((sc_byte >> (4 * (sub8 & 1))) & 0x0Fu) + 1u);
+    r.ls = static_cast<int>(2u * ((sc_byte >> (4 * (sub8 & 1))) & 0x0Fu) + 1u);
+    return r;
+}
+
+__device__ __forceinline__ float iq3s_dot_raw(const Iq3sWinRaw &r,
+                                              const uint32_t *__restrict__ grid_ptr,
+                                              const int (&a)[8], float dx) {
     uint2 gp[4];
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint32_t idx_pair = (l < 2 ? q0 : q1) >> (16 * (l & 1));
-        const uint32_t i1 = (idx_pair & 0xFFu) | ((qh << (8 - 2 * l)) & 256u);
-        const uint32_t i2 = ((idx_pair >> 8) & 0xFFu) | ((qh << (7 - 2 * l)) & 256u);
-        gp[l].x = s_grid[i1];
-        gp[l].y = s_grid[i2];
+        const uint32_t idx_pair = (l < 2 ? r.q0 : r.q1) >> (16 * (l & 1));
+        const uint32_t i1 = (idx_pair & 0xFFu) | ((r.qh << (8 - 2 * l)) & 256u);
+        const uint32_t i2 = ((idx_pair >> 8) & 0xFFu) | ((r.qh << (7 - 2 * l)) & 256u);
+        gp[l].x = __ldg(&grid_ptr[i1]);
+        gp[l].y = __ldg(&grid_ptr[i2]);
     }
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const int g0 = apply_signs4(gp[l].x, signs_w >> (8 * l));
-        const int g1 = apply_signs4(gp[l].y, signs_w >> (8 * l + 4));
+        const int g0 = apply_signs4(gp[l].x, r.signs_w >> (8 * l));
+        const int g1 = apply_signs4(gp[l].y, r.signs_w >> (8 * l + 4));
         sumi = __dp4a(g0, a[2 * l], sumi);
         sumi = __dp4a(g1, a[2 * l + 1], sumi);
     }
-    return (d * dx) * static_cast<float>(sumi * ls);
+    return (r.d * dx) * static_cast<float>(sumi * r.ls);
 }
 
 /* Plain IQ3_S: 64 threads/CTA (2 warps), LanesPerRow=8, 2 sequential rows/thread (16 rows/CTA). */
@@ -1623,13 +1637,6 @@ expert_iq3s_plain(const unsigned char *__restrict__ w_stack,
         }
         return;
     }
-    __shared__ uint32_t s_grid[512];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int idx = static_cast<int>(threadIdx.x) + i * 64;
-        s_grid[idx] = __ldg(&grid_ptr[idx]);
-    }
-    __syncthreads();
     if (row0 >= rows) {
         return;
     }
@@ -1655,8 +1662,10 @@ expert_iq3s_plain(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 110u;
-        acc0 += iq3s_win_dot<EvictFirst>(w0 + off, sub, s_grid, a, dx);
-        acc1 += iq3s_win_dot<EvictFirst>(w1 + off, sub, s_grid, a, dx);
+        const Iq3sWinRaw r0 = iq3s_load_raw<EvictFirst>(w0 + off, sub);
+        const Iq3sWinRaw r1 = iq3s_load_raw<EvictFirst>(w1 + off, sub);
+        acc0 += iq3s_dot_raw(r0, grid_ptr, a, dx);
+        acc1 += iq3s_dot_raw(r1, grid_ptr, a, dx);
     }
 
     finish_row2_lanes8(0xFFu << (group * 8), sub, acc0, acc1, yslot, row0, live1);
@@ -1692,13 +1701,6 @@ expert_iq3s_glu(const unsigned char *__restrict__ w_stack,
         }
         return;
     }
-    __shared__ uint32_t s_grid[512];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int idx = static_cast<int>(threadIdx.x) + i * 128;
-        s_grid[idx] = __ldg(&grid_ptr[idx]);
-    }
-    __syncthreads();
     if (row >= rows) {
         return;
     }
@@ -1721,8 +1723,10 @@ expert_iq3s_glu(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 110u;
-        acc += iq3s_win_dot<EvictFirst>(w_row + off, sub, s_grid, a, dx);
-        gate_acc += iq3s_win_dot<EvictFirst>(g_row + off, sub, s_grid, a, dx);
+        const Iq3sWinRaw rw = iq3s_load_raw<EvictFirst>(w_row + off, sub);
+        const Iq3sWinRaw rg = iq3s_load_raw<EvictFirst>(g_row + off, sub);
+        acc += iq3s_dot_raw(rw, grid_ptr, a, dx);
+        gate_acc += iq3s_dot_raw(rg, grid_ptr, a, dx);
     }
 
     finish_row<8, true>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);

@@ -3298,8 +3298,8 @@ mod tests {
             );
         }
 
-        // CodebookInHouse (IQ2_S, IQ3_XXS) gets fused SwiGLU at m <= 8 and crosses at m = 9.
-        for ty in [GgufType::Iq2S, GgufType::Iq3Xxs] {
+        // CodebookInHouse (IQ2_S, IQ3_XXS, IQ4_XS) gets fused SwiGLU at m <= 8 and crosses at m = 9.
+        for ty in [GgufType::Iq2S, GgufType::Iq3Xxs, GgufType::Iq4Xs] {
             for m in [4usize, 8] {
                 let d = adaptive.decide(&qwen36_query(m, ty));
                 assert!(
