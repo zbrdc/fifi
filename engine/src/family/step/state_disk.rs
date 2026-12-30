@@ -3142,6 +3142,31 @@ pub(crate) struct HostSnapshotReuse {
     prefix_tier: PrefixTier,
 }
 
+/// Evicts one LRU snapshot entry from `prefix` and returns the payload bytes freed, or `None`
+/// with no evictable entry present. `protect` spends last: the protected entry goes only as the
+/// final one left.
+#[cfg_attr(
+    not(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "shared by PooledStepHost (CUDA) and HostSnapshotReuse (Metal)"
+    )
+)]
+pub(crate) fn evict_one_snapshot_entry<P: PartialEq>(
+    prefix: &mut PrefixStore<StateSnapshot, P>,
+    protect: Option<u64>,
+) -> Option<u64> {
+    let before: u64 = prefix.snapshots().map(StateSnapshot::payload_bytes).sum();
+    if !prefix.evict_lru_one(protect) {
+        return None;
+    }
+    let after: u64 = prefix.snapshots().map(StateSnapshot::payload_bytes).sum();
+    Some(before.saturating_sub(after))
+}
+
 impl HostSnapshotReuse {
     /// Constructs a host-snapshot reuse controller from explicit limits, optional opened
     /// [`HostStoreDisk`], snapshot shape, and maximum logical context positions.
@@ -3449,20 +3474,7 @@ impl HostSnapshotReuse {
         allow(dead_code, reason = "used by pooled Metal HostSnapshotReuse")
     )]
     pub(crate) fn evict_one_prefix_entry(&mut self, protect: Option<u64>) -> Option<u64> {
-        let before: u64 = self
-            .prefix
-            .snapshots()
-            .map(StateSnapshot::payload_bytes)
-            .sum();
-        if !self.prefix.evict_lru_one(protect) {
-            return None;
-        }
-        let after: u64 = self
-            .prefix
-            .snapshots()
-            .map(StateSnapshot::payload_bytes)
-            .sum();
-        Some(before.saturating_sub(after))
+        evict_one_snapshot_entry(&mut self.prefix, protect)
     }
 
     pub(crate) fn prefix_catalog(&self) -> Vec<PrefixCatalogEntry> {

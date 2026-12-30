@@ -832,6 +832,14 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
             .or(Some(self.prefill_piece))
     }
 
+    fn supports_embed_rows(&self) -> bool {
+        self.stepper.supports_embed_rows()
+    }
+
+    fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<(), EngError> {
+        self.stepper.feed_embed_rows(rows, row_width)
+    }
+
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
         self.stepper.logits(token)
     }
@@ -927,6 +935,38 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
         self.stepper.kept_generation()
     }
 
+    // Parity with the Metal pooled host: no `DeviceStep` reports an expert bank, so this is
+    // `None` today, and a producer added behind `DeviceStepper` is not dropped at this layer.
+    fn stepper_prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
+        self.stepper.stepper_prefill_bank_report()
+    }
+
+    fn stepper_layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        self.stepper.stepper_layer_visit_report()
+    }
+
+    fn dormant_report(&self) -> Option<DormantReport> {
+        self.stepper.dormant_report()
+    }
+
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        self.stepper.moe_heat_report()
+    }
+
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.stepper.moe_heat_counts()
+    }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.stepper.moe_evict_report()
+    }
+
+    // Parity with the Metal pooled host: no `DeviceStep` reports a residency degradation, so
+    // this is `None` today, and a producer added behind `DeviceStepper` is not dropped here.
+    fn residency_degradation(&self) -> Option<String> {
+        self.stepper.residency_degradation()
+    }
+
     fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
         self.stepper.numerical_terms()
     }
@@ -937,6 +977,13 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
 
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.stepper.kv_transform()
+    }
+
+    fn apply_cassette_op(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        ExecutorOps::apply_cassette(self, op)
     }
 }
 
@@ -1004,6 +1051,27 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
 
     fn prefix_limits(&self) -> StoreLimits {
         self.prefix.limits()
+    }
+
+    fn prefix_store_active(&self) -> bool {
+        self.has_prefix()
+    }
+
+    /// The worker cuts one rolling Block per stored path at this spacing. Without a prefix
+    /// store there is no path to cut for, so the spacing is not reported (same rule as the
+    /// Metal pooled host).
+    fn prefix_block_spacing(&self) -> Option<usize> {
+        self.prefix_store_active()
+            .then(crate::family::session::prefix_block_spacing)
+            .flatten()
+    }
+
+    fn evict_one_prefix_entry(&mut self, protect: Option<u64>) -> Option<u64> {
+        crate::family::step::state_disk::evict_one_snapshot_entry(&mut self.prefix, protect)
+    }
+
+    fn residency_degradation(&self) -> Option<String> {
+        self.stepper.residency_degradation()
     }
 
     fn set_tenant_scope(&mut self, scope: Option<&str>) {
@@ -3430,6 +3498,371 @@ mod tests {
         assert_eq!(
             message,
             "progressive KV expert budget 1073741824 B cannot be met: 2147483648 B routed-expert VRAM remains after reclaiming 0 B (planner infeasible_reclaim, reason migration_cost_exceeds_benefit)"
+        );
+    }
+
+    struct ForwardMock {
+        inner: CapMock,
+        shape: SnapshotShape,
+        dormant: crate::sched::job::DormantReport,
+        heat: crate::family::mem::moe_heat::MoeHeatReport,
+        counts: crate::family::mem::moe_heat::MoeHeatCountsSnapshot,
+        evict: crate::family::mem::moe_evict::MoeEvictReport,
+        visits: crate::sched::job::LayerVisitReport,
+        embed_calls: Vec<(Vec<f32>, usize, usize)>,
+    }
+
+    impl DeviceStep for ForwardMock {
+        const OPERATION: &'static str = "forward_mock";
+        fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+            Some(self.visits)
+        }
+        fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+            self.inner.feed_rows(tokens, pos)
+        }
+        fn supports_embed_rows(&self) -> bool {
+            true
+        }
+        fn feed_embed_rows(
+            &mut self,
+            rows: &[f32],
+            row_width: usize,
+            pos: usize,
+        ) -> Result<(), EngError> {
+            self.embed_calls.push((rows.to_vec(), row_width, pos));
+            Ok(())
+        }
+        fn takes_tokens(&self) -> bool {
+            false
+        }
+        fn decode_token(
+            &mut self,
+            token: u32,
+            pos: usize,
+            sampler_vocab: usize,
+        ) -> Result<u32, EngError> {
+            self.inner.decode_token(token, pos, sampler_vocab)
+        }
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.inner.reset()
+        }
+        fn reset_running(&mut self) -> Result<(), EngError> {
+            self.inner.reset_running()
+        }
+        fn kept_bytes(&self) -> u64 {
+            0
+        }
+        fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+            self.inner.keep(rows)
+        }
+        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+            self.inner.put_back(kept)
+        }
+        fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+            Some(self.dormant)
+        }
+        fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+            Some(self.heat)
+        }
+        fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+            Some(self.counts.clone())
+        }
+        fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+            Some(self.evict)
+        }
+        fn apply_cassette_op(
+            &mut self,
+            _op: &crate::family::step::cassette::CassetteSelectOp,
+        ) -> crate::family::step::cassette::CassetteApplyOutcome {
+            crate::family::step::cassette::CassetteApplyOutcome {
+                result: Ok(crate::family::step::cassette::CassetteSelectReply {
+                    active_id: Some("cass-a".into()),
+                    generation: 1,
+                    snapshot_bytes: 0,
+                }),
+                invalidated: true,
+                active_after: true,
+                generation_after: 1,
+            }
+        }
+        fn export_snapshot(&self, rows: usize) -> Result<Option<StateSnapshot>, EngError> {
+            let want = self.shape.bytes(rows)?;
+            Ok(Some(StateSnapshot::from_parts(
+                self.shape.clone(),
+                rows,
+                vec![1u8; want],
+            )?))
+        }
+        fn import_snapshot(&mut self, _snap: &StateSnapshot) -> Result<(), EngError> {
+            Ok(())
+        }
+    }
+
+    impl PooledDeviceStep for ForwardMock {
+        type Part = CapPart;
+        type PrefixPath = u64;
+        const LABEL: &'static str = "forward_mock";
+        fn prefix_path(&self) -> u64 {
+            self.inner.prefix_path()
+        }
+        fn context_cells(&self) -> usize {
+            self.inner.context_cells()
+        }
+        fn ceiling_cells(&self) -> usize {
+            self.inner.ceiling_cells()
+        }
+        fn vocab_rows(&self) -> usize {
+            self.inner.vocab_rows()
+        }
+        fn new_part(&mut self, cells: usize) -> Result<CapPart, EngError> {
+            self.inner.new_part(cells)
+        }
+        fn swap_part(&mut self, part: &mut CapPart) {
+            self.inner.swap_part(part);
+        }
+        fn grow_part(&mut self, part: &mut CapPart, cells: usize) -> Result<(), EngError> {
+            self.inner.grow_part(part, cells)
+        }
+        fn part_cells(part: &CapPart) -> usize {
+            CapMock::part_cells(part)
+        }
+        fn part_fed(part: &CapPart) -> usize {
+            CapMock::part_fed(part)
+        }
+        fn part_cursor_mut(part: &mut CapPart) -> (&mut usize, &mut bool) {
+            CapMock::part_cursor_mut(part)
+        }
+        fn part_bytes_at(&self, cells: usize) -> u64 {
+            self.inner.part_bytes_at(cells)
+        }
+        fn free_device_bytes(&self) -> Option<u64> {
+            self.inner.free_device_bytes()
+        }
+        fn snapshot_shape(&self) -> SnapshotShape {
+            self.shape.clone()
+        }
+        fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
+            self.shape.bytes(fed)
+        }
+        fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pooled_step_host_forwards_embed_cassette_telemetry_and_prefix_eviction() {
+        use std::sync::Mutex;
+
+        use crate::family::mem::moe_evict::MoeEvictReport;
+        use crate::family::mem::moe_heat::{MoeHeatCountsSnapshot, MoeHeatReport};
+        use crate::family::mem::resource_ledger::ResourceLedger;
+        use crate::family::pooled_sessions::PooledSessions;
+        use crate::family::session::{StoreLimits, TokenStepper};
+        use crate::family::step::cassette::{CassetteRegistry, CassetteSelectOp};
+        use crate::sched::job::{DormantReport, LayerVisitReport};
+
+        let shape = SnapshotShape::for_test(None, None, vec![true], 2, 64, false);
+        let dormant = DormantReport {
+            mode: "ram",
+            compacted: true,
+            blocks_demoted: 3,
+            ..DormantReport::default()
+        };
+        let heat = MoeHeatReport {
+            decode_tokens: 7,
+            ..MoeHeatReport::default()
+        };
+        let counts = MoeHeatCountsSnapshot {
+            layers: 1,
+            experts_per_layer: 2,
+            layer_map: vec![0],
+            decode_counts: vec![3, 1],
+            prefill_counts: vec![5, 2],
+        };
+        let evict = MoeEvictReport {
+            enabled: true,
+            total_experts: 8,
+            evicted_experts: 2,
+            ..MoeEvictReport::default()
+        };
+        let visits = LayerVisitReport {
+            passes: 2,
+            core_layers: 4,
+            physical_layers: 4,
+            logical_visits: 8,
+            replay_visits: 4,
+            replay_tokens: 16,
+            replay_state_bytes: 512,
+        };
+        let make_mock = || ForwardMock {
+            inner: CapMock { enforces: false },
+            shape: shape.clone(),
+            dormant,
+            heat,
+            counts: counts.clone(),
+            evict,
+            visits,
+            embed_calls: Vec::new(),
+        };
+
+        for (limits, active) in [
+            (
+                StoreLimits {
+                    roots: 0,
+                    entries: 0,
+                },
+                false,
+            ),
+            (
+                StoreLimits {
+                    roots: 1,
+                    entries: 0,
+                },
+                true,
+            ),
+            (POOLED_PREFIX_LIMITS, true),
+        ] {
+            let shared = Arc::new(ResourceLedger::discrete(1 << 30, 1 << 30));
+            let (exec, _s) = finish_pooled_step_host_with_ledger(
+                make_mock(),
+                vec![1],
+                16,
+                16,
+                1,
+                true,
+                shape.clone(),
+                limits,
+                None,
+                None,
+                shared,
+            )
+            .expect("pooled host for prefix_store_active");
+            assert_eq!(ExecutorOps::prefix_store_active(&exec), active);
+            assert_eq!(ExecutorOps::prefix_store_active(exec.step_ref()), active);
+            // The trait default reports the environment's spacing whether or not a store exists.
+            let expected = active
+                .then(crate::family::session::prefix_block_spacing)
+                .flatten();
+            assert_eq!(ExecutorOps::prefix_block_spacing(&exec), expected);
+            assert_eq!(
+                ExecutorOps::prefix_block_spacing(exec.step_ref()),
+                expected,
+                "PooledSessions must forward the gated spacing too"
+            );
+        }
+
+        let shared = Arc::new(ResourceLedger::discrete(1 << 30, 1 << 30));
+        let (mut exec, mut s0) = finish_pooled_step_host_with_ledger(
+            make_mock(),
+            vec![1],
+            16,
+            16,
+            1,
+            true,
+            shape.clone(),
+            POOLED_PREFIX_LIMITS,
+            None,
+            None,
+            shared,
+        )
+        .expect("pooled host");
+
+        let host = exec.step_mut();
+        assert!(TokenStepper::supports_embed_rows(host));
+        TokenStepper::feed_embed_rows(host, &[1.0, 2.0, 3.0, 4.0], 2).expect("feed_embed_rows");
+        assert_eq!(TokenStepper::fed(host), 2);
+        assert_eq!(
+            host.stepper.device().embed_calls,
+            vec![(vec![1.0, 2.0, 3.0, 4.0], 2, 0)]
+        );
+        assert_eq!(TokenStepper::dormant_report(host), Some(dormant));
+        assert_eq!(TokenStepper::moe_heat_report(host), Some(heat));
+        assert_eq!(TokenStepper::moe_heat_counts(host), Some(counts));
+        assert_eq!(TokenStepper::moe_evict_report(host), Some(evict));
+        assert_eq!(TokenStepper::stepper_layer_visit_report(host), Some(visits));
+
+        let want_bytes = shape.bytes(2).expect("snapshot bytes") as u64;
+        assert_eq!(
+            <PooledSessions<PooledStepHost<ForwardMock>> as ExecutorOps>::evict_one_prefix_entry(
+                &mut exec, None
+            ),
+            None
+        );
+        ExecutorOps::reset(&mut exec, &mut s0).expect("reset before prefill");
+        ExecutorOps::prefill(&mut exec, &mut s0, &[1, 2, 3]).expect("prefill three tokens");
+        assert!(
+            ExecutorOps::save_prefix(&mut exec, &s0, &[1, 2, 3], SaveKind::Tip)
+                .expect("save prefix before eviction")
+        );
+        assert_eq!(
+            ExecutorOps::prefix_report(&exec)
+                .expect("prefix report")
+                .entries,
+            1
+        );
+        assert_eq!(
+            <PooledSessions<PooledStepHost<ForwardMock>> as ExecutorOps>::evict_one_prefix_entry(
+                &mut exec, None
+            ),
+            Some(want_bytes)
+        );
+        assert_eq!(
+            ExecutorOps::prefix_report(&exec)
+                .expect("prefix report after eviction")
+                .entries,
+            0
+        );
+        assert_eq!(
+            <PooledSessions<PooledStepHost<ForwardMock>> as ExecutorOps>::evict_one_prefix_entry(
+                &mut exec, None
+            ),
+            None
+        );
+
+        let gen_before = TokenStepper::kept_generation(exec.step_ref());
+        assert!(
+            ExecutorOps::save_prefix(&mut exec, &s0, &[1, 2, 3], SaveKind::Tip)
+                .expect("save prefix before cassette swap")
+        );
+        assert_eq!(
+            ExecutorOps::prefix_report(&exec)
+                .expect("prefix report before swap")
+                .entries,
+            1
+        );
+        ExecutorOps::reset(&mut exec, &mut s0).expect("reset before restore");
+        assert_eq!(
+            ExecutorOps::restore_prefix(&mut exec, &mut s0, &[1, 2, 3, 4])
+                .expect("restore before swap"),
+            3
+        );
+        let op = CassetteSelectOp {
+            registry: Arc::new(Mutex::new(CassetteRegistry::new())),
+            target_id: Some("cass-a".into()),
+        };
+        let outcome = TokenStepper::apply_cassette_op(exec.step_mut(), &op);
+        assert!(outcome.invalidated);
+        assert!(outcome.active_after);
+        assert_eq!(
+            outcome.result.expect("cassette ok").active_id.as_deref(),
+            Some("cass-a")
+        );
+        assert_eq!(TokenStepper::fed(exec.step_ref()), 0);
+        assert_eq!(
+            TokenStepper::kept_generation(exec.step_ref()),
+            gen_before + 1
+        );
+        assert_eq!(
+            ExecutorOps::prefix_report(&exec)
+                .expect("prefix report after swap")
+                .entries,
+            0
+        );
+        ExecutorOps::reset(&mut exec, &mut s0).expect("reset after swap");
+        assert_eq!(
+            ExecutorOps::restore_prefix(&mut exec, &mut s0, &[1, 2, 3, 4])
+                .expect("restore after swap"),
+            0
         );
     }
 }
