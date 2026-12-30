@@ -2126,7 +2126,7 @@ fn dynamic_from_header_rejects_invalid_geometry_invariants() {
         );
         kvs
     };
-    let cases: [(&str, u32, &str); 7] = [
+    let cases: [(&str, u32, &str); 8] = [
         ("raon1.leading_dense_block_count", 5, "exceeds block_count"),
         (
             "raon1.attention.key_length",
@@ -2146,6 +2146,7 @@ fn dynamic_from_header_rejects_invalid_geometry_invariants() {
             "disagrees with kv_lora_rank",
         ),
         ("raon1.expert_shared_count", 2, "expected 1"),
+        ("raon1.expert_used_count", 5, "exceeds expert_count"),
     ];
     for (key, bad, want) in cases {
         let mut kvs = base();

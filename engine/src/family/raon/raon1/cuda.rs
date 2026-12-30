@@ -1334,6 +1334,12 @@ mod tests {
             check_cuda_geometry(&bad_head),
             Err(EngError::Checkpoint(_))
         ));
+        let mut bad_v_head = ok.clone();
+        bad_v_head.v_head = 64;
+        assert!(matches!(
+            check_cuda_geometry(&bad_v_head),
+            Err(EngError::Checkpoint(_))
+        ));
         let mut bad_latent = ok.clone();
         bad_latent.kv_latent = 256;
         assert!(matches!(
@@ -1468,7 +1474,8 @@ mod tests {
         let former = {
             let mut b = StepStateLayout::builder(64).recurrent(
                 spec.layers - spec.mla_layers.len(),
-                3 * spec_conv_taps(&spec) * spec_width(&spec),
+                3 * (spec.conv_kernel as usize).saturating_sub(1)
+                    * (spec.heads * spec.head_dim) as usize,
                 (spec.heads * spec.head_dim * spec.head_dim) as usize,
             );
             for _ in 0..spec.mla_layers.len() {

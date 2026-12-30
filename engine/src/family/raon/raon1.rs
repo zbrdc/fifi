@@ -22,8 +22,7 @@ const LIMITS: GgufLimits = GgufLimits {
     max_tensor_bytes: 1 << 30,
 };
 
-/// Which attention a layer uses. MLA layers sit at indexes 3, 7, 11, 15, 19, 23, 24 (the stack ends
-/// with two of them). The other 18 are Raon Delta Attention.
+/// Which attention mixer a layer uses: Raon Delta Attention (RDA) or Multi-head Latent Attention (MLA).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RaonKind {
     Rda,
@@ -99,11 +98,9 @@ pub(crate) fn raon_1_mini_preview() -> Raon1Spec {
 
 fn read_u64_key(header: &GgufHeader, key: &str) -> Result<u64, EngError> {
     header.meta_u64(key).ok_or_else(|| {
-        let why = if header.meta(key).is_none() {
-            "is missing"
-        } else {
-            "is not a u32 or u64 integer"
-        };
+        let why = header
+            .meta(key)
+            .map_or("is missing", |_| "is not a u32 or u64 integer");
         reject(format!("metadata key {key} {why}"))
     })
 }
@@ -130,46 +127,49 @@ fn scan_mla_layers(header: &GgufHeader, layers: usize) -> Result<Vec<usize>, Eng
     Ok(mla_layers)
 }
 
-fn check_geom_invariants(spec: &Raon1Spec, value_len: u64, shared: u64) -> Result<(), EngError> {
-    let rope = spec.kv_a_width.saturating_sub(spec.kv_latent);
-    for (ok, msg) in [
+fn check_geom_invariants(s: &Raon1Spec, vlen: u64, shared: u64, nt: usize) -> Result<(), EngError> {
+    let rope = s.kv_a_width.saturating_sub(s.kv_latent);
+    let checks = [
+        (s.layers <= nt, "block_count exceeds header tensor count"),
         (
-            spec.leading_dense <= spec.layers,
+            s.leading_dense <= s.layers,
             "leading_dense_block_count exceeds block_count",
         ),
         (
-            value_len == spec.kv_latent,
+            vlen == s.kv_latent,
             "attention.value_length disagrees with kv_lora_rank",
         ),
         (
-            spec.experts_used <= spec.experts,
+            s.experts_used <= s.experts,
             "expert_used_count exceeds expert_count",
         ),
         (shared == 1, "expert_shared_count expected 1"),
         (
-            spec.v_head == spec.head_dim,
+            s.v_head == s.head_dim,
             "attention.value_length_mla must equal kda.head_dim",
         ),
         (
-            spec.kv_a_width > spec.kv_latent,
+            s.kv_a_width > s.kv_latent,
             "attention.key_length must exceed kv_lora_rank",
         ),
         (
-            spec.key_mla > rope,
+            s.key_mla > rope,
             "attention.key_length_mla must exceed rope width",
         ),
-    ] {
-        if !ok {
-            return Err(reject(format!("raon1.{msg}")));
-        }
+    ];
+    if let Some((_, msg)) = checks.into_iter().find(|(ok, _)| !ok) {
+        return Err(reject(format!("raon1.{msg}")));
     }
-    spec.heads
-        .checked_mul(spec.head_dim)
-        .and_then(|_| spec.heads.checked_mul(spec.key_mla))
-        .and_then(|_| spec.streams.checked_mul(spec.hidden))
-        .and_then(|_| spec.streams.checked_mul(spec.streams)?.checked_add(1))
-        .ok_or_else(|| reject("raon1 geometry dimensions overflow u64"))?;
-    Ok(())
+    let m = u64::checked_mul;
+    let w = m(s.heads, s.head_dim);
+    w.and_then(|w| m(w, s.head_dim))
+        .and_then(|_| m(w?, s.conv_kernel)?.checked_mul(12))
+        .and_then(|_| m(m(s.heads, s.kv_latent)?, s.head_dim))
+        .and_then(|_| m(s.heads, s.key_mla))
+        .and_then(|_| m(s.streams, s.hidden))
+        .and_then(|_| m(s.streams, s.streams)?.checked_add(1))
+        .map(|_| ())
+        .ok_or_else(|| reject("raon1 geometry dimensions overflow u64"))
 }
 
 impl Raon1Spec {
@@ -193,7 +193,7 @@ impl Raon1Spec {
             nz("raon1.attention.key_length")?,
             nz("raon1.attention.key_length_mla")?,
         );
-        let spec = Self {
+        let mut spec = Self {
             layers,
             leading_dense,
             hidden: nz("raon1.embedding_length")?,
@@ -213,13 +213,15 @@ impl Raon1Spec {
             moe_inter: nz("raon1.expert_feed_forward_length")?,
             dense_inter: nz("raon1.feed_forward_length")?,
             streams: nz("raon1.hyper_connection.count")?,
-            mla_layers: scan_mla_layers(header, layers)?,
+            mla_layers: Vec::new(),
         };
         check_geom_invariants(
             &spec,
             nz("raon1.attention.value_length")?,
             read_u64_key(header, "raon1.expert_shared_count")?,
+            header.tensors().len(),
         )?;
+        spec.mla_layers = scan_mla_layers(header, layers)?;
         Ok(spec)
     }
 
