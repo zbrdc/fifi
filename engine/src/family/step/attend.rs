@@ -564,6 +564,18 @@ impl Dims {
     pub(crate) fn row_part_bytes(&self, n: usize) -> Result<usize, EngError> {
         #[cfg(feature = "native-cuda")]
         {
+            // The group divides by `kv_heads`. Zero KV heads, fewer query heads than KV heads,
+            // or a query head count that is not a multiple of the KV heads is a malformed layer:
+            // `sparse_geometry_ok` refuses all three with this wording.
+            if self.kv_heads == 0
+                || self.heads < self.kv_heads
+                || !self.heads.is_multiple_of(self.kv_heads)
+            {
+                return Err(EngError::BadRequest(format!(
+                    "a query head count that is a multiple of the kv heads (not {} over {})",
+                    self.heads, self.kv_heads
+                )));
+            }
             match self.heads / self.kv_heads {
                 4 if self.head_dim == 256 => {
                     attn_loop_part_bytes(n, self.kv_heads, self.row_splits)
@@ -1924,6 +1936,32 @@ mod tests {
         }));
         let error = Scoring::check_sparse_inner(&dsa).unwrap_err();
         assert!(format!("{error:?}").contains("scores the rotary gated attention only"));
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn row_part_bytes_refuses_malformed_kv_heads() {
+        let dims = Dims {
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            scale: 0.0,
+            eps: 1e-6,
+            rot_dims: 64,
+            freq_base: 10_000.0,
+            row_splits: 1,
+        };
+        assert!(dims.row_part_bytes(1).is_ok());
+        for (heads, kv_heads) in [(16usize, 0usize), (16, 3), (0, 2)] {
+            let error = Dims {
+                heads,
+                kv_heads,
+                ..dims
+            }
+            .row_part_bytes(1)
+            .unwrap_err();
+            assert!(matches!(error, EngError::BadRequest(_)), "got {error:?}");
+        }
     }
 
     #[cfg(any(

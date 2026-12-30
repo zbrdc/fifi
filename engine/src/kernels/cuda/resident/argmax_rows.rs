@@ -44,7 +44,7 @@ use crate::kernels::cuda::resident::step_params::{
 };
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
-/// Most rows of one launch (a verify window has at most 8).
+/// Most rows of one launch (a verify window has at most 16). `spec_host.rs` clamps the window to this.
 pub(crate) const MAX_ARGMAX_ROWS: usize = raw::MAX_ARGMAX_ROWS;
 
 /// Bytes of the result table of an `m`-row window: `m` pairs, then the window word and a zero pad.

@@ -58,7 +58,7 @@ constexpr int kMaskExl3 = INFERENCE_CUDA_STATUS_EXL3_ARITHMETIC;
 static_assert(kBlocks == kThreads, "argmax_final_k reads one partial per thread");
 constexpr int kPartBytes = 3072;  // ARGMAX_PART_BYTES: kBlocks values, indices and flags of 4 bytes
 constexpr size_t kRowPartFloats = kPartBytes / sizeof(float);
-constexpr int kMaxRows = 16;      // rows of one argmax_rows launch (a verify window has at most 8)
+constexpr int kMaxRows = 16;      // rows of one argmax_rows launch (a verify window has at most 16)
 static_assert(3 * kBlocks * 4 == kPartBytes, "one set of partials is ARGMAX_PART_BYTES");
 
 /* True when (v, i) is better than (bv, bi): larger value, or equal value and lower index. A NaN
