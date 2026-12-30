@@ -3009,13 +3009,14 @@ mod tests {
 
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server/testdata/tokenizer");
         let tmp = tempfile::tempdir().expect("tempdir");
-        for name in [
-            "tokenizer_config.json",
-            "generation_config.json",
-            "chat_template.jinja",
-        ] {
+        for name in ["tokenizer_config.json", "generation_config.json"] {
             std::fs::copy(source.join(name), tmp.path().join(name)).expect("copy fixture file");
         }
+        std::fs::write(
+            tmp.path().join("chat_template.jinja"),
+            include_str!("../../testdata/chat_template.jinja"),
+        )
+        .expect("write pinned chat template");
         let mut tok: Value = serde_json::from_str(
             &std::fs::read_to_string(source.join("tokenizer.json")).expect("read fixture vocab"),
         )
