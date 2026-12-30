@@ -1374,7 +1374,7 @@ pub(crate) fn forward_with_effort(
     emit: &mut dyn FnMut(&str, &[f32]),
 ) -> Result<Vec<f32>, EngError> {
     let alpha = match (model.effort(), effort) {
-        (Some(cfg), Some(level)) if level == crate::tokenizer::ReasoningEffort::None => {
+        (Some(cfg), Some(crate::tokenizer::ReasoningEffort::None)) => {
             cfg.alpha_for("none").unwrap_or(0.0)
         }
         (Some(cfg), Some(level)) => cfg.alpha_for(level.as_str())?,
