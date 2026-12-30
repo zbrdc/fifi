@@ -782,6 +782,7 @@ impl TokenStepper for ServeStep {
         &mut self,
         op: &crate::family::step::cassette::CassetteSelectOp,
     ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        let _ = op;
         match self {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.apply_cassette_op(op),
