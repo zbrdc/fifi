@@ -882,6 +882,31 @@ pub(crate) fn should_use_direct_compacted_store(
     has_non_spillable_routed || force_evict
 }
 
+/// Computes `(non_routed_reserve, dense_routing_reserve)` for routed startup.
+///
+/// The dense host-spill fallback enforces the same routing reserve as `plan_device_routed_spill`
+/// and never drops below `keep_free + override_bytes`.
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(
+        dead_code,
+        reason = "called by CUDA direct-compacted opener in expert_store"
+    )
+)]
+pub(crate) fn direct_compacted_routing_reserves(
+    keep_free: u64,
+    override_bytes: u64,
+    step_floor_reserve_bytes: u64,
+    staging_reserve_bytes: u64,
+) -> (u64, u64) {
+    let reserve = keep_free.saturating_add(override_bytes);
+    let routing_reserve = step_floor_reserve_bytes
+        .saturating_add(override_bytes)
+        .saturating_add(staging_reserve_bytes)
+        .max(reserve);
+    (reserve, routing_reserve)
+}
+
 /// Computes the minimum VRAM reserve kept free during direct-to-compacted expert startup.
 #[cfg_attr(
     not(any(test, all(feature = "native-cuda", target_os = "linux"))),
@@ -1463,5 +1488,22 @@ mod tests {
         assert_eq!(reserve, 2_087_659_520);
         let sat = direct_compacted_step_reserve_bytes(u64::MAX, 1, 1, u64::MAX, 4, 1);
         assert_eq!(sat, u64::MAX);
+    }
+
+    #[test]
+    fn direct_compacted_routing_reserves_keep_step_floor_and_keep_free() {
+        let (reserve, routing) =
+            direct_compacted_routing_reserves(1024 * MIB, 256 * MIB, 2048 * MIB, 512 * MIB);
+        assert_eq!(reserve, 1280 * MIB);
+        assert_eq!(routing, 2816 * MIB);
+
+        let (reserve_hi, routing_hi) =
+            direct_compacted_routing_reserves(4096 * MIB, 128 * MIB, 1024 * MIB, 256 * MIB);
+        assert_eq!(reserve_hi, 4224 * MIB);
+        assert_eq!(routing_hi, 4224 * MIB);
+
+        let (sat_res, sat_routing) = direct_compacted_routing_reserves(u64::MAX, 1, u64::MAX, 1);
+        assert_eq!(sat_res, u64::MAX);
+        assert_eq!(sat_routing, u64::MAX);
     }
 }

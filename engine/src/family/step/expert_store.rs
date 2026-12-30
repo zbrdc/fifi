@@ -2640,11 +2640,12 @@ pub(crate) fn load_planned_native_dense_or_compacted_store(
         routed_layer_expert_bytes(gguf, spec.layers, spec.dims)?;
     let mut evict_cfg = MoeEvictConfig::from_env()?;
     let free_before = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
-    let reserve = spec.keep_free.saturating_add(spec.override_bytes);
-    let routing_reserve = spec
-        .step_floor_reserve_bytes
-        .saturating_add(spec.override_bytes)
-        .saturating_add(evict_cfg.staging_reserve_bytes);
+    let (reserve, routing_reserve) = direct_compacted_routing_reserves(
+        spec.keep_free,
+        spec.override_bytes,
+        spec.step_floor_reserve_bytes,
+        evict_cfg.staging_reserve_bytes,
+    );
     let all_name_refs: Vec<&str> = spec.loader_names.iter().map(String::as_str).collect();
     let all_dense_refs: Vec<&str> = spec.dense_list.iter().map(String::as_str).collect();
     let spill_fits_host = match plan_device_routed_spill(
@@ -2679,7 +2680,7 @@ pub(crate) fn load_planned_native_dense_or_compacted_store(
             spec.loader_names,
             spec.dense_list,
             spec.fuses,
-            reserve,
+            routing_reserve,
             spec.override_env_vars,
         )?;
         stage_and_merge_raw(&mut loaded)?;
