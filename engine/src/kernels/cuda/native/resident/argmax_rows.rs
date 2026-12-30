@@ -26,7 +26,6 @@ pub(in crate::kernels::cuda) const MAX_ARGMAX_ROWS: usize = 16;
 
 const WORD_ALIGN: usize = 4;
 const PAIR_ALIGN: usize = 8;
-const FLAG_BYTES: usize = 4;
 
 /// Mirror of `inference_cuda_argmax_rows_args`.
 #[repr(C)]
@@ -51,7 +50,6 @@ struct VerifyGreedyArgsRaw {
 #[repr(C)]
 struct WindowFoldArgsRaw {
     params: *mut c_void,
-    flag: *mut c_void,
     result: *mut c_void,
     m: c_int,
 }
@@ -66,11 +64,10 @@ const _: () = assert!(
         && offset_of!(ArgmaxRowsArgsRaw, m) == 36
 );
 const _: () = assert!(
-    size_of::<WindowFoldArgsRaw>() == 32
+    size_of::<WindowFoldArgsRaw>() == 24
         && offset_of!(WindowFoldArgsRaw, params) == 0
-        && offset_of!(WindowFoldArgsRaw, flag) == 8
-        && offset_of!(WindowFoldArgsRaw, result) == 16
-        && offset_of!(WindowFoldArgsRaw, m) == 24
+        && offset_of!(WindowFoldArgsRaw, result) == 8
+        && offset_of!(WindowFoldArgsRaw, m) == 16
 );
 const _: () = assert!(
     size_of::<VerifyGreedyArgsRaw>() == 24
@@ -206,8 +203,6 @@ pub(in crate::kernels::cuda) fn argmax_rows_launch(
     checked(status, stage)
 }
 
-/// What one `window_status_fold` reads and writes: the status word of `params`, the EXL3 flag word,
-/// and the result table (`m` pairs, then the window word and its pad).
 /// What one `verify_onehot` launch reads and writes: `m` logits rows of `n` values at `ld`
 /// floats apart, `m - 1` draft ids, and `m` result pairs.
 pub(in crate::kernels::cuda) struct VerifyOneHotRaw<'a> {
@@ -282,9 +277,10 @@ pub(in crate::kernels::cuda) fn verify_onehot_launch(
     checked(status, stage)
 }
 
+/// What one `window_status_fold` reads and writes: the status word of `params` and the result
+/// table (`m` pairs, then the window word and its pad).
 pub(in crate::kernels::cuda) struct WindowFoldRaw<'a> {
     pub(in crate::kernels::cuda) params: RawRange<'a>,
-    pub(in crate::kernels::cuda) flag: RawRange<'a>,
     pub(in crate::kernels::cuda) result: RawRange<'a>,
     pub(in crate::kernels::cuda) m: c_int,
 }
@@ -299,29 +295,22 @@ pub(in crate::kernels::cuda) fn window_status_fold_launch(
     // `m` pairs, the window word and its pad.
     let table_bytes = pair_table_bytes(m + 1);
     let params = Span::of(&call.params, STEP_PARAMS_BYTES);
-    let flag = Span::of(&call.flag, FLAG_BYTES);
     let table = Span::of(&call.result, table_bytes);
-    if !(call.flag.fits(FLAG_BYTES, WORD_ALIGN)
-        && call.result.fits(table_bytes, PAIR_ALIGN)
-        && params.apart(&flag)
-        && params.apart(&table)
-        && flag.apart(&table))
-    {
+    if !(call.result.fits(table_bytes, PAIR_ALIGN) && params.apart(&table)) {
         return Err(invalid_argument());
     }
     let args = WindowFoldArgsRaw {
         params: call.params.address(),
-        flag: call.flag.address(),
         result: call.result.address(),
         m: call.m,
     };
     let mut stage = STAGE_NONE;
-    // SAFETY: `check_params`, `fits` and the three `apart` tests proved `params` (32 bytes), `flag`
-    // (4 bytes) and the result table (`m + 1` pairs) inside their live allocations, aligned as the
-    // entry requires (4, 4 and 8), `m` in range, and the three extents disjoint, so the writes
-    // cannot alias; the entry repeats the alignment checks on the addresses. The allocations
-    // outlive the queued work (`inference_cuda_free` synchronizes first). `args` is a live local
-    // that the entry reads only during the call. `stream` is a live handle for the call.
+    // SAFETY: `check_params`, `fits` and `apart` proved `params` (32 bytes) and the result table
+    // (`m + 1` pairs) inside their live allocations, aligned as the entry requires (4 and 8), `m`
+    // in range, and the two extents disjoint, so the writes cannot alias. The entry repeats the
+    // alignment checks on the addresses. The allocations outlive the queued work
+    // (`inference_cuda_free` synchronizes first). `args` is a live local that the entry reads only
+    // during the call. `stream` is a live handle for the call.
     let status = unsafe { window_status_fold_raw(&args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }

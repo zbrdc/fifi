@@ -31,8 +31,6 @@ extern "C" {
 #define INFERENCE_CUDA_STATUS_ROUTER_FAULT 1
 #define INFERENCE_CUDA_STATUS_NONFINITE_LOGITS 2
 #define INFERENCE_CUDA_STATUS_INVALID_STEP_STATE 4
-/* Mask 16: an EXL3 projection of the step saw a nonfinite value (moved in by exl3_flag_fold). */
-#define INFERENCE_CUDA_STATUS_EXL3_ARITHMETIC 16
 
 typedef struct inference_cuda_step_params {
     int token_id;
@@ -53,13 +51,6 @@ _Static_assert(sizeof(inference_cuda_step_params) == 32, "StepParams is 32 bytes
  * (invalid step state) is set when the state is not valid (see above). First kernel of a step; the bits of the step
  * before were published to the host (result pair of argmax) at its end. One launch. */
 int inference_cuda_step_begin_launch(void *params, void *stream, int *out_stage);
-
-/* The sticky arithmetic flag of the EXL3 projections (a caller-owned u32) rides the result pair:
- * exl3_flag_clear zeroes the word and runs right after step_begin; exl3_flag_fold runs after the
- * last EXL3 projection and before argmax: it zeroes the word and ORs mask 16 into
- * params->status when bit 0 was set, so the one result read carries the verdict. One launch each. */
-int inference_cuda_exl3_flag_clear_launch(void *flag, void *stream, int *out_stage);
-int inference_cuda_exl3_flag_fold_launch(void *params, void *flag, void *stream, int *out_stage);
 
 /* Last kernel of a step: pos += m, kv_len += m, and kv_slot += m (kv_slot is reserved and
  * equals pos) when the state is valid and pos + m <= 2^30 - 2, so kv_len == pos + 1
@@ -130,13 +121,12 @@ _Static_assert(sizeof(inference_cuda_argmax_args) == 40 && offsetof(inference_cu
  *     no initialization. result is 8-byte aligned and holds 2 m ints. m in [1, 16], n in [1, 2^30],
  *     ld >= n. Enqueues two kernels (256 x m blocks of 256 threads, then m blocks).
  *   window_status_fold: one thread, after all rows and after every other status writer. ORs
- *     result[2 r + 1] for r < m and the EXL3 arithmetic flag (bit 0 of the u32 flag word, which it
- *     zeroes) into params->status exactly once (mask 16 for the flag, as exl3_flag_fold does), then
- *     stores the window word w = params->status after the OR in result[2 m] and 0 in result[2 m + 1].
+ *     result[2 r + 1] for r < m into params->status exactly once, then stores the window word
+ *     w = params->status after the OR in result[2 m] and 0 in result[2 m + 1].
  *     It only reads the pairs and clears none: the pairs and w are rewritten whole by every window,
  *     so the host reads 2 m + 2 ints (8 m + 8 bytes) after one synchronization and needs no
- *     preparation of the buffer. Mask 1 (router), mask 4 (invalid state) and mask 16 are window-level
- *     bits that live in w only. params, flag and result must overlap no other range. */
+ *     preparation of the buffer. Mask 1 (router) and mask 4 (invalid state) are window-level bits
+ *     that live in w only. params and result must overlap no other range. */
 typedef struct inference_cuda_argmax_rows_args {
     const void *logits;
     void *part;
@@ -150,7 +140,6 @@ int inference_cuda_argmax_rows_launch(const inference_cuda_argmax_rows_args *arg
 
 typedef struct inference_cuda_window_fold_args {
     void *params;
-    void *flag;
     void *result;
     int m;
 } inference_cuda_window_fold_args;
@@ -159,12 +148,12 @@ int inference_cuda_window_status_fold_launch(const inference_cuda_window_fold_ar
 #ifdef __cplusplus
 static_assert(sizeof(inference_cuda_argmax_rows_args) == 40 && offsetof(inference_cuda_argmax_rows_args, logits) == 0 && offsetof(inference_cuda_argmax_rows_args, part) == 8 && offsetof(inference_cuda_argmax_rows_args, result) == 16 && offsetof(inference_cuda_argmax_rows_args, ld) == 24 && offsetof(inference_cuda_argmax_rows_args, n) == 32 && offsetof(inference_cuda_argmax_rows_args, m) == 36,
               "inference_cuda_argmax_rows_args layout");
-static_assert(sizeof(inference_cuda_window_fold_args) == 32 && offsetof(inference_cuda_window_fold_args, params) == 0 && offsetof(inference_cuda_window_fold_args, flag) == 8 && offsetof(inference_cuda_window_fold_args, result) == 16 && offsetof(inference_cuda_window_fold_args, m) == 24,
+static_assert(sizeof(inference_cuda_window_fold_args) == 24 && offsetof(inference_cuda_window_fold_args, params) == 0 && offsetof(inference_cuda_window_fold_args, result) == 8 && offsetof(inference_cuda_window_fold_args, m) == 16,
               "inference_cuda_window_fold_args layout");
 #else
 _Static_assert(sizeof(inference_cuda_argmax_rows_args) == 40 && offsetof(inference_cuda_argmax_rows_args, logits) == 0 && offsetof(inference_cuda_argmax_rows_args, part) == 8 && offsetof(inference_cuda_argmax_rows_args, result) == 16 && offsetof(inference_cuda_argmax_rows_args, ld) == 24 && offsetof(inference_cuda_argmax_rows_args, n) == 32 && offsetof(inference_cuda_argmax_rows_args, m) == 36,
                "inference_cuda_argmax_rows_args layout");
-_Static_assert(sizeof(inference_cuda_window_fold_args) == 32 && offsetof(inference_cuda_window_fold_args, params) == 0 && offsetof(inference_cuda_window_fold_args, flag) == 8 && offsetof(inference_cuda_window_fold_args, result) == 16 && offsetof(inference_cuda_window_fold_args, m) == 24,
+_Static_assert(sizeof(inference_cuda_window_fold_args) == 24 && offsetof(inference_cuda_window_fold_args, params) == 0 && offsetof(inference_cuda_window_fold_args, result) == 8 && offsetof(inference_cuda_window_fold_args, m) == 16,
                "inference_cuda_window_fold_args layout");
 #endif
 

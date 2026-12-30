@@ -394,7 +394,7 @@ fn persistent_routed_synthetic_hits_eviction_and_poison() {
     use crate::family::{
         decode_step::{
             launch::{MoeDims, RouteBufs},
-            moe_bufs::MoeBufs as Exl3MoeBufs,
+            moe_bufs::MoeBufs,
         },
         recipe::Role,
     };
@@ -437,7 +437,7 @@ fn persistent_routed_synthetic_hits_eviction_and_poison() {
     fn range(b: &crate::kernels::cuda::DeviceBuffer) -> crate::kernels::cuda::DeviceRange<'_> {
         b.range(0, b.bytes()).unwrap()
     }
-    let bufs = Exl3MoeBufs {
+    let bufs = MoeBufs {
         route: RouteBufs {
             resid_in: range(&resid),
             resid_out: range(&out),

@@ -43,8 +43,7 @@ use std::fmt;
 use crate::{
     EngError,
     kernels::cuda::resident::step_params::{MAX_ADVANCE, ensure_rows},
-    kernels::cuda::resident::step_params::{POS_MAX, StepParams},
-    kernels::cuda::resident::step_params::{STATUS_EXL3_ARITHMETIC, StepStatus},
+    kernels::cuda::resident::step_params::{POS_MAX, StepParams, StepStatus},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,9 +83,9 @@ pub(crate) enum CommitRefusal {
 }
 
 /// The error of a non-zero status word, with the wrapper's class (`StepStatus::error`, `Backend`).
-/// The order is mask 4 `step_params`, then mask 8 `prefill_chunk`, then mask 16 (an EXL3 arithmetic
-/// flag, a `ModelOutput`), then 1 `route_experts`, then 2 `sample`.
-/// The precedence is 4 > 8 > 16 > 1 > 2. Unknown bits alone are a `Backend` `step_status`.
+/// The order is mask 4 `step_params`, then mask 8 `prefill_chunk`, then mask 1 `route_experts`,
+/// then mask 2 `sample`. The precedence is 4 > 8 > 1 > 2. Unknown bits alone are a `Backend`
+/// `step_status`.
 pub(crate) fn status_error(status: i32) -> EngError {
     let report = StepStatus(status);
     if report.invalid_step_state() {
@@ -98,16 +97,7 @@ pub(crate) fn status_error(status: i32) -> EngError {
             message: "the prefill chunk reported a fault".to_owned(),
         };
     }
-    if status & STATUS_EXL3_ARITHMETIC != 0 {
-        return exl3_flag_error();
-    }
     report.error().unwrap_or_else(|| unknown_bits(status))
-}
-
-/// The EXL3 arithmetic flag's error: an EXL3 step's projection reported invalid
-/// arithmetic, so the step fails closed whatever other bits the status word holds.
-pub(in crate::family) fn exl3_flag_error() -> EngError {
-    EngError::ModelOutput("EXL3 projection flagged invalid arithmetic".to_owned())
 }
 
 fn unknown_bits(status: i32) -> EngError {

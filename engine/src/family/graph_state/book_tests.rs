@@ -137,28 +137,45 @@ fn a_status_refusal_keeps_the_class_and_the_precedence_of_the_wrapper() {
     ));
 }
 
-/// Mask 16 is the EXL3 arithmetic verdict folded into the status: a `ModelOutput` with the text
-/// of the flag error, beaten by masks 4 and 8, and it beats the router and logit masks.
+/// Retired mask 16 now behaves as an unknown status bit: alone it reports `step_status`, and it
+/// yields to masks 4, 8, 1, and 2.
 #[test]
-fn the_exl3_arithmetic_mask_maps_to_the_flag_error() {
-    let text = |status: i32| match status_error(status) {
-        crate::EngError::ModelOutput(message) => message,
-        other => panic!("status {status}: not a ModelOutput: {other:?}"),
-    };
-    assert_eq!(text(16), "EXL3 projection flagged invalid arithmetic");
-    assert_eq!(
-        text(16 | 1 | 2),
-        "EXL3 projection flagged invalid arithmetic"
-    );
-    for beaten_by in [4, 8] {
-        assert!(
-            matches!(
-                status_error(16 | beaten_by),
-                crate::EngError::Backend { .. }
-            ),
-            "mask {beaten_by} beats 16"
-        );
-    }
+fn unknown_status_bit_16_maps_to_unknown_bits_and_yields_to_known_masks() {
+    assert!(matches!(
+        status_error(16),
+        crate::EngError::Backend {
+            operation: "step_status",
+            ..
+        }
+    ));
+    assert!(matches!(
+        status_error(16 | 1),
+        crate::EngError::Backend {
+            operation: "route_experts",
+            ..
+        }
+    ));
+    assert!(matches!(
+        status_error(16 | 2),
+        crate::EngError::Backend {
+            operation: "sample",
+            ..
+        }
+    ));
+    assert!(matches!(
+        status_error(16 | 4),
+        crate::EngError::Backend {
+            operation: "step_params",
+            ..
+        }
+    ));
+    assert!(matches!(
+        status_error(16 | 8),
+        crate::EngError::Backend {
+            operation: "prefill_chunk",
+            ..
+        }
+    ));
 }
 
 /// The kernels' prefill mask — [`PREFILL_STATUS_BOUND_VIOLATION`], the one Rust mirror of

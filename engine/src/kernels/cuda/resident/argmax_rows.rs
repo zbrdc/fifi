@@ -10,14 +10,13 @@
 //! scheduling, so a pair could show another row's bits. No atomic runs in `argmax_rows`, and it
 //! writes nothing into the step parameters (not `status`, not `token_id`).
 //!
-//! `window_status_fold` runs after all rows. It ORs the pairs' bits and the EXL3
-//! arithmetic flag into `params.status` once. It stores the window word `w` (`status`
-//! after the OR) and a zero pad word after the pairs. It only reads the pairs and clears
-//! nothing. `argmax_rows` stores every pair whole in every window, and the fold stores `w`
-//! whole. Thus the host reads the table (`8 m + 8` bytes) after one synchronization with
-//! no buffer preparation. Router (mask 1), invalid-state (mask 4), and arithmetic (mask
-//! 16) bits live in `w` only. The host refuses a window with any non-zero pair bit or a
-//! non-zero `w` (`family::qwen::qwen36::krow::check_status`).
+//! `window_status_fold` runs after all rows. It ORs the pairs' bits into `params.status` once.
+//! It stores the window word `w` (`status` after the OR) and a zero pad word after the pairs.
+//! It only reads the pairs and clears nothing. `argmax_rows` stores every pair whole in every
+//! window, and the fold stores `w` whole. Thus the host reads the table (`8 m + 8` bytes) after
+//! one synchronization with no buffer preparation. Router (mask 1) and invalid-state (mask 4)
+//! bits live in `w` only. The host refuses a window with any non-zero pair bit or a non-zero `w`
+//! (`family::qwen::qwen36::krow::check_status`).
 //!
 //! `verify_greedy` runs after `argmax_rows` and compares the pair tokens with the window ids on the
 //! device. The accepted run `a` counts the leading rows `i < m - 1` whose token equals
@@ -106,8 +105,6 @@ pub(crate) struct WindowFoldCall<'b> {
     pub(crate) m: usize,
     /// The step parameters: `status` is ORed into.
     pub(crate) params: DeviceRange<'b>,
-    /// The EXL3 sticky flag word. The kernel folds bit 0 into mask 16 and zeros the word.
-    pub(crate) flag: DeviceRange<'b>,
     /// The result table of [`window_result_bytes`] bytes, 8-byte aligned: the `m` pairs are read,
     /// `w` and the pad are written.
     pub(crate) result: DeviceRange<'b>,
@@ -282,30 +279,17 @@ impl CudaContext {
         self.ensure_usable()?;
         let m = check_m(call.m)?;
         let params = self.raw_range(&call.params)?;
-        let flag = self.raw_range(&call.flag)?;
         let result = self.raw_range(&call.result)?;
         let table = window_result_bytes(call.m);
         require_fit("params", &call.params, STEP_PARAMS_BYTES, 4)?;
-        require_fit("EXL3 flag", &call.flag, 4, 4)?;
         require_fit("result", &call.result, table, 8)?;
-        let claims = [
-            Claim::of("params", &call.params, STEP_PARAMS_BYTES),
-            Claim::of("EXL3 flag", &call.flag, 4),
-            Claim::of("result", &call.result, table),
-        ];
-        for (i, a) in claims.iter().enumerate() {
-            for b in &claims[i + 1..] {
-                require_apart(a, b)?;
-            }
-        }
+        require_apart(
+            &Claim::of("params", &call.params, STEP_PARAMS_BYTES),
+            &Claim::of("result", &call.result, table),
+        )?;
         #[cfg(test)]
         self.note_row_kernel(crate::kernels::row_launches::RowKernel::StatusFold);
-        let raw_call = WindowFoldRaw {
-            params,
-            flag,
-            result,
-            m,
-        };
+        let raw_call = WindowFoldRaw { params, result, m };
         self.launch_on(stream, move |raw_stream| {
             raw::window_status_fold_launch(raw_stream, &raw_call)
         })

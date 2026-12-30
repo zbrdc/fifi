@@ -22,7 +22,7 @@ use super::{
 use crate::{
     EngError,
     family::{
-        decode_step::{launch::MoeDims, moe_bufs::MoeBufs as Exl3MoeBufs},
+        decode_step::{launch::MoeDims, moe_bufs::MoeBufs},
         expert_bank::{
             BankGeometry, ExpertBankState, HostMode, PassCopies, ReplaceOnMissLru,
             pinned_region::{
@@ -268,7 +268,7 @@ impl<'a> PersistentRouted<'a> {
     pub(in super::super::super) fn run(
         &mut self,
         layer: usize,
-        bufs: &Exl3MoeBufs<'_>,
+        bufs: &MoeBufs<'_>,
         dims: &MoeDims,
     ) -> Result<PassCopies, EngError> {
         if self.poisoned || self.state.is_poisoned() {
@@ -285,7 +285,7 @@ impl<'a> PersistentRouted<'a> {
     fn run_inner(
         &mut self,
         layer: usize,
-        bufs: &Exl3MoeBufs<'_>,
+        bufs: &MoeBufs<'_>,
         dims: &MoeDims,
     ) -> Result<PassCopies, EngError> {
         if *dims != self.dims || !self.layers.contains(&layer) {
@@ -398,7 +398,7 @@ impl<'a> PersistentRouted<'a> {
 fn launch_experts(
     owner: &PersistentRouted<'_>,
     bank: &ExpertDeviceStacks<'_>,
-    bufs: &Exl3MoeBufs<'_>,
+    bufs: &MoeBufs<'_>,
     dims: &MoeDims,
     #[cfg(test)] probes: TestProbes<'_>,
 ) -> Result<(), EngError> {
@@ -508,7 +508,7 @@ fn launch_experts(
 }
 
 /// The `up` half of the gate/up rows, which follow the interleaved `[used][gate | up]` layout.
-fn up_range<'a>(bufs: &'a Exl3MoeBufs<'a>, inter: usize) -> Result<DeviceRange<'a>, EngError> {
+fn up_range<'a>(bufs: &'a MoeBufs<'a>, inter: usize) -> Result<DeviceRange<'a>, EngError> {
     let up_offset = inter
         .checked_mul(4)
         .ok_or_else(|| bad("up offset overflows"))?;
@@ -529,7 +529,7 @@ fn launch_gate_up(
     gate: ExpertProjection<'_>,
     up: ExpertProjection<'_>,
     x: DeviceRange<'_>,
-    bufs: &Exl3MoeBufs<'_>,
+    bufs: &MoeBufs<'_>,
     dims: &MoeDims,
 ) -> Result<(), EngError> {
     let (ctx, stream, ids) = (owner.ctx, owner.stream, all(&owner.slots)?);
@@ -565,7 +565,7 @@ fn launch_gate_up(
 fn swiglu(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    bufs: &Exl3MoeBufs<'_>,
+    bufs: &MoeBufs<'_>,
     dims: &MoeDims,
 ) -> Result<(), EngError> {
     ctx.swiglu_rows(
@@ -587,7 +587,7 @@ fn swiglu(
 fn combine(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    bufs: &Exl3MoeBufs<'_>,
+    bufs: &MoeBufs<'_>,
     dims: &MoeDims,
 ) -> Result<(), EngError> {
     ctx.moe_combine(
@@ -632,7 +632,7 @@ fn launch_unquantized(
         ExpertProjection<'_>,
     ),
     slots: &[i32],
-    bufs: &Exl3MoeBufs<'_>,
+    bufs: &MoeBufs<'_>,
     dims: &MoeDims,
 ) -> Result<(), EngError> {
     let up_out = up_range(bufs, dims.inter)?;

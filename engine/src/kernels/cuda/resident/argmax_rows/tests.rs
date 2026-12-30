@@ -3,8 +3,8 @@
 //! The device tests compare `argmax_rows` of m rows with m separate launches of the single-row
 //! `argmax` on the same rows. The comparison is pair for pair (token and status bits). The device
 //! tests also run the status rules the kernel depends on. Each pair carries only its own row's
-//! bits, and `argmax_rows` does not write the step parameters. The fold ORs the pairs and the EXL3
-//! flag into the status word exactly once and leaves the pairs alone. A host without a device skips
+//! bits, and `argmax_rows` does not write the step parameters. The fold ORs the pairs into the
+//! status word exactly once and leaves the pairs alone. A host without a device skips
 //! these device tests. The tests without a device (the table decoder, the sizes, the refusals
 //! decided before any native call) run anywhere the native tree builds.
 
@@ -14,8 +14,8 @@ use super::{
 };
 use crate::EngError;
 use crate::kernels::cuda::resident::step_params::{
-    ARGMAX_PART_BYTES, ArgmaxCall, STATUS_EXL3_ARITHMETIC, STATUS_NON_FINITE_LOGITS,
-    STATUS_ROUTER_FAULT, STEP_PARAMS_BYTES, StepParams,
+    ARGMAX_PART_BYTES, ArgmaxCall, STATUS_NON_FINITE_LOGITS, STATUS_ROUTER_FAULT,
+    STEP_PARAMS_BYTES, StepParams,
 };
 use crate::kernels::cuda::testkit::{self, Rng};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
@@ -113,15 +113,14 @@ impl Rig {
     }
 
     /// Runs `argmax_rows` on the rows (stride `ld` floats, with NaN padding so a read past a row's
-    /// `n` values shows). It then runs the fold with the given status and flag word. Returns the
-    /// table and the step parameter bytes after both.
+    /// `n` values shows). It then runs the fold with the given status. Returns the table and the
+    /// step parameter bytes after both.
     fn rows(
         &self,
         rows: &[Vec<f32>],
         ld: usize,
         status: i32,
-        flag: u32,
-    ) -> (WindowResult, [u8; STEP_PARAMS_BYTES], u32) {
+    ) -> (WindowResult, [u8; STEP_PARAMS_BYTES]) {
         let (m, n) = (rows.len(), rows[0].len());
         let mut flat = vec![NAN; (m - 1) * ld + n];
         for (r, row) in rows.iter().enumerate() {
@@ -131,7 +130,6 @@ impl Rig {
         let part = testkit::upload_filled(&self.ctx, 0xa5, argmax_rows_part_bytes(m));
         let table = testkit::upload_filled(&self.ctx, 0x77, window_result_bytes(m));
         let params = self.params(status);
-        let flag_buf = testkit::upload_bytes(&self.ctx, &flag.to_le_bytes());
         self.ctx
             .argmax_rows(
                 &self.stream,
@@ -165,19 +163,13 @@ impl Rig {
                 WindowFoldCall {
                     m,
                     params: params.range(0, STEP_PARAMS_BYTES).unwrap(),
-                    flag: flag_buf.range(0, 4).unwrap(),
                     result: table.range(0, window_result_bytes(m)).unwrap(),
                 },
             )
             .expect("window_status_fold");
         let bytes = testkit::read_bytes(&self.ctx, &table, window_result_bytes(m));
         let decoded = WindowResult::from_bytes(&bytes, m).expect("a whole table");
-        let flag_after = u32::from_le_bytes(
-            testkit::read_bytes(&self.ctx, &flag_buf, 4)
-                .try_into()
-                .unwrap(),
-        );
-        (decoded, self.read_params(&params), flag_after)
+        (decoded, self.read_params(&params))
     }
 }
 
@@ -242,7 +234,7 @@ fn argmax_rows_pairs_equal_the_single_row_kernel_on_every_row() {
             let picks: Vec<usize> = (0..m).map(|r| (r * 3 + m) % pool.len()).collect();
             let rows: Vec<Vec<f32>> = picks.iter().map(|&p| pool[p].clone()).collect();
             for ld in [n, n + 5, n + 4096] {
-                let (table, _, _) = rig.rows(&rows, ld, 0, 0);
+                let (table, _) = rig.rows(&rows, ld, 0);
                 for (r, &p) in picks.iter().enumerate() {
                     assert_eq!(
                         (table.tokens[r], table.bits[r]),
@@ -275,7 +267,7 @@ fn argmax_rows_follow_the_tie_and_nan_rules() {
         },
         vec![NAN; n],
     ];
-    let (table, _, _) = rig.rows(&rows, n, 0, 0);
+    let (table, _) = rig.rows(&rows, n, 0);
     assert_eq!(table.tokens, [12, 0, 10, -1]);
     assert_eq!(
         table.bits,
@@ -301,7 +293,7 @@ fn the_status_bits_stay_in_the_row_that_has_them_over_100_windows() {
         let mut rows: Vec<Vec<f32>> = (0..8).map(|_| random_row(&mut rng, n)).collect();
         rows[bad][n - 1] = NAN;
         for window in 0..100 {
-            let (table, params, _) = rig.rows(&rows, n, 0, 0);
+            let (table, params) = rig.rows(&rows, n, 0);
             let expected: Vec<i32> = (0..8)
                 .map(|r| {
                     if r == bad {
@@ -325,10 +317,10 @@ fn the_status_bits_stay_in_the_row_that_has_them_over_100_windows() {
     }
 }
 
-/// The fold ORs the pairs and the EXL3 flag into the status once. It keeps what the earlier kernels
-/// wrote (router fault, here). It zeroes the flag word and leaves every pair alone.
+/// The fold ORs the pairs into the status once. It keeps what earlier kernels wrote (router fault,
+/// here) and leaves every pair alone.
 #[test]
-fn the_fold_ors_the_pairs_and_the_flag_into_the_status_once_and_leaves_the_pairs() {
+fn the_fold_ors_the_pairs_into_the_status_once_and_leaves_the_pairs() {
     if !testkit::device_present("window_status_fold") {
         return;
     }
@@ -340,28 +332,22 @@ fn the_fold_ors_the_pairs_and_the_flag_into_the_status_once_and_leaves_the_pairs
     one_nan[2][11] = f32::INFINITY;
 
     // Nothing set: the window word and the status stay 0.
-    let (table, params, flag) = rig.rows(&clean, n, 0, 0);
-    assert_eq!((table.window, status_of(&params), flag), (0, 0, 0));
+    let (table, params) = rig.rows(&clean, n, 0);
+    assert_eq!((table.window, status_of(&params)), (0, 0));
     assert_eq!(table.bits, [0, 0, 0, 0]);
 
-    // The flag alone: mask 16 in the word and the status, in no pair; the flag word is zeroed.
-    let (table, params, flag) = rig.rows(&clean, n, 0, 1);
-    assert_eq!(table.window, STATUS_EXL3_ARITHMETIC);
-    assert_eq!(status_of(&params), STATUS_EXL3_ARITHMETIC);
+    // A status written by an earlier kernel (router fault) arrives in the word and in no pair.
+    let (table, params) = rig.rows(&clean, n, STATUS_ROUTER_FAULT);
+    assert_eq!(table.window, STATUS_ROUTER_FAULT);
+    assert_eq!(status_of(&params), STATUS_ROUTER_FAULT);
     assert_eq!(table.bits, [0, 0, 0, 0]);
-    assert_eq!(flag, 0, "the fold zeroes the flag word");
 
-    // Only bit 0 of the flag word means the arithmetic flag.
-    let (table, _, _) = rig.rows(&clean, n, 0, 2);
-    assert_eq!(table.window, 0);
-
-    // A status written by an earlier kernel (router fault) arrives in the word, in no pair; a
-    // non-finite row adds mask 2 to its own pair, the word and the status.
-    let (table, params, _) = rig.rows(&one_nan, n, STATUS_ROUTER_FAULT, 1);
+    // A non-finite row adds mask 2 to its own pair, the word, and the status.
+    let (table, params) = rig.rows(&one_nan, n, STATUS_ROUTER_FAULT);
     assert_eq!(table.bits, [0, 0, STATUS_NON_FINITE_LOGITS, 0]);
-    let all = STATUS_ROUTER_FAULT | STATUS_NON_FINITE_LOGITS | STATUS_EXL3_ARITHMETIC;
-    assert_eq!(table.window, all);
-    assert_eq!(status_of(&params), all);
+    let combined = STATUS_ROUTER_FAULT | STATUS_NON_FINITE_LOGITS;
+    assert_eq!(table.window, combined);
+    assert_eq!(status_of(&params), combined);
 }
 
 /// Every window rewrites the whole table. Thus no reader can read a stale table (a window of other
@@ -376,7 +362,7 @@ fn every_launch_rewrites_every_pair_and_the_window_word() {
     let n = 2048;
     let rows: Vec<Vec<f32>> = (0..3).map(|_| random_row(&mut rng, n)).collect();
     // The table starts as 0x77 bytes (rig.rows); after the launch no byte of it is left.
-    let (table, _, _) = rig.rows(&rows, n, 0, 0);
+    let (table, _) = rig.rows(&rows, n, 0);
     for row in 0..3 {
         assert_ne!(table.tokens[row], 0x7777_7777);
         assert_eq!(table.bits[row], 0);
@@ -403,7 +389,6 @@ fn the_wrappers_refuse_bad_arguments_before_any_native_call() {
     let part = testkit::upload_filled(&rig.ctx, 0, argmax_rows_part_bytes(8));
     let table = testkit::upload_filled(&rig.ctx, 0, window_result_bytes(8) + 16);
     let params = rig.params(0);
-    let flag = testkit::upload_bytes(&rig.ctx, &0u32.to_le_bytes());
     let call = |m: usize, ld: usize, n: usize| ArgmaxRowsCall {
         m,
         n,
@@ -466,7 +451,6 @@ fn the_wrappers_refuse_bad_arguments_before_any_native_call() {
     let fold = |m: usize, bytes: usize| WindowFoldCall {
         m,
         params: params.range(0, STEP_PARAMS_BYTES).unwrap(),
-        flag: flag.range(0, 4).unwrap(),
         result: table.range(0, bytes).unwrap(),
     };
     refusal(
