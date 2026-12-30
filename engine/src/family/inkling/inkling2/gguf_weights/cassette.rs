@@ -6,7 +6,7 @@
 //! are invalidated, and cold/host reads consult `cassette_overrides`. Converted NVFP4
 //! resident banks are refused before any transfer or host mutation.
 
-use super::{GgufTextWeights, bad};
+use super::GgufTextWeights;
 use crate::{
     EngError,
     family::step::cassette::{
@@ -14,6 +14,10 @@ use crate::{
         CassetteTargetMetadata, validate_manifest_against_target, validate_weight_entry,
     },
 };
+
+fn bad(msg: impl Into<String>) -> EngError {
+    EngError::BadRequest(msg.into())
+}
 
 fn parse_expert_tensor_name(name: &str) -> Result<(u32, usize, String), EngError> {
     let rest = name
@@ -85,7 +89,10 @@ impl<'a> InklingGgufCassetteBackend<'a> {
                 entry.tensor, entry.layer
             )));
         }
-        let (tensor, raw) = self.weights.tensor(&native_name)?;
+        let (tensor, raw) = self
+            .weights
+            .tensor(&native_name)
+            .map_err(|_| bad(format!("Inkling cassette tensor {native_name} not loaded")))?;
         if tensor.planes == 0 || !raw.len().is_multiple_of(tensor.planes) {
             return Err(bad(format!(
                 "Inkling cassette tensor {native_name} has invalid expert layout"

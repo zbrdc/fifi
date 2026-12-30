@@ -918,8 +918,8 @@ impl ResidentExperts {
         let raw = match bank {
             Bank::Original(buf) => buf,
             Bank::Converted(_) => {
-                return Err(bad(
-                    "Inkling cassette does not support converted NVFP4 resident banks",
+                return Err(EngError::BadRequest(
+                    "Inkling cassette does not support converted NVFP4 resident banks".into(),
                 ));
             }
         };
@@ -932,25 +932,27 @@ impl ResidentExperts {
         } else if n > 0 && raw.bytes().is_multiple_of(n) {
             raw.bytes() / n
         } else {
-            return Err(bad(
-                "Inkling cassette bank size is not divisible by expert count",
+            return Err(EngError::BadRequest(
+                "Inkling cassette bank size is not divisible by expert count".into(),
             ));
         };
         if slice_len != stride {
-            return Err(bad(format!(
+            return Err(EngError::BadRequest(format!(
                 "Inkling cassette slice length {slice_len} does not match bank stride {stride}"
             )));
         }
         let slot = self.slot_of(id)?;
         let offset = slot
             .checked_mul(stride)
-            .ok_or_else(|| bad("Inkling cassette bank offset overflow"))?;
+            .ok_or_else(|| EngError::BadRequest("Inkling cassette bank offset overflow".into()))?;
         if offset
             .checked_add(stride)
-            .ok_or_else(|| bad("Inkling cassette bank offset overflow"))?
+            .ok_or_else(|| EngError::BadRequest("Inkling cassette bank offset overflow".into()))?
             > raw.bytes()
         {
-            return Err(bad("Inkling cassette offset exceeds resident bank bounds"));
+            return Err(EngError::BadRequest(
+                "Inkling cassette offset exceeds resident bank bounds".into(),
+            ));
         }
         Ok(Some((raw, offset)))
     }
