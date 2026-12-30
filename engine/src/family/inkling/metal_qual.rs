@@ -1719,7 +1719,7 @@ mod batched_decode_parity {
     use crate::EngError;
     use crate::family::inkling::inkling2::{Attention, LayerVisit};
     use crate::family::inkling::metal::{MetalRelativePart, MetalSafetensorsProjection};
-    use crate::family::inkling::metal_decode::{InklingDecodeConfig, SCONV_PAST, VisitConvTails};
+    use crate::family::inkling::metal_decode::{InklingDecodeConfig, VisitConvTails};
     use crate::family::inkling::metal_prefill::MAX_BATCHED_DECODE_M;
     use crate::family::mapped_file::MappedFile;
     use crate::family::step::metal_qual::argmax_low_id;

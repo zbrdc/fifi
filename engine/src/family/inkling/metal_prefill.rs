@@ -629,18 +629,18 @@ impl PrefillVisitCtx<'_, '_> {
         Ok(())
     }
 
-    fn build_prep_call(
-        &self,
+    fn build_prep_call<'b>(
+        &'b self,
         visit: LayerVisit,
         (row, count): (usize, usize),
-        vconv: &VisitConvBufs,
+        vconv: &'b VisitConvBufs,
         pos_i32: i32,
         history: usize,
-    ) -> Result<RelativePrepCall<'_>, EngError> {
+    ) -> Result<RelativePrepCall<'b>, EngError> {
         let (rp, cfg, local) = (self.rp, self.cfg, visit.attention == Attention::Local);
         let attn = format!("model.llm.layers.{}.attn", visit.weight_layer);
         let tap = if local { "weight" } else { "static_w" };
-        let sl = |buf: &DeviceBuffer, w: usize| buf.range(row * w * 4, count * w * 4);
+        let sl = |buf: &'b DeviceBuffer, w: usize| buf.range(row * w * 4, count * w * 4);
         Ok(RelativePrepCall {
             q: sl(&rp.q_buf, rp.q_ch)?,
             relative: sl(&rp.rel_buf, rp.rel_len)?,

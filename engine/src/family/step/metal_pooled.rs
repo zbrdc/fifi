@@ -3702,7 +3702,7 @@ mod tests {
             4096,
         )
         .with_resource_ledger(Arc::clone(&ledger));
-        let mut host = SerialPartHost::new(serial, vec![0], 8, 1 << 30, ledger);
+        let host = SerialPartHost::new(serial, vec![0], 8, 1 << 30, ledger);
 
         assert!(!ExecutorOps::enforces_output_constraints(&host));
         assert!(!host.batched());

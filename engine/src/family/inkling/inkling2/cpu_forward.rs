@@ -1102,33 +1102,36 @@ impl CpuForward {
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    fn inkling_decode_config(
-        &self,
-    ) -> crate::family::inkling::metal_decode::InklingDecodeConfig<'_> {
-        let heads = self.heads(Attention::Global);
+    fn build_inkling_decode_config<'a>(
+        visits: &'a [LayerVisit],
+        spec: &TextSpec,
+        math: &TextMath,
+        hidden: usize,
+        heads: Heads,
+    ) -> crate::family::inkling::metal_decode::InklingDecodeConfig<'a> {
         crate::family::inkling::metal_decode::InklingDecodeConfig {
-            visits: &self.visits,
-            core_start: self.spec.core.core_start,
-            core_end: self.spec.core.core_end,
-            num_passes: self.spec.core.num_passes,
-            n_layers_per_attn_res_block: self.spec.n_layers_per_attn_res_block,
-            hidden: self.hidden(),
-            gate_rank: self.spec.core.gate_rank as usize,
+            visits,
+            core_start: spec.core.core_start,
+            core_end: spec.core.core_end,
+            num_passes: spec.core.num_passes,
+            n_layers_per_attn_res_block: spec.n_layers_per_attn_res_block,
+            hidden,
+            gate_rank: spec.core.gate_rank as usize,
             q_heads: heads.query,
             kv_heads: heads.kv,
-            d_rel: self.math.d_rel,
-            rel_extent: self.math.rel_extent,
-            n_routed_experts: self.spec.n_routed_experts as usize,
-            top_k: self.spec.num_experts_per_tok as usize,
-            vocab: self.spec.unpadded_vocab_size as usize,
-            rms_norm_eps: self.math.rms_norm_eps,
-            qk_l2_clip: self.math.qk_l2_clip_threshold,
-            rel_l2_clip: self.math.rel_l2_clip_threshold,
-            log_floor: self.math.log_scaling_n_floor as u32,
-            log_alpha: self.math.log_scaling_alpha,
-            mlp_caps: [self.math.mlp_gate_softcap, self.math.mlp_up_softcap],
-            route_scale: self.math.route_scale,
-            final_logit_softcap: self.math.final_logit_softcapping,
+            d_rel: math.d_rel,
+            rel_extent: math.rel_extent,
+            n_routed_experts: spec.n_routed_experts as usize,
+            top_k: spec.num_experts_per_tok as usize,
+            vocab: spec.unpadded_vocab_size as usize,
+            rms_norm_eps: math.rms_norm_eps,
+            qk_l2_clip: math.qk_l2_clip_threshold,
+            rel_l2_clip: math.rel_l2_clip_threshold,
+            log_floor: math.log_scaling_n_floor as u32,
+            log_alpha: math.log_scaling_alpha,
+            mlp_caps: [math.mlp_gate_softcap, math.mlp_up_softcap],
+            route_scale: math.route_scale,
+            final_logit_softcap: math.final_logit_softcapping,
         }
     }
 
@@ -1196,7 +1199,14 @@ impl CpuForward {
                 })
             })
             .collect();
-        let cfg = self.inkling_decode_config();
+        let heads = self.heads(Attention::Global);
+        let cfg = Self::build_inkling_decode_config(
+            &self.visits,
+            &self.spec,
+            &self.math,
+            self.hidden(),
+            heads,
+        );
         let weights = &self.weights;
         metal.decode_parts_resident(
             meta,
@@ -1240,7 +1250,14 @@ impl CpuForward {
                 mlp: &t[3],
             })
             .collect();
-        let cfg = self.inkling_decode_config();
+        let heads = self.heads(Attention::Global);
+        let cfg = Self::build_inkling_decode_config(
+            &self.visits,
+            &self.spec,
+            &self.math,
+            self.hidden(),
+            heads,
+        );
         let weights = &self.weights;
         let Some(logits) = metal.decode_token_resident(
             meta,
@@ -1292,7 +1309,14 @@ impl CpuForward {
                 mlp: &t[3],
             })
             .collect();
-        let cfg = self.inkling_decode_config();
+        let heads = self.heads(Attention::Global);
+        let cfg = Self::build_inkling_decode_config(
+            &self.visits,
+            &self.spec,
+            &self.math,
+            self.hidden(),
+            heads,
+        );
         self.window = None;
         self.failed = true;
         let weights = &self.weights;
