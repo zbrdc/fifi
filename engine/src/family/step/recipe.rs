@@ -62,6 +62,7 @@ pub(crate) struct ForwardSteerConfig {
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 impl ForwardSteerConfig {
+    #[cfg(test)]
     pub(crate) fn fixed(tensors: Vec<Option<String>>, scale: f32) -> Self {
         Self {
             tensors,
