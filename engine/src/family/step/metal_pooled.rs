@@ -556,7 +556,13 @@ impl TokenStepper for MetalPartHost {
         &mut self,
         op: &super::cassette::CassetteSelectOp,
     ) -> super::cassette::CassetteApplyOutcome {
-        self.serial.step_mut().apply_cassette_op(op)
+        let outcome = self.serial.step_mut().apply_cassette_op(op);
+        if outcome.invalidated
+            && let Some(reuse) = self.reuse.as_mut()
+        {
+            reuse.on_cassette_swap(outcome.active_after);
+        }
+        outcome
     }
 }
 

@@ -139,7 +139,7 @@ pub(crate) struct CassetteApplyOutcome {
         not(any(
             feature = "server",
             feature = "native-cuda",
-            feature = "native-metal",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
             test
         )),
         allow(dead_code)
@@ -162,7 +162,11 @@ pub(crate) fn unsupported_outcome() -> CassetteApplyOutcome {
 /// Cross-layer step-boundary cassette selection request sent from HTTP handlers to the worker.
 #[derive(Clone)]
 #[cfg_attr(
-    not(any(feature = "native-cuda", feature = "native-metal", test)),
+    not(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        test
+    )),
     allow(dead_code)
 )]
 pub(crate) struct CassetteSelectOp {
@@ -174,7 +178,11 @@ impl CassetteSelectOp {
     /// Locks the shared [`CassetteRegistry`] and applies `target_id` through `backend`.
     /// Reports cache and graph invalidation for every weight change, including `Err` results.
     #[cfg_attr(
-        not(any(feature = "native-cuda", feature = "native-metal", test)),
+        not(any(
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+            test
+        )),
         allow(dead_code)
     )]
     pub(crate) fn execute_outcome<B: CassetteBackend>(

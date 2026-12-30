@@ -2388,7 +2388,29 @@ impl MetalStepRunner {
             return super::cassette::unsupported_outcome();
         };
         let expert_count = moe_dims.experts;
-        let working_set = self.ctx.recommended_max_working_set_size().unwrap_or(0) as u64;
+        let err_outcome = |err: EngError| {
+            let (active_after, generation_after) = op
+                .registry
+                .lock()
+                .map(|r| (r.active_id().is_some() || r.is_dirty(), r.generation()))
+                .unwrap_or((false, 0));
+            super::cassette::CassetteApplyOutcome {
+                result: Err(err),
+                invalidated: false,
+                active_after,
+                generation_after,
+            }
+        };
+        let Some(weights) = Rc::get_mut(&mut self.weights) else {
+            return err_outcome(EngError::BadRequest(
+                "cassette switching is unavailable while a speculative draft head shares Metal weights"
+                    .to_owned(),
+            ));
+        };
+        let working_set = match self.ctx.recommended_max_working_set_size() {
+            Ok(bytes) => bytes as u64,
+            Err(err) => return err_outcome(err),
+        };
         let copy_budget = if working_set == 0 {
             u64::MAX
         } else {
@@ -2397,39 +2419,13 @@ impl MetalStepRunner {
                 .saturating_sub(margin)
                 .saturating_sub(self.ctx.live_bytes() as u64)
         };
-        let Some(weights) = Rc::get_mut(&mut self.weights) else {
-            let (active_after, generation_after) = op
-                .registry
-                .lock()
-                .map(|r| (r.active_id().is_some() || r.is_dirty(), r.generation()))
-                .unwrap_or((false, 0));
-            return super::cassette::CassetteApplyOutcome {
-                result: Err(EngError::BadRequest(
-                    "cassette switching is unavailable while a speculative draft head shares Metal weights"
-                        .to_owned(),
-                )),
-                invalidated: false,
-                active_after,
-                generation_after,
-            };
-        };
         let target = super::cassette::CassetteTargetMetadata {
             arch: weights.header_arch().map(str::to_owned),
             expert_count: Some(expert_count),
             source_file_size: weights.single_shard_file_size(),
         };
         if let Err(err) = self.frame.drain() {
-            let (active_after, generation_after) = op
-                .registry
-                .lock()
-                .map(|r| (r.active_id().is_some() || r.is_dirty(), r.generation()))
-                .unwrap_or((false, 0));
-            return super::cassette::CassetteApplyOutcome {
-                result: Err(err),
-                invalidated: false,
-                active_after,
-                generation_after,
-            };
+            return err_outcome(err);
         }
         crate::kernels::metal::execute_metal_cassette_op(
             &self.ctx,
@@ -10342,7 +10338,7 @@ pub(super) mod tests {
         for slot in 0..experts {
             let orig = &orig_all[slot * slot_len..(slot + 1) * slot_len];
             let mut patched = orig.to_vec();
-            for blk in patched.chunks_exact_mut(22) {
+            for blk in patched.as_chunks_mut::<22>().0 {
                 for b in &mut blk[6..22] {
                     *b ^= 0xff;
                 }
@@ -10376,7 +10372,10 @@ pub(super) mod tests {
         };
         let bundle = cassette::CassetteBundle::from_parts(manifest, payload).expect("bundle");
         let reg = Arc::new(Mutex::new(cassette::CassetteRegistry::default()));
-        reg.lock().unwrap().register("c1", bundle).expect("register");
+        reg.lock()
+            .unwrap()
+            .register("c1", bundle)
+            .expect("register");
 
         let select = cassette::CassetteSelectOp {
             registry: Arc::clone(&reg),

@@ -3344,10 +3344,7 @@ impl HostSnapshotReuse {
 
     /// Clears warm prefix snapshots and updates disk-tier cassette state after a weight swap.
     #[cfg_attr(
-        not(any(
-            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
-            test
-        )),
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
         allow(dead_code, reason = "called by MetalPartHost::apply_cassette on macOS")
     )]
     pub(crate) fn on_cassette_swap(&mut self, active_after: bool) {
