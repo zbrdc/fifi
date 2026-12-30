@@ -1265,9 +1265,9 @@ mod tests {
     use crate::family::step::layout::KV_INT8_G32;
     use crate::family::step::metal_runner::tests::{
         open_synthetic_gated_sparse_runner, open_synthetic_gated_sparse_runner_with_ngram_layer,
-        open_synthetic_mixed_latent_runner, write_synthetic_mellum_gguf_with_arch_and_ctx,
-        write_synthetic_mixed_latent_gguf, write_synthetic_muse_gguf_with_ctx,
-        write_synthetic_qwen35moe_gguf_with_ctx,
+        open_synthetic_mixed_latent_runner, write_synthetic_flint_gguf_with_ctx,
+        write_synthetic_mellum_gguf_with_arch_and_ctx, write_synthetic_mixed_latent_gguf,
+        write_synthetic_muse_gguf_with_ctx, write_synthetic_qwen35moe_gguf_with_ctx,
     };
     use crate::tokenizer::{IncrementalDecoder, Tokenizer};
 
@@ -4572,20 +4572,30 @@ mod tests {
         tok: &Tokenizer,
         layer: usize,
     ) {
-        let (_, expected_steps) = collect_solo_three(
-            || {
-                open_synthetic_gated_sparse_runner_with_ngram_layer(
-                    model,
-                    ctx,
-                    4,
-                    false,
-                    Some(layer),
-                )
-                .0
-            },
-            prompts,
-            3,
-        );
+        let mut solo_by_step: [Vec<Vec<f32>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut expected_steps = [[0u32; 3]; 3];
+        for (slot, prompt) in prompts.iter().enumerate() {
+            let (mut r, _) = open_synthetic_gated_sparse_runner_with_ngram_layer(
+                model,
+                ctx,
+                4,
+                false,
+                Some(layer),
+            );
+            r.feed_tokens(&prompt[..prompt.len() - 1], 0)
+                .expect("solo feed");
+            let mut t = *prompt.last().expect("prompt last");
+            for (step_i, (step_logits, exp_row)) in
+                solo_by_step.iter_mut().zip(&mut expected_steps).enumerate()
+            {
+                let logits = r
+                    .decode_logits(t, prompt.len() - 1 + step_i)
+                    .expect("solo logits");
+                t = argmax(&logits);
+                exp_row[slot] = t;
+                step_logits.push(logits);
+            }
+        }
         let (runner, _) =
             open_synthetic_gated_sparse_runner_with_ngram_layer(model, ctx, 4, false, Some(layer));
         let mut host = wrap_runner(runner, ctx).with_batched_window(true);
@@ -4596,28 +4606,9 @@ mod tests {
             *prompts[2].last().expect("p2 last"),
         ];
         let mut worst = 0.0f32;
-        for (step_i, expected_row) in expected_steps.iter().enumerate() {
-            let mut solo_rows = Vec::with_capacity(3);
-            for (slot, prompt) in prompts.iter().enumerate() {
-                let (mut r, _) = open_synthetic_gated_sparse_runner_with_ngram_layer(
-                    model,
-                    ctx,
-                    4,
-                    false,
-                    Some(layer),
-                );
-                r.feed_tokens(&prompt[..prompt.len() - 1], 0)
-                    .expect("solo feed");
-                let mut t = *prompt.last().expect("prompt last");
-                let mut logits = Vec::new();
-                for (s, step_row) in expected_steps.iter().enumerate().take(step_i + 1) {
-                    logits = r
-                        .decode_logits(t, prompt.len() - 1 + s)
-                        .expect("solo logits");
-                    t = step_row[slot];
-                }
-                solo_rows.push(logits);
-            }
+        for (step_i, (solo_rows, expected_row)) in
+            solo_by_step.iter().zip(&expected_steps).enumerate()
+        {
             let fed_before = [p0.fed, p1.fed, p2.fed];
             let states = [&p0.state, &p1.state, &p2.state];
             let mut ngs = [
@@ -4637,17 +4628,19 @@ mod tests {
                     1,
                 )
                 .expect("boundary layer tile_cap=1");
-            for (row_idx, (g, w)) in got.iter().zip(&solo_rows).enumerate() {
+            assert_logits_close(
+                &format!("gated_ngram_layer{layer}_step{step_i}"),
+                &got,
+                solo_rows,
+                1e-4,
+            );
+            for (row_idx, (g, w)) in got.iter().zip(solo_rows).enumerate() {
                 let max_abs = g
                     .iter()
                     .zip(w)
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
                 worst = worst.max(max_abs);
-                assert!(
-                    max_abs <= 1e-4,
-                    "layer={layer} step={step_i} row={row_idx}: {max_abs:.6e}"
-                );
                 assert_eq!(argmax(g), expected_row[row_idx]);
                 next_toks[row_idx] = expected_row[row_idx];
             }
@@ -4768,5 +4761,185 @@ mod tests {
         assert!(p0.failed && plain_host.serial.step().is_failed() && mismatch_ng.is_some());
         plain_host.sync_for_reclaim().expect("plain sync");
         drop((p0, p1, mismatch_ng, plain_host, ng_host));
+    }
+
+    fn verify_flint_batched_arm(
+        model: &std::path::Path,
+        no_sinks_model: &std::path::Path,
+        ctx: usize,
+        prompts: &[Vec<u32>; 3],
+        tok: &Tokenizer,
+        fmt_label: &str,
+        fmt: KvFormat,
+    ) {
+        let tokens = [
+            *prompts[0].last().expect("p0 last"),
+            *prompts[1].last().expect("p1 last"),
+            *prompts[2].last().expect("p2 last"),
+        ];
+        let (solo_logits, expected_steps) = collect_solo_three(
+            || {
+                MetalStepRunner::open_gguf_flint_with_kv_format(model, ctx, 4, fmt)
+                    .expect("open flint solo")
+            },
+            prompts,
+            3,
+        );
+        let mut untiled: Option<Vec<Vec<f32>>> = None;
+        for cap in [3usize, 2, 1] {
+            let mut host = wrap_runner(
+                MetalStepRunner::open_gguf_flint_with_kv_format(model, ctx, 4, fmt)
+                    .expect("open flint tile"),
+                ctx,
+            )
+            .with_batched_window(true);
+            let [p0, p1, p2] = prefill_three_parts(&mut host, prompts);
+            let fed_before = [p0.fed, p1.fed, p2.fed];
+            let states = [&p0.state, &p1.state, &p2.state];
+            let got = host
+                .serial
+                .step_mut()
+                .runner_mut()
+                .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, None, cap)
+                .expect("flint tiled step_window_logits");
+            assert_logits_close(
+                &format!("flint_{fmt_label}_tile{cap}_vs_solo"),
+                &got,
+                &solo_logits,
+                1e-3,
+            );
+            let worst = got
+                .iter()
+                .zip(&solo_logits)
+                .flat_map(|(g, w)| g.iter().zip(w).map(|(a, b)| (a - b).abs()))
+                .fold(0.0f32, f32::max);
+            eprintln!("METAL_FLINT_SINKS fmt={fmt_label} cap={cap} max_abs={worst:.6e}");
+            if let Some(ref base) = untiled {
+                assert_logits_close(
+                    &format!("flint_{fmt_label}_tile{cap}_vs_tile3"),
+                    &got,
+                    base,
+                    1e-5,
+                );
+            } else {
+                untiled = Some(got);
+            }
+            host.sync_for_reclaim().expect("flint tile sync");
+            drop((p0, p1, p2, host));
+        }
+
+        // Verify learned attn_sinks actively affect attention logits vs omitted sinks.
+        let with_sinks = untiled.expect("cap=3 flint logits");
+        let mut ns_host = wrap_runner(
+            MetalStepRunner::open_gguf_flint_with_kv_format(no_sinks_model, ctx, 4, fmt)
+                .expect("open flint no-sinks"),
+            ctx,
+        )
+        .with_batched_window(true);
+        let [np0, np1, np2] = prefill_three_parts(&mut ns_host, prompts);
+        let ns_fed = [np0.fed, np1.fed, np2.fed];
+        let ns_states = [&np0.state, &np1.state, &np2.state];
+        let without_sinks = ns_host
+            .serial
+            .step_mut()
+            .runner_mut()
+            .step_window_logits(&ns_states, &ns_fed, &tokens, None)
+            .expect("flint no-sinks step_window_logits");
+        let sink_delta = with_sinks
+            .iter()
+            .zip(&without_sinks)
+            .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()))
+            .fold(0.0f32, f32::max);
+        eprintln!("METAL_FLINT_SINKS_SENSITIVITY fmt={fmt_label} max_abs_delta={sink_delta:.6e}");
+        assert!(
+            sink_delta > 1e-3,
+            "flint_{fmt_label}: attn_sinks had negligible effect ({sink_delta:.6e})"
+        );
+        ns_host.sync_for_reclaim().expect("flint no-sinks sync");
+        drop((np0, np1, np2, ns_host));
+
+        // Verify PooledSessions::decode_window parity for both batched=false and batched=true.
+        for batched in [false, true] {
+            let mode_host = wrap_runner(
+                MetalStepRunner::open_gguf_flint_with_kv_format(model, ctx, 4, fmt)
+                    .expect("open flint pooled"),
+                ctx,
+            )
+            .with_batched_window(batched);
+            assert_eq!(mode_host.batched(), batched);
+            let (mut pooled, mut s0) =
+                open_metal_pooled_sessions(mode_host, 3, false).expect("open flint pooled 3");
+            let mut s1 = pooled.new_session().expect("s1");
+            let mut s2 = pooled.new_session().expect("s2");
+            let mut sessions = [&mut s0, &mut s1, &mut s2];
+            for (s, prompt) in sessions.iter_mut().zip(prompts) {
+                pooled.reset(s).expect("reset");
+                pooled.prefill(s, prompt).expect("prefill");
+            }
+            let mut g0 =
+                GenerationState::non_sampling(IncrementalDecoder::new(tok)).with_max_tokens(3);
+            let mut g1 =
+                GenerationState::non_sampling(IncrementalDecoder::new(tok)).with_max_tokens(3);
+            let mut g2 =
+                GenerationState::non_sampling(IncrementalDecoder::new(tok)).with_max_tokens(3);
+            for (step_i, expected_row) in expected_steps.iter().enumerate() {
+                let mut gens = [&mut g0, &mut g1, &mut g2];
+                let out = pooled
+                    .decode_window(&mut sessions, &mut gens)
+                    .expect("flint decode_window");
+                assert_eq!(out.len(), 3);
+                for (row_idx, (row, &expected_tok)) in out.into_iter().zip(expected_row).enumerate()
+                {
+                    assert_eq!(
+                        row.expect("flint window row ok").tokens,
+                        vec![expected_tok],
+                        "flint_{fmt_label} batched={batched} step={step_i} row={row_idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_batched_window_flint_sinks_swa_and_sigmoid_moe() {
+        let ctx = 3 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("flint-sinks.gguf");
+        let no_sinks_model = dir.path().join("flint-no-sinks.gguf");
+        write_synthetic_flint_gguf_with_ctx(&model, ctx as u32, Some([3.0, -1.5]));
+        write_synthetic_flint_gguf_with_ctx(&no_sinks_model, ctx as u32, None);
+        let tok = test_tokenizer(32);
+        // Distinct fed_before positions (26, 30, 34 -> residues 2, 6, 10) past ring 8 + 16 = 24.
+        let prompts: [Vec<u32>; 3] = [
+            (0..27).map(|i| ((i * 5 + 1) % 30) as u32).collect(),
+            (0..31).map(|i| ((i * 7 + 3) % 30) as u32).collect(),
+            (0..35).map(|i| ((i * 11 + 2) % 30) as u32).collect(),
+        ];
+        for (fmt_label, fmt) in [("f16", KvFormat::F16), ("int8_g32", KV_INT8_G32)] {
+            verify_flint_batched_arm(&model, &no_sinks_model, ctx, &prompts, &tok, fmt_label, fmt);
+        }
+
+        // Fail-closed checks: default-off host refuses step_parts_logits; max_chunk=1 disables window.
+        let mut disabled_host = wrap_runner(
+            MetalStepRunner::open_gguf_flint_with_kv_format(&model, ctx, 4, KvFormat::F16)
+                .expect("open flint disabled"),
+            ctx,
+        );
+        assert!(!disabled_host.batched());
+        let [mut p0, mut p1, p2] = prefill_three_parts(&mut disabled_host, &prompts);
+        let disabled_err = disabled_host
+            .step_parts_logits(
+                &mut [&mut p0, &mut p1],
+                &[*prompts[0].last().unwrap(), *prompts[1].last().unwrap()],
+            )
+            .expect_err("batched_window=false must refuse step_parts_logits");
+        assert!(matches!(disabled_err, EngError::BadRequest(_)));
+        disabled_host.sync_for_reclaim().expect("disabled sync");
+        drop((p0, p1, p2, disabled_host));
+
+        let one_runner =
+            MetalStepRunner::open_gguf_flint_with_kv_format(&model, ctx, 1, KvFormat::F16)
+                .expect("open flint chunk=1");
+        assert!(!one_runner.supports_batched_window());
     }
 }

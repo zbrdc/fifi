@@ -5409,6 +5409,21 @@ impl MetalStepRunner {
             crate::family::muse_glimmer::metal_serve::hybrid_spec_from_mapped,
         )
     }
+
+    pub(super) fn open_gguf_flint_with_kv_format(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        kv_format: KvFormat,
+    ) -> Result<Self, EngError> {
+        Self::open_gguf_hybrid_with_kv_format(
+            path,
+            cache_rows,
+            max_chunk,
+            kv_format,
+            crate::family::flint::metal_serve::hybrid_spec_from_mapped,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -5486,6 +5501,16 @@ pub(super) mod tests {
         buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
         for s in vals {
             write_gguf_str(buf, s);
+        }
+    }
+
+    fn write_kv_bool_array(buf: &mut Vec<u8>, k: &str, vals: &[bool]) {
+        write_gguf_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &b in vals {
+            buf.push(u8::from(b));
         }
     }
 
@@ -7405,6 +7430,231 @@ pub(super) mod tests {
                 .expect("write page pad");
         }
         file.flush().expect("flush synthetic Muse gguf");
+    }
+
+    pub(crate) fn write_synthetic_flint_gguf_with_ctx(
+        path: &Path,
+        ctx_len: u32,
+        sinks: Option<[f32; 2]>,
+    ) {
+        let (hidden, dense_ff, expert_ff, shared_ff) = (128usize, 256usize, 256usize, 256usize);
+        let (vocab, head_dim, hq, hkv) = (32usize, 128usize, 2usize, 1usize);
+        let (experts, used) = (4usize, 2usize);
+
+        struct Tensor {
+            name: String,
+            dims: Vec<u64>,
+            ggml_type: u32,
+            data: Vec<u8>,
+        }
+        let tensors = std::cell::RefCell::new(Vec::new());
+        let add_f32 = |name: String, dims: Vec<u64>, vals: &[f32]| {
+            tensors.borrow_mut().push(Tensor {
+                name,
+                dims,
+                ggml_type: 0,
+                data: f32_bytes(vals),
+            });
+        };
+        let add_q8 = |name: String, dims: Vec<u64>, seed: u64| {
+            let cols = dims[0] as usize;
+            let rows: usize = dims[1..].iter().map(|&d| d as usize).product();
+            tensors.borrow_mut().push(Tensor {
+                name,
+                dims,
+                ggml_type: 8,
+                data: make_quant_bytes(MetalQuantType::Q80, rows, cols, seed),
+            });
+        };
+
+        add_q8(
+            "token_embd.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            11,
+        );
+        add_q8(
+            "output.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            12,
+        );
+        let ones_h = vec![1.0f32; hidden];
+        let qk_norm: Vec<f32> = (0..head_dim).map(|i| 0.9 + (i % 5) as f32 * 0.03).collect();
+        add_f32("output_norm.weight".into(), vec![hidden as u64], &ones_h);
+
+        for idx in 0..2usize {
+            let stem = format!("blk.{idx}");
+            let base = 100 + idx as u64 * 20;
+            add_f32(
+                format!("{stem}.attn_norm.weight"),
+                vec![hidden as u64],
+                &ones_h,
+            );
+            add_f32(
+                format!("{stem}.ffn_norm.weight"),
+                vec![hidden as u64],
+                &ones_h,
+            );
+            add_q8(
+                format!("{stem}.attn_q.weight"),
+                vec![hidden as u64, (hq * head_dim) as u64],
+                base + 1,
+            );
+            add_q8(
+                format!("{stem}.attn_k.weight"),
+                vec![hidden as u64, (hkv * head_dim) as u64],
+                base + 2,
+            );
+            add_q8(
+                format!("{stem}.attn_v.weight"),
+                vec![hidden as u64, (hkv * head_dim) as u64],
+                base + 3,
+            );
+            add_q8(
+                format!("{stem}.attn_output.weight"),
+                vec![(hq * head_dim) as u64, hidden as u64],
+                base + 4,
+            );
+            add_f32(
+                format!("{stem}.attn_q_norm.weight"),
+                vec![head_dim as u64],
+                &qk_norm,
+            );
+            add_f32(
+                format!("{stem}.attn_k_norm.weight"),
+                vec![head_dim as u64],
+                &qk_norm,
+            );
+            if let Some(sink_vals) = sinks {
+                let vals = [
+                    sink_vals[0] + idx as f32 * 0.5,
+                    sink_vals[1] - idx as f32 * 0.25,
+                ];
+                add_f32(format!("{stem}.attn_sinks.weight"), vec![hq as u64], &vals);
+            }
+        }
+
+        // blk.0: Forward::Dense SwiGLU FFN.
+        add_q8(
+            "blk.0.ffn_gate.weight".into(),
+            vec![hidden as u64, dense_ff as u64],
+            201,
+        );
+        add_q8(
+            "blk.0.ffn_up.weight".into(),
+            vec![hidden as u64, dense_ff as u64],
+            202,
+        );
+        add_q8(
+            "blk.0.ffn_down.weight".into(),
+            vec![dense_ff as u64, hidden as u64],
+            203,
+        );
+
+        // blk.1: Forward::Routed unbiased normalized Sigmoid MoE + ungated shared expert.
+        let router_w: Vec<f32> = (0..experts * hidden)
+            .map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        add_f32(
+            "blk.1.ffn_gate_inp.weight".into(),
+            vec![hidden as u64, experts as u64],
+            &router_w,
+        );
+        for (off, tail) in ["gate", "up", "down"].into_iter().enumerate() {
+            let dims = if tail == "down" {
+                (
+                    vec![expert_ff as u64, hidden as u64, experts as u64],
+                    vec![shared_ff as u64, hidden as u64],
+                )
+            } else {
+                (
+                    vec![hidden as u64, expert_ff as u64, experts as u64],
+                    vec![hidden as u64, shared_ff as u64],
+                )
+            };
+            add_q8(
+                format!("blk.1.ffn_{tail}_exps.weight"),
+                dims.0,
+                301 + off as u64,
+            );
+            add_q8(
+                format!("blk.1.ffn_{tail}_shexp.weight"),
+                dims.1,
+                311 + off as u64,
+            );
+        }
+
+        let mut kv = Vec::new();
+        write_kv_str(&mut kv, "general.architecture", "flint");
+        write_kv_u32(&mut kv, "flint.block_count", 2);
+        write_kv_u32(&mut kv, "flint.context_length", ctx_len);
+        write_kv_u32(&mut kv, "flint.embedding_length", hidden as u32);
+        write_kv_u32(&mut kv, "flint.feed_forward_length", dense_ff as u32);
+        write_kv_u32(&mut kv, "flint.leading_dense_block_count", 1);
+        write_kv_u32(&mut kv, "flint.attention.head_count", hq as u32);
+        write_kv_u32(&mut kv, "flint.attention.head_count_kv", hkv as u32);
+        write_kv_u32(&mut kv, "flint.attention.key_length", head_dim as u32);
+        write_kv_u32(&mut kv, "flint.attention.value_length", head_dim as u32);
+        write_kv_f32(&mut kv, "flint.attention.layer_norm_rms_epsilon", 1e-6);
+        write_kv_u32(&mut kv, "flint.attention.sliding_window", 8);
+        write_kv_f32(&mut kv, "flint.rope.freq_base", 10_000.0);
+        write_kv_u32(&mut kv, "flint.expert_count", experts as u32);
+        write_kv_u32(&mut kv, "flint.expert_used_count", used as u32);
+        write_kv_u32(
+            &mut kv,
+            "flint.expert_feed_forward_length",
+            expert_ff as u32,
+        );
+        write_kv_u32(
+            &mut kv,
+            "flint.expert_shared_feed_forward_length",
+            shared_ff as u32,
+        );
+        write_kv_u32(&mut kv, "flint.expert_gating_func", 2);
+        write_kv_u32(&mut kv, "flint.expert_weights_norm", 1);
+        write_kv_bool_array(
+            &mut kv,
+            "flint.attention.sliding_window_pattern",
+            &[false, true],
+        );
+        write_kv_bool_array(&mut kv, "flint.attention.rope_pattern", &[false, true]);
+        let tokens: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+        write_kv_str_array(&mut kv, "tokenizer.ggml.tokens", &tokens);
+        let nkv = 22usize;
+
+        let tensors = tensors.into_inner();
+        let mut header = Vec::new();
+        header.extend_from_slice(b"GGUF");
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(nkv as u64).to_le_bytes());
+        header.extend_from_slice(&kv);
+        let mut data_off = 0u64;
+        for t in &tensors {
+            write_gguf_str(&mut header, &t.name);
+            header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+            for &d in &t.dims {
+                header.extend_from_slice(&d.to_le_bytes());
+            }
+            header.extend_from_slice(&t.ggml_type.to_le_bytes());
+            header.extend_from_slice(&data_off.to_le_bytes());
+            data_off += (t.data.len() as u64).next_multiple_of(32);
+        }
+        header.resize(header.len().next_multiple_of(32), 0);
+        let mut file = std::fs::File::create(path).expect("create synthetic Flint gguf");
+        file.write_all(&header).expect("write header");
+        for t in &tensors {
+            file.write_all(&t.data).expect("write tensor");
+            let pad = t.data.len().next_multiple_of(32) - t.data.len();
+            if pad > 0 {
+                file.write_all(&vec![0u8; pad]).expect("write pad");
+            }
+        }
+        let cur_len = header.len() + data_off as usize;
+        if cur_len < 131_072 {
+            file.write_all(&vec![0u8; 131_072 - cur_len])
+                .expect("write page pad");
+        }
+        file.flush().expect("flush synthetic Flint gguf");
     }
 
     #[test]

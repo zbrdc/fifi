@@ -150,7 +150,7 @@ pub(crate) fn start_flint_entry(
 }
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-fn hybrid_spec_from_mapped(
+pub(crate) fn hybrid_spec_from_mapped(
     header: &crate::weights::GgufHeader,
     file_bytes: &[u8],
     row_splits: usize,
