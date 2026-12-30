@@ -238,6 +238,33 @@ pub(crate) fn mamba_ssd_env_enabled() -> bool {
     })
 }
 
+/// Returns the byte size of the zero-initialized Mamba-2 scan scratch buffer `[prefill_rows, inner]`.
+#[cfg(any(feature = "native-cuda", test))]
+pub(crate) fn scan_scratch_bytes(
+    family: &str,
+    d: MambaDims,
+    prefill_rows: usize,
+) -> Result<usize, crate::EngError> {
+    prefill_rows
+        .checked_mul(d.inner_size())
+        .and_then(|elems| elems.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| crate::EngError::MemoryPlan(format!("{family}: mamba_scan size overflow")))
+}
+
+/// Allocates and device-zeroes the Mamba-2 scan scratch buffer `[prefill_rows, inner]` without
+/// staging host zero vectors.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn open_scan_scratch(
+    ctx: &crate::kernels::cuda::CudaContext,
+    family: &str,
+    mamba_dims: Option<MambaDims>,
+    prefill_rows: usize,
+) -> Result<Option<DeviceBuffer>, EngError> {
+    mamba_dims
+        .map(|d| ctx.allocate_zeroed(scan_scratch_bytes(family, d, prefill_rows)?))
+        .transpose()
+}
+
 /// Allocates the bounded device-only TF32 SSD scratch buffer (`s_scratch || g_scratch`) for a
 /// device (`sm_80+`), a geometry (`head_dim == 64`, `state_size` in `{128, 256}`,
 /// `num_heads <= 65535`), a chunk size (`prefill_rows >= 64`), and a `FIFI_CUDA_MAMBA_SSD` setting
@@ -3098,5 +3125,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             ref_ssm_end.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn scan_scratch_bytes_checks_product_and_overflow() {
+        let dims = MambaDims {
+            num_heads: 4,
+            head_dim: 64,
+            state_size: 16,
+            n_groups: 2,
+            conv_kernel: 4,
+            eps: 1e-5,
+            time_step_min: 0.0,
+        };
+        assert_eq!(scan_scratch_bytes("test", dims, 8).unwrap(), 8 * 256 * 4);
+        assert_eq!(scan_scratch_bytes("test", dims, 0).unwrap(), 0);
+        assert!(matches!(
+            scan_scratch_bytes("test", dims, usize::MAX),
+            Err(crate::EngError::MemoryPlan(msg)) if msg.contains("mamba_scan size overflow")
+        ));
     }
 }

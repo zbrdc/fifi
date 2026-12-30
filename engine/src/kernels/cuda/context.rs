@@ -1294,10 +1294,6 @@ impl CudaContext {
         let packed_table: Vec<u64> = packed_raws.iter().map(|raw| raw.address()).collect();
         let scale_table: Vec<u64> = scale_raws.iter().map(|raw| raw.address()).collect();
         let mut y = host_floats(n * shape[0])?;
-        let _dispatch = self.enter()?;
-        let packed_table_device = self.upload(&Self::table_bytes(&packed_table))?;
-        let scale_table_device = self.upload(&Self::table_bytes(&scale_table))?;
-        let scales_device = self.upload(&Self::scale_bytes(weight_scales))?;
         // shortcut: the shared workspace cannot grow to batch size without
         // freeing the old allocation (which latches terminal); a dedicated
         // buffer serves the batch. Layout: x, then xf at a 16-byte boundary,
@@ -1314,7 +1310,11 @@ impl CudaContext {
         let total = y_offset.checked_add(need.y).ok_or_else(|| {
             EngError::BadRequest("cuda NVFP4 batch: workspace extents overflow".to_owned())
         })?;
-        let batch_scratch = self.upload(&vec![0u8; total])?;
+        let batch_scratch = self.allocate_zeroed(total)?;
+        let _dispatch = self.enter()?;
+        let packed_table_device = self.upload(&Self::table_bytes(&packed_table))?;
+        let scale_table_device = self.upload(&Self::table_bytes(&scale_table))?;
+        let scales_device = self.upload(&Self::scale_bytes(weight_scales))?;
         let scratch_raw = self.owned(&batch_scratch)?;
         let batch_work = native::Work {
             device: scratch_raw,
@@ -1804,9 +1804,17 @@ impl CudaContext {
                 .try_borrow_mut()
                 .map_err(|_| workspace_in_use())?;
             if slot.is_none() {
-                let scratch =
-                    DeviceBuffer::allocate(&self.lease, shortlist::MASS_SCRATCH_BYTES + 4)?;
-                self.upload_at(&scratch, 0, &vec![0u8; shortlist::MASS_SCRATCH_BYTES + 4])?;
+                let bytes = shortlist::MASS_SCRATCH_BYTES + 4;
+                let scratch = DeviceBuffer::allocate(&self.lease, bytes)?;
+                let lane = self
+                    .row_score_lane
+                    .try_borrow()
+                    .map_err(|_| workspace_in_use())?;
+                let (stream, _) = lane.as_ref().expect("row_score_lane just ensured");
+                let zero_res = scratch.zero_at(stream, 0, bytes);
+                let sync_res = stream.synchronize();
+                zero_res?;
+                sync_res?;
                 *slot = Some((scratch, None));
             }
             if let Some(mask_bytes) = needed_mask_bytes {

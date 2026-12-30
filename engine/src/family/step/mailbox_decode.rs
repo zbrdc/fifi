@@ -199,19 +199,34 @@ impl MailboxDecode {
         }
         let mut ctrl_init = [0u8; CTRL_BYTES];
         ctrl_init[24..32].copy_from_slice(&(experts as u64).to_le_bytes());
+        let [
+            slot_ids,
+            weights,
+            log_out,
+            word,
+            dummy_mbox_req,
+            dummy_mbox_row,
+        ] = ctx.allocate_zeroed_array([
+            top_k * size_of::<i32>(),
+            top_k * size_of::<f32>(),
+            top_k * LOG_BYTES_PER_PICK,
+            4,
+            REQUEST_BYTES,
+            shape.hidden * size_of::<f32>(),
+        ])?;
 
         Ok(Some(Self {
             server,
             mailbox,
             slot_row_devs,
             last_seen_devs,
-            slot_ids: ctx.upload(&vec![0u8; top_k * size_of::<i32>()])?,
-            weights: ctx.upload(&vec![0u8; top_k * size_of::<f32>()])?,
-            log_out: ctx.upload(&vec![0u8; top_k * LOG_BYTES_PER_PICK])?,
+            slot_ids,
+            weights,
+            log_out,
             ctrl: ctx.upload(&ctrl_init)?,
-            word: ctx.upload(&[0u8; 4])?,
-            dummy_mbox_req: ctx.upload(&[0u8; REQUEST_BYTES])?,
-            dummy_mbox_row: ctx.upload(&vec![0u8; shape.hidden * size_of::<f32>()])?,
+            word,
+            dummy_mbox_req,
+            dummy_mbox_row,
             status_pinned: ctx.pinned_buf(MAILBOX_STATUS_PINNED_BYTES)?,
             read_event: ctx.host_sync_event()?,
             n_expert: experts,

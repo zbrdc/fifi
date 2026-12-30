@@ -2308,14 +2308,7 @@ impl<'a> LoopStep<'a> {
             ngram_dims,
             ungated_moe_dims,
         )?;
-        let mamba_scan = mamba_dims
-            .map(|d| {
-                let elems = prefill_rows.checked_mul(d.inner_size()).ok_or_else(|| {
-                    EngError::MemoryPlan(format!("{family}: mamba_scan size overflow"))
-                })?;
-                ctx.upload(&le_f32(&vec![0.0; elems]))
-            })
-            .transpose()?;
+        let mamba_scan = mamba::open_scan_scratch(&ctx, family, mamba_dims, prefill_rows)?;
         let mamba_ssd = mamba::open_ssd_scratch(&ctx, family, mamba_dims, prefill_rows)?;
         let kv_transform = spec.kv_transform;
         let eligible = step_derived_eligible(
