@@ -2249,6 +2249,7 @@ __global__ void __launch_bounds__(256) attn_q8_short_k(Args a) {
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ inline uint4 dequant8_q8_to_h16(uint2 codes, float scale) {
     float f0[4], f1[4];
     unpack4_f32_exact(codes.x, f0);
@@ -2262,6 +2263,7 @@ __device__ inline uint4 dequant8_q8_to_h16(uint2 codes, float scale) {
                       *reinterpret_cast<const unsigned *>(&h2),
                       *reinterpret_cast<const unsigned *>(&h3));
 }
+#endif /* defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 */
 
 template <int D, int G>
 __global__ void __launch_bounds__(fifi_attn_mma::kMmaThreads, D == 128 ? 3 : 2)
