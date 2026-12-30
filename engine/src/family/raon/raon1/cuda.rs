@@ -42,7 +42,7 @@ use crate::weights::{GgufHeader, GgufType};
 pub(crate) const CHUNK: usize = 1024;
 
 fn check_cuda_geometry(spec: &Raon1Spec) -> Result<(), EngError> {
-    let rope = spec.kv_a_width.checked_sub(spec.kv_latent).unwrap_or(0);
+    let rope = spec.kv_a_width.saturating_sub(spec.kv_latent);
     if spec.head_dim == 128
         && spec.v_head == 128
         && spec.kv_latent == 512
