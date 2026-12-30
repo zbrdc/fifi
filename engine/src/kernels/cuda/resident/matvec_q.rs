@@ -125,9 +125,10 @@ impl QuantType {
     }
 
     /// True for the types whose routed-expert matvec runs the in-house window kernel
-    /// (`matvec_gguf.cu`). The remaining ten formats (Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0,
-    /// IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S) run on the in-house sub-warp routed-expert kernel
-    /// (`matvec_expert_q.cu`); [`ExpertKernel::of`] applies the route.
+    /// (`matvec_gguf.cu`). The remaining twelve formats (Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0,
+    /// IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ4_XS) run on the in-house sub-warp routed-expert
+    /// kernel (`matvec_expert_q.cu`). `IQ3_S` stays on the window kernel until fused-GLU latency
+    /// beats the window path. [`ExpertKernel::of`] applies the route.
     ///
     /// [`ExpertKernel::of`]: crate::kernels::cuda::resident::matvec_expert::ExpertKernel::of
     pub(crate) fn expert_uses_window(self) -> bool {
@@ -142,6 +143,8 @@ impl QuantType {
                 | Self::Iq2Xxs
                 | Self::Iq2Xs
                 | Self::Iq2S
+                | Self::Iq3Xxs
+                | Self::Iq4Xs
                 | Self::Q20
         )
     }

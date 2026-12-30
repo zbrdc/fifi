@@ -27,10 +27,11 @@
 //! `ids`. A refused call changes nothing.
 //!
 //! [`ExpertKernel::of`] routes each [`QuantType`] ([`QuantType::expert_uses_window`]) to either
-//! the in-house sub-warp routed-expert kernel (`native/resident/matvec_expert_q.cu`, implementing
-//! 13 formats: Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
-//! and IQ4_XS. Default route currently covers the first 10) or the in-house window kernel
-//! (`native/resident/matvec_gguf.cu`). [`CudaContext::matvec_expert_on`] names the kernel
+//! the in-house sub-warp routed-expert kernel (`native/resident/matvec_expert_q.cu`) or the
+//! in-house window kernel (`native/resident/matvec_gguf.cu`). `matvec_expert_q.cu` implements 13
+//! formats (Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+//! and IQ4_XS). The default route covers 12 of 13. IQ3_S stays on the window kernel until fused-GLU
+//! latency beats the window path. [`CudaContext::matvec_expert_on`] names the kernel
 //! explicitly for comparisons.
 
 use crate::EngError;
@@ -54,8 +55,8 @@ pub(crate) enum ExpertKernel {
     Window,
     /// The in-house sub-warp routed-expert kernel (`matvec_expert_q.cu`): any row count, up to
     /// 32 used slots per launch, implementing 13 formats (Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0,
-    /// IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, and IQ4_XS). Default route currently covers
-    /// the first 10.
+    /// IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, and IQ4_XS). Default route covers 12 of 13
+    /// (IQ3_S remains on `Window` until fused-GLU latency beats the window path).
     InHouse,
 }
 

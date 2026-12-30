@@ -106,10 +106,11 @@ pub enum MoeQuantClass {
     /// non-LUT `gemm_q_mmid` (`Q5_K`, `Q4_0`, `Q3_K`).
     StandardWindow,
     /// Codebook or 2-bit format served by in-house `matvec_expert_q` + fused SwiGLU and
-    /// codebook `gemm_q_mmid` (`IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ4_NL`, `Q2_0`).
+    /// codebook `gemm_q_mmid` (`IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ4_NL`,
+    /// `IQ4_XS`, `Q2_0`).
     CodebookInHouse,
     /// Codebook format using the window `matvec_gguf` loop path + fused SwiGLU and
-    /// codebook `gemm_q_mmid` (`IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ1_M`).
+    /// codebook `gemm_q_mmid` (`IQ3_S`, `IQ1_M`).
     CodebookWindow,
     /// Quantized format without `gemm_q_mmid`: window `matvec_gguf` loop + fused SwiGLU vs
     /// `gemm_dq_mmid` (`Q2_K`).
@@ -323,10 +324,15 @@ impl GgufType {
         match self {
             Self::Q4K | Self::Q50 | Self::Q6K | Self::Q80 => MoeQuantClass::StandardInHouse,
             Self::Q5K | Self::Q40 | Self::Q3K => MoeQuantClass::StandardWindow,
-            Self::Iq4Nl | Self::Q20 | Self::Iq1S | Self::Iq2Xxs | Self::Iq2Xs | Self::Iq2S => {
-                MoeQuantClass::CodebookInHouse
-            }
-            Self::Iq3Xxs | Self::Iq3S | Self::Iq4Xs | Self::Iq1M => MoeQuantClass::CodebookWindow,
+            Self::Iq4Nl
+            | Self::Q20
+            | Self::Iq1S
+            | Self::Iq2Xxs
+            | Self::Iq2Xs
+            | Self::Iq2S
+            | Self::Iq3Xxs
+            | Self::Iq4Xs => MoeQuantClass::CodebookInHouse,
+            Self::Iq3S | Self::Iq1M => MoeQuantClass::CodebookWindow,
             Self::Q2K => MoeQuantClass::DequantOnly,
             Self::Mxfp4 => MoeQuantClass::Mxfp4,
             Self::Nvfp4 => MoeQuantClass::Nvfp4,

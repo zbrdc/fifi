@@ -1094,8 +1094,8 @@ fn gguf_expert_matvec_matches_the_cpu_reference() {
 
 /// On the window kernel (`matvec_gguf.cu`), an expert slot equals the dense matvec over that
 /// expert's rows, bit for bit: the two launches run the same lane arithmetic. Pins
-/// `ExpertKernel::Window` explicitly because `ExpertKernel::of` routes half of `DENSE_TYPES`
-/// (6 of 12) to `matvec_expert_q.cu`, which uses a different reduction order.
+/// `ExpertKernel::Window` explicitly because `ExpertKernel::of` routes 8 of 12 `DENSE_TYPES`
+/// to `matvec_expert_q.cu`, which uses a different reduction order.
 #[test]
 #[ignore = "device: needs the card"]
 fn gguf_expert_slot_equals_the_dense_matvec_of_its_expert() {

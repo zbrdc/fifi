@@ -3270,12 +3270,7 @@ mod tests {
             d_q5k_4.uses_fused_swiglu_in_loop,
             "Q5K m=4 should use fused SwiGLU"
         );
-        for ty in [
-            GgufType::Iq3Xxs,
-            GgufType::Q3K,
-            GgufType::Q40,
-            GgufType::Q5K,
-        ] {
+        for ty in [GgufType::Q3K, GgufType::Q40, GgufType::Q5K] {
             for m in [4usize, 8] {
                 let d = adaptive.decide(&qwen36_query(m, ty));
                 assert!(
@@ -3293,17 +3288,24 @@ mod tests {
             );
         }
 
-        // CodebookInHouse (IQ2_S) gets fused SwiGLU at m <= 8 and crosses at m = 9.
-        assert!(
-            !adaptive
-                .decide(&qwen36_query(8, GgufType::Iq2S))
-                .all_grouped()
-        );
-        assert!(
-            adaptive
-                .decide(&qwen36_query(9, GgufType::Iq2S))
-                .all_grouped()
-        );
+        // CodebookInHouse (IQ2_S, IQ3_XXS) gets fused SwiGLU at m <= 8 and crosses at m = 9.
+        for ty in [GgufType::Iq2S, GgufType::Iq3Xxs] {
+            for m in [4usize, 8] {
+                let d = adaptive.decide(&qwen36_query(m, ty));
+                assert!(
+                    !d.all_grouped(),
+                    "{ty:?} m={m} should stay loop under the exact row bound"
+                );
+                assert!(
+                    d.uses_fused_swiglu_in_loop,
+                    "{ty:?} m={m} should use fused SwiGLU"
+                );
+            }
+            assert!(
+                adaptive.decide(&qwen36_query(9, ty)).all_grouped(),
+                "{ty:?} m=9 should flip grouped"
+            );
+        }
 
         // Nvfp4 lacks fused SwiGLU; the cost model wants grouped by m = 8, but the exact-row
         // contract keeps all m <= 8 on loop and transitions at m = 9. Mxfp4 is loop-only.
@@ -4689,7 +4691,8 @@ mod cuda_tests {
         };
 
         let mut rng = Lcg(0x701d_0001_2026_1216);
-        let window_types = [
+        // Covers the six current Window formats plus promoted IQ3_XXS and IQ4_XS.
+        let routed_types = [
             GgufType::Q40,
             GgufType::Q5K,
             GgufType::Q3K,
@@ -4699,7 +4702,7 @@ mod cuda_tests {
             GgufType::Iq4Xs,
             GgufType::Iq1M,
         ];
-        for ty in window_types {
+        for ty in routed_types {
             let gu_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
             let up_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
             let dn_bytes = make_blocks(ty, d.experts * d.hidden, d.inner, &mut rng);
