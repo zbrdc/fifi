@@ -9545,7 +9545,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(super) fn open_synthetic_gated_sparse_runner(
+    pub(crate) fn open_synthetic_gated_sparse_runner(
         path: &Path,
         cache_rows: usize,
         max_chunk: usize,
