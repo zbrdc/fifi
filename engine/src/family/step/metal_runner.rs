@@ -11617,7 +11617,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn metal_runner_mixed_latent_forward_steer_effort_presets_and_no_batched_window() {
+    fn metal_runner_mixed_latent_forward_steer_effort_presets_and_batched_window() {
         use crate::tokenizer::ReasoningEffort;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -11667,10 +11667,10 @@ pub(super) mod tests {
         )
         .expect("open steered");
 
-        assert!(!unsteered.has_forward_steer());
-        assert!(steered.has_forward_steer());
+        assert!(unsteered.default_forward_steer_scale().is_none());
         assert_eq!(steered.default_forward_steer_scale(), Some(0.1));
-        assert!(!steered.supports_batched_window());
+        assert!(steered.supports_batched_window());
+        assert!(steered.parts_share_forward_steer([Some(0.1)], false));
 
         assert_eq!(
             steered.resolve_forward_steer_effort(None).expect("default"),
