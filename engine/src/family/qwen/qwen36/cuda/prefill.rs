@@ -302,40 +302,72 @@ impl<'a> ChunkViews<'a> {
     }
 }
 
-/// The stages of one mixer layer of a chunk, in launch order. `NormA`, `QuantA`, `NormF`, `Route`,
-/// and `Moe` are shared between the two kinds. The `Moe*` variants are timing-event labels recorded
-/// inside the tiered MoE arm, never stage-loop entries. The shared prefix groups them.
-#[allow(clippy::enum_variant_names)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Stage {
-    NormA,
-    QuantA,
-    DeltaProj,
-    Conv,
-    Scan,
-    QuantDOut,
-    SsmOut,
-    AttnProj,
-    Prep,
-    Flash,
-    QuantAOut,
-    AttnOut,
-    NormF,
-    Route,
+/// Declares `Stage`, its row count, `STAGE_META`, and the index lookup `stage_meta` from one
+/// ordered list. A variant missing its trace name, phase name, or default tag fails to compile.
+macro_rules! define_stages {
+    (
+        $(
+            $(#[$meta:meta])*
+            $variant:ident => ($trace:literal, $phase:literal, $tag:literal),
+        )+
+    ) => {
+        /// The stages of one mixer layer of a chunk, in launch order. `NormA`, `QuantA`, `NormF`,
+        /// `Route`, and `Moe` are shared between the two kinds. The `Moe*` variants are
+        /// timing-event labels recorded inside the tiered MoE arm, never stage-loop entries. The
+        /// shared prefix groups them.
+        #[allow(clippy::enum_variant_names)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum Stage {
+            $(
+                $(#[$meta])*
+                $variant,
+            )+
+        }
+
+        const STAGE_COUNT: usize = [$(Stage::$variant),+].len();
+
+        /// Metadata for every [`Stage`] variant: `(stage, trace_name, phase_name, default_tag)`.
+        /// `NormA` and `QuantA` override their class prefix to `attn:` on [`AttentionKind::Full`].
+        const STAGE_META: [(Stage, &str, &str, &str); STAGE_COUNT] = [
+            $((Stage::$variant, $trace, $phase, $tag),)+
+        ];
+
+        /// Returns the metadata row for `stage` at its declaration-order index.
+        fn stage_meta(stage: Stage) -> (Stage, &'static str, &'static str, &'static str) {
+            STAGE_META[stage as usize]
+        }
+    };
+}
+
+define_stages! {
+    NormA => ("NormA", "norma", "gdn:norma"),
+    QuantA => ("QuantA", "quanta", "gdn:quanta"),
+    DeltaProj => ("DeltaProj", "deltaproj", "gdn:deltaproj"),
+    Conv => ("Conv", "conv", "gdn:conv"),
+    Scan => ("Scan", "scan", "gdn:scan"),
+    QuantDOut => ("QuantDOut", "quantdout", "gdn:quantdout"),
+    SsmOut => ("SsmOut", "ssmout", "gdn:ssmout"),
+    AttnProj => ("AttnProj", "attnproj", "attn:attnproj"),
+    Prep => ("Prep", "prep", "attn:prep"),
+    Flash => ("Flash", "flash", "attn:flash"),
+    QuantAOut => ("QuantAOut", "quantaout", "attn:quantaout"),
+    AttnOut => ("AttnOut", "attnout", "attn:attnout"),
+    NormF => ("NormF", "normf", "moe:normf"),
+    Route => ("Route", "route", "moe:route"),
     /// The whole MoE section in the stage loop's terms. The tiered arm records the finer Moe* marks
     /// inside it.
-    Moe,
-    MoeStart,
-    MoeShared,
-    MoeStage,
-    MoeScatter,
-    MoeBankUp,
-    MoeColdUp,
-    MoeSwiglu,
-    MoeGather,
-    MoeBankDown,
-    MoeColdDown,
-    MoeCombine,
+    Moe => ("Moe", "moe", "moe:moe"),
+    MoeStart => ("MoeStart", "moestart", "moe:moestart"),
+    MoeShared => ("MoeShared", "moeshared", "moe:moeshared"),
+    MoeStage => ("MoeStage", "moestage", "moe:moestage"),
+    MoeScatter => ("MoeScatter", "moescatter", "moe:moescatter"),
+    MoeBankUp => ("MoeBankUp", "moebankup", "moe:moebankup"),
+    MoeColdUp => ("MoeColdUp", "moecoldup", "moe:moecoldup"),
+    MoeSwiglu => ("MoeSwiglu", "moeswiglu", "moe:moeswiglu"),
+    MoeGather => ("MoeGather", "moegather", "moe:moegather"),
+    MoeBankDown => ("MoeBankDown", "moebankdown", "moe:moebankdown"),
+    MoeColdDown => ("MoeColdDown", "moecolddown", "moe:moecolddown"),
+    MoeCombine => ("MoeCombine", "moecombine", "moe:moecombine"),
 }
 
 /// The stages of the Resident MoE arm (10-17), in launch order. The order is binding.
@@ -3844,66 +3876,6 @@ pub(super) fn run_window_body(
     Ok(())
 }
 
-/// Metadata for every [`Stage`] variant: `(stage, trace_name, phase_name, default_tag)`.
-/// `NormA` and `QuantA` override their class prefix to `attn:` on [`AttentionKind::Full`].
-const STAGE_META: [(Stage, &str, &str, &str); 26] = [
-    (Stage::NormA, "NormA", "norma", "gdn:norma"),
-    (Stage::QuantA, "QuantA", "quanta", "gdn:quanta"),
-    (Stage::DeltaProj, "DeltaProj", "deltaproj", "gdn:deltaproj"),
-    (Stage::Conv, "Conv", "conv", "gdn:conv"),
-    (Stage::Scan, "Scan", "scan", "gdn:scan"),
-    (Stage::QuantDOut, "QuantDOut", "quantdout", "gdn:quantdout"),
-    (Stage::SsmOut, "SsmOut", "ssmout", "gdn:ssmout"),
-    (Stage::AttnProj, "AttnProj", "attnproj", "attn:attnproj"),
-    (Stage::Prep, "Prep", "prep", "attn:prep"),
-    (Stage::Flash, "Flash", "flash", "attn:flash"),
-    (Stage::QuantAOut, "QuantAOut", "quantaout", "attn:quantaout"),
-    (Stage::AttnOut, "AttnOut", "attnout", "attn:attnout"),
-    (Stage::NormF, "NormF", "normf", "moe:normf"),
-    (Stage::Route, "Route", "route", "moe:route"),
-    (Stage::Moe, "Moe", "moe", "moe:moe"),
-    (Stage::MoeStart, "MoeStart", "moestart", "moe:moestart"),
-    (Stage::MoeShared, "MoeShared", "moeshared", "moe:moeshared"),
-    (Stage::MoeStage, "MoeStage", "moestage", "moe:moestage"),
-    (
-        Stage::MoeScatter,
-        "MoeScatter",
-        "moescatter",
-        "moe:moescatter",
-    ),
-    (Stage::MoeBankUp, "MoeBankUp", "moebankup", "moe:moebankup"),
-    (Stage::MoeColdUp, "MoeColdUp", "moecoldup", "moe:moecoldup"),
-    (Stage::MoeSwiglu, "MoeSwiglu", "moeswiglu", "moe:moeswiglu"),
-    (Stage::MoeGather, "MoeGather", "moegather", "moe:moegather"),
-    (
-        Stage::MoeBankDown,
-        "MoeBankDown",
-        "moebankdown",
-        "moe:moebankdown",
-    ),
-    (
-        Stage::MoeColdDown,
-        "MoeColdDown",
-        "moecolddown",
-        "moe:moecolddown",
-    ),
-    (
-        Stage::MoeCombine,
-        "MoeCombine",
-        "moecombine",
-        "moe:moecombine",
-    ),
-];
-
-fn stage_meta(stage: Stage) -> (Stage, &'static str, &'static str, &'static str) {
-    for &entry in &STAGE_META {
-        if entry.0 == stage {
-            return entry;
-        }
-    }
-    unreachable!("every Stage variant is in STAGE_META")
-}
-
 /// The name of a stage for the trace profile (a static label per variant).
 fn stage_name(stage: Stage) -> &'static str {
     stage_meta(stage).1
@@ -4530,11 +4502,9 @@ pub(super) mod phase_timing {
 
         #[test]
         fn every_stage_variant_has_its_meta_entry_in_enum_order() {
-            // The match is exhaustive. A variant appended to `Stage` fails to compile
-            // until it has an arm here, and the loop ties every row of STAGE_META to the
-            // arm of its variant.
-            // TODO(#578): an arm that names no row compiles. One list that generates the
-            // enum and the table closes that.
+            // `define_stages!` generates `Stage`, `STAGE_COUNT`, `STAGE_META`, and the
+            // index lookup together, so a variant cannot omit its row. This exhaustive
+            // match pins the declaration order and total count of the list.
             let index = |stage: Stage| match stage {
                 Stage::NormA => 0,
                 Stage::QuantA => 1,
