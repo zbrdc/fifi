@@ -12328,6 +12328,23 @@ mod tests {
     }
 
     #[test]
+    fn pooled_sessions_advertise_the_logical_ceiling_under_progressive_kv() {
+        // A serve site announces this value as the context: the logical capacity under progressive KV, which
+        // is above the physical cells, and the ceiling otherwise.
+        let fake = fake_with_progressive_kv(131_072, true);
+        let (engine, _session) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        assert_eq!(engine.pool.total(), 16_384);
+        assert_eq!(engine.advertised_cells(), 131_072);
+
+        let fake = Fake::new(false);
+        let (engine, _session) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        assert!(engine.step.progressive_kv().is_none());
+        assert_eq!(engine.advertised_cells(), engine.ceiling);
+    }
+
+    #[test]
     fn progressive_kv_growth_enforces_expert_budget_before_expanding_kv() {
         use crate::family::mem::ResourceOwnerKind;
         use crate::family::mem::resource_ledger::ResourceCategory;
