@@ -5,9 +5,18 @@
   </picture>
 </p>
 
+<p align="center">
+  <a href="https://fifillm.com/">Website (fifillm.com)</a> ·
+  <a href="https://fifillm.com/cassettes/">Cassette Library</a> ·
+  <a href="doc/getting-started.md">Getting Started</a> ·
+  <a href="doc/reference/models.md">Models</a> ·
+  <a href="doc/explanation/benchmarks.md">Benchmarks</a> ·
+  <a href="https://github.com/zbrdc/fifillm.com">Website Repo</a>
+</p>
+
 # fifi
 
-fifi is a Rust-native local inference engine and model server for modern language models. It shares execution across supported architectures, plans memory before weights load, reuses conversation state, and serves OpenAI- and Anthropic-compatible APIs locally.
+fifi is a Rust-native local inference engine and model server for open language models on Linux (NVIDIA CUDA, CPU) and macOS (Apple Silicon Metal, MLX, CPU). It shares execution across supported architectures, plans memory before weights load, reuses conversation state, and serves OpenAI- and Anthropic-compatible APIs locally.
 
 https://github.com/user-attachments/assets/6fffbf72-1fb9-462d-9d1a-a92520aeadcc
 
@@ -15,9 +24,7 @@ https://github.com/user-attachments/assets/6fffbf72-1fb9-462d-9d1a-a92520aeadcc
   <sub>Verbatim <code>asciinema</code> recording of <code>fifisrv</code> with <code>grep</code>, <code>tail</code>, <code>jq</code>, and <code>curl</code> on one RTX 3090 with CUDA (pauses capped at 2.0 s). Shows <code>doctor</code>, <code>check</code>, fail-closed refusal, Qwen3.6-35B-A3B prefix reuse, Rust streaming, <code>/v1/score</code>, Bolt E4B JSON schema, and Raon-1-mini.</sub>
 </p>
 
-fifi serves Qwen3.6, Inkling 2 Mini, Raon-1-mini, Nemotron Bolt E4B, Mellum 2.1, and Flint. It also serves Muse Glimmer 1.5, Nemotron 3.5 Super, Qwen3.8 Flash-Next, SenseNova-Loop-9B, Qwen3.8-27B, MiniCPM5, and Mistral NemoChonk Nano Preview. The source tree also includes the CPU decision CLI for SenseNova-Decision-4B and Qwen4-35B-A3B recipe, tokenizer, and GGUF loading. Backends cover NVIDIA CUDA, Apple Silicon Metal, Apple MLX, and CPU.
-
-Capability support and defaults depend on the model, backend, hardware, and configuration. [Current status](doc/explanation/status.md) tracks what is merged, measured, qualified, and enabled by default. The [model reference](doc/reference/models.md) lists family IDs, checkpoints, formats, and context limits.
+Support, defaults, and qualification depend on the model, backend, hardware, and configuration. See the [model families table](#supported-model-families) below, [current status](doc/explanation/status.md) for qualification details, and the [model reference](doc/reference/models.md) for checkpoints, formats, and context limits.
 
 ## Core capabilities
 
@@ -36,6 +43,7 @@ Capability support and defaults depend on the model, backend, hardware, and conf
 | Diagnostics and settings | `GET /v1/system` reports capabilities, resolved settings, value origins, and the active KV dtype and transform. `GET /v1/engines` reports physical accounting rows. CLI tools inspect hardware, models, and configuration without loading weights. |
 | Output constraints | The shared sampler enforces `response_format`, `text.format`, and forced `tool_choice` where an engine reports `grammar_constrained: true`. Engines that cannot enforce them refuse with HTTP `400`. |
 | Safe startup | Configuration keys, loopback binding, local model storage, memory admission, and model compatibility fail closed. Experimental or unqualified switches stay off by default. |
+| Cassettes (experimental) | Reversible patches for compatible MoE models let operators test alternate expert weights without keeping a second full checkpoint. Live switching is off by default and operator-only. Browse releases and inspect metadata at the [Cassette Library](https://fifillm.com/cassettes/). |
 
 ## Getting started
 
@@ -166,7 +174,7 @@ fifisrv decision --model <path.gguf> < request.json
 - **Model guides:** [Qwen3.6](doc/how-to/qwen36.md), [Flint](doc/how-to/flint.md), [Inkling 2 Mini (Apple Silicon)](doc/how-to/inkling.md), [Inkling 2 Mini (CUDA/CPU)](doc/how-to/inkling-loop.md), and [Nemotron 3.5](doc/how-to/nemotron.md)
 - **Concepts:** [Architecture](doc/explanation/architecture.md), [current status](doc/explanation/status.md), [memory planning](doc/explanation/memory.md), [conversation reuse](doc/explanation/prefix-reuse.md), [single-GPU residency](doc/how-to/single-gpu-residency.md), and [benchmarks](doc/explanation/benchmarks.md)
 - **Reference:** [Models](doc/reference/models.md), [configuration](doc/reference/configuration.md), [environment variables](doc/reference/environment.md), [HTTP API](doc/reference/http-api.md), and [OpenAPI spec](api/openapi.yaml)
-- **Operations:** [Diagnostics](doc/how-to/diagnostics.md) and [web UI](doc/how-to/web-ui.md)
+- **Operations:** [Diagnostics](doc/how-to/diagnostics.md), [web UI](doc/how-to/web-ui.md), [website](https://fifillm.com/), and [Cassette Library](https://fifillm.com/cassettes/)
 
 ## Development
 
@@ -197,4 +205,4 @@ For bug reports, include the model, checkpoint, backend, configuration, build re
 
 ## License
 
-fifi uses the [Apache License 2.0](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for third-party code and licenses.
+© 2026 Dan Campos. fifi uses the [Apache License 2.0](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for third-party code and licenses.
