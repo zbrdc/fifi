@@ -106,9 +106,10 @@ pub(crate) fn quant_label(path: &str) -> Option<String> {
     from_name(stem).or_else(|| dir.and_then(from_name))
 }
 
-/// A GGUF file that is not a standalone model checkpoint: a vision projector, multi-token
-/// prediction head, draft/speculator sidecar (`dflash`, `dspark`, `dfly`), importance matrix, or
-/// Engram companion file. Some repos ship these beside the model, in the root or a subdirectory.
+/// A GGUF file that is not a standalone model checkpoint. Examples include vision projectors, MTP
+/// heads, and `dflash`, `dspark`, or `dfly` sidecars. They also include importance matrices and
+/// `engram` or `ngram` companions. Some repos ship these beside the model, in the root or a
+/// subdirectory.
 fn is_auxiliary(lower_path: &str) -> bool {
     let (dir, name) = lower_path.rsplit_once('/').unwrap_or(("", lower_path));
     let aux_prefix = |part: &str| {
@@ -119,12 +120,13 @@ fn is_auxiliary(lower_path: &str) -> bool {
             || part.starts_with("dfly")
             || part.starts_with("imatrix")
     };
+    let is_companion_token = |token: &str| matches!(token, "engram" | "ngram");
     let dir_is_aux = dir
         .split('/')
         .filter(|part| !part.is_empty())
-        .any(|part| aux_prefix(part) || part == "engram");
-    let name_is_engram = name.split(['-', '.', '_']).any(|token| token == "engram");
-    dir_is_aux || aux_prefix(name) || name_is_engram
+        .any(|part| aux_prefix(part) || is_companion_token(part));
+    let name_is_companion = name.split(['-', '.', '_']).any(is_companion_token);
+    dir_is_aux || aux_prefix(name) || name_is_companion
 }
 
 /// The quantizations a listing holds: every complete GGUF set, auxiliary files and empty files left
@@ -848,5 +850,40 @@ mod tests {
             file("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf", 110),
         ]);
         assert!(incomplete_engram.is_empty());
+    }
+
+    #[test]
+    fn gsq_rco_filters_ngram_companion_ggufs() {
+        // Incomplete 1-of-2 shard alongside `ngram/` companions and `mmproj` yields no quants.
+        let incomplete = quants(&[
+            file("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 12_000),
+            file("ngram/Qwen4-35B-A3B-ngram-BF16.gguf", 3_000),
+            file("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", 1_500),
+            file("mmproj-Qwen4-35B-BF16.gguf", 900),
+        ]);
+        assert!(incomplete.is_empty());
+
+        // Complete 2-shard model set keeps only the model quant and drops `ngram/` and root-level
+        // `*-ngram-*.gguf` companions (plus mixed-case directory segments and underscore tokens).
+        let complete = quants(&[
+            file("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 12_000),
+            file("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00002-of-00002.gguf", 8_000),
+            file("ngram/Qwen4-35B-A3B-ngram-BF16.gguf", 3_000),
+            file("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", 1_500),
+            file("Ngram/companion-Q8_0.gguf", 1_200),
+            file("Qwen4-35B-A3B-ngram-BF16.gguf", 3_000),
+            file("Qwen4-35B-A3B-ngram_Q8_0.gguf", 1_500),
+            file("mmproj-Qwen4-35B-BF16.gguf", 900),
+        ]);
+        assert_eq!(complete.len(), 1);
+        assert_eq!(complete[0].label, "Q4_K_S");
+        assert_eq!(complete[0].bytes, 20_000);
+        assert_eq!(complete[0].files.len(), 2);
+
+        // A hyphenated directory name containing `ngram` as a substring stays unfiltered, matching
+        // `engram` segment semantics.
+        let substring_dir = quants(&[file("unsloth-Qwen4-35B-ngram/model-Q4_K_S.gguf", 5_000)]);
+        assert_eq!(substring_dir.len(), 1);
+        assert_eq!(substring_dir[0].label, "Q4_K_S");
     }
 }
