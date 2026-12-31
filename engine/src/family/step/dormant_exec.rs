@@ -10049,6 +10049,8 @@ fn dormant_sparse_gpu_bytes(
 /// recall at `logical_rows` with the fixed pool. Fails closed for any tier that cannot cover its
 /// commitment. The session planner calls [`plan_dormant_physical_backing_with_auto`] with the
 /// resolved switch, so this entry never reads the environment.
+/// Only the tests call it, so it compiles with them.
+#[cfg(test)]
 pub(crate) fn plan_dormant_physical_backing(
     spec: &StepPlanSpec,
     cfg: &DormantExecConfig,
@@ -10060,8 +10062,8 @@ pub(crate) fn plan_dormant_physical_backing(
     plan_dormant_physical_backing_with_auto(spec, cfg, q8_kv, logical_rows, sessions, inputs, false)
 }
 
-/// [`plan_dormant_physical_backing`] with the automatic hot-pool sizing switch resolved by the
-/// caller, so tests and the pre-load reserve plan do not read the environment.
+/// Plans the physical backing with the automatic hot-pool sizing switch resolved by the caller.
+/// Tests and the pre-load reserve plan do not read the environment.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_dormant_physical_backing_with_auto(
     spec: &StepPlanSpec,
