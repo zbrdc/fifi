@@ -403,6 +403,7 @@ pub(super) async fn submit_many_for_tenant(
             ThinkingSchema::EffortSpectrum { default_off } => !default_off,
             ThinkingSchema::EffortOnly { .. } => true,
             ThinkingSchema::ModelControlled => start == Start::Reasoning,
+            ThinkingSchema::Unsupported => false,
         },
     };
     let reasoning_effort = match (thinking.mode, thinking.effort) {

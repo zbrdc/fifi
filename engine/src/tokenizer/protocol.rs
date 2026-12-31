@@ -192,6 +192,9 @@ pub enum ThinkingSchema {
     },
     /// Template exposes no thinking toggle, and reasoning is model-controlled.
     ModelControlled,
+    /// The checkpoint's own template exposes neither a thinking switch nor a `<think>` marker.
+    /// The model cannot think, and strict mode refuses an override.
+    Unsupported,
 }
 
 pub const STRICT_THINKING_ENV: &str = "ENGINESRV_STRICT_THINKING";
@@ -248,6 +251,7 @@ impl ThinkingSchema {
                 default: "model",
                 efforts: &[],
             },
+            Self::Unsupported => ThinkingCapability::unsupported(),
         }
     }
 
@@ -268,6 +272,14 @@ impl ThinkingSchema {
                 if !control.is_default() && strict {
                     return Err(EngError::BadRequest(format!(
                         "{label} uses model-controlled thinking and does not accept x-thinking, enable_thinking, or reasoning_effort overrides"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Unsupported => {
+                if !control.is_default() && strict {
+                    return Err(EngError::BadRequest(format!(
+                        "{label} does not support thinking and does not accept x-thinking, enable_thinking, or reasoning_effort overrides"
                     )));
                 }
                 Ok(())
@@ -772,6 +784,36 @@ impl ChatProtocol {
         self.thinking.capability()
     }
 
+    /// Thinking schema for a checkpoint loaded on the generic protocol, decided from its own
+    /// chat template. The constant schema claims a toggle the template may not have. A source
+    /// that reads `enable_thinking` or `reasoning_effort` keeps it. A source that emits the
+    /// `<think>` marker itself is model-controlled. A source with neither cannot think.
+    pub(crate) fn generic_thinking_for(source: &str, template: &ChatTemplate) -> ThinkingSchema {
+        if source.contains("enable_thinking") || source.contains("reasoning_effort") {
+            return ThinkingSchema::BooleanFlag { default_on: false };
+        }
+        let ReasoningFraming::Delimited { open, .. } = Self::GENERIC.framing else {
+            return ThinkingSchema::Unsupported;
+        };
+        let probe = [PromptMessage {
+            role: Role::User,
+            content: Some("probe".to_string()),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }];
+        let emits_marker = source.contains(open)
+            || template
+                .render_load_probe(&probe, None)
+                .is_ok_and(|rendered| rendered.contains(open));
+        if emits_marker {
+            ThinkingSchema::ModelControlled
+        } else {
+            ThinkingSchema::Unsupported
+        }
+    }
+
     /// Derives the initial parser state directly from the rendered prompt text.
     ///
     /// For a provided `head` (rendered without generation prompt) that is a byte-prefix of `full`,
@@ -851,6 +893,7 @@ impl ChatProtocol {
             ThinkingSchema::ModelControlled => {
                 self.validate_model_controlled_probe(template, &probe)?;
             }
+            ThinkingSchema::Unsupported => {}
             _ => {
                 self.validate_toggle_thinking_probe(template, &probe)?;
             }

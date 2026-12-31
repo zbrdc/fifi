@@ -4,8 +4,8 @@
 
 use super::{
     ChatProtocol, ChatTemplate, HistoryPolicy, IncrementalDecoder, PromptMessage, ReasoningEffort,
-    Role, Thinking, ThinkingControl, ThinkingMode, ThinkingSchema, TokenizerBundle, TokenizerParts,
-    ToolCallSpec, ToolSpec, WarmTurnCache,
+    Role, Thinking, ThinkingCapability, ThinkingControl, ThinkingMode, ThinkingSchema,
+    TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec, WarmTurnCache,
     toolcall::{
         MalformedCall, ParsedOutput, Start, ToolCall, ToolCallError, ToolCallParser, ToolSchemas,
         parse_complete_for_protocol,
@@ -1566,6 +1566,108 @@ fn validation_matches_advertised_capabilities_one_to_one_and_honors_rollback_fla
                 .expect("strict=false rollback never rejects effort");
         }
     }
+}
+
+/// A checkpoint loaded on the generic protocol reports the thinking its own template has.
+#[test]
+fn generic_bundles_report_the_thinking_their_own_template_has() {
+    const SWITCH_TEMPLATE: &str = concat!(
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}",
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n",
+        "{%- if enable_thinking is defined and not enable_thinking -%}off{%- endif -%}",
+        "{%- endif -%}",
+    );
+    const PLAIN_TEMPLATE: &str = concat!(
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}",
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}",
+    );
+    const MARKER_TEMPLATE: &str = concat!(
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}",
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>\n{%- endif -%}",
+    );
+    // The marker split in two so the source text does not contain it.
+    const SPLIT_MARKER_TEMPLATE: &str = concat!(
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}",
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n{{ '<think' + '>' }}{%- endif -%}",
+    );
+    let tokens = [("<think>", false), ("", false)];
+    let load = |template: &str| {
+        TokenizerBundle::from_parts(
+            build_synthetic_parts(&tokens, template, "<|im_end|>"),
+            None,
+            Vec::new(),
+        )
+        .expect("generic bundle loads")
+    };
+
+    let with_switch = load(SWITCH_TEMPLATE);
+    assert_eq!(
+        with_switch.protocol().thinking,
+        ThinkingSchema::BooleanFlag { default_on: false }
+    );
+    assert_eq!(
+        with_switch.protocol().capability(),
+        ChatProtocol::GENERIC.capability()
+    );
+
+    let plain = load(PLAIN_TEMPLATE);
+    assert_eq!(plain.protocol().thinking, ThinkingSchema::Unsupported);
+    assert_eq!(
+        plain.protocol().capability(),
+        ThinkingCapability::unsupported()
+    );
+    for control in [
+        ThinkingControl::ON,
+        ThinkingControl::OFF,
+        ThinkingControl::with_effort(ReasoningEffort::High),
+    ] {
+        let mut context = serde_json::Map::new();
+        let err = plain
+            .protocol()
+            .thinking
+            .apply_with_strictness(plain.protocol().name, control, true, &mut context)
+            .expect_err("strict mode refuses a thinking override");
+        assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+        assert!(context.is_empty(), "{context:?}");
+        // ENGINESRV_STRICT_THINKING=0: accepted, and adds nothing to the template context.
+        let mut compat = serde_json::Map::new();
+        plain
+            .protocol()
+            .thinking
+            .apply_with_strictness(plain.protocol().name, control, false, &mut compat)
+            .expect("rollback accepts");
+        assert!(compat.is_empty(), "{compat:?}");
+    }
+    let mut context = serde_json::Map::new();
+    plain
+        .protocol()
+        .thinking
+        .apply_with_strictness(
+            plain.protocol().name,
+            ThinkingControl::DEFAULT,
+            true,
+            &mut context,
+        )
+        .expect("default is allowed");
+
+    for template in [MARKER_TEMPLATE, SPLIT_MARKER_TEMPLATE] {
+        let marker = load(template);
+        assert_eq!(marker.protocol().thinking, ThinkingSchema::ModelControlled);
+        assert_eq!(
+            marker.protocol().capability(),
+            ThinkingSchema::ModelControlled.capability()
+        );
+    }
+
+    // A typed protocol is reported as declared, whatever its template says.
+    let typed = TokenizerBundle::from_parts_for(
+        build_synthetic_parts(&tokens, QWEN_TEMPLATE, "<|im_end|>"),
+        None,
+        Vec::new(),
+        QWEN_PROTOCOL,
+    )
+    .expect("typed bundle loads");
+    assert_eq!(typed.protocol(), QWEN_PROTOCOL);
 }
 
 #[test]

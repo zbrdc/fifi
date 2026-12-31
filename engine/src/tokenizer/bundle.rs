@@ -567,6 +567,10 @@ impl TokenizerBundle {
         if let Some(bos) = config.get("bos_token").and_then(serde_json::Value::as_str) {
             template.set_bos_token(bos);
         }
+        if template.protocol == ChatProtocol::GENERIC {
+            template.protocol.thinking =
+                ChatProtocol::generic_thinking_for(template_text, &template);
+        }
         template.protocol.validate_loaded(&template, &tokenizer)?;
         if template.protocol.history.data_ordinary {
             template.mark_ordinary_data(tokenizer.added_token_texts());
