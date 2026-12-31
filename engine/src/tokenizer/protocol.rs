@@ -302,7 +302,11 @@ impl ThinkingSchema {
     }
 }
 
-/// `source` without its `{# ... #}` comments. A comment names no variable and renders nothing.
+/// `source` without its `{# ... #}` comments.
+///
+/// A comment names no variable and renders nothing.
+/// A `{#` inside a string literal or a `{% raw %}` block is text, not a comment.
+/// The scan then keeps that text, and the caller keeps the constant schema.
 fn strip_jinja_comments(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
@@ -310,7 +314,7 @@ fn strip_jinja_comments(source: &str) -> String {
         out.push_str(&rest[..start]);
         match rest[start + 2..].find("#}") {
             Some(end) => rest = &rest[start + 2 + end + 2..],
-            None => return out,
+            None => break,
         }
     }
     out.push_str(rest);

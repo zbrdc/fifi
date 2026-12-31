@@ -598,17 +598,19 @@ fn start_engines(file: &Config) -> Result<(Vec<Engine>, Vec<EngineEntry>), Start
     Ok((engines, entries))
 }
 
-/// Starts one configured engine: the exact body of the boot loop. The body is lifted so the runtime
-/// add route (`POST /v1/engines`) starts engines through the same checks and notes as boot — one
-/// loader, one evidence trail. `file_prefix_reuse` is the configuration file's flag, the one input
-/// the loop body took from the document.
-/// Whether the family's accepted protocols allow the protocol a bundle bound. A bundle loaded on
-/// the generic protocol takes its thinking schema from its own chat template, so the generic
-/// constant accepts it by name. Every other protocol has to be the constant itself.
+/// Whether the family's accepted protocols allow the protocol a bundle bound.
+///
+/// A bundle on the generic protocol takes its thinking schema from its own chat template.
+/// The generic constant therefore accepts it by name.
+/// Every other protocol must be the constant itself.
 fn protocol_is_accepted(accepted: ChatProtocol, bound: ChatProtocol) -> bool {
     accepted == bound || (accepted == ChatProtocol::GENERIC && bound.name == accepted.name)
 }
 
+/// Starts one configured engine: the exact body of the boot loop. The body is lifted so the runtime
+/// add route (`POST /v1/engines`) starts engines through the same checks and notes as boot — one
+/// loader, one evidence trail. `file_prefix_reuse` is the configuration file's flag, the one input
+/// the loop body took from the document.
 pub(crate) fn start_one(
     config: &crate::family::serve_config::EngineConfig,
     file_prefix_reuse: Option<bool>,

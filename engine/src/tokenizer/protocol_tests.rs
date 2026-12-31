@@ -1590,7 +1590,7 @@ fn generic_bundles_report_the_thinking_their_own_template_has() {
         "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}",
         "{%- if add_generation_prompt -%}<|im_start|>assistant\n{{ '<think' + '>' }}{%- endif -%}",
     );
-    let tokens = [("<think>", false), ("<think>", false)];
+    let tokens = [("<think>", false), ("</think>", false)];
     let load = |template: &str| {
         TokenizerBundle::from_parts(
             build_synthetic_parts(&tokens, template, "<|im_end|>"),
@@ -1677,7 +1677,7 @@ fn generic_bundles_report_the_thinking_their_own_template_has() {
     // A typed protocol is reported as declared, whatever its template says.
     let xml_tokens = [
         ("<think>", false),
-        ("<think>", false),
+        ("</think>", false),
         ("<tool_call>", false),
         ("</tool_call>", false),
     ];
