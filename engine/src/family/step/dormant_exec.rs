@@ -3391,12 +3391,22 @@ impl StepDormantExecutor {
             *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
             self.explicit_token_range.set((0, 0));
             self.pending_running_reset.set(false);
-            // The compact table and the reuse records belong to the released session. Left
-            // installed, the next switch parks them under the released id, so they are dropped
-            // here. `logical_rows` is the executor's capacity and stays.
+            // The compact table belongs to the released session. Left installed, the next switch
+            // parks it under the released id, so it is dropped here. Every executor that holds a
+            // compact table builds it for a bounded hot pool, so a dense executor drops nothing.
+            // `logical_rows` is the executor's capacity and stays.
             let _ = self.compact.borrow_mut().take();
-            let _ = std::mem::take(&mut *self.reuse.borrow_mut());
-            self.invalidate_all_reuse();
+            // The reuse records are indexed by slot on every executor, so they are cleared in
+            // place: one invalid record per slot stays, and no session content survives.
+            for record in self.reuse.borrow_mut().iter_mut() {
+                record.valid = false;
+                record.cached_cand_hi = 0;
+                record.gpu_written_up_to = 0;
+                record.steps_since_select = 0;
+                for mid in record.mid_phys.iter_mut() {
+                    mid.clear();
+                }
+            }
         } else {
             self.exec_sessions.borrow_mut().remove(&session_id);
         }
@@ -3655,6 +3665,9 @@ impl StepDormantExecutor {
         p0: usize,
         n: usize,
     ) -> Result<(), EngError> {
+        // The chunk preparation in `rows` calls this directly, so it is not reached only through
+        // an entry point that asks the latch: a latched executor writes no sketch.
+        self.check_latched()?;
         let Some(sparse) = &self.sparse else {
             return Ok(());
         };
@@ -4494,6 +4507,9 @@ impl StepDormantExecutor {
         attended: DeviceRange<'_>,
         sm_count: usize,
     ) -> Result<(), EngError> {
+        // The rotary chunk path in `rows` calls this directly, so it is not reached only through
+        // an entry point that asks the latch: a latched executor appends nothing.
+        self.check_latched()?;
         let bounded = self
             .bounded
             .as_ref()
@@ -8296,6 +8312,8 @@ impl StepDormantExecutor {
         stream: &DeviceStream,
         state: &mut State,
     ) -> Result<(), EngError> {
+        // A latched executor replaces no plane, no table and no chain.
+        self.check_latched()?;
         #[cfg(unix)]
         self.drain_layer_ahead_prefetch()?;
         if !self.cow_backed
@@ -8596,6 +8614,8 @@ impl StepDormantExecutor {
         state: &mut State,
         kept_rows: usize,
     ) -> Result<(), EngError> {
+        // A latched executor rewinds no chain, no table and no plane.
+        self.check_latched()?;
         #[cfg(unix)]
         self.drain_layer_ahead_prefetch()?;
         self.explicit_token_range.set((0, 0));

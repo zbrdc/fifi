@@ -1350,6 +1350,10 @@ impl<E: PartHost> PooledSessions<E> {
     /// Makes `slot`'s part the one the step runs. A part that takes the step's place carries the
     /// turn's effort of `slot`.
     fn activate(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<()> {
+        // A latched executor refuses the swap, and the swap cannot say so. Asked first, before
+        // the slot is marked as running and before the part leaves it, so a slot that is already
+        // resident is refused as well and keeps everything it holds.
+        self.step.check_dormant_latch()?;
         {
             let mut inner = slot.inner.borrow_mut();
             inner.idle = false;
@@ -1363,9 +1367,6 @@ impl<E: PartHost> PooledSessions<E> {
         {
             return Ok(());
         }
-        // A latched executor refuses the swap, and the swap cannot say so. Asked here, before the
-        // part leaves its slot, so the slot keeps it.
-        self.step.check_dormant_latch()?;
         // A save staged for the part that leaves finishes before the parts change places.
         self.step.finish_save()?;
         let Some(mut part) = slot.inner.borrow_mut().part.take() else {
