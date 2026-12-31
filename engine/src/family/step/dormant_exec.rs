@@ -8908,7 +8908,7 @@ impl StepPlanSpec {
         )
     }
 
-    /// Runs pre-load KV format and dormant-topology checks before reading model weights.
+    /// Refuses unsupported KV formats or dormant topologies before reading model weights.
     pub(crate) fn preflight_card_open(&self) -> Result<(), EngError> {
         self.check_kv_experimental()?;
         if DormantExecConfig::from_env()?.is_some() {
@@ -17696,7 +17696,9 @@ mod tests {
             base.with_kv_pair(packed).kv_format_label(true),
             packed.spec_tag()
         );
+    }
 
+    #[test]
     fn check_kv_experimental_with_covers_explicit_default_f16_q8_and_indexer() {
         use crate::family::kv_format::KvPlanePair;
 
