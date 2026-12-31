@@ -529,22 +529,31 @@ impl LoopStep<'_> {
         self.spec.state_layout(cells, self.q8_kv)
     }
 
+    /// Dormant-recall conditions for hosting more than one session.
+    fn check_dormant_pooled_sessions(&self, d: &StepDormantExecutor) -> Result<(), EngError> {
+        if d.mode() != DormantMode::Exact {
+            return Err(EngError::BadRequest(
+                "engine config: max_seqs above 1 with dormant KV recall requires FIFI_KV_DORMANT_MODE=exact"
+                    .into(),
+            ));
+        }
+        // A bounded hot pool allocates one plane pair per session part, so pooled decode is only
+        // reachable when the physical plan already funded those parts. The planner's predicate
+        // decides the pool and its session count together, so a single-session plan still refuses.
+        if d.is_bounded_hot_pool() && d.planned_sessions() <= 1 {
+            return Err(EngError::BadRequest(
+                "engine config: max_seqs above 1 is not supported with bounded hot-pool dormant KV recall"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether this step can host multiple sessions through [`crate::family::pooled_sessions::PooledSessions`].
     pub(crate) fn check_sessions(&self) -> Result<(), EngError> {
         self.reject_gated_or_ngram("max_seqs above 1")?;
         if let Some(d) = &self.dormant {
-            if d.mode() != DormantMode::Exact {
-                return Err(EngError::BadRequest(
-                    "engine config: max_seqs above 1 with dormant KV recall requires FIFI_KV_DORMANT_MODE=exact"
-                        .into(),
-                ));
-            }
-            if d.is_bounded_hot_pool() {
-                return Err(EngError::BadRequest(
-                    "engine config: max_seqs above 1 is not supported with bounded hot-pool dormant KV recall"
-                        .into(),
-                ));
-            }
+            self.check_dormant_pooled_sessions(d)?;
         }
         // The window routes a DeltaNet layer to the multi-row rule, which takes neither the head
         // form nor p0, so an eager window on the add-epsilon sigmoid form would run a rule that

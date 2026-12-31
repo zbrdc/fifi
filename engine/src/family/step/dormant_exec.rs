@@ -1033,6 +1033,9 @@ pub(crate) struct StepDormantExecutor {
     sparse: Option<SparseExec>,
     bounded: Option<BoundedHotExec>,
     cow_backed: bool,
+    /// Session parts the physical plan that built this executor funded. The pooled decode gate
+    /// reads it and refuses more than one session for a single-session plan.
+    planned_sessions: usize,
     // Declare `prefetch` before `stages` so the worker joins and releases cloned fds before slab drop.
     #[cfg(unix)]
     prefetch: Option<RefCell<DormantPrefetchRuntime>>,
@@ -2259,6 +2262,7 @@ impl StepDormantExecutor {
         let active_peer_pool =
             attach_peer_pool_tiers(ctx, layers, layout, &config, peer_pool, &mut stages)?;
 
+        let planned_sessions = physical_plan.as_ref().map_or(1, |p| p.sessions.max(1));
         let (bounded, initial_compact) = match physical_plan.map(|p| p.backing) {
             Some(DormantGpuBackingMode::BoundedHotPool {
                 hot_pool_blocks,
@@ -2300,6 +2304,7 @@ impl StepDormantExecutor {
             sparse,
             bounded,
             cow_backed: false,
+            planned_sessions,
             #[cfg(unix)]
             prefetch,
             stages: RefCell::new(stages),
@@ -2785,6 +2790,11 @@ impl StepDormantExecutor {
 
     pub(crate) fn is_bounded_hot_pool(&self) -> bool {
         self.bounded.is_some() && !self.cow_backed
+    }
+
+    /// Session parts the physical plan that built this executor funded.
+    pub(crate) fn planned_sessions(&self) -> usize {
+        self.planned_sessions
     }
 
     pub(crate) fn is_cow_backed(&self) -> bool {
@@ -9837,7 +9847,8 @@ pub(crate) struct DormantPhysicalPlan {
     /// Device bytes the caller could still spend on this plan. `None` means the caller measured
     /// no budget.
     pub(crate) device_kv_budget_bytes: Option<u64>,
-    /// Session parts this plan funds. A bounded plan charges one hot-pool plane pair per part.
+    /// Session parts this plan funds. Each session part allocates its own bounded-geometry K/V
+    /// plane pair of `hot_pool_rows` rows, and staging stays executor-wide.
     pub(crate) sessions: usize,
 }
 
@@ -9995,8 +10006,9 @@ fn dense_simultaneous_bytes(
 }
 
 /// Whether a bounded hot pool can back `sessions` session parts at `logical_rows`.
-/// One session keeps every mode that plans a pool today. More than one session requires exact
-/// mode, because each part then holds its own plane pair.
+/// Each session part allocates its own bounded-geometry K/V plane pair of `hot_pool_rows` rows,
+/// and staging stays executor-wide. One session keeps every mode that plans a pool today. More
+/// than one session requires exact mode, because each part then holds its own plane pair.
 fn bounded_hot_pool_ok(
     spec: &StepPlanSpec,
     cfg: &DormantExecConfig,
