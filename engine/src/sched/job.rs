@@ -172,11 +172,13 @@ pub(crate) struct DormantReport {
     pub(crate) recall_us_p95: u64,
     pub(crate) recall_us_p99: u64,
     pub(crate) recall_us_mean: u64,
-    /// Sum of every recall visit's latency in microseconds across the whole run.
+    /// Sum of every recall visit's latency in microseconds since the executor's last reset.
+    /// This total is cumulative for the engine. It is not a per-request total.
     pub(crate) recall_us_total: u64,
-    /// Recall visits behind `recall_us_total`.
+    /// Recall visits behind `recall_us_total`, since the executor's last reset.
     pub(crate) recall_us_samples: u64,
-    /// Samples behind `recall_us_p50`/`p95`/`p99`/`mean`: a bounded ring, not the whole run.
+    /// Samples behind `recall_us_p50`/`p95`/`p99`/`mean`.
+    /// They are the most recent `MAX_RECALL_SAMPLES` visits (4,096), not the whole run.
     pub(crate) recall_us_window_samples: u64,
     pub(crate) prefill_select_us: u64,
     /// Host staging, NVMe wait, and kernel submission time for prefill waves (excludes async tail GPU drain).

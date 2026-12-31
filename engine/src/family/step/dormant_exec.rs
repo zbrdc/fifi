@@ -11804,6 +11804,23 @@ mod tests {
         assert_eq!(session_limit_label(0), "1");
     }
 
+    #[test]
+    fn evicted_recall_visits_still_reach_the_total() {
+        let mut tel = DormantTelemetry::default();
+        // Visit i costs i microseconds, so every visit has a distinct latency.
+        for i in 0..=MAX_RECALL_SAMPLES {
+            tel.record_visit(1, 0, 2, i as f64);
+        }
+        let visits = MAX_RECALL_SAMPLES as u64 + 1;
+        assert_eq!(tel.recall_us_samples, visits);
+        assert_eq!(tel.recall_us.len(), MAX_RECALL_SAMPLES);
+        // The window keeps the most recent visits, so the first visit is gone from it.
+        assert_eq!(tel.recall_us.front(), Some(&1.0));
+        // The total still covers every visit, including the evicted one.
+        let expected = (visits * (visits - 1) / 2) as f64;
+        assert_eq!(tel.recall_us_total, expected);
+    }
+
     fn test_dormant_config(peer: Option<PeerTierConfig>) -> DormantExecConfig {
         DormantExecConfig {
             peer,
