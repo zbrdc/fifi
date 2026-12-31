@@ -132,12 +132,15 @@ fn read_policy_tags(path: &Path) -> Vec<String> {
 }
 
 /// The shared classification fixtures: the hyphenated tokens and lines both scanners
-/// (this gate and the publisher sanitizer) must classify the same way.
+/// (this gate and the publisher sanitizer) must classify the same way, and the lines
+/// where they differ by design (`embedded_code_lines`: this gate reports the code,
+/// the sanitizer reports nothing).
 struct Classification {
     arithmetic: Vec<String>,
     code: Vec<String>,
     arithmetic_lines: Vec<String>,
     code_lines: Vec<(String, Vec<String>)>,
+    embedded_code_lines: Vec<(String, Vec<String>)>,
 }
 
 /// Fails closed like the allowlist: the fixtures are a contract, not an optional extra.
@@ -163,33 +166,36 @@ fn read_classification(path: &Path) -> Classification {
             })
             .collect()
     };
-    let code_lines = block["code_lines"]
-        .as_array()
-        .expect("policy classification.code_lines must be an array")
-        .iter()
-        .map(|case| {
-            let line = case["line"]
-                .as_str()
-                .expect("every code_lines entry names a line")
-                .to_string();
-            let codes = case["codes"]
-                .as_array()
-                .expect("every code_lines entry lists codes")
-                .iter()
-                .map(|code| {
-                    code.as_str()
-                        .expect("code_lines codes must be strings")
-                        .to_string()
-                })
-                .collect();
-            (line, codes)
-        })
-        .collect();
+    let lines = |key: &str| -> Vec<(String, Vec<String>)> {
+        block[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("policy classification.{key} must be an array"))
+            .iter()
+            .map(|case| {
+                let line = case["line"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("every {key} entry names a line"))
+                    .to_string();
+                let codes = case["codes"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("every {key} entry lists codes"))
+                    .iter()
+                    .map(|code| {
+                        code.as_str()
+                            .unwrap_or_else(|| panic!("{key} codes must be strings"))
+                            .to_string()
+                    })
+                    .collect();
+                (line, codes)
+            })
+            .collect()
+    };
     Classification {
         arithmetic: strings("arithmetic"),
         code: strings("code"),
         arithmetic_lines: strings("arithmetic_lines"),
-        code_lines,
+        code_lines: lines("code_lines"),
+        embedded_code_lines: lines("embedded_code_lines"),
     }
 }
 
@@ -402,6 +408,9 @@ fn labels(line: &str) -> Vec<String> {
         }
     }
     found.extend(host_labels(line));
+    // The split ends a word at an underscore, so a code inside a snake_case file name is
+    // reported on its own; the sanitizer reports nothing for the same line. The policy's
+    // embedded_code_lines fixtures hold both readings.
     let words = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
     for word in words.map(|word| word.trim_matches('-')) {
         if is_tag(word) && !allowed_tags().iter().any(|allowed| allowed == word) {
@@ -622,6 +631,13 @@ fn both_scanners_classify_the_shared_fixtures_alike() {
             &labels(line),
             codes,
             "{line}: the code fixtures in context are labels"
+        );
+    }
+    for (line, codes) in &fixtures.embedded_code_lines {
+        assert_eq!(
+            &labels(line),
+            codes,
+            "{line}: a code that ends before an underscore is a label of this gate; the sanitizer reports nothing for the same line"
         );
     }
 }
