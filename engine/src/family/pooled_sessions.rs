@@ -10721,6 +10721,231 @@ mod tests {
         );
     }
 
+    /// A parked fixture with a second session whose slot holds a part and a key of two tokens
+    /// or more, ready for `save_slot_pressure_anchor`.
+    fn pressure_anchor_slot_engine() -> (Engine, PooledSession<FakePart>) {
+        let (mut engine, _s1) =
+            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let s2 = engine.new_session().expect("s2");
+        s2.slot.inner.borrow_mut().valid_prefix = Arc::from(&[1u32, 2, 3, 4][..]);
+        (engine, s2)
+    }
+
+    /// The number of swaps a clean run of `save_slot_pressure_anchor` makes on that fixture. A
+    /// test refuses the last of them, the swap-back.
+    fn anchor_swaps_of_a_clean_run() -> usize {
+        let (mut engine, s2) = pressure_anchor_slot_engine();
+        let before = engine.step.swap_checked_calls;
+        engine
+            .save_slot_pressure_anchor(&s2.slot)
+            .expect("the clean run saves its anchor");
+        engine.step.swap_checked_calls - before
+    }
+
+    #[test]
+    fn a_refused_anchor_swap_back_leaves_the_slot_crossed_and_activate_repairs_it_first() {
+        let (mut engine, s2) = pressure_anchor_slot_engine();
+        let calls_before = engine.step.swap_checked_calls;
+        let running_before = engine.step.running.cells;
+        let slot_part_before = s2.slot.inner.borrow().part.as_ref().map(|part| part.cells);
+        let lease_before = s2.slot.inner.borrow().lease.cells();
+        assert_ne!(
+            Some(running_before),
+            slot_part_before,
+            "the fixture must tell the step's part and the slot's part apart"
+        );
+        // The clean run ends with the swap-back, so its swap count names the call this run
+        // refuses.
+        let back_index = calls_before + anchor_swaps_of_a_clean_run();
+        engine.step.refuse_swap_on = Some(back_index);
+        let err = engine
+            .save_slot_pressure_anchor(&s2.slot)
+            .expect_err("the refused swap-back surfaces");
+        assert!(
+            matches!(err, EngError::Backend { .. }),
+            "{}",
+            err.describe()
+        );
+        assert_eq!(
+            engine.step.swap_checked_calls, back_index,
+            "no swap was attempted after the refusal"
+        );
+        {
+            let inner = s2.slot.inner.borrow();
+            assert!(inner.crossed, "the slot keeps the crossed mark");
+            assert_eq!(
+                inner.part.as_ref().map(|part| part.cells),
+                Some(running_before),
+                "the slot holds the part that was under the step"
+            );
+            assert_eq!(
+                inner.lease.cells(),
+                lease_before,
+                "the crossed slot released no lease"
+            );
+        }
+        assert_eq!(
+            engine.step.running.cells,
+            slot_part_before.expect("the slot had a part"),
+            "the step runs the slot's own part"
+        );
+        // The slot is not resident, so the next activation repairs it and then swaps once.
+        engine.step.refuse_swap_on = None;
+        let calls = engine.step.swap_checked_calls;
+        engine
+            .activate(&s2.slot)
+            .expect("the repair and the activation run");
+        assert_eq!(
+            engine.step.swap_checked_calls,
+            calls + 2,
+            "the repair is one swap before the activation's own"
+        );
+        assert!(
+            !s2.slot.inner.borrow().crossed,
+            "the repair cleared the mark"
+        );
+    }
+
+    #[test]
+    fn a_crossed_slot_is_no_idle_candidate_for_a_slot_consumer() {
+        let (mut engine, s2) = pressure_anchor_slot_engine();
+        let calls_before = engine.step.swap_checked_calls;
+        let back_index = calls_before + anchor_swaps_of_a_clean_run();
+        engine.step.refuse_swap_on = Some(back_index);
+        engine
+            .save_slot_pressure_anchor(&s2.slot)
+            .expect_err("the swap-back is refused");
+        assert!(s2.slot.inner.borrow().crossed, "the slot is crossed");
+        s2.slot.inner.borrow_mut().idle = true;
+        engine.track_idle_slot(&s2.slot);
+        assert!(
+            engine.collect_live_idle_slots().is_empty(),
+            "a crossed slot is no idle candidate"
+        );
+        // The same slot, not crossed, is a candidate.
+        let (mut twin, twin_s2) = pressure_anchor_slot_engine();
+        twin_s2.slot.inner.borrow_mut().idle = true;
+        twin.track_idle_slot(&twin_s2.slot);
+        assert_eq!(
+            twin.collect_live_idle_slots().len(),
+            1,
+            "the uncrossed slot is an idle candidate"
+        );
+    }
+
+    #[test]
+    fn a_crossed_entry_is_not_selected_by_the_exact_match_or_the_owner_lookup() {
+        let (mut engine, s1) =
+            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let calls_before = engine.step.swap_checked_calls;
+        // The parked fixture holds no resident session, so the eviction's own two swaps are the
+        // next two calls of the step and the second is the swap-back.
+        engine.step.refuse_swap_on = Some(calls_before + 2);
+        engine
+            .evict_one_warm_idle(0, ParkReason::MemoryPressure)
+            .expect_err("the swap-back is refused");
+        assert!(engine.warm_idle[0].crossed, "the entry is crossed");
+        let owner = engine.warm_idle[0].part_id;
+        // The parked session's slot carries the same part id, and it is dropped so that only
+        // the warm entry can answer the owner lookup.
+        drop(s1);
+        assert!(
+            engine
+                .find_warm_exact_match(&[1, 2, 3, 4, 5, 6, 7, 8], 8)
+                .is_none(),
+            "a crossed entry is no exact match"
+        );
+        let calls = engine.step.swap_checked_calls;
+        engine
+            .materialize_owner_anywhere(owner)
+            .expect("the owner lookup finds no crossed entry");
+        assert_eq!(
+            engine.step.swap_checked_calls, calls,
+            "the owner lookup swapped nothing"
+        );
+        assert_eq!(engine.warm_idle.len(), 1, "the crossed entry stayed");
+        assert!(
+            engine.warm_idle[0].crossed,
+            "the owner lookup left the entry crossed"
+        );
+        // The same entry, not crossed, is the exact match the lookup would take.
+        let (twin, _twin_s1) =
+            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        assert!(
+            twin.find_warm_exact_match(&[1, 2, 3, 4, 5, 6, 7, 8], 8)
+                .is_some(),
+            "the uncrossed entry is an exact match"
+        );
+    }
+
+    #[test]
+    fn a_crossed_entry_is_not_swept_by_the_idle_timeout() {
+        let (mut engine, _s1) =
+            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let calls_before = engine.step.swap_checked_calls;
+        engine.step.refuse_swap_on = Some(calls_before + 2);
+        engine
+            .evict_one_warm_idle(0, ParkReason::MemoryPressure)
+            .expect_err("the swap-back is refused");
+        assert!(engine.warm_idle[0].crossed, "the entry is crossed");
+        engine.idle_timeout = std::time::Duration::ZERO;
+        assert!(
+            !engine.has_expired_warm_idle(std::time::Instant::now()),
+            "a crossed entry has not expired"
+        );
+        let calls = engine.step.swap_checked_calls;
+        engine.background_step_phase(crate::family::executor::BackgroundPhase::Idle);
+        assert_eq!(
+            engine.step.swap_checked_calls, calls,
+            "the sweep started no eviction"
+        );
+        assert_eq!(engine.warm_idle.len(), 1, "the crossed entry was not evicted");
+        assert!(
+            engine.warm_idle[0].crossed,
+            "the sweep left the entry crossed"
+        );
+        // The same entry, not crossed, expires and is swept.
+        let (mut twin, _twin_s1) =
+            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        twin.idle_timeout = std::time::Duration::ZERO;
+        assert!(
+            twin.has_expired_warm_idle(std::time::Instant::now()),
+            "the uncrossed entry has expired"
+        );
+        twin.background_step_phase(crate::family::executor::BackgroundPhase::Idle);
+        assert_eq!(twin.warm_idle.len(), 0, "the uncrossed entry was swept");
+    }
+
+    #[test]
+    fn a_crossed_warm_entry_keeps_its_lease_and_its_credit() {
+        let (mut engine, _s1) =
+            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let calls_before = engine.step.swap_checked_calls;
+        let lease_cells = engine.warm_idle[0].lease.cells();
+        let credit_cells = engine.warm_idle[0].recurrent_credit_cells();
+        let pool_free = engine.pool.free();
+        engine.step.refuse_swap_on = Some(calls_before + 2);
+        engine
+            .evict_one_warm_idle(0, ParkReason::MemoryPressure)
+            .expect_err("the swap-back is refused");
+        assert!(engine.warm_idle[0].crossed, "the entry is crossed");
+        assert_eq!(
+            engine.warm_idle[0].lease.cells(),
+            lease_cells,
+            "the crossed entry released no lease"
+        );
+        assert_eq!(
+            engine.warm_idle[0].recurrent_credit_cells(),
+            credit_cells,
+            "the crossed entry released no credit"
+        );
+        assert_eq!(
+            engine.pool.free(),
+            pool_free,
+            "the pool gained no cells from the crossed entry"
+        );
+    }
+
     #[test]
     fn pressure_drops_a_warm_entry_after_a_failed_save_when_the_switch_is_off() {
         let (mut engine, _s1) =
