@@ -679,6 +679,8 @@ struct DormantTelemetry {
     chosen_topk_sum: u64,
     chosen_topk_samples: u64,
     recall_us: VecDeque<f64>,
+    recall_us_total: f64,
+    recall_us_samples: u64,
     prefill_select_ns: u64,
     prefill_waves_ns: u64,
     decode_steps: u64,
@@ -713,6 +715,8 @@ impl DormantTelemetry {
         }
         self.chosen_topk_sum += chosen_top_k as u64;
         self.chosen_topk_samples += 1;
+        self.recall_us_total += recall_us;
+        self.recall_us_samples += 1;
         if self.recall_us.len() >= MAX_RECALL_SAMPLES {
             self.recall_us.pop_front();
         }
@@ -8336,6 +8340,9 @@ impl StepDormantExecutor {
             recall_us_p95: percentile(&sorted, 0.95).round().max(0.0) as u64,
             recall_us_p99: percentile(&sorted, 0.99).round().max(0.0) as u64,
             recall_us_mean: recall_us_mean.round().max(0.0) as u64,
+            recall_us_total: tel.recall_us_total.round().max(0.0) as u64,
+            recall_us_samples: tel.recall_us_samples,
+            recall_us_window_samples: sorted.len() as u64,
             prefill_select_us: tel.prefill_select_ns / 1_000,
             prefill_waves_us: tel.prefill_waves_ns / 1_000,
             peer,

@@ -429,6 +429,18 @@ fn insert_dormant(
         json!(dormant.recall_us_mean),
     );
     object.insert(
+        "dormant_recall_us_total".to_string(),
+        json!(dormant.recall_us_total),
+    );
+    object.insert(
+        "dormant_recall_us_samples".to_string(),
+        json!(dormant.recall_us_samples),
+    );
+    object.insert(
+        "dormant_recall_us_window_samples".to_string(),
+        json!(dormant.recall_us_window_samples),
+    );
+    object.insert(
         "dormant_prefill_select_us".to_string(),
         json!(dormant.prefill_select_us),
     );
@@ -2087,6 +2099,9 @@ mod tests {
             recall_us_p95: 450,
             recall_us_p99: 910,
             recall_us_mean: 200,
+            recall_us_total: 6_000,
+            recall_us_samples: 30,
+            recall_us_window_samples: 30,
             prefill_select_us: 1_234,
             prefill_waves_us: 5_678,
             peer: PeerTierReport::default(),
@@ -2103,6 +2118,9 @@ mod tests {
         assert_eq!(line["dormant_blocks_promoted"], 7);
         assert_eq!(line["dormant_recall_us_p50"], 125);
         assert_eq!(line["dormant_recall_us_p95"], 450);
+        assert_eq!(line["dormant_recall_us_total"], 6_000);
+        assert_eq!(line["dormant_recall_us_samples"], 30);
+        assert_eq!(line["dormant_recall_us_window_samples"], 30);
         assert_eq!(line["dormant_prefill_select_us"], 1_234);
         assert_eq!(line["dormant_prefill_waves_us"], 5_678);
         assert!(line.get("dormant_peer_blocks_parked").is_none());

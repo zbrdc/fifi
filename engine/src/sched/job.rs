@@ -172,6 +172,12 @@ pub(crate) struct DormantReport {
     pub(crate) recall_us_p95: u64,
     pub(crate) recall_us_p99: u64,
     pub(crate) recall_us_mean: u64,
+    /// Sum of every recall visit's latency in microseconds across the whole run.
+    pub(crate) recall_us_total: u64,
+    /// Recall visits behind `recall_us_total`.
+    pub(crate) recall_us_samples: u64,
+    /// Samples behind `recall_us_p50`/`p95`/`p99`/`mean`: a bounded ring, not the whole run.
+    pub(crate) recall_us_window_samples: u64,
     pub(crate) prefill_select_us: u64,
     /// Host staging, NVMe wait, and kernel submission time for prefill waves (excludes async tail GPU drain).
     pub(crate) prefill_waves_us: u64,
