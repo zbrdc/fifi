@@ -440,6 +440,19 @@ fn insert_dormant(
         "dormant_recall_us_window_samples".to_string(),
         json!(dormant.recall_us_window_samples),
     );
+    object.insert("dormant_cold_waves".to_string(), json!(dormant.cold_waves));
+    object.insert(
+        "dormant_cold_waves_overlapped".to_string(),
+        json!(dormant.cold_waves_overlapped),
+    );
+    object.insert(
+        "dormant_cold_wave_host_waits".to_string(),
+        json!(dormant.cold_wave_host_waits),
+    );
+    object.insert(
+        "dormant_cold_wave_host_wait_us".to_string(),
+        json!(dormant.cold_wave_host_wait_us),
+    );
     object.insert(
         "dormant_prefill_select_us".to_string(),
         json!(dormant.prefill_select_us),
@@ -2102,6 +2115,10 @@ mod tests {
             recall_us_total: 6_000,
             recall_us_samples: 30,
             recall_us_window_samples: 30,
+            cold_waves: 12,
+            cold_waves_overlapped: 11,
+            cold_wave_host_waits: 1,
+            cold_wave_host_wait_us: 40,
             prefill_select_us: 1_234,
             prefill_waves_us: 5_678,
             peer: PeerTierReport::default(),
@@ -2121,6 +2138,10 @@ mod tests {
         assert_eq!(line["dormant_recall_us_total"], 6_000);
         assert_eq!(line["dormant_recall_us_samples"], 30);
         assert_eq!(line["dormant_recall_us_window_samples"], 30);
+        assert_eq!(line["dormant_cold_waves"], 12);
+        assert_eq!(line["dormant_cold_waves_overlapped"], 11);
+        assert_eq!(line["dormant_cold_wave_host_waits"], 1);
+        assert_eq!(line["dormant_cold_wave_host_wait_us"], 40);
         assert_eq!(line["dormant_prefill_select_us"], 1_234);
         assert_eq!(line["dormant_prefill_waves_us"], 5_678);
         assert!(line.get("dormant_peer_blocks_parked").is_none());

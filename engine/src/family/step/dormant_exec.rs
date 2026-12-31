@@ -684,6 +684,10 @@ struct DormantTelemetry {
     prefill_select_ns: u64,
     prefill_waves_ns: u64,
     decode_steps: u64,
+    cold_waves: u64,
+    cold_waves_overlapped: u64,
+    cold_wave_host_waits: u64,
+    cold_wave_host_wait_ns: u64,
 }
 
 impl DormantTelemetry {
@@ -721,6 +725,19 @@ impl DormantTelemetry {
             self.recall_us.pop_front();
         }
         self.recall_us.push_back(recall_us);
+    }
+
+    /// Records one cold wave staged by the tiered decode path.
+    /// `overlapped` is true for a pack that started during GPU compute.
+    /// `host_waits` counts the host-blocking waits on the slot's transfer.
+    /// `host_wait_ns` is their total time in nanoseconds.
+    fn record_cold_wave(&mut self, overlapped: bool, host_waits: u64, host_wait_ns: u64) {
+        self.cold_waves += 1;
+        if overlapped {
+            self.cold_waves_overlapped += 1;
+        }
+        self.cold_wave_host_waits += host_waits;
+        self.cold_wave_host_wait_ns = self.cold_wave_host_wait_ns.saturating_add(host_wait_ns);
     }
 }
 
@@ -5683,6 +5700,10 @@ impl StepDormantExecutor {
             let stages = self.stages.borrow();
             let stage = &stages[cache.slot];
 
+            // True once a range is on `io.stream`, so a wave staged after it packs in parallel
+            // with GPU compute.
+            let gpu_work_in_flight = Cell::new(false);
+
             let stage_prepared_wave = |plan: &super::dormant_stage::ColdWaveReadPlan,
                                        #[cfg(unix)] nvme_summary: Option<
                 crate::family::session_park::CoalescedSlabReadSummary,
@@ -5718,7 +5739,10 @@ impl StepDormantExecutor {
                     nvme_summary,
                 )?;
                 let us = t0.elapsed().as_secs_f64() * 1e6;
-                self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
+                let (host_waits, host_wait_ns) = ping_pong.take_host_wait_stats();
+                let mut tel = self.telemetry.borrow_mut();
+                tel.record_visit(staged, 0, 0, us);
+                tel.record_cold_wave(gpu_work_in_flight.get(), host_waits, host_wait_ns);
                 Ok(wave_tokens)
             };
 
@@ -5738,13 +5762,15 @@ impl StepDormantExecutor {
                 >;
 
                 let mut wave_tokens_buf = [0usize; 2];
+                let mut deferred_wave0: Option<(super::dormant_stage::ColdWaveReadPlan, Instant)> =
+                    None;
                 #[cfg(unix)]
                 let mut pending_nvme: Option<(Instant, PrefetchHandle<'_>)> = None;
 
                 // Overlap Step 1b: prepare Cold Wave 0. If Wave 0 hits NVMe, spawn its coalesced
                 // O_DIRECT + parallel SHA-256 read on a scoped worker thread so it overlaps GPU
                 // hot-pool attention and optional host-RAM attention; if Wave 0 is pure RAM,
-                // enqueue its H2D immediately before hot-pool attention.
+                // keep its plan and stage it after the hot ranges are on `io.stream`.
                 if !cold_waves.is_empty() {
                     let t0 = Instant::now();
                     #[cfg(unix)]
@@ -5770,18 +5796,11 @@ impl StepDormantExecutor {
                         });
                         pending_nvme = Some((t0, handle));
                     } else {
-                        wave_tokens_buf[0] = stage_prepared_wave(
-                            &plan0,
-                            None,
-                            0,
-                            &mut ping_pong,
-                            t0,
-                            &mut committed_nvme_stats,
-                        )?;
+                        deferred_wave0 = Some((plan0, t0));
                     }
                     #[cfg(not(unix))]
                     {
-                        wave_tokens_buf[0] = stage_prepared_wave(&plan0, 0, &mut ping_pong, t0)?;
+                        deferred_wave0 = Some((plan0, t0));
                     }
                 } else if !has_ram_partial {
                     self.telemetry.borrow_mut().zero_fault_visits += 1;
@@ -5801,6 +5820,27 @@ impl StepDormantExecutor {
                         v_codes: hot_v_codes,
                         v_scales: hot_v_scales,
                     })?;
+                }
+
+                gpu_work_in_flight.set(!hot_ranges.is_empty());
+                // A pure-RAM Wave 0 stages here, not before the hot ranges: its pack then
+                // overlaps the hot-pool attention just launched.
+                if let Some((plan0, t0)) = deferred_wave0 {
+                    #[cfg(unix)]
+                    {
+                        wave_tokens_buf[0] = stage_prepared_wave(
+                            &plan0,
+                            None,
+                            0,
+                            &mut ping_pong,
+                            t0,
+                            &mut committed_nvme_stats,
+                        )?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        wave_tokens_buf[0] = stage_prepared_wave(&plan0, 0, &mut ping_pong, t0)?;
+                    }
                 }
 
                 // Overlap Step 2b: IN PARALLEL WITH GPU hot-pool attention (and Wave 0 NVMe read),
@@ -5894,6 +5934,7 @@ impl StepDormantExecutor {
                     let mut in_use = bounded.stage_in_use.get();
                     in_use[cur] = true;
                     bounded.stage_in_use.set(in_use);
+                    gpu_work_in_flight.set(true);
 
                     if w + 1 < num_cold_waves {
                         let nxt = (w + 1) & 1;
@@ -8343,6 +8384,10 @@ impl StepDormantExecutor {
             recall_us_total: tel.recall_us_total.round().max(0.0) as u64,
             recall_us_samples: tel.recall_us_samples,
             recall_us_window_samples: sorted.len() as u64,
+            cold_waves: tel.cold_waves,
+            cold_waves_overlapped: tel.cold_waves_overlapped,
+            cold_wave_host_waits: tel.cold_wave_host_waits,
+            cold_wave_host_wait_us: tel.cold_wave_host_wait_ns / 1_000,
             prefill_select_us: tel.prefill_select_ns / 1_000,
             prefill_waves_us: tel.prefill_waves_ns / 1_000,
             peer,
@@ -15876,7 +15921,10 @@ mod tests {
             let peak_park = stages[0].peak_park_bytes();
             let nvme_w = stages[0].nvme_write_bytes();
             let nvme_r = stages[0].nvme_read_bytes();
-            let fault_visits = exec.telemetry.borrow().fault_visits;
+            let (fault_visits, cold_waves, cold_waves_overlapped) = {
+                let tel = exec.telemetry.borrow();
+                (tel.fault_visits, tel.cold_waves, tel.cold_waves_overlapped)
+            };
             drop(stages);
             let host_attn_visits = exec
                 .bounded
@@ -15890,6 +15938,8 @@ mod tests {
                 nvme_r,
                 fault_visits,
                 host_attn_visits,
+                cold_waves,
+                cold_waves_overlapped,
             )
         };
 
@@ -15899,10 +15949,18 @@ mod tests {
             (0xA3, 16, 4, 256, false, true), // SenseNova ungated hybrid RAM+NVMe
             (0xA4, 32, 2, 128, true, true),  // MiniCPM5 G=16 D=128 hybrid RAM+NVMe
         ] {
-            let (base_outs, _, _, base_nvme_r, _, base_ha_visits) =
+            let (base_outs, _, _, base_nvme_r, _, base_ha_visits, base_waves, base_overlapped) =
                 run_arm(hq, hkv, hd, has_gate, false, hybrid_nvme, tag);
-            let (ha_outs, peak_park, nvme_w, ha_nvme_r, fault_visits, ha_visits) =
-                run_arm(hq, hkv, hd, has_gate, true, hybrid_nvme, tag);
+            let (
+                ha_outs,
+                peak_park,
+                nvme_w,
+                ha_nvme_r,
+                fault_visits,
+                ha_visits,
+                ha_waves,
+                ha_overlapped,
+            ) = run_arm(hq, hkv, hd, has_gate, true, hybrid_nvme, tag);
             assert_eq!(base_ha_visits, 0, "base arm must not run host_attn");
             assert!(
                 ha_visits >= decode_steps as u64,
@@ -15912,6 +15970,14 @@ mod tests {
             assert!(
                 fault_visits > 0,
                 "expected host/cold visit telemetry for tag={tag:#x}"
+            );
+            assert!(
+                base_waves > 0 && base_overlapped == base_waves,
+                "cold waves must stage while GPU work is in flight tag={tag:#x}: waves={base_waves} overlapped={base_overlapped}"
+            );
+            assert_eq!(
+                ha_overlapped, ha_waves,
+                "cold waves must stage while GPU work is in flight tag={tag:#x}: waves={ha_waves} overlapped={ha_overlapped}"
             );
             if hybrid_nvme {
                 assert!(

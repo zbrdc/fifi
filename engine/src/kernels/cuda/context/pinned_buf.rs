@@ -458,6 +458,8 @@ impl Drop for PinnedBuf {
 pub(crate) struct PinnedPingPong {
     bufs: [PinnedBuf; 2],
     events: [DeviceEvent; 2],
+    host_waits: u64,
+    host_wait_ns: u64,
 }
 
 impl PinnedPingPong {
@@ -473,6 +475,8 @@ impl PinnedPingPong {
         Ok(Self {
             bufs: [b0, b1],
             events: [e0, e1],
+            host_waits: 0,
+            host_wait_ns: 0,
         })
     }
 
@@ -491,9 +495,21 @@ impl PinnedPingPong {
     pub(crate) fn wait_if_pending(&mut self, slot: usize) -> Result<(), EngError> {
         let idx = slot & 1;
         if self.bufs[idx].pending_stream().is_some() {
+            let t0 = std::time::Instant::now();
             self.bufs[idx].wait(&self.events[idx])?;
+            self.host_waits += 1;
+            self.host_wait_ns += t0.elapsed().as_nanos() as u64;
         }
         Ok(())
+    }
+
+    /// Returns the `(count, nanoseconds)` of host-blocking waits taken on slot transfers since
+    /// the previous call, and resets both.
+    pub(crate) fn take_host_wait_stats(&mut self) -> (u64, u64) {
+        let stats = (self.host_waits, self.host_wait_ns);
+        self.host_waits = 0;
+        self.host_wait_ns = 0;
+        stats
     }
 
     /// Drains any pending transfers on both slots and returns the first fence error, or succeeds

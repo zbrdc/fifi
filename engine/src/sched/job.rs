@@ -180,6 +180,14 @@ pub(crate) struct DormantReport {
     /// Samples behind `recall_us_p50`/`p95`/`p99`/`mean`.
     /// They are the most recent `MAX_RECALL_SAMPLES` visits (4,096), not the whole run.
     pub(crate) recall_us_window_samples: u64,
+    /// Cold waves staged by the tiered decode path since the executor's last reset.
+    pub(crate) cold_waves: u64,
+    /// Of those, waves whose pack started while GPU work was already in flight.
+    pub(crate) cold_waves_overlapped: u64,
+    /// Of those, waves whose pack blocked the host on the slot's outstanding transfer.
+    pub(crate) cold_wave_host_waits: u64,
+    /// Total microseconds the host spent in those waits.
+    pub(crate) cold_wave_host_wait_us: u64,
     pub(crate) prefill_select_us: u64,
     /// Host staging, NVMe wait, and kernel submission time for prefill waves (excludes async tail GPU drain).
     pub(crate) prefill_waves_us: u64,
