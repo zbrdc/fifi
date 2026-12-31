@@ -315,6 +315,10 @@ struct SlotInner<P> {
     // a refill without `reset_for_request` or `activate` inherits it.
     /// The last time admission pressure found the host tier unwilling to anchor this slot's KV.
     pressure_refused_at: Option<Instant>,
+    /// The reasoning effort a request asked for on a slot with no part. A warm session's slot
+    /// has no part before adoption. `activate` applies the effort to the part it makes resident.
+    /// `Some(None)` asks for the model's default effort.
+    pending_forward_steer: Option<Option<crate::tokenizer::ReasoningEffort>>,
 }
 
 struct WarmIdleEntry<P> {
@@ -1153,6 +1157,7 @@ impl<E: PartHost> PooledSessions<E> {
                     pending_target_cells: None,
                     valid_prefix: Arc::from([]),
                     pressure_refused_at: None,
+                    pending_forward_steer: None,
                 }),
             });
             eprintln!(
@@ -1265,6 +1270,7 @@ impl<E: PartHost> PooledSessions<E> {
                 pending_target_cells: None,
                 valid_prefix: Arc::from([]),
                 pressure_refused_at: None,
+                pending_forward_steer: None,
             }),
         });
         eprintln!(
@@ -1321,7 +1327,7 @@ impl<E: PartHost> PooledSessions<E> {
         Ok((this, seed))
     }
 
-    /// Makes `slot`'s part the one the step runs.
+    /// Makes `slot`'s part the one the step runs, then applies an effort that waited for it.
     fn activate(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<()> {
         {
             let mut inner = slot.inner.borrow_mut();
@@ -1334,7 +1340,7 @@ impl<E: PartHost> PooledSessions<E> {
             .as_ref()
             .is_some_and(|resident| Rc::ptr_eq(resident, slot))
         {
-            return Ok(());
+            return self.apply_waiting_effort(slot);
         }
         // A save staged for the part that leaves finishes before the parts change places.
         self.step.finish_save()?;
@@ -1349,7 +1355,17 @@ impl<E: PartHost> PooledSessions<E> {
             Some(left) => left.inner.borrow_mut().part = Some(part),
             None => self.idle = Some(part),
         }
-        Ok(())
+        self.apply_waiting_effort(slot)
+    }
+
+    /// Applies an effort that waited for the part of `slot`. This function takes the effort
+    /// here. An error before the swap leaves the effort on the slot.
+    fn apply_waiting_effort(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<()> {
+        let effort = slot.inner.borrow_mut().pending_forward_steer.take();
+        match effort {
+            Some(effort) => TokenStepper::set_forward_steer_effort(&mut self.step, effort),
+            None => Ok(()),
+        }
     }
 
     /// Exports the complete state of one session after making its part resident. Test-only: the
@@ -5387,6 +5403,7 @@ impl<E: PartHost> PooledSessions<E> {
                     pending_target_cells: None,
                     valid_prefix: Arc::from([]),
                     pressure_refused_at: None,
+                    pending_forward_steer: None,
                 }),
             });
             self.track_live_slot(&slot);
@@ -5473,6 +5490,7 @@ impl<E: PartHost> PooledSessions<E> {
                     pending_target_cells: None,
                     valid_prefix: Arc::from([]),
                     pressure_refused_at: None,
+                    pending_forward_steer: None,
                 }),
             }),
         };
@@ -5798,13 +5816,24 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         TokenStepper::resolve_forward_steer_effort(&self.step, effort)
     }
 
+    /// Applies the request's reasoning effort to the part of `st`. A warm session's slot has
+    /// no part before adoption or a resize. The effort then waits on the slot. `activate`
+    /// applies it to the part it makes resident.
     fn set_reasoning_effort(
         &mut self,
         st: &mut PooledSession<E::Part>,
         effort: Option<crate::tokenizer::ReasoningEffort>,
     ) -> Result<()> {
-        self.activate(&st.slot)?;
-        TokenStepper::set_forward_steer_effort(&mut self.step, effort)
+        let has_part = self
+            .resident
+            .as_ref()
+            .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
+            || st.slot.inner.borrow().part.is_some();
+        st.slot.inner.borrow_mut().pending_forward_steer = Some(effort);
+        if has_part {
+            self.activate(&st.slot)?;
+        }
+        Ok(())
     }
 
     fn apply_cassette(
@@ -7311,6 +7340,8 @@ mod tests {
         residency_degradation_override: Option<String>,
         prefill_bank_report_override: Option<crate::sched::job::PrefillBankReport>,
         layer_visit_report_override: Option<crate::sched::job::LayerVisitReport>,
+        /// Every reasoning effort the step was asked to apply to the active part, in order.
+        forward_steer_efforts: Vec<Option<crate::tokenizer::ReasoningEffort>>,
     }
 
     impl Fake {
@@ -7360,6 +7391,7 @@ mod tests {
                 evict_trained_ceiling: None,
                 ceiling_override: None,
                 new_parts: 0,
+                forward_steer_efforts: Vec::new(),
                 async_h2d_report: None,
                 progressive_kv: None,
                 growth_log: Vec::new(),
@@ -7449,6 +7481,14 @@ mod tests {
 
     impl TokenStepper for Fake {
         const OPERATION: &'static str = "fake";
+
+        fn set_forward_steer_effort(
+            &mut self,
+            effort: Option<crate::tokenizer::ReasoningEffort>,
+        ) -> Result<()> {
+            self.forward_steer_efforts.push(effort);
+            Ok(())
+        }
 
         fn feed(&mut self, _token: u32) -> Result<()> {
             self.running.fed += 1;
@@ -9546,6 +9586,70 @@ mod tests {
         );
         assert!(after.outstanding_credits() <= 131_072);
         assert!(after.outstanding_credits() <= s2.slot.inner.borrow().lease.cells());
+    }
+
+    #[test]
+    fn a_reasoning_effort_on_a_warm_session_waits_for_the_part_it_adopts() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = fake_with_progressive_kv(262_144, false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let cancel = AtomicBool::new(false);
+
+        // Turn 0 runs, then parks warm: its part moves into the warm entry and the slot holds none.
+        let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut g1 = generation(2);
+        engine.decode(&mut s1, &mut g1).expect("decode");
+        let first_turn_history = engine.history(&s1).to_vec();
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park warm");
+        assert!(s1.slot.inner.borrow().part.is_none());
+        assert!(engine.step.forward_steer_efforts.is_empty());
+
+        // The worker applies the request's effort before it sizes the turn. A slot without a part
+        // has nothing to apply it to: the effort waits, and the adoption applies it once.
+        let effort = Some(crate::tokenizer::ReasoningEffort::Low);
+        engine
+            .set_reasoning_effort(&mut s1, effort)
+            .expect("effort on a warm session");
+        assert!(engine.step.forward_steer_efforts.is_empty());
+
+        let mut continuation = first_turn_history.clone();
+        continuation.extend_from_slice(&[3, 4]);
+        engine
+            .reset_for_request(&mut s1, continuation.len() + 8, Some(4), true)
+            .expect("second turn sizing");
+        let restored = engine
+            .restore_prefix_under(&mut s1, &continuation, continuation.len() - 1)
+            .expect("adopt the warm entry");
+        assert_eq!(restored, first_turn_history.len());
+        assert_eq!(engine.warm_idle.len(), 0);
+        assert_eq!(engine.step.forward_steer_efforts, [effort]);
+        engine
+            .prefill(&mut s1, &continuation[restored..])
+            .expect("prefill the tail");
+        assert_eq!(engine.step.forward_steer_efforts, [effort]);
+
+        // An effort on a session whose part is running applies at once.
+        let next = Some(crate::tokenizer::ReasoningEffort::High);
+        engine
+            .set_reasoning_effort(&mut s1, next)
+            .expect("effort while running");
+        assert_eq!(engine.step.forward_steer_efforts, [effort, next]);
     }
 
     #[test]
