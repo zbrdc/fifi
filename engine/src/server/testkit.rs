@@ -276,6 +276,23 @@ pub(super) fn wait_for_state(handle: &EngineHandle, wanted: EngineState) {
     }
 }
 
+/// Waits until the engine's SLO tracker holds no job and no pending prefill tokens.
+///
+/// The worker stores `Ready` before `run_serial_job` returns and drops the job's reserve.
+/// `wait_for_state` can then return while the tracker still holds the finished job. A test that
+/// reads the gauges directly after a response can still see that job.
+pub(super) fn wait_for_slo_drain(handle: &EngineHandle) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = handle.slo_inspect().snapshot;
+        if snapshot.in_flight_jobs == 0 && snapshot.pending_prefill_tokens == 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "job did not drain: {snapshot:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 pub(super) fn get(uri: &str, key: Option<&str>) -> Request<Body> {
     request("GET", uri, key)
 }

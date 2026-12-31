@@ -927,6 +927,9 @@ mod tests {
         let (chat_status, _, _) = inflight.await.expect("join");
         assert_eq!(chat_status, StatusCode::OK);
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        // The worker drops the job's reserve after the response above reached the client; the
+        // status is read once the tracker has released the job.
+        testkit::wait_for_slo_drain(&engine.handle());
 
         let (status, _, raw) = testkit::send(
             &app,
