@@ -5154,6 +5154,67 @@ mod tests {
 
     #[cfg(feature = "native-cuda")]
     #[test]
+    fn bounded_grow_keeps_the_pool_geometry_and_copies_whole_planes() {
+        if !crate::kernels::cuda::device_present(
+            "bounded_grow_keeps_the_pool_geometry_and_copies_whole_planes",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let (kv_heads, head_dim) = (2usize, 64usize);
+        let row_shape = KvRowShape {
+            heads_kv: kv_heads as u64,
+            head_dim: head_dim as u64,
+        };
+        let (old_rows, new_rows, fed, pool_rows) = (192usize, 384usize, 40usize, 64usize);
+        let old_layout = uniform_layout(1, 16, 32, 1, old_rows, row_shape, true);
+        let new_layout = uniform_layout(1, 16, 32, 1, new_rows, row_shape, true);
+        let state = State::from_layout_bounded_kv(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+            &old_layout,
+            pool_rows,
+        )
+        .expect("bounded alloc");
+        assert_eq!(state.bounded_kv_rows(), Some(pool_rows));
+        assert_eq!(state.rows(), old_rows);
+        let plane = crate::family::step::attend::plane_bytes(pool_rows, kv_heads, head_dim, true);
+        assert_eq!(
+            state.visit_meta[0].k_scales_offset,
+            crate::family::step::attend::plane_scales_offset(pool_rows, kv_heads, head_dim),
+            "the plane's scale base is the one a compact slot of the pool computes"
+        );
+        let cache = state.cache(0).expect("cache");
+        assert_eq!(cache.rows, pool_rows);
+        assert_eq!(cache.k.bytes(), plane);
+        let k_src: Vec<u8> = (0..plane).map(|i| ((i * 13 + 1) & 0xff) as u8).collect();
+        cache
+            .k
+            .write_at_enqueue(&stream, 0, &k_src)
+            .expect("write k");
+
+        let grown = state
+            .grow_cuda_bounded_kv(&ctx, &stream, &new_layout, fed, pool_rows)
+            .expect("bounded grow");
+        assert_eq!(grown.rows(), new_rows);
+        assert_eq!(grown.bounded_kv_rows(), Some(pool_rows));
+        let grown_cache = grown.cache(0).expect("grown cache");
+        assert_eq!(grown_cache.rows, pool_rows);
+        assert_eq!(grown_cache.k.bytes(), plane);
+        stream.synchronize().expect("sync");
+        let mut got_k = vec![0u8; plane];
+        ctx.download(grown_cache.k, &mut got_k).expect("dl k");
+        assert_eq!(got_k, k_src, "the whole physical plane carries over");
+
+        let refused = state.grow_cuda_bounded_kv(&ctx, &stream, &new_layout, fed, pool_rows / 2);
+        assert!(
+            refused.is_err(),
+            "a target of other physical rows is refused"
+        );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
     fn grow_cuda_preserves_q8_and_f16_planes_and_delta_state() {
         if !crate::kernels::cuda::device_present(
             "grow_cuda_preserves_q8_and_f16_planes_and_delta_state",
