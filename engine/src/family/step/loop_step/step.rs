@@ -1562,6 +1562,53 @@ impl<'a> LoopStep<'a> {
         )
     }
 
+    /// Opens the transient planning probe: one cache row, no dormant plan, no expert store.
+    ///
+    /// The step planner holds this probe alive while it measures free VRAM, so the probe's device
+    /// footprint is part of the planner's device budget.
+    /// [`Self::planning_probe_device_footprint`] measures that footprint for a store that sizes
+    /// itself before the planner runs.
+    pub(crate) fn open_planning_probe(
+        ctx: Rc<CudaContext>,
+        weights: WeightsBacking<'a>,
+        build_spec: &impl Fn(bool) -> Result<StepSpec, EngError>,
+        q8: bool,
+        external_routed: bool,
+        max_ceiling: usize,
+        prefill_rows: usize,
+    ) -> Result<(Self, bool), EngError> {
+        let mut probe_none = None;
+        let desc = build_spec(q8)?;
+        let probe = Self::open_spec_with(
+            ctx,
+            weights,
+            desc,
+            1,
+            q8,
+            None,
+            &mut probe_none,
+            external_routed,
+            max_ceiling,
+            prefill_rows,
+            None,
+            (1, 0),
+        )?;
+        let supports_sessions = probe.check_sessions().is_ok();
+        Ok((probe, supports_sessions))
+    }
+
+    /// Device bytes the planning probe holds while alive, measured by opening and dropping it.
+    pub(crate) fn planning_probe_device_footprint(
+        ctx: &CudaContext,
+        open: impl FnOnce() -> Result<Self, EngError>,
+    ) -> Result<u64, EngError> {
+        let before = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+        let probe = open()?;
+        let during = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+        drop(probe);
+        Ok(before.saturating_sub(during))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_spec_planned(
         ctx: Rc<CudaContext>,
@@ -1610,24 +1657,15 @@ impl<'a> LoopStep<'a> {
             expert_store.as_ref(),
             prog_active.then_some((trained, requested)),
             |q8| {
-                let mut probe_none = None;
-                let desc = build_spec(q8)?;
-                let probe = Self::open_spec_with(
+                Self::open_planning_probe(
                     Rc::clone(&ctx),
                     weights.clone(),
-                    desc,
-                    1,
+                    &build_spec,
                     q8,
-                    None,
-                    &mut probe_none,
                     has_external_routed,
                     max_ceiling,
                     prefill_rows,
-                    None,
-                    (1, 0),
-                )?;
-                let supports_sessions = probe.check_sessions().is_ok();
-                Ok((probe, supports_sessions))
+                )
             },
         )?;
         let desc = build_spec(planned.q8_kv)?;

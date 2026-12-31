@@ -488,6 +488,16 @@ fn load_minicpm5_step(
     let full_target_kv = requested.unwrap_or(spec.context as usize);
     let target_kv = requested.unwrap_or_else(|| full_target_kv.min(32_768));
     let (kv_per_cell, plan_spec) = minicpm5_kv_plan(&ctx, spec, full_target_kv)?;
+    let reserve_bytes = crate::family::step::dormant_exec::dormant_startup_gpu_reserve_bytes(
+        &plan_spec,
+        keep_free,
+        kv_per_cell,
+        full_target_kv,
+        target_kv,
+        sessions_target,
+        false,
+        piece,
+    )?;
     let (loaded, mut expert_store) = if spec.leading_dense < spec.layers && evict_cfg.enabled {
         let moe_dims = crate::family::step::moe::Dims {
             hidden: spec.hidden as usize,
@@ -496,31 +506,44 @@ fn load_minicpm5_step(
             used: spec.experts_used as usize,
             gated_shared: false,
         };
-        let (loaded, store) = crate::family::step::expert_store::open_evict_store_without_routed(
-            &ctx,
-            &gguf,
-            Some(path),
-            &model_layers,
-            spec.head_dim as usize,
-            moe_dims,
-            piece,
-            kv_per_cell,
-            evict_cfg,
-        )?;
+        let (loaded, store) =
+            crate::family::step::expert_store::open_evict_store_without_routed_budgeted(
+                &ctx,
+                &gguf,
+                Some(path),
+                &model_layers,
+                spec.head_dim as usize,
+                moe_dims,
+                piece,
+                kv_per_cell,
+                evict_cfg,
+                reserve_bytes,
+                |weights: &crate::family::project::cuda::CudaWeights| {
+                    // The step planner measures free VRAM while its planning probe is alive, so
+                    // the store must leave that probe's device footprint free beside the step
+                    // floor. Measure it with the planner's own probe builder.
+                    let trained = spec.context as usize;
+                    let max_ceiling = requested.map_or(trained, |req| req.min(trained));
+                    let (q8_default_on, _) = minicpm5_q8_policy(&ctx, spec, full_target_kv)?;
+                    let q8 = plan_spec.q8_kv()?;
+                    LoopStep::planning_probe_device_footprint(&ctx, || {
+                        let (probe, _) = LoopStep::open_planning_probe(
+                            Rc::clone(&ctx),
+                            crate::family::project::cuda::WeightsBacking::Borrowed(weights),
+                            &|q8| minicpm5_step_spec(spec, q8, q8_default_on),
+                            q8,
+                            true,
+                            max_ceiling,
+                            piece,
+                        )?;
+                        Ok(probe)
+                    })
+                },
+            )?;
         (loaded, Some(store))
     } else {
         let dense = dense_tensors(&model_layers, Some("output.weight"));
         let fuses = gate_fuses(&model_layers, spec.head_dim as usize);
-        let reserve_bytes = crate::family::step::dormant_exec::dormant_startup_gpu_reserve_bytes(
-            &plan_spec,
-            keep_free,
-            kv_per_cell,
-            full_target_kv,
-            target_kv,
-            sessions_target,
-            false,
-            piece,
-        )?;
         let (loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
             MINICPM5_FAMILY,
             &ctx,

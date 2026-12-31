@@ -2532,6 +2532,208 @@ pub(crate) fn open_evict_store_without_routed(
     Ok((loaded, store))
 }
 
+/// Resolves the environment-driven [`CompactedStoreOptions`] shared by every store constructor,
+/// so a caller that plans resident slots cannot drift from the switches the default path reads.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn env_compacted_store_options(
+    initial_slots: Option<Vec<usize>>,
+) -> Result<CompactedStoreOptions, EngError> {
+    Ok(CompactedStoreOptions {
+        raw_stage_pool: raw_stage_pool_from_env()?,
+        compacted_overlap: compacted_overlap_enabled(),
+        pinned_host_cache: pinned_host_cache_enabled(),
+        vmm: VmmSwitchConfig::from_env()?,
+        vmm_ledger: None,
+        initial_slots,
+    })
+}
+
+/// Attempts [`open_evict_store_without_routed_budgeted`] may spend shrinking its slot plan before
+/// it gives up on leaving the step reserve free.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+const BUDGETED_STARTUP_ATTEMPTS: usize = 4;
+
+/// Like [`open_evict_store_without_routed`], sizing the store's initial resident slots from the
+/// device budget left after the non-routed weights load.
+///
+/// The default constructor resolves `initial_slots: None` to `dims.experts` resident slots per
+/// layer. That cannot run with routed experts that exceed free VRAM. The planned slots keep the
+/// hot bank inside the budget and stream the cold experts from the checkpoint mapping.
+///
+/// The store opens with the raw stage pool switch of the default constructor. The compacted
+/// overlap, the pinned host cache and the eviction mailbox are off, as on the direct-compacted
+/// startup. VMM is off while the plan compacts the routed experts. A full-fit plan keeps the
+/// environment value.
+///
+/// The budget keeps the step floor, the planning probe's device footprint and the staging
+/// reserve free. The store allocates its staging itself, so acceptance tests the step floor plus
+/// the probe footprint. Both must still be free after the store opens.
+///
+/// The step planner measures free VRAM while its planning probe is alive, so its device budget is
+/// the raw free minus that probe's footprint. `measure_probe_footprint` opens and drops that probe
+/// once, after the non-routed weights load, and returns the device bytes the probe held. Without
+/// those bytes the planner refuses a store that left exactly the step floor free.
+///
+/// A checkpoint whose experts fit free VRAM but not this budget compacts here. The default
+/// constructor would have loaded it fully. That is intended, because the step reserve wins.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_evict_store_without_routed_budgeted<F>(
+    ctx: &std::rc::Rc<CudaContext>,
+    gguf: &Arc<GgufWeights>,
+    gguf_path: Option<&Path>,
+    model_layers: &[Layer],
+    head_dim: usize,
+    dims: moe::Dims,
+    piece_rows: usize,
+    kv_bytes_per_cell: u64,
+    evict_cfg: MoeEvictConfig,
+    step_floor_reserve_bytes: u64,
+    measure_probe_footprint: F,
+) -> Result<
+    (
+        crate::family::project::cuda::CudaWeights,
+        CompactedExpertStore,
+    ),
+    EngError,
+>
+where
+    F: FnOnce(&crate::family::project::cuda::CudaWeights) -> Result<u64, EngError>,
+{
+    let dense = crate::family::step::recipe::dense_tensors(model_layers, Some("output.weight"));
+    let routed_stacks = routed_stack_set(model_layers);
+    let names: Vec<String> = crate::family::step::recipe::tensors(model_layers)
+        .into_iter()
+        .filter(|name| !routed_stacks.contains(name.as_str()))
+        .collect();
+    let fuses = crate::family::step::recipe::gate_fuses(model_layers, head_dim);
+    let loaded = crate::family::project::cuda::BorrowedLoader::load_native_dense(
+        ctx, gguf, &names, &dense, &fuses,
+    )?;
+    let (layer_expert_bytes, routed_total_bytes, _has_non_spillable) =
+        routed_layer_expert_bytes(gguf, model_layers, dims)?;
+    let free_after = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+    let probe_footprint = measure_probe_footprint(&loaded)?;
+    let keep_free = step_floor_reserve_bytes.saturating_add(probe_footprint);
+    let staging_reserve = evict_cfg.staging_reserve_bytes;
+    let step_reserve = keep_free.saturating_add(staging_reserve);
+    let vram_budget = free_after.saturating_sub(step_reserve);
+    let planned = crate::family::mem::moe_evict::plan_initial_compacted_slots(
+        &layer_expert_bytes,
+        dims.experts,
+        dims.used,
+        dims.used + 1,
+        vram_budget,
+    )?;
+    let layer_count = planned.len();
+    let mut slots_per_layer = planned.first().copied().unwrap_or(0);
+    let per_slot_total: u64 = layer_expert_bytes.iter().copied().sum();
+    let mut evict_cfg = evict_cfg;
+    if evict_cfg.use_mailbox {
+        eprintln!(
+            "expert_store: budgeted compacted startup disables FIFI_MOE_EVICT_MAILBOX=1 (using GPU Q8_1 miss path)"
+        );
+    }
+    evict_cfg.enabled = true;
+    evict_cfg.use_mailbox = false;
+    let raw_stage_pool = raw_stage_pool_from_env()?;
+    for attempt in 1..=BUDGETED_STARTUP_ATTEMPTS {
+        let opts = CompactedStoreOptions {
+            raw_stage_pool,
+            compacted_overlap: false,
+            pinned_host_cache: false,
+            vmm: if slots_per_layer < dims.experts {
+                VmmSwitchConfig::disabled()
+            } else {
+                VmmSwitchConfig::from_env()?
+            },
+            vmm_ledger: None,
+            initial_slots: Some(vec![slots_per_layer; layer_count]),
+        };
+        let store = CompactedExpertStore::from_gguf_with_options(
+            ctx,
+            Arc::clone(gguf),
+            gguf_path,
+            model_layers,
+            dims,
+            ffn::Join::Swiglu,
+            piece_rows,
+            kv_bytes_per_cell,
+            evict_cfg,
+            opts,
+        )?;
+        let free_after_store = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+        eprintln!(
+            "expert_store: budgeted compacted startup attempt {attempt} ({slots_per_layer}/{} slots/layer across {layer_count} layers, raw_stage_pool={raw_stage_pool}, routed_total={routed_total_bytes} B, free_after_dense={free_after} B, budget={vram_budget} B, free_after_store={free_after_store} B, step_floor={step_floor_reserve_bytes} B, probe_footprint={probe_footprint} B, keep_free={keep_free} B, staging_reserve={staging_reserve} B)",
+            dims.experts
+        );
+        // The store allocated its staging itself, so only the step floor and the planning probe's
+        // footprint must still be free.
+        if free_after_store >= keep_free {
+            return Ok((loaded, store));
+        }
+        // The store's staging and metadata bytes sit outside the slot plan, so shrink by the
+        // measured shortfall and open again.
+        let Some(next) = next_slot_count(
+            slots_per_layer,
+            keep_free - free_after_store,
+            per_slot_total,
+            dims.used,
+        ) else {
+            return Err(EngError::MemoryPlan(format!(
+                "expert_store: budgeted compacted startup cannot keep {keep_free} B free for the step reserve and the planning probe at {slots_per_layer} slots/layer (top_k {})",
+                dims.used
+            )));
+        };
+        drop(store);
+        slots_per_layer = next;
+    }
+    Err(EngError::MemoryPlan(format!(
+        "expert_store: budgeted compacted startup did not leave {keep_free} B free after {BUDGETED_STARTUP_ATTEMPTS} attempts"
+    )))
+}
+
+/// The slot count for the next budgeted-startup attempt.
+/// `None` means that the shrink would leave no more slots than `top_k`.
+/// The startup must then give up.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn next_slot_count(
+    slots_per_layer: usize,
+    shortfall: u64,
+    per_slot_total: u64,
+    top_k: usize,
+) -> Option<usize> {
+    let reduction = shortfall.div_ceil(per_slot_total.max(1)).max(1) as usize;
+    let next = slots_per_layer.saturating_sub(reduction);
+    (next > top_k).then_some(next)
+}
+
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod budgeted_startup_tests {
+    use super::next_slot_count;
+
+    #[test]
+    fn a_shortfall_shrinks_by_whole_slots_and_rounds_up() {
+        // One slot per layer across every layer costs 300 B.
+        // A 300 B shortfall costs exactly one slot.
+        assert_eq!(next_slot_count(30, 300, 300, 2), Some(29));
+        // A 301 B shortfall rounds up to two slots.
+        assert_eq!(next_slot_count(30, 301, 300, 2), Some(28));
+        // Any shortfall costs at least one slot, even a sub-slot one.
+        assert_eq!(next_slot_count(30, 1, 300, 2), Some(29));
+    }
+
+    #[test]
+    fn a_shrink_to_top_k_or_below_gives_up() {
+        // Three slots minus two leaves one slot, which does not exceed top_k 2.
+        assert_eq!(next_slot_count(3, 601, 300, 2), None);
+        // Two slots left, exactly top_k, also gives up: the pool must exceed top_k.
+        assert_eq!(next_slot_count(3, 300, 300, 2), None);
+        // A shortfall larger than the whole bank saturates at zero and gives up.
+        assert_eq!(next_slot_count(30, 10_000, 300, 2), None);
+    }
+}
+
 /// Inputs for [`load_planned_native_dense_or_compacted_store`].
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) struct DirectCompactedOpenSpec<'a> {
@@ -2884,10 +3086,7 @@ impl CompactedExpertStore {
         kv_bytes_per_cell: u64,
         cfg: MoeEvictConfig,
     ) -> Result<Self, EngError> {
-        let raw_stage_pool = raw_stage_pool_from_env()?;
-        let compacted_overlap = compacted_overlap_enabled();
-        let pinned_host_cache = pinned_host_cache_enabled();
-        let vmm = VmmSwitchConfig::from_env()?;
+        let opts = env_compacted_store_options(None)?;
         Self::from_gguf_with_options(
             ctx,
             gguf,
@@ -2898,14 +3097,7 @@ impl CompactedExpertStore {
             max_rows,
             kv_bytes_per_cell,
             cfg,
-            CompactedStoreOptions {
-                raw_stage_pool,
-                compacted_overlap,
-                pinned_host_cache,
-                vmm,
-                vmm_ledger: None,
-                initial_slots: None,
-            },
+            opts,
         )
     }
 
