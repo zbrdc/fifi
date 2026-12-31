@@ -1352,7 +1352,9 @@ impl<E: PartHost> PooledSessions<E> {
     fn activate(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<()> {
         // A latched executor refuses the swap, and the swap cannot say so. Asked first, before
         // the slot is marked as running and before the part leaves it, so a slot that is already
-        // resident is refused as well and keeps everything it holds.
+        // resident is refused as well and keeps everything it holds. That is fail-closed on
+        // purpose: an already-resident slot needs no swap, so refusing it stops reclaim instead
+        // of letting the pool keep running on a latched executor.
         self.step.check_dormant_latch()?;
         {
             let mut inner = slot.inner.borrow_mut();
@@ -3892,18 +3894,19 @@ impl<E: PartHost> PooledSessions<E> {
         match back {
             Ok(()) => res,
             Err(err) => {
-                // The executor refused to put the part that was under the step back. The step
-                // keeps the entry's part and the entry holds the part that was under the step:
-                // the pair is crossed, and a stage-switch refusal does not latch, so the pool
-                // could go on running in that state. The crossed entry is therefore not put
-                // back: it leaves `warm_idle` with its lease and credit, and its part becomes
-                // the pool's idle part. The work's own fault still wins.
-                let crossed = self.warm_idle.remove(warm_idx);
-                if self.idle.is_none() {
-                    self.idle = Some(crossed.part);
-                }
+                // The executor refused to put the part that was under the step back, and a
+                // refusal exchanges nothing: the step keeps the entry's part and the entry keeps
+                // the part that was under the step. Nothing may be released while that is so.
+                // The entry's lease belongs to the part the step runs, so dropping it would
+                // return cells the step still uses, and the entry's part cannot become
+                // `self.idle`, which is `Some` only while a session's part runs in the step.
+                // The refusal came from a failed settle, so queued device work is the expected
+                // case: the fence the evicting path takes runs first, and a failed fence keeps
+                // the entry exactly as it is and reports its own fault. The crossed entry is
+                // repaired by the next successful swap, which puts the step's part back in it.
+                let fence = self.step.sync_for_reclaim();
                 self.sync_allocated_cells();
-                res.and(Err(err))
+                fence.and(res).and(Err(err))
             }
         }
     }
@@ -4078,16 +4081,21 @@ impl<E: PartHost> PooledSessions<E> {
             }
         })();
         if let Err(err) = self.step.swap_part_checked(&mut entry.part) {
-            // The executor refused to put the part that was under the step back. The step keeps
-            // the entry's part and the entry holds the part that was under the step: the pair is
-            // crossed, and a stage-switch refusal does not latch, so the pool could go on
-            // running in that state. The crossed entry is therefore not put back: it leaves
-            // `warm_idle` with its lease and credit, and its part becomes the pool's idle part.
-            if self.idle.is_none() {
-                self.idle = Some(entry.part);
-            }
+            // The executor refused to put the part that was under the step back, and a refusal
+            // exchanges nothing: the step keeps the entry's part and the entry keeps the part
+            // that was under the step. Nothing may be released while that is so. The entry's
+            // lease belongs to the part the step runs, so dropping it would overstate the free
+            // cells, and the entry's part cannot become `self.idle`, which is `Some` only while
+            // a session's part runs in the step. The refusal came from a failed settle, so
+            // queued device work is the expected case: the fence the success path takes runs
+            // first, and a failed fence keeps the entry and reports its own fault. The crossed
+            // entry is repaired by the next successful swap, which puts the step's part back in
+            // it.
+            let fence = self.step.sync_for_reclaim();
+            let insert_at = idx.min(self.warm_idle.len());
+            self.warm_idle.insert(insert_at, entry);
             self.sync_allocated_cells();
-            return Err(err);
+            return fence.and(Err(err));
         }
         // Pressure demotion never destroys KV to admit a request: with the switch armed and the
         // host tier writing no anchor for this entry, keep the entry on the device and report
@@ -4290,9 +4298,11 @@ impl<E: PartHost> PooledSessions<E> {
             || PartHost::pressure_demote_armed(&self.step))
             && !self.warm_idle.is_empty()
         {
-            // The oldest warm entry first, then the next. A refusal puts the entry back in
-            // place, so the next index is a different entry. With the switch off the first
-            // entry is evicted, as before.
+            // The oldest warm entry first, then the next. An entry the pressure rule refuses
+            // without a fault stays in place and returns `false`, so the next index is a
+            // different entry. A refused swap, a refused swap-back and a failed fence each keep
+            // the entry and return the fault, which stops the loop. With the switch off the
+            // first entry is evicted, as before.
             let mut idx = 0;
             while idx < self.warm_idle.len() {
                 if self.evict_warm_entry_for_pressure(idx)? {
