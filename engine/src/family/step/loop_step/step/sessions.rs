@@ -759,11 +759,27 @@ impl LoopStep<'_> {
         })
     }
 
+    /// Switches the dormant executor to `part`'s session and settles its executor-wide staging.
+    ///
+    /// The switch runs while the outgoing state is still installed. A latched fault, an unknown
+    /// session id or a failed stage switch therefore leaves the previous session installed, and
+    /// the caller sees it by value. A step without a dormant executor returns `Ok(())`.
+    pub(crate) fn switch_dormant_session(&self, part: &LoopPart) -> Result<(), EngError> {
+        if let Some(d) = &self.dormant {
+            let sid = part
+                .dormant_session
+                .as_ref()
+                .map_or(0, DormantSessionGuard::session_id);
+            d.select_session(sid, &self.stream)?;
+        }
+        Ok(())
+    }
+
     /// Exchanges the step's active sequence state and recorded graphs with `part`.
     ///
     /// The swaps themselves are zero device work. A dormant executor's staging is settled first.
     /// That staging is executor-wide, and the outgoing session's transfers and kernels still read
-    /// the outgoing state.
+    /// the outgoing state. A refused switch is not reported here: use [`Self::swap_part_checked`].
     pub(crate) fn swap_part(&mut self, part: &mut LoopPart) {
         // The switch settles once, inside `select_session`, while the outgoing state is still
         // installed. It runs ahead of every swap below, so a latched fault or a failed settle
@@ -771,20 +787,29 @@ impl LoopStep<'_> {
         if self.check_dormant_latch().is_err() {
             return;
         }
-        if let Some(d) = &self.dormant {
-            let sid = part
-                .dormant_session
-                .as_ref()
-                .map_or(0, DormantSessionGuard::session_id);
-            let res = d.select_session(sid, &self.stream);
-            debug_assert!(
-                res.is_ok(),
-                "swap_part select_session({sid}) failed: {res:?}"
-            );
-            if res.is_err() {
-                return;
-            }
+        let res = self.switch_dormant_session(part);
+        debug_assert!(res.is_ok(), "swap_part session switch failed: {res:?}");
+        if res.is_err() {
+            return;
         }
+        self.exchange_part_state(part);
+    }
+
+    /// Exchanges the step's active sequence state and recorded graphs with `part`, reporting a
+    /// refused exchange by value.
+    ///
+    /// On `Err` nothing was exchanged. The previous part and session stay installed, and `part`
+    /// is as it was. The caller puts it back where it came from.
+    pub(crate) fn swap_part_checked(&mut self, part: &mut LoopPart) -> Result<(), EngError> {
+        self.check_dormant_latch()?;
+        self.switch_dormant_session(part)?;
+        self.exchange_part_state(part);
+        Ok(())
+    }
+
+    /// Exchanges the step's active sequence state and recorded graphs with `part`, with the
+    /// dormant switch already settled.
+    fn exchange_part_state(&mut self, part: &mut LoopPart) {
         if let Some(fs) = self.forward_steer.as_mut() {
             use crate::family::step::recipe::ForwardSteerConfig;
             let part_scale = part.forward_steer_scale.get_or_insert(fs.default_scale);

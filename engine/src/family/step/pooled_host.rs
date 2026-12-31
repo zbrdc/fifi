@@ -292,6 +292,18 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError>;
     /// Exchanges the currently active sequence part with `part` (host handle swap only).
     fn swap_part(&mut self, part: &mut Self::Part);
+    /// The device's latched dormant settle fault. A device without a dormant executor returns
+    /// `Ok(())`.
+    fn check_dormant_latch(&self) -> Result<(), EngError> {
+        Ok(())
+    }
+    /// Exchanges the currently active sequence part with `part`, reporting a refused exchange by
+    /// value. The default performs [`Self::swap_part`] and returns `Ok(())`. A device whose
+    /// exchange settles a dormant executor overrides it: on `Err` nothing was exchanged.
+    fn swap_part_checked(&mut self, part: &mut Self::Part) -> Result<(), EngError> {
+        self.swap_part(part);
+        Ok(())
+    }
     /// Reallocates an inactive `part` to `cells` positions, preserving all `fed` positions and
     /// destroying any recorded graphs before freeing old buffers.
     fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError>;
@@ -1667,6 +1679,27 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         let (fed, failed) = D::part_cursor_mut(part);
         self.stepper.swap_part_cursor(fed, failed);
         self.stepper.device_mut().swap_part(part);
+    }
+
+    /// The latch lives in the device's dormant executor, which the guards in the pooled callers
+    /// ask through this host.
+    fn check_dormant_latch(&self) -> Result<(), EngError> {
+        self.stepper.device().check_dormant_latch()
+    }
+
+    /// The device settles its dormant staging inside the exchange. A refused exchange is reported
+    /// here, and the cursor exchange is undone. The stepper then stays on the part it still runs.
+    fn swap_part_checked(&mut self, part: &mut Self::Part) -> Result<(), EngError> {
+        let (fed, failed) = D::part_cursor_mut(part);
+        self.stepper.swap_part_cursor(fed, failed);
+        match self.stepper.device_mut().swap_part_checked(part) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let (fed, failed) = D::part_cursor_mut(part);
+                self.stepper.swap_part_cursor(fed, failed);
+                Err(err)
+            }
+        }
     }
 
     fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {

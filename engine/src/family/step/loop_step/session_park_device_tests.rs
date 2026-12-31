@@ -432,6 +432,16 @@ impl<'a> PartHost for SynthHost<'a> {
     fn check_dormant_latch(&self) -> Result<(), EngError> {
         self.stepper.device().step.check_dormant_latch()
     }
+    fn swap_part_checked(&mut self, part: &mut Self::Part) -> Result<(), EngError> {
+        self.stepper.swap_part_cursor(&mut part.fed, &mut part.failed);
+        match self.stepper.device_mut().step.swap_part_checked(part) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.stepper.swap_part_cursor(&mut part.fed, &mut part.failed);
+                Err(err)
+            }
+        }
+    }
     fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {
         self.stepper.device_mut().step.grow_part(part, cells)
     }

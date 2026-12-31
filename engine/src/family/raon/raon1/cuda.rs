@@ -1231,6 +1231,12 @@ mod test_harness {
         fn swap_part(&mut self, part: &mut LoopPart) {
             self.card_mut().swap_part(part);
         }
+        fn check_dormant_latch(&self) -> Result<(), EngError> {
+            self.card().check_dormant_latch()
+        }
+        fn swap_part_checked(&mut self, part: &mut LoopPart) -> Result<(), EngError> {
+            self.card_mut().swap_part_checked(part)
+        }
         fn grow_part(&mut self, part: &mut LoopPart, cells: usize) -> Result<(), EngError> {
             self.card_mut().grow_part(part, cells)
         }

@@ -2991,16 +2991,9 @@ impl StepDormantExecutor {
                 )
             })
             .collect::<Vec<CompactSlot>>();
-        // The fresh table belongs to the active session, so the executor's active fields and any
-        // parked state for that session have to name the same table.
-        if let Some(sess) = self
-            .exec_sessions
-            .borrow_mut()
-            .get_mut(&self.active_session_id.get())
-        {
-            sess.compact = Some(fresh_slots.clone());
-            sess.logical_rows = logical_rows;
-        }
+        // The fresh table belongs to the active session, whose mapping lives in the executor's
+        // own fields: `select_session` removes a session from `exec_sessions` when it becomes
+        // active, so no parked entry names the active id.
         *self.compact.borrow_mut() = Some(fresh_slots);
         Ok(())
     }
@@ -3293,6 +3286,10 @@ impl StepDormantExecutor {
         self.check_latched()?;
         let prev_sid = self.active_session_id.get();
         if session_id == prev_sid {
+            // The id already installed exchanges nothing: the mapping, the stages and the events
+            // they recorded stay as they are, so there is no stage switch for the settle to
+            // order. Fencing here would put a cross-stream wait on every same-id call, including
+            // the calls that run inside a capture.
             return Ok(());
         }
         // The staging is executor-wide, so the outgoing session's transfers and kernels have to be
@@ -3378,6 +3375,12 @@ impl StepDormantExecutor {
             *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
             self.explicit_token_range.set((0, 0));
             self.pending_running_reset.set(false);
+            // The compact table and the reuse records belong to the released session. Left
+            // installed, the next switch parks them under the released id, so they are dropped
+            // here. `logical_rows` is the executor's capacity and stays.
+            let _ = self.compact.borrow_mut().take();
+            let _ = std::mem::take(&mut *self.reuse.borrow_mut());
+            self.invalidate_all_reuse();
         } else {
             self.exec_sessions.borrow_mut().remove(&session_id);
         }
@@ -3494,6 +3497,8 @@ impl StepDormantExecutor {
         stream: &DeviceStream,
         state: &mut State,
     ) -> Result<(), EngError> {
+        // A latched executor writes no plane, no table and no chain.
+        self.check_latched()?;
         if !self.pending_running_reset.get() {
             return Ok(());
         }
@@ -3542,6 +3547,8 @@ impl StepDormantExecutor {
         p0: usize,
         tokens: &[u32],
     ) -> Result<(), EngError> {
+        // A latched executor records no chain atom and resets no plane.
+        self.check_latched()?;
         if p0 == 0 {
             self.handle_pending_running_reset_at_zero(ctx, stream, state)?;
         }
@@ -3566,6 +3573,8 @@ impl StepDormantExecutor {
         embed_rows: &[f32],
         hidden: usize,
     ) -> Result<(), EngError> {
+        // A latched executor records no chain atom and resets no plane.
+        self.check_latched()?;
         let rows = embed_rows.len() / hidden;
         if tokens.is_none()
             && self.explicit_token_range.replace((0, 0)) == (p0, p0.saturating_add(rows))
@@ -3596,6 +3605,8 @@ impl StepDormantExecutor {
         token: Option<u32>,
         embed_row: &[f32],
     ) -> Result<(), EngError> {
+        // A latched executor records no chain atom and resets no plane.
+        self.check_latched()?;
         if token.is_none()
             && self.explicit_token_range.replace((0, 0)) == (pos, pos.saturating_add(1))
         {
@@ -7913,6 +7924,8 @@ impl StepDormantExecutor {
         state: &mut State,
         pos: usize,
     ) -> Result<(), EngError> {
+        // A latched executor advances no tracker, writes no compact table and demotes nothing.
+        self.check_latched()?;
         if pos == 0 {
             self.handle_pending_running_reset_at_zero(ctx, stream, state)?;
         }

@@ -305,6 +305,14 @@ impl PooledDeviceStep for CardDevice {
         self.step.swap_part(part);
     }
 
+    fn check_dormant_latch(&self) -> Result<(), EngError> {
+        self.step.check_dormant_latch()
+    }
+
+    fn swap_part_checked(&mut self, part: &mut LoopPart) -> Result<(), EngError> {
+        self.step.swap_part_checked(part)
+    }
+
     fn grow_part(&mut self, part: &mut LoopPart, cells: usize) -> Result<(), EngError> {
         self.step.grow_part(part, cells)
     }

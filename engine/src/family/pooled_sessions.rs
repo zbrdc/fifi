@@ -539,6 +539,15 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
 
     /// Exchanges the part the step runs with `part`.
     fn swap_part(&mut self, part: &mut Self::Part);
+    /// Exchanges the part the step runs with `part`, reporting a refused exchange by value.
+    ///
+    /// The default calls [`Self::swap_part`] and returns `Ok(())`. A host whose exchange can be
+    /// refused overrides it. On `Err` nothing was exchanged. The previous part and session stay
+    /// installed, and `part` is as it was. The caller puts `part` back where it came from.
+    fn swap_part_checked(&mut self, part: &mut Self::Part) -> Result<()> {
+        self.swap_part(part);
+        Ok(())
+    }
     /// Returns the host's latched dormant settle fault. A host without a dormant executor returns
     /// `Ok(())`.
     ///
@@ -1264,7 +1273,7 @@ impl<E: PartHost> PooledSessions<E> {
         let lease = pool.lease_for(initial, ceiling)?;
         let mut first = step.new_part(initial)?;
         step.check_dormant_latch()?;
-        step.swap_part(&mut first);
+        step.swap_part_checked(&mut first)?;
         step.sync_for_reclaim()?;
         E::invalidate_part_graphs(&mut first);
         drop(first);
@@ -1365,7 +1374,12 @@ impl<E: PartHost> PooledSessions<E> {
                 message: "the session's sequence part is missing".to_owned(),
             });
         };
-        self.step.swap_part(&mut part);
+        if let Err(err) = self.step.swap_part_checked(&mut part) {
+            // A refused swap exchanges nothing, so the part is still the slot's: it goes back
+            // and the caller sees the fault.
+            slot.inner.borrow_mut().part = Some(part);
+            return Err(err);
+        }
         match self.resident.replace(Rc::clone(slot)) {
             Some(left) => left.inner.borrow_mut().part = Some(part),
             None => self.idle = Some(part),
@@ -2614,7 +2628,13 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(());
         }
         let mut idle = self.idle.take().expect("the idle part is present");
-        self.step.swap_part(&mut idle);
+        if let Err(err) = self.step.swap_part_checked(&mut idle) {
+            // A refused swap exchanges nothing: the resident part and the idle part stay where
+            // they were, so the caller sees the fault with both slots filled.
+            self.idle = Some(idle);
+            self.resident = Some(left);
+            return Err(err);
+        }
         if Rc::strong_count(&left) == 1 {
             if let Err(err) = self.step.sync_for_reclaim() {
                 tracing::warn!(
@@ -3862,10 +3882,14 @@ impl<E: PartHost> PooledSessions<E> {
         }
         self.deactivate()?;
         self.step.check_dormant_latch()?;
-        self.step.swap_part(&mut self.warm_idle[warm_idx].part);
+        self.step
+            .swap_part_checked(&mut self.warm_idle[warm_idx].part)?;
         let res = self.materialize_resident_part(part_id, &valid_prefix, 0);
-        self.step.swap_part(&mut self.warm_idle[warm_idx].part);
-        res
+        let back = self
+            .step
+            .swap_part_checked(&mut self.warm_idle[warm_idx].part);
+        // The work's own fault wins; a refused swap back is reported when the work succeeded.
+        res.and(back)
     }
 
     fn materialize_owner_anywhere(&mut self, owner_part_id: u64) -> Result<()> {
@@ -3991,7 +4015,11 @@ impl<E: PartHost> PooledSessions<E> {
         // Asked before the entry leaves `warm_idle`, so a refusal keeps it and its part in place.
         self.step.check_dormant_latch()?;
         let mut entry = self.warm_idle.remove(idx);
-        self.step.swap_part(&mut entry.part);
+        if let Err(err) = self.step.swap_part_checked(&mut entry.part) {
+            // A refused swap exchanges nothing, so the entry goes back where it was.
+            self.warm_idle.insert(idx, entry);
+            return Err(err);
+        }
         // `true` when the host tier holds this entry's prefix. A history shorter than two
         // tokens, and one whose length differs from the part's fed positions, describe no
         // anchor the host tier can write: the entry is dropped as before, without one.
@@ -4033,7 +4061,14 @@ impl<E: PartHost> PooledSessions<E> {
                 Ok(false)
             }
         })();
-        self.step.swap_part(&mut entry.part);
+        if let Err(err) = self.step.swap_part_checked(&mut entry.part) {
+            // The executor refused to put the resident part back. Nothing is dropped: the entry
+            // stays in `warm_idle` and the caller sees the fault.
+            let insert_at = idx.min(self.warm_idle.len());
+            self.warm_idle.insert(insert_at, entry);
+            self.sync_allocated_cells();
+            return Err(err);
+        }
         // Pressure demotion never destroys KV to admit a request: with the switch armed and the
         // host tier writing no anchor for this entry, keep the entry on the device and report
         // that nothing was reclaimed. With the switch off, and outside admission pressure, a
@@ -4276,7 +4311,11 @@ impl<E: PartHost> PooledSessions<E> {
             slot.inner.borrow_mut().part = Some(part);
             return Err(err);
         }
-        self.step.swap_part(&mut part);
+        if let Err(err) = self.step.swap_part_checked(&mut part) {
+            // A refused swap exchanges nothing: the part goes back into its slot.
+            slot.inner.borrow_mut().part = Some(part);
+            return Err(err);
+        }
         self.park_telemetry.set_save_hint(SaveHint::Full);
         let res = PartHost::save_semantic_anchor(
             &mut self.step,
@@ -4286,9 +4325,13 @@ impl<E: PartHost> PooledSessions<E> {
             &AtomicBool::new(false),
         );
         let _ = self.park_telemetry.take_save_hint();
-        self.step.swap_part(&mut part);
+        let back = self.step.swap_part_checked(&mut part);
         slot.inner.borrow_mut().part = Some(part);
-        res
+        match (res, back) {
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(err)) => Err(err),
+            (Ok(saved), Ok(())) => Ok(saved),
+        }
     }
 
     // TODO(pressure-helper-preconditions): the three callers test
