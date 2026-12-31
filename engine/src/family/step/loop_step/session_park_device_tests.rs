@@ -1844,6 +1844,14 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
         let host_ref = pooled.step_ref();
         let step = &host_ref.stepper.device().step;
         let exec = step.dormant_executor().expect("bounded executor");
+        assert!(
+            exec.is_bounded_hot_pool(),
+            "the fixture opened a bounded hot pool"
+        );
+        assert!(
+            !exec.is_cow_backed(),
+            "the fixture's bounded pool is not copy-on-write backed"
+        );
         let plane = exec.test_stage_plane(0).expect("staging plane");
         assert!(
             plane.bytes() >= READ_BYTES,
@@ -1897,9 +1905,17 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
         "the queued main-stream reads see the outgoing session's bytes, never the later staging write"
     );
 
-    // Arm 2: an armed drain failure refuses the swap, and the previous session stays installed.
+    // Arm 2: an armed drain failure refuses the swap, and the session arm 1 installed stays
+    // installed. `active_before` is the id before arm 1, so it cannot be the id a refusal keeps:
+    // the id captured immediately before the refused swap is the one the refusal preserves.
+    //
+    // The part carries a fed count of its own. A successful exchange would replace it with the
+    // installed part's fed count, so the assertions below fail if the refused swap exchanged
+    // anything; with both parts at zero fed positions they held either way.
+    const REFUSED_FED: usize = 7;
+    part.fed = REFUSED_FED;
     let (cells_before, fed_before) = (part.cells(), part.fed());
-    {
+    let installed_before = {
         let host_ref = pooled.step_ref();
         let exec = host_ref
             .stepper
@@ -1907,8 +1923,14 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
             .step
             .dormant_executor()
             .expect("bounded executor");
+        let installed = exec.active_session_id();
+        assert_ne!(
+            installed, active_before,
+            "arm 1 installed the other session"
+        );
         exec.test_arm_fail_next_drain("first");
-    }
+        installed
+    };
     let first = PartHost::swap_part_checked(pooled.step_mut(), &mut part)
         .expect_err("a failed settle refuses the swap");
     assert_eq!(
@@ -1919,7 +1941,12 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
     assert_eq!(
         part.fed(),
         fed_before,
-        "a refused swap exchanges nothing: the part keeps its fed positions"
+        "a refused swap exchanges nothing: the part keeps the fed count arm 2 gave it"
+    );
+    assert_eq!(
+        part.fed(),
+        REFUSED_FED,
+        "a refused swap never takes the installed part's fed count"
     );
     {
         let host_ref = pooled.step_ref();
@@ -1931,18 +1958,21 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
             .expect("bounded executor");
         assert_eq!(
             exec.active_session_id(),
-            active_before,
-            "a refused swap leaves the previous session installed"
+            installed_before,
+            "a refused swap leaves the session arm 1 installed in place"
         );
         let latched = exec.check_latched().expect_err("the latch holds the fault");
         assert_eq!(latched, first, "the latch holds the settle's error");
     }
+    // The pooled path may report the latched fault itself or wrap it, so this pins the reason
+    // the armed drain appended; the latch's own equality is pinned above.
     let pooled_err = pooled
         .prefill(&mut second_session, &[0u32])
         .expect_err("a latched executor refuses the next pooled operation");
-    assert_eq!(
-        pooled_err, first,
-        "the next pooled operation that checks the latch reports the same error"
+    let pooled_text = format!("{pooled_err:?}");
+    assert!(
+        pooled_text.contains("dormant settle drain failed") && pooled_text.contains("first"),
+        "the next pooled operation reports the armed drain's reason: {pooled_text}"
     );
     {
         let host_ref = pooled.step_ref();
