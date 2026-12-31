@@ -28,6 +28,8 @@ const CONV_K: usize = 4;
 const CONV_DIM: usize = (2 * KH + VH) * VD;
 const V_DIM: usize = VH * VD;
 const HQ: usize = 4;
+/// The dense window runs the multi-row attention kernel, which takes head groups of 8 or 16.
+const HQ_DENSE: usize = 8;
 const HKV: usize = 1;
 const HD: usize = 256;
 const ROT_DIMS: usize = 32;
@@ -137,7 +139,16 @@ impl Builder {
 }
 
 fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights) {
+    build_fixture_with(ctx, true)
+}
+
+/// `sparse` picks the attention of layer 1: the QSA indexer, or plain rotary attention with
+/// `HQ_DENSE` query heads. The two variants draw one weight list and differ only in the two
+/// tensors shaped by the query-head count. The batched window graph refuses a step with an
+/// indexer, so a window test of the head form opens the dense one.
+fn build_fixture_with(ctx: Rc<CudaContext>, sparse: bool) -> (StepSpec, CudaWeights) {
     let mut b = Builder::new(ctx);
+    let heads_q = if sparse { HQ } else { HQ_DENSE };
     let mut rng = 0x2610_4b00_7711_55aa_u64;
     let norm_vec = |len: usize, r: &mut u64| -> Vec<f32> {
         (0..len).map(|_| 0.9 + 0.2 * (lcg(r) + 1.0)).collect()
@@ -166,28 +177,36 @@ fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights) {
     // Layer 1: Plain + QSA sparse attention (Int8G32 indexer, ratio=4, budget=4, F16 KV) + Dense FFN
     b.raw_f32("blk.1.attn_norm.weight", norm_vec(HIDDEN, &mut rng));
     b.raw_f32("blk.1.ffn_norm.weight", norm_vec(HIDDEN, &mut rng));
-    b.q8_native("blk.1.attn_q.weight", 2 * HQ * HD, HIDDEN, 220, 0.002);
+    b.q8_native("blk.1.attn_q.weight", 2 * heads_q * HD, HIDDEN, 220, 0.002);
     b.q8_native("blk.1.attn_k.weight", HKV * HD, HIDDEN, 221, 0.002);
     b.q8_native("blk.1.attn_v.weight", HKV * HD, HIDDEN, 222, 0.002);
-    b.q8_native("blk.1.attn_output.weight", HIDDEN, HQ * HD, 223, 0.0015);
+    b.q8_native(
+        "blk.1.attn_output.weight",
+        HIDDEN,
+        heads_q * HD,
+        223,
+        0.0015,
+    );
     b.raw_f32("blk.1.attn_q_norm.weight", norm_vec(HD, &mut rng));
     b.raw_f32("blk.1.attn_k_norm.weight", norm_vec(HD, &mut rng));
-    b.q8_native(
-        "blk.1.indexer.q_proj.weight",
-        IDX_HEADS * IDX_DIM,
-        HIDDEN,
-        231,
-        0.005,
-    );
-    b.q8_native("blk.1.indexer.k_proj.weight", IDX_DIM, HIDDEN, 232, 0.005);
-    b.raw_f32(
-        "blk.1.indexer.q_norm.weight",
-        (0..IDX_DIM).map(|_| lcg(&mut rng) * 0.2).collect(),
-    );
-    b.raw_f32(
-        "blk.1.indexer.k_norm.weight",
-        (0..IDX_DIM).map(|_| lcg(&mut rng) * 0.2).collect(),
-    );
+    if sparse {
+        b.q8_native(
+            "blk.1.indexer.q_proj.weight",
+            IDX_HEADS * IDX_DIM,
+            HIDDEN,
+            231,
+            0.005,
+        );
+        b.q8_native("blk.1.indexer.k_proj.weight", IDX_DIM, HIDDEN, 232, 0.005);
+        b.raw_f32(
+            "blk.1.indexer.q_norm.weight",
+            (0..IDX_DIM).map(|_| lcg(&mut rng) * 0.2).collect(),
+        );
+        b.raw_f32(
+            "blk.1.indexer.k_norm.weight",
+            (0..IDX_DIM).map(|_| lcg(&mut rng) * 0.2).collect(),
+        );
+    }
     b.add_dense_ffn("blk.1", 240);
 
     let dense_names = |stem: &str| {
@@ -196,6 +215,29 @@ fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights) {
             format!("{stem}.ffn_up.weight"),
             format!("{stem}.ffn_down.weight"),
         ]
+    };
+    let attend = Scoring::rotary("blk.1".to_owned(), None, true);
+    let scoring = if sparse {
+        Scoring::Sparse {
+            attend: Box::new(attend),
+            indexer: Box::new(Indexer {
+                names: IndexerNames {
+                    query: "blk.1.indexer.q_proj.weight".to_owned(),
+                    key: "blk.1.indexer.k_proj.weight".to_owned(),
+                    q_norm: "blk.1.indexer.q_norm.weight".to_owned(),
+                    k_norm: "blk.1.indexer.k_norm.weight".to_owned(),
+                },
+                geometry: IndexerGeometry {
+                    heads: IDX_HEADS as u32,
+                    key_heads: 1,
+                    head_dim: IDX_DIM as u32,
+                    ratio: RATIO as u32,
+                    budget: BUDGET as u32,
+                },
+            }),
+        }
+    } else {
+        attend
     };
     let layers = vec![
         Layer {
@@ -216,34 +258,14 @@ fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights) {
                 Some("blk.1.ffn_norm.weight".to_owned()),
             ],
             site: Site::Plain,
-            mixer: Mixer::Attend {
-                scoring: Scoring::Sparse {
-                    attend: Box::new(Scoring::rotary("blk.1".to_owned(), None, true)),
-                    indexer: Box::new(Indexer {
-                        names: IndexerNames {
-                            query: "blk.1.indexer.q_proj.weight".to_owned(),
-                            key: "blk.1.indexer.k_proj.weight".to_owned(),
-                            q_norm: "blk.1.indexer.q_norm.weight".to_owned(),
-                            k_norm: "blk.1.indexer.k_norm.weight".to_owned(),
-                        },
-                        geometry: IndexerGeometry {
-                            heads: IDX_HEADS as u32,
-                            key_heads: 1,
-                            head_dim: IDX_DIM as u32,
-                            ratio: RATIO as u32,
-                            budget: BUDGET as u32,
-                        },
-                    }),
-                },
-                slot: 0,
-            },
+            mixer: Mixer::Attend { scoring, slot: 0 },
             forward: Forward::Dense(dense_names("blk.1")),
         },
     ];
     let shape = LoopShape {
         hidden: HIDDEN,
         feed_forward: FF,
-        heads_q: HQ,
+        heads_q,
         heads_kv: HKV,
         head_dim: HD,
         delta_key_heads: KH,
@@ -258,13 +280,10 @@ fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights) {
     let inv_freq: Vec<f32> = (0..(ROT_DIMS / 2))
         .map(|i| 1.0 / FREQ_BASE.powf(2.0 * i as f32 / ROT_DIMS as f32))
         .collect();
-    let idx_spec =
-        QsaIndexerSpec::with_format(RATIO as u32, IDX_DIM as u32, QsaIndexFormat::Int8G32)
-            .expect("indexer spec");
     let plan_spec = StepPlanSpec::from_parts(
         FAMILY,
         [1, CONV_DIM * (CONV_K - 1), VH * KD * VD, 1],
-        [HQ, HKV, HD],
+        [heads_q, HKV, HD],
         false,
         (
             ROT_DIMS,
@@ -275,10 +294,17 @@ fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights) {
         ),
     )
     .with_layers_of(&layers)
-    .expect("layers plan")
-    .with_indexer(idx_spec);
+    .expect("layers plan");
+    let plan_spec = if sparse {
+        let idx_spec =
+            QsaIndexerSpec::with_format(RATIO as u32, IDX_DIM as u32, QsaIndexFormat::Int8G32)
+                .expect("indexer spec");
+        plan_spec.with_indexer(idx_spec)
+    } else {
+        plan_spec
+    };
     let attn_dims = attend::Dims {
-        heads: HQ,
+        heads: heads_q,
         kv_heads: HKV,
         head_dim: HD,
         scale: 1.0 / (HD as f32).sqrt(),
@@ -358,40 +384,42 @@ fn prefill_part(step: &mut LoopStep<'_>, part: &mut LoopPart, tokens: &[u32]) {
     part.fed = tokens.len();
 }
 
+/// Opens the fixture with the given head form through `StepExtensions`, the path serving takes.
+/// The form changes no weight and no layout. A 'static step borrows its weights for its whole
+/// life: the weights are leaked, as serving does.
+fn open_form(ctx: &Rc<CudaContext>, form: GdnHeadsForm, sparse: bool) -> LoopStep<'static> {
+    let (mut spec, loaded) = build_fixture_with(Rc::clone(ctx), sparse);
+    spec.extensions.gdn_form = form;
+    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let mut none_store = None;
+    LoopStep::open_spec_with(
+        Rc::clone(ctx),
+        loaded,
+        spec,
+        CACHE_ROWS,
+        false,
+        None,
+        &mut none_store,
+        false,
+        TRAINED_CEILING,
+        PREFILL_ROWS,
+        Some(crate::family::kv_format::KvTransformMeta::NONE),
+        (1, 0),
+    )
+    .expect("open WindowWalk LoopStep")
+}
+
 #[test]
 fn add_eps_sigmoid_heads_refuse_graph_capture_and_verify_spec() {
     if !device_present("add_eps_sigmoid_heads_refuse_graph_capture_and_verify_spec") {
         return;
     }
     let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
-    // The form changes no weight and no layout, so one fixture opens a step of either form.
-    // A 'static step borrows its weights for its whole life: the test leaks them as serving does.
-    let open = |form| {
-        let (mut spec, loaded) = build_fixture(Rc::clone(&ctx));
-        spec.extensions.gdn_form = form;
-        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
-        let mut none_store = None;
-        LoopStep::open_spec_with(
-            Rc::clone(&ctx),
-            loaded,
-            spec,
-            CACHE_ROWS,
-            false,
-            None,
-            &mut none_store,
-            false,
-            TRAINED_CEILING,
-            PREFILL_ROWS,
-            Some(crate::family::kv_format::KvTransformMeta::NONE),
-            (1, 0),
-        )
-        .expect("open sparse WindowWalk LoopStep")
-    };
-    let plain = open(GdnHeadsForm::GgmlSilu);
+    let plain = open_form(&ctx, GdnHeadsForm::GgmlSilu, true);
     assert!(plain.host_can_graph(0));
 
     // The add-epsilon sigmoid scan takes the host position, so a captured graph would bake it (#345).
-    let mut step = open(GdnHeadsForm::AddEpsSigmoid);
+    let mut step = open_form(&ctx, GdnHeadsForm::AddEpsSigmoid, true);
     assert!(!step.host_can_graph(0));
     let refused = step
         .enable_verify_spec(1)
@@ -400,6 +428,60 @@ fn add_eps_sigmoid_heads_refuse_graph_capture_and_verify_spec() {
         refused.describe().contains("add-epsilon sigmoid head form"),
         "{refused:?}"
     );
+}
+
+#[test]
+fn add_eps_sigmoid_heads_refuse_decode_graph_capture() {
+    if !device_present("add_eps_sigmoid_heads_refuse_decode_graph_capture") {
+        return;
+    }
+    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+    // The whole-step and trunk decode graph of `exec_decode_step`, on a step with no gated site
+    // or n-gram block (#565).
+    let plain = open_form(&ctx, GdnHeadsForm::GgmlSilu, true);
+    assert!(plain.can_capture_decode_graph(false, false, 0));
+    let eps = open_form(&ctx, GdnHeadsForm::AddEpsSigmoid, true);
+    assert!(!eps.can_capture_decode_graph(false, false, 0));
+}
+
+/// Runs a two-part window twice on a fresh step of `form` with the window graph cache enabled,
+/// and returns how many window graphs it recorded: a key runs eagerly on its first pass and
+/// captures on its second. The dense fixture has no indexer, which refuses that graph by itself.
+/// The switch is read from the environment at open, and no test of this crate sets one, so the
+/// test sets the field that the open assigns.
+fn window_graphs_recorded(ctx: &Rc<CudaContext>, form: GdnHeadsForm) -> usize {
+    let mut step = open_form(ctx, form, false);
+    step.window_graph_enabled = true;
+    let prompts: [&[u32]; 2] = [&[1, 5, 9, 13], &[2, 6, 10, 14, 18]];
+    let mut parts: Vec<LoopPart> = (0..2)
+        .map(|_| step.new_part(CACHE_ROWS).expect("window part"))
+        .collect();
+    for (part, prompt) in parts.iter_mut().zip(prompts) {
+        prefill_part(&mut step, part, prompt);
+    }
+    let [a, b] = &mut parts[..] else {
+        unreachable!()
+    };
+    let greedy = Sampler::greedy();
+    for _ in 0..2 {
+        step.step_parts_drawn(&mut [a, b], &[11, 23], &[&greedy, &greedy], VOCAB, |toks| {
+            Ok(make_embed_rows(toks))
+        })
+        .expect("dense window step");
+    }
+    step.window_replays
+        .recorded_count()
+        .expect("window replay count")
+}
+
+#[test]
+fn add_eps_sigmoid_heads_refuse_window_graph_capture() {
+    if !device_present("add_eps_sigmoid_heads_refuse_window_graph_capture") {
+        return;
+    }
+    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+    assert_ne!(window_graphs_recorded(&ctx, GdnHeadsForm::GgmlSilu), 0);
+    assert_eq!(window_graphs_recorded(&ctx, GdnHeadsForm::AddEpsSigmoid), 0);
 }
 
 #[test]

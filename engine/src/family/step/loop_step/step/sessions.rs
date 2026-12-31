@@ -1639,6 +1639,8 @@ impl LoopStep<'_> {
                 && self.moe_heat.is_none()
                 && self.spec.indexer.is_none()
                 && tables.packed_slots.is_none()
+                // The add-epsilon sigmoid scan takes a host position a captured graph would bake.
+                && self.gdn_form == delta::GdnHeadsForm::GgmlSilu
                 && parts.iter().all(|p| !p.state.is_vmm_f16());
             let c_pfx = tables.cascade_shared_prefix;
             let graph_key = graph_eligible
