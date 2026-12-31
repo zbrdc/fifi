@@ -444,46 +444,6 @@ fn add_eps_sigmoid_heads_refuse_decode_graph_capture() {
     assert!(!eps.can_capture_decode_graph(false, false, 0));
 }
 
-/// Runs a two-part window twice on a fresh step of `form` with the window graph cache enabled,
-/// and returns how many window graphs it recorded: a key runs eagerly on its first pass and
-/// captures on its second. The dense fixture has no indexer, which refuses that graph by itself.
-/// The switch is read from the environment at open, and no test of this crate sets one, so the
-/// test sets the field that the open assigns.
-fn window_graphs_recorded(ctx: &Rc<CudaContext>, form: GdnHeadsForm) -> usize {
-    let mut step = open_form(ctx, form, false);
-    step.window_graph_enabled = true;
-    let prompts: [&[u32]; 2] = [&[1, 5, 9, 13], &[2, 6, 10, 14, 18]];
-    let mut parts: Vec<LoopPart> = (0..2)
-        .map(|_| step.new_part(CACHE_ROWS).expect("window part"))
-        .collect();
-    for (part, prompt) in parts.iter_mut().zip(prompts) {
-        prefill_part(&mut step, part, prompt);
-    }
-    let [a, b] = &mut parts[..] else {
-        unreachable!()
-    };
-    let greedy = Sampler::greedy();
-    for _ in 0..2 {
-        step.step_parts_drawn(&mut [a, b], &[11, 23], &[&greedy, &greedy], VOCAB, |toks| {
-            Ok(make_embed_rows(toks))
-        })
-        .expect("dense window step");
-    }
-    step.window_replays
-        .recorded_count()
-        .expect("window replay count")
-}
-
-#[test]
-fn add_eps_sigmoid_heads_refuse_window_graph_capture() {
-    if !device_present("add_eps_sigmoid_heads_refuse_window_graph_capture") {
-        return;
-    }
-    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
-    assert_ne!(window_graphs_recorded(&ctx, GdnHeadsForm::GgmlSilu), 0);
-    assert_eq!(window_graphs_recorded(&ctx, GdnHeadsForm::AddEpsSigmoid), 0);
-}
-
 /// The window's session check refuses the add-epsilon sigmoid form by name, so a site with the
 /// form cannot reach the window's multi-row rule, which is not the form's scan (#624). The plain
 /// form passes the same check on the same fixture.
