@@ -2120,10 +2120,10 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
     let root = dir.path().join("kv");
     std::fs::create_dir_all(&root).unwrap();
 
-    fn fake_sector(_: &Path) -> Result<f64, String> {
+    fn fake_sector(_: &std::path::Path) -> Result<f64, String> {
         Ok(1.2)
     }
-    fn fake_probe(_: &Path) -> Result<f64, String> {
+    fn fake_probe(_: &std::path::Path) -> Result<f64, String> {
         Ok(HEALTHY_TEST_PROBE_RATE_BPS)
     }
 
@@ -2252,10 +2252,10 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
 
 #[test]
 fn test_probe_funcs_guard_resets_after_panic_and_shared_budget_sums_slabs() {
-    fn fake_sector(_: &Path) -> Result<f64, String> {
+    fn fake_sector(_: &std::path::Path) -> Result<f64, String> {
         Ok(0.5)
     }
-    fn fake_probe(_: &Path) -> Result<f64, String> {
+    fn fake_probe(_: &std::path::Path) -> Result<f64, String> {
         Ok(HEALTHY_TEST_PROBE_RATE_BPS)
     }
     assert!(TEST_PROBE_FUNCS.with(|cell| cell.get()).is_none());
@@ -2526,9 +2526,10 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         host_bytes: None,
     };
 
-    // The open path verifies sector latency with real I/O. On HDD scratch the check is slow enough to
-    // re-probe the live rate in place of the seed (#284), so every open here injects a fast sector check
-    // and the seed's rate for the case that still probes. The production thresholds are unchanged.
+    // Opens with a probe record verify sector latency with an injected 0.5 ms check, under both
+    // re-probe gates (50 ms absolute, 5 ms relative), and the injected probe returns the seed's rate.
+    // On HDD scratch the real check is slow enough to re-probe the live rate in place of the seed
+    // (#284). The cold first open runs the full injected probe. Production thresholds are unchanged.
     const SLC_RATE_BPS: f64 = 1_076.0 * 1024.0 * 1024.0;
     fn slc_sector_check(_: &std::path::Path) -> Result<f64, String> {
         Ok(0.5)
