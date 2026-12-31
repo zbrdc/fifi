@@ -1,6 +1,6 @@
 use super::encode::Tokenizer;
 use super::protocol::{CallGrammar, ChatProtocol, PreservedMarkers, ReasoningFraming};
-use super::toolcall::{Start, active_markers};
+use super::toolcall::{Start, active_markers, mistral_call_end};
 use crate::EngError;
 use std::sync::Arc;
 
@@ -63,8 +63,9 @@ impl IncrementalDecoder {
             tail
         } else if self.calls.in_call && self.is_suppressed_special(id) {
             // A call the model chose on its own runs without a grammar. The token's own text is
-            // written, so the call keeps the value the model produced; a spelling that breaks
-            // the call syntax makes the parser reject the call.
+            // written, so the call holds the text the model emitted: the same as if the token
+            // had been spelled with ordinary tokens. Text that breaks the call syntax makes the
+            // parser reject the call.
             let literal = self.literal_text(id)?;
             let mut tail = self.finish()?;
             tail.push_str(&literal);
@@ -140,11 +141,16 @@ impl IncrementalDecoder {
 struct CallRegion {
     framing: Option<ReasoningFraming>,
     calls: CallGrammar,
+    mistral: bool,
+    /// The length of the longest marker the framing and the call grammar can match.
+    longest: usize,
     reasoning: bool,
     in_call: bool,
     /// The bytes after the last match that can still begin a marker: a marker can be split
     /// across two pushes.
     tail: String,
+    /// The text of an open Mistral call since its open marker.
+    body: String,
 }
 
 impl CallRegion {
@@ -152,9 +158,12 @@ impl CallRegion {
         Self {
             framing: None,
             calls: CallGrammar::Disabled,
+            mistral: false,
+            longest: 0,
             reasoning: false,
             in_call: false,
             tail: String::new(),
+            body: String::new(),
         }
     }
 
@@ -162,9 +171,12 @@ impl CallRegion {
         Self {
             framing: Some(protocol.framing),
             calls: protocol.calls,
+            mistral: matches!(protocol.calls, CallGrammar::MistralArgs),
+            longest: longest_marker(protocol.framing, protocol.calls),
             reasoning: start == Start::Reasoning,
             in_call: false,
             tail: String::new(),
+            body: String::new(),
         }
     }
 
@@ -179,9 +191,22 @@ impl CallRegion {
         window.push_str(text);
         let mut pos = 0;
         while pos < window.len() {
+            if self.in_call && self.mistral {
+                // Mistral has no close marker: the parser ends the call at the balanced argument
+                // object, and the text after it is content or the next call.
+                self.body.push_str(&window[pos..]);
+                let Some(end) = mistral_call_end(&self.body) else {
+                    self.tail.clear();
+                    return;
+                };
+                window = self.body.split_off(end);
+                self.body.clear();
+                self.in_call = false;
+                pos = 0;
+                continue;
+            }
             let hit = if self.in_call {
-                // An open call ends at its close marker only. Mistral has none: its call runs to
-                // the end of the generation.
+                // An open call ends at its close marker only.
                 self.calls
                     .close_marker()
                     .and_then(|marker| window[pos..].find(marker).map(|at| (at, marker)))
@@ -209,7 +234,7 @@ impl CallRegion {
                 }
             }
         }
-        let keep = longest_marker(framing, self.calls).saturating_sub(1);
+        let keep = self.longest.saturating_sub(1);
         let mut start = pos.max(window.len().saturating_sub(keep));
         while start > pos && !window.is_char_boundary(start) {
             start -= 1;

@@ -522,7 +522,7 @@ fn partial_marker_len(buffer: &str, markers: &[&str]) -> usize {
 /// Returns the end byte of a complete `NAME[ARGS]{json}` call in `buffer` after its balanced
 /// argument object has arrived. No closing marker exists in this grammar. The next call or end of
 /// generation ends the previous one.
-fn mistral_call_end(buffer: &str) -> Option<usize> {
+pub(super) fn mistral_call_end(buffer: &str) -> Option<usize> {
     let args_at = buffer.find("[ARGS]")?;
     let after = args_at + "[ARGS]".len();
     let bytes = buffer.as_bytes();

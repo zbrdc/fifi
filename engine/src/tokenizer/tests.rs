@@ -1,7 +1,8 @@
 use super::{
     CallGrammar, ChatProtocol, ChatTemplate, DecodeBatch, DecodeFinish, IncrementalDecoder,
-    OutputAssembler, OutputDelta, PreservedMarkers, PromptMessage, Role, StopHit, StopMatcher,
-    Thinking, Tokenizer, TokenizerBundle, TokenizerPin, ToolCallSpec, ToolSpec, WarmTurnCache,
+    OutputAssembler, OutputDelta, PreservedMarkers, PromptMessage, ReasoningFraming, Role, StopHit,
+    StopMatcher, Thinking, Tokenizer, TokenizerBundle, TokenizerPin, ToolCallSpec, ToolSpec,
+    WarmTurnCache,
     toolcall::{
         Start, ToolCall, ToolCallParser, ToolEvent, ToolSchemas, parse_complete_for_protocol,
     },
@@ -475,7 +476,7 @@ fn incremental_decoder_rejects_ids_outside_the_vocab() {
 }
 
 /// One token per character, plus the special tokens `<end>`, `<tool_call>` and `</tool_call>`.
-const CALL_TOKENIZER_JSON: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":32,"content":"<end>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":33,"content":"<tool_call>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":34,"content":"</tool_call>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false}],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"<":0,">":1,"/":2,"_":3,"=":4,"Ċ":5,"a":6,"b":7,"c":8,"d":9,"e":10,"f":11,"h":12,"i":13,"k":14,"l":15,"m":16,"n":17,"o":18,"p":19,"r":20,"t":21,"u":22,"x":23,"[":24,"]":25,"T":26,"O":27,"L":28,"C":29,"A":30,"S":31},"merges":[]}}"#;
+const CALL_TOKENIZER_JSON: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":40,"content":"<end>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":41,"content":"<tool_call>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":42,"content":"</tool_call>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false}],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"<":0,">":1,"/":2,"_":3,"=":4,"Ċ":5,"a":6,"b":7,"c":8,"d":9,"e":10,"f":11,"h":12,"i":13,"k":14,"l":15,"m":16,"n":17,"o":18,"p":19,"r":20,"t":21,"u":22,"x":23,"[":24,"]":25,"T":26,"O":27,"L":28,"C":29,"A":30,"S":31,"|":32,":":33,"{":34,"}":35,"\"":36,"R":37,"G":38,"s":39},"merges":[]}}"#;
 
 fn call_tokenizer() -> Tokenizer {
     Tokenizer::from_bytes(CALL_TOKENIZER_JSON.as_bytes()).expect("parse call fixture tokenizer")
@@ -554,6 +555,87 @@ fn a_call_without_a_close_marker_keeps_special_text_to_the_end() {
     };
     let text = decode_all(&mut call_decoder(&tok, mistral, Start::Reasoning), &ids);
     assert_eq!(text, "[TOOL_CALLS]x<end>");
+}
+
+#[test]
+fn a_special_token_after_a_closed_mistral_call_is_dropped_again() {
+    let tok = call_tokenizer();
+    let special = tok.token_id("<end>").expect("special id");
+    let mut ids = ordinary_ids(&tok, "[TOOL_CALLS]echo[ARGS]{\"text\":\"ab");
+    ids.push(special);
+    ids.extend(ordinary_ids(&tok, "cd\"}"));
+    ids.push(special);
+    let mistral = ChatProtocol {
+        calls: CallGrammar::MistralArgs,
+        ..ChatProtocol::GENERIC
+    };
+    let text = decode_all(&mut call_decoder(&tok, mistral, Start::Reasoning), &ids);
+    assert_eq!(text, "[TOOL_CALLS]echo[ARGS]{\"text\":\"ab<end>cd\"}");
+}
+
+#[test]
+fn every_call_grammar_keeps_special_text_only_inside_its_call() {
+    let tok = call_tokenizer();
+    let special = tok.token_id("<end>").expect("special id");
+    let framings = [
+        ReasoningFraming::Delimited {
+            open: "<t>",
+            close: "</t>",
+            generation_open_suffix: None,
+        },
+        ReasoningFraming::SectionTagged {
+            turn_header: Some("<|h|>"),
+            thinking: "<|k|>",
+            content: "<|c|>",
+            end: "<|e|>",
+        },
+        ReasoningFraming::RecipientTagged {
+            turn_header: "<|h|>",
+            thinking: "<|k|>",
+            commentary: "<|m|>",
+            content: "<|c|>",
+            end_of_message: "<|e|>",
+            end_of_turn: "<|o|>",
+        },
+    ];
+    let grammars = [
+        (CallGrammar::XmlFunction, "<tool_call>", "</tool_call>"),
+        (CallGrammar::XmlArgPairs, "<tool_call>", "</tool_call>"),
+        (CallGrammar::ColonBrace, "<|tool_call>", "<tool_call|>"),
+        (
+            CallGrammar::JsonEnvelope {
+                open: "[[",
+                close: "]]",
+            },
+            "[[",
+            "]]",
+        ),
+        (
+            CallGrammar::AtemFunction,
+            "<atem:function_calls>",
+            "</atem:function_calls>",
+        ),
+    ];
+    for framing in framings {
+        for (calls, open, close) in grammars {
+            let protocol = ChatProtocol {
+                framing,
+                calls,
+                ..ChatProtocol::GENERIC
+            };
+            let mut ids = ordinary_ids(&tok, open);
+            ids.extend(ordinary_ids(&tok, "x"));
+            ids.push(special);
+            ids.extend(ordinary_ids(&tok, close));
+            ids.push(special);
+            let text = decode_all(&mut call_decoder(&tok, protocol, Start::Content), &ids);
+            assert_eq!(
+                text,
+                format!("{open}x<end>{close}"),
+                "{framing:?} {calls:?}"
+            );
+        }
+    }
 }
 
 #[test]
