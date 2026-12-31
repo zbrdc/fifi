@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// Mixer geometry and the torch reference's forward-time numerical parameters.
-/// The checkpoint uses (128, 64, 128, 8, 4), epsilon 1e-5, minimum dt 0.001.
+/// The checkpoint uses (128, 64, 128, 8, 4) and epsilon 1e-5.
 #[derive(Clone, Copy, Debug)]
 pub struct MambaConfig {
     pub num_heads: u32,
@@ -18,6 +18,9 @@ pub struct MambaConfig {
     pub n_groups: u32,
     pub conv_kernel: u32,
     pub eps: f32,
+    /// Runtime lower clamp for `dt`. The config's `time_step_min` bounds the init of `dt_bias`
+    /// only, and the runtime `time_step_limit` is `(0.0, inf)` for 3.5 Lightning and `[0.0, 1e30]`
+    /// for 3 Nano Omni, so the Nemotron stacks pass 0.0.
     pub time_step_min: f32,
 }
 

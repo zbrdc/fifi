@@ -455,8 +455,7 @@ fn mamba_dims_for(spec: &NemotronExecSpec) -> crate::family::step::mamba::MambaD
         n_groups: m.groups as usize,
         conv_kernel: m.conv_kernel as usize,
         eps: spec.geometry.layer_norm_epsilon as f32,
-        // The Nemotron-H config's `time_step_min` bounds the dt_bias init only; the runtime limit
-        // is `(0.0, inf)` (3.5) or `[0.0, 1e30]` (3 Nano Omni).
+        // No runtime clamp; see MambaConfig::time_step_min.
         time_step_min: 0.0,
     }
 }
@@ -2656,6 +2655,12 @@ mod expert_trust_tests {
         let spec = tiny_spec();
         let state = NemotronState::new(&spec, 12).unwrap();
         NemotronStack::new(spec, FlipSource { calls: 0 }, state).unwrap()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[test]
+    fn mamba_dims_apply_no_runtime_dt_clamp() {
+        assert_eq!(mamba_dims_for(&tiny_spec()).time_step_min, 0.0); // the reference applies no runtime dt clamp
     }
 
     #[test]

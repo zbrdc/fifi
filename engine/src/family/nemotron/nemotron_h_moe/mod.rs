@@ -34,8 +34,11 @@ pub(crate) const FAMILY: &str = "nemotron_h_moe";
 /// The checkpoint config has `time_step_min` = 0.001. The value bounds only the log-uniform
 /// init of `dt_bias`. The runtime limit `time_step_limit` defaults to `(0.0, inf)`.
 ///
-/// A clamp at 0.001 makes the step of 9.1% of the Cascade-3 heads 2x to 880x too large. Their
-/// learned `softplus(dt_bias)` is below 0.001, down to 1.1e-6.
+/// A clamp at 0.001 makes the step of 9.1% of the Cascade-3 heads up to 880x too large (median
+/// 2.8x). Their learned `softplus(dt_bias)` is below 0.001, down to 1.1e-6.
+///
+/// The engine reads no runtime `time_step_limit` from a checkpoint. A checkpoint whose config
+/// sets one would get no clamp.
 pub(crate) const DEFAULT_TIME_STEP_MIN: f32 = 0.0;
 
 /// Kind of each layer in a `nemotron_h_moe` checkpoint.
