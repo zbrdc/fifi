@@ -63,16 +63,56 @@ __device__ __forceinline__ unsigned mla_swizzle(int key, int chunk) {
 
 /* Issues the cached rows base .. base + 31 into the stage at byte `stage`. A row at or past
  * `hi` copies zero bytes (zeros, no global read) from the tile's first row, so a row no query
- * may read never enters the tile. */
+ * may read never enters the tile. A warp takes two rows and reads each in whole-warp segments
+ * of 32 consecutive chunks, 512 bytes per instruction, and its first eight lanes the eight
+ * columns past 64. A row and a column are then sums of the warp and lane index, which the
+ * compiler forms again inside the tile loop instead of parking division results in local memory
+ * (#216). */
 __device__ inline void mla_issue_tile(const __half *cache, int base, int hi, unsigned stage) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
 #pragma unroll
-    for (int i = threadIdx.x; i < kMlaTile * kMlaRowChunks; i += kMlaChunkThreads) {
-        const int key = i / kMlaRowChunks, chunk = i % kMlaRowChunks;
+    for (int r = 0; r < 2; ++r) {
+        const int key = 2 * warp + r;
         const bool valid = base + key < hi;
-        const __half *src = cache + (size_t)(base + (valid ? key : 0)) * kMlaWidth + chunk * 8;
-        cp_async16(stage + mla_swizzle(key, chunk), src, valid ? 16 : 0);
+        const __half *src = cache + (size_t)(base + (valid ? key : 0)) * kMlaWidth;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int chunk = 32 * j + lane;
+            cp_async16(stage + mla_swizzle(key, chunk), src + chunk * 8, valid ? 16 : 0);
+        }
+        if (lane < 8) {
+            const int chunk = 64 + lane;
+            cp_async16(stage + mla_swizzle(key, chunk), src + chunk * 8, valid ? 16 : 0);
+        }
     }
     cp_async_commit();
+}
+
+/* The exchange region is addressed in the shared window, 32-bit: an address is then one add that
+ * the compiler recomputes at its use. Through 64-bit generic pointers it keeps address chains
+ * alive across the softmax, parks them in local memory, and reports them as spills (#216). */
+__device__ __forceinline__ void mla_st_f4(unsigned addr, float4 v) {
+    asm volatile("st.shared.v4.f32 [%0], {%1, %2, %3, %4};" ::"r"(addr), "f"(v.x), "f"(v.y),
+                 "f"(v.z), "f"(v.w)
+                 : "memory");
+}
+__device__ __forceinline__ float4 mla_ld_f4(unsigned addr) {
+    float4 v;
+    asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "r"(addr));
+    return v;
+}
+__device__ __forceinline__ void mla_st_f(unsigned addr, float v) {
+    asm volatile("st.shared.f32 [%0], %1;" ::"r"(addr), "f"(v) : "memory");
+}
+__device__ __forceinline__ float mla_ld_f(unsigned addr) {
+    float v;
+    asm volatile("ld.shared.f32 %0, [%1];" : "=f"(v) : "r"(addr));
+    return v;
+}
+__device__ __forceinline__ void mla_st_u32(unsigned addr, unsigned v) {
+    asm volatile("st.shared.u32 [%0], %1;" ::"r"(addr), "r"(v) : "memory");
 }
 #endif
 
@@ -98,13 +138,14 @@ mla_attn_chunk_kernel(const float *qeff, const __half *cache, float *part, int n
     const int rg = warp >> 2, dq = warp & 3;
     const int g = lane >> 2, c = (lane & 3) * 2;
     const int tok[2] = {t0 + 2 * rg, t0 + 2 * rg + 1};
-    float4 *const xs = reinterpret_cast<float4 *>(smem + 2 * kMlaStageBytes) +
-                       rg * (kMlaGroupSlots * 32);
-    float *const xmax = reinterpret_cast<float *>(smem + 2 * kMlaStageBytes +
-                                                  4 * kMlaGroupSlots * kMlaSlotBytes) +
-                        rg * 64;
-    unsigned char *const xp = reinterpret_cast<unsigned char *>(xs);
-    float *const xsum = reinterpret_cast<float *>(xp + 16 * kMlaProbRow);
+    /* The exchange region past the two stages, in the shared window: this row group's score
+     * slots at `xslots`, the block maxima of its 16 rows at `xmax`, and P̂ then the sum partials
+     * reusing the slots from `xslots` (16 P̂ rows of kMlaProbRow bytes). */
+    const unsigned xslots =
+        stages + 2 * kMlaStageBytes + rg * (kMlaGroupSlots * kMlaSlotBytes);
+    const unsigned xmax =
+        stages + 2 * kMlaStageBytes + 4 * kMlaGroupSlots * kMlaSlotBytes + rg * 64 * 4;
+    const unsigned xsum = xslots + 16 * kMlaProbRow;
 
     /* Q̂ as A fragments: rows g (token tok[0]) and g + 8 (token tok[1]) of head 8 grp + g, at
      * dimensions 144 dq + 16 ks + {c, c + 1, c + 8, c + 9}. A token past the chunk holds zeros. */
@@ -123,7 +164,7 @@ mla_attn_chunk_kernel(const float *qeff, const __half *cache, float *part, int n
                 qf[ks][i + 2 * hh] = *reinterpret_cast<const unsigned *>(&h);
             }
     }
-    const int p_row[2] = {pos0 + tok[0], pos0 + tok[1]};
+    const int p0_row = pos0 + t0 + 2 * rg;
     /* ldmatrix lane roles: matrix mi = lane >> 3, row rr = lane & 7. K: key 16 np + 8 (mi >> 1)
      * + rr, chunk 18 dq + 2 ks + (mi & 1). V: key 16 ks + 8 (mi & 1) + rr, chunk 16 dq + 2 jp +
      * (mi >> 1). */
@@ -171,14 +212,18 @@ mla_attn_chunk_kernel(const float *qeff, const __half *cache, float *part, int n
             if (nb == dq)
                 own = v;
             else
-                xs[(3 * dq + nb - (nb > dq ? 1 : 0)) * 32 + lane] = v;
+                mla_st_f4(xslots +
+                              (3 * dq + nb - (nb > dq ? 1 : 0)) * kMlaSlotBytes + lane * 16, v);
         }
         bar_row_group(rg);  // the score partials are in place
         /* The own block over the four quarters in quarter order, ((S0 + S1) + S2) + S3. */
-        float4 sum4 = dq == 0 ? own : xs[dq * 32 + lane - 32];
+        float4 sum4 = dq == 0 ? own : mla_ld_f4(xslots + (dq - 1) * kMlaSlotBytes + lane * 16);
 #pragma unroll
         for (int q = 1; q < 4; ++q) {
-            const float4 v = q == dq ? own : xs[(3 * q + dq - (dq > q ? 1 : 0)) * 32 + lane];
+            const float4 v =
+                q == dq ? own
+                        : mla_ld_f4(xslots +
+                                    (3 * q + dq - (dq > q ? 1 : 0)) * kMlaSlotBytes + lane * 16);
             sum4.x += v.x;
             sum4.y += v.y;
             sum4.z += v.z;
@@ -188,10 +233,10 @@ mla_attn_chunk_kernel(const float *qeff, const __half *cache, float *part, int n
          * own position; a tile wholly before the block's first row skips the mask. */
         const int pos = base + 8 * dq + c;
         const bool full = base + kMlaTile - 1 <= pos0 + t0;
-        const float s2[4] = {full || pos <= p_row[0] ? sum4.x * scale : -INFINITY,
-                             full || pos + 1 <= p_row[0] ? sum4.y * scale : -INFINITY,
-                             full || pos <= p_row[1] ? sum4.z * scale : -INFINITY,
-                             full || pos + 1 <= p_row[1] ? sum4.w * scale : -INFINITY};
+        const float s2[4] = {full || pos <= p0_row ? sum4.x * scale : -INFINITY,
+                             full || pos + 1 <= p0_row ? sum4.y * scale : -INFINITY,
+                             full || pos <= p0_row + 1 ? sum4.z * scale : -INFINITY,
+                             full || pos + 1 <= p0_row + 1 ? sum4.w * scale : -INFINITY};
         float bm[2] = {fmaxf(s2[0], s2[1]), fmaxf(s2[2], s2[3])};
 #pragma unroll
         for (int x = 1; x <= 2; x <<= 1) {
@@ -199,15 +244,18 @@ mla_attn_chunk_kernel(const float *qeff, const __half *cache, float *part, int n
             bm[1] = fmaxf(bm[1], __shfl_xor_sync(0xffffffffu, bm[1], x));
         }
         if (c == 0) {
-            xmax[g * 4 + dq] = bm[0];
-            xmax[(g + 8) * 4 + dq] = bm[1];
+            mla_st_f(xmax + (g * 4 + dq) * 4, bm[0]);
+            mla_st_f(xmax + ((g + 8) * 4 + dq) * 4, bm[1]);
         }
         bar_row_group(rg);  // the block maxima are in place; the score slots are dead
-        const float4 mq0 = *reinterpret_cast<const float4 *>(xmax + g * 4);
-        const float4 mq1 = *reinterpret_cast<const float4 *>(xmax + (g + 8) * 4);
-        const float m_new[2] = {
-            fmaxf(m_run[0], fmaxf(fmaxf(mq0.x, mq0.y), fmaxf(mq0.z, mq0.w))),
-            fmaxf(m_run[1], fmaxf(fmaxf(mq1.x, mq1.y), fmaxf(mq1.z, mq1.w)))};
+        /* The four quarter maxima fold into the running max one scalar at a time: an exact max
+         * does not depend on the order of its operands. */
+        float m_new[2] = {m_run[0], m_run[1]};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            m_new[0] = fmaxf(m_new[0], mla_ld_f(xmax + (g * 4 + q) * 4));
+            m_new[1] = fmaxf(m_new[1], mla_ld_f(xmax + ((g + 8) * 4 + q) * 4));
+        }
         /* No key yet: exponentiate against 0, so p and corr are 0 and not NaN. */
         const float m_ref[2] = {m_new[0] == -INFINITY ? 0.f : m_new[0],
                                 m_new[1] == -INFINITY ? 0.f : m_new[1]};
@@ -222,17 +270,21 @@ mla_attn_chunk_kernel(const float *qeff, const __half *cache, float *part, int n
             ps[1] += __shfl_xor_sync(0xffffffffu, ps[1], x);
         }
         if (c == 0) {
-            xsum[g * 4 + dq] = ps[0];
-            xsum[(g + 8) * 4 + dq] = ps[1];
+            mla_st_f(xsum + (g * 4 + dq) * 4, ps[0]);
+            mla_st_f(xsum + ((g + 8) * 4 + dq) * 4, ps[1]);
         }
-        *reinterpret_cast<__half2 *>(xp + g * kMlaProbRow + 16 * dq + 2 * c) = ph[0];
-        *reinterpret_cast<__half2 *>(xp + (g + 8) * kMlaProbRow + 16 * dq + 2 * c) = ph[1];
+        mla_st_u32(xslots + g * kMlaProbRow + 16 * dq + 2 * c,
+                   *reinterpret_cast<const unsigned *>(&ph[0]));
+        mla_st_u32(xslots + (g + 8) * kMlaProbRow + 16 * dq + 2 * c,
+                   *reinterpret_cast<const unsigned *>(&ph[1]));
         const float corr[2] = {expf(m_run[0] - m_ref[0]), expf(m_run[1] - m_ref[1])};
         bar_row_group(rg);  // the sum partials and P̂ are in place
-        const float4 sq0 = *reinterpret_cast<const float4 *>(xsum + g * 4);
-        const float4 sq1 = *reinterpret_cast<const float4 *>(xsum + (g + 8) * 4);
-        l_run[0] = l_run[0] * corr[0] + (((sq0.x + sq0.y) + sq0.z) + sq0.w);
-        l_run[1] = l_run[1] * corr[1] + (((sq1.x + sq1.y) + sq1.z) + sq1.w);
+        /* The four partials add in quarter order, as before: the sum keeps its bits. */
+        const unsigned s0 = xsum + g * 16, s1 = xsum + (g + 8) * 16;
+        l_run[0] = l_run[0] * corr[0] +
+                   (((mla_ld_f(s0) + mla_ld_f(s0 + 4)) + mla_ld_f(s0 + 8)) + mla_ld_f(s0 + 12));
+        l_run[1] = l_run[1] * corr[1] +
+                   (((mla_ld_f(s1) + mla_ld_f(s1 + 4)) + mla_ld_f(s1 + 8)) + mla_ld_f(s1 + 12));
         m_run[0] = m_new[0];
         m_run[1] = m_new[1];
 
@@ -246,7 +298,8 @@ mla_attn_chunk_kernel(const float *qeff, const __half *cache, float *part, int n
             o[j][2] *= corr[1];
             o[j][3] *= corr[1];
         }
-        const unsigned p_lane = smem_addr(xp) + (rr + 8 * (mi & 1)) * kMlaProbRow + 16 * (mi >> 1);
+        const unsigned p_lane =
+            xslots + (rr + 8 * (mi & 1)) * kMlaProbRow + 16 * (mi >> 1);
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             unsigned pa[4];
@@ -306,13 +359,14 @@ mla_attn_decode_tc_kernel(const float *qeff, const __half *cache, float *part,
     const int rg = warp >> 2, dq = warp & 3;
     const int g = lane >> 2, c = (lane & 3) * 2;
     const int head[2] = {ht * 64 + 16 * rg + g, ht * 64 + 16 * rg + g + 8};
-    float4 *const xs = reinterpret_cast<float4 *>(smem + 2 * kMlaStageBytes) +
-                       rg * (kMlaGroupSlots * 32);
-    float *const xmax = reinterpret_cast<float *>(smem + 2 * kMlaStageBytes +
-                                                  4 * kMlaGroupSlots * kMlaSlotBytes) +
-                        rg * 64;
-    unsigned char *const xp = reinterpret_cast<unsigned char *>(xs);
-    float *const xsum = reinterpret_cast<float *>(xp + 16 * kMlaProbRow);
+    /* The exchange region in the shared window, addressed as 32-bit offsets as in the chunk
+     * kernel: this row group's score slots at `xslots`, the block maxima of its 16 rows at
+     * `xmax`, and P̂ then the sum partials reusing the slots from `xslots` (#216). */
+    const unsigned xslots =
+        stages + 2 * kMlaStageBytes + rg * (kMlaGroupSlots * kMlaSlotBytes);
+    const unsigned xmax =
+        stages + 2 * kMlaStageBytes + 4 * kMlaGroupSlots * kMlaSlotBytes + rg * 64 * 4;
+    const unsigned xsum = xslots + 16 * kMlaProbRow;
 
     unsigned qf[kMlaScoreQuarter / 16][4];
     if (lo < hi) {
@@ -371,13 +425,17 @@ mla_attn_decode_tc_kernel(const float *qeff, const __half *cache, float *part,
             if (nb == dq)
                 own = v;
             else
-                xs[(3 * dq + nb - (nb > dq ? 1 : 0)) * 32 + lane] = v;
+                mla_st_f4(xslots +
+                              (3 * dq + nb - (nb > dq ? 1 : 0)) * kMlaSlotBytes + lane * 16, v);
         }
         bar_row_group(rg);
-        float4 sum4 = dq == 0 ? own : xs[dq * 32 + lane - 32];
+        float4 sum4 = dq == 0 ? own : mla_ld_f4(xslots + (dq - 1) * kMlaSlotBytes + lane * 16);
 #pragma unroll
         for (int q = 1; q < 4; ++q) {
-            const float4 v = q == dq ? own : xs[(3 * q + dq - (dq > q ? 1 : 0)) * 32 + lane];
+            const float4 v =
+                q == dq ? own
+                        : mla_ld_f4(xslots +
+                                    (3 * q + dq - (dq > q ? 1 : 0)) * kMlaSlotBytes + lane * 16);
             sum4.x += v.x;
             sum4.y += v.y;
             sum4.z += v.z;
@@ -396,12 +454,12 @@ mla_attn_decode_tc_kernel(const float *qeff, const __half *cache, float *part,
             bm[1] = fmaxf(bm[1], __shfl_xor_sync(0xffffffffu, bm[1], x));
         }
         if (c == 0) {
-            xmax[g * 4 + dq] = bm[0];
-            xmax[(g + 8) * 4 + dq] = bm[1];
+            mla_st_f(xmax + (g * 4 + dq) * 4, bm[0]);
+            mla_st_f(xmax + ((g + 8) * 4 + dq) * 4, bm[1]);
         }
         bar_row_group(rg);
-        const float4 mq0 = *reinterpret_cast<const float4 *>(xmax + g * 4);
-        const float4 mq1 = *reinterpret_cast<const float4 *>(xmax + (g + 8) * 4);
+        const float4 mq0 = mla_ld_f4(xmax + g * 16);
+        const float4 mq1 = mla_ld_f4(xmax + (g + 8) * 16);
         const float m_new[2] = {
             fmaxf(m_run[0], fmaxf(fmaxf(mq0.x, mq0.y), fmaxf(mq0.z, mq0.w))),
             fmaxf(m_run[1], fmaxf(fmaxf(mq1.x, mq1.y), fmaxf(mq1.z, mq1.w)))};
@@ -418,17 +476,20 @@ mla_attn_decode_tc_kernel(const float *qeff, const __half *cache, float *part,
             ps[1] += __shfl_xor_sync(0xffffffffu, ps[1], x);
         }
         if (c == 0) {
-            xsum[g * 4 + dq] = ps[0];
-            xsum[(g + 8) * 4 + dq] = ps[1];
+            mla_st_f(xsum + (g * 4 + dq) * 4, ps[0]);
+            mla_st_f(xsum + ((g + 8) * 4 + dq) * 4, ps[1]);
         }
-        *reinterpret_cast<__half2 *>(xp + g * kMlaProbRow + 16 * dq + 2 * c) = ph[0];
-        *reinterpret_cast<__half2 *>(xp + (g + 8) * kMlaProbRow + 16 * dq + 2 * c) = ph[1];
+        mla_st_u32(xslots + g * kMlaProbRow + 16 * dq + 2 * c,
+                   *reinterpret_cast<const unsigned *>(&ph[0]));
+        mla_st_u32(xslots + (g + 8) * kMlaProbRow + 16 * dq + 2 * c,
+                   *reinterpret_cast<const unsigned *>(&ph[1]));
         const float corr[2] = {expf(m_run[0] - m_ref[0]), expf(m_run[1] - m_ref[1])};
         bar_row_group(rg);
-        const float4 sq0 = *reinterpret_cast<const float4 *>(xsum + g * 4);
-        const float4 sq1 = *reinterpret_cast<const float4 *>(xsum + (g + 8) * 4);
-        l_run[0] = l_run[0] * corr[0] + (((sq0.x + sq0.y) + sq0.z) + sq0.w);
-        l_run[1] = l_run[1] * corr[1] + (((sq1.x + sq1.y) + sq1.z) + sq1.w);
+        const unsigned s0 = xsum + g * 16, s1 = xsum + (g + 8) * 16;
+        l_run[0] = l_run[0] * corr[0] +
+                   (((mla_ld_f(s0) + mla_ld_f(s0 + 4)) + mla_ld_f(s0 + 8)) + mla_ld_f(s0 + 12));
+        l_run[1] = l_run[1] * corr[1] +
+                   (((mla_ld_f(s1) + mla_ld_f(s1 + 4)) + mla_ld_f(s1 + 8)) + mla_ld_f(s1 + 12));
         m_run[0] = m_new[0];
         m_run[1] = m_new[1];
 
@@ -439,7 +500,8 @@ mla_attn_decode_tc_kernel(const float *qeff, const __half *cache, float *part,
             o[j][2] *= corr[1];
             o[j][3] *= corr[1];
         }
-        const unsigned p_lane = smem_addr(xp) + (rr + 8 * (mi & 1)) * kMlaProbRow + 16 * (mi >> 1);
+        const unsigned p_lane =
+            xslots + (rr + 8 * (mi & 1)) * kMlaProbRow + 16 * (mi >> 1);
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             unsigned pa[4];
