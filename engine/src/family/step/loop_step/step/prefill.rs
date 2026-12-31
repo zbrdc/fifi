@@ -747,6 +747,10 @@ impl LoopStep<'_> {
         } else {
             self.rows.core.resid[0].write_at_enqueue(&self.stream, 0, embed)?;
         }
+        // Every branch above uploads into `resid[0]`, so the live half is 0 from here. The
+        // index said so before only once the first visit began; a reader between the upload
+        // and that visit saw the half the previous chunk left behind (#370).
+        self.rows.core.cur.set(0);
         if self.at_step_position(m) {
             let params = StepParams::new(0, p0 as i32)?;
             self.params
