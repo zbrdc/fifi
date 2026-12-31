@@ -10116,15 +10116,12 @@ pub(crate) fn plan_dormant_physical_backing(
     })
 }
 
-/// Whether a bounded hot pool holds every admitted row, so no decode step has to recall a cold
-/// block. A `false` answer is the thrash condition: every step promotes cold blocks.
+/// Whether the plan keeps every admitted row in the hot pool.
+/// Bounded mode requires a pool smaller than the admitted rows, so only a dense plan covers them.
+/// A `false` answer is the thrash condition for a prompt longer than the pool.
+/// A dense plan still recalls above its high watermark, so this is about pool size only.
 fn bounded_pool_covers_admitted_rows(plan: &DormantPhysicalPlan) -> bool {
-    match plan.backing {
-        DormantGpuBackingMode::Dense => true,
-        DormantGpuBackingMode::BoundedHotPool { hot_pool_rows, .. } => {
-            plan.logical_rows <= hot_pool_rows
-        }
-    }
+    matches!(plan.backing, DormantGpuBackingMode::Dense)
 }
 
 /// Computes the startup GPU reserve plan using an explicit `DormantExecConfig` (zero env reads).
@@ -11541,7 +11538,7 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
         };
         let budget_label = match dp.device_kv_budget_bytes {
             Some(budget) => format!(
-                ", device_budget={:.1} MiB",
+                ", plan_budget={:.1} MiB",
                 budget as f64 / (1024.0 * 1024.0)
             ),
             None => String::new(),
@@ -11570,17 +11567,17 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
             plan.funded_sessions,
         );
         if !bounded_pool_covers_admitted_rows(&dp) {
-            let hot_rows = match dp.backing {
-                DormantGpuBackingMode::BoundedHotPool { hot_pool_rows, .. } => hot_pool_rows,
-                DormantGpuBackingMode::Dense => dp.logical_rows,
-            };
-            eprintln!(
-                "{}: dormant hot pool covers {hot_rows} of {} admitted rows, so a prompt longer \
-                 than the pool recalls cold blocks on every decode step. Raise \
-                 FIFI_KV_DORMANT_HOT_BLOCKS to cover the longest prompt you serve, or lower the \
-                 admitted context so the pool covers it.",
-                spec.family, dp.logical_rows,
-            );
+            if let DormantGpuBackingMode::BoundedHotPool { hot_pool_rows, .. } = dp.backing {
+                eprintln!(
+                    "{}: dormant hot pool covers {hot_pool_rows} of {} admitted rows, so a prompt \
+                     longer than the pool recalls cold blocks on every decode step. Raise \
+                     FIFI_KV_DORMANT_HOT_BLOCKS to cover the longest prompt you serve (the pool is \
+                     the larger of that switch and the prefill-chunk floor, so raising it helps \
+                     only above the floor), or lower the admitted context until the plan is dense \
+                     and the dense KV still fits.",
+                    spec.family, dp.logical_rows,
+                );
+            }
         }
     }
     let backed_recurrent_sessions = (plan.funded_sessions > 1
@@ -13372,11 +13369,13 @@ mod tests {
             DormantGpuBackingMode::BoundedHotPool { .. }
         ));
         assert!(!bounded_pool_covers_admitted_rows(&thrash));
+        // Receipt-only: the planner prices against this value and never reads it back.
         assert_eq!(thrash.device_kv_budget_bytes, Some(3_050u64 << 20));
 
-        // A context the pool covers plans dense and needs no cold block.
+        // A context the pool covers plans dense, so no cold block is needed for it.
         let covered = plan_dormant_physical_backing(&spec, &cfg, true, 65_536, 1, inputs)
             .expect("dense physical plan");
+        assert!(matches!(covered.backing, DormantGpuBackingMode::Dense));
         assert!(bounded_pool_covers_admitted_rows(&covered));
     }
 
