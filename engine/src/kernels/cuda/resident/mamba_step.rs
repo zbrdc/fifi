@@ -999,6 +999,72 @@ mod tests {
         testkit::record_gpu_passed(NAME);
     }
 
+    /// A head whose learned step is far below the old 0.001 clamp keeps it. From a zero state one
+    /// step leaves `step * b * x`, so the state is proportional to the step: `log(1 + exp(x))` in
+    /// f32 rounds a step of 1.1e-6 by 5% and one of 1.1e-7 to 0 or 1 ULP, `log1pf` does not.
+    #[test]
+    fn mamba_ssm_step_keeps_a_tiny_time_step() {
+        const NAME: &str = "mamba_ssm_step_keeps_a_tiny_time_step";
+        if !testkit::device_present(NAME) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let (num_heads, head_dim, state_size, n_groups) = (2usize, 4usize, 8usize, 1usize);
+        let total = num_heads * head_dim;
+        let dt = [0.0f32; 2];
+        let dt_bias = [-13.7f32, -16.0];
+        let ones = vec![1.0f32; n_groups * state_size];
+        let ssm_state = testkit::upload_f32(&ctx, &vec![0.0f32; total * state_size]);
+        let x_b = testkit::upload_f32(&ctx, &vec![1.0f32; total]);
+        let b_b = testkit::upload_f32(&ctx, &ones);
+        let c_b = testkit::upload_f32(&ctx, &ones);
+        let dt_b = testkit::upload_f32(&ctx, &dt);
+        let dtb_b = testkit::upload_f32(&ctx, &dt_bias);
+        let al_b = testkit::upload_f32(&ctx, &[0.0f32; 2]);
+        let d_b = testkit::upload_f32(&ctx, &[0.0f32; 2]);
+        let out = testkit::upload_f32(&ctx, &vec![0.0f32; total]);
+        let nf_buf = testkit::upload_f32(&ctx, &[0.0]);
+        ctx.mamba_ssm_step_fast(
+            &stream,
+            MambaSsmCall {
+                ssm_state: ssm_state.range(0, total * state_size * 4).unwrap(),
+                x: x_b.range(0, total * 4).unwrap(),
+                b: b_b.range(0, n_groups * state_size * 4).unwrap(),
+                c: c_b.range(0, n_groups * state_size * 4).unwrap(),
+                dt: dt_b.range(0, num_heads * 4).unwrap(),
+                dt_bias: dtb_b.range(0, num_heads * 4).unwrap(),
+                a_log: al_b.range(0, num_heads * 4).unwrap(),
+                d: d_b.range(0, num_heads * 4).unwrap(),
+                out: out.range(0, total * 4).unwrap(),
+                nonfinite: nf_buf.range(0, 4).unwrap(),
+                num_heads,
+                head_dim,
+                state_size,
+                n_groups,
+                time_step_min: 0.0,
+            },
+            None,
+        )
+        .expect("fast ssm");
+        stream.synchronize().expect("sync");
+        assert_eq!(read_u32(&ctx, &nf_buf), 0);
+        let got = testkit::floats(&testkit::read_bytes(
+            &ctx,
+            &ssm_state,
+            total * state_size * 4,
+        ));
+        for i in 0..total {
+            let want = softplus_ref(dt_bias[i / head_dim]);
+            let g = got[i * state_size];
+            assert!(
+                (g - want).abs() <= 1e-3 * want,
+                "state[{i}]: got {g:e}, want {want:e}"
+            );
+        }
+        testkit::record_gpu_passed(NAME);
+    }
+
     #[test]
     fn mamba_prefill_matches_sequential_step_fast() {
         const NAME: &str = "mamba_prefill_matches_sequential_step_fast";

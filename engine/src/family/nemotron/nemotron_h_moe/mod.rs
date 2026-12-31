@@ -29,8 +29,14 @@ pub(crate) const ARCH: &str = "nemotron_h_moe";
 /// Server family identifier for Nemotron-H MoE checkpoints.
 pub(crate) const FAMILY: &str = "nemotron_h_moe";
 
-/// Default Mamba-2 lower clamp for `dt` (matches `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` config).
-pub(crate) const DEFAULT_TIME_STEP_MIN: f32 = 0.001;
+/// Default Mamba-2 lower clamp for `dt`: none.
+///
+/// The checkpoint config has `time_step_min` = 0.001. The value bounds only the log-uniform
+/// init of `dt_bias`. The runtime limit `time_step_limit` defaults to `(0.0, inf)`.
+///
+/// A clamp at 0.001 makes the step of 9.1% of the Cascade-3 heads 2x to 880x too large. Their
+/// learned `softplus(dt_bias)` is below 0.001, down to 1.1e-6.
+pub(crate) const DEFAULT_TIME_STEP_MIN: f32 = 0.0;
 
 /// Kind of each layer in a `nemotron_h_moe` checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -658,6 +664,7 @@ mod tests {
         assert_eq!(spec.ssm_head_dim(), 4);
         assert_eq!(spec.conv_dim(), 32); // 16 + 2 * 2 * 4
         assert_eq!(spec.ssm_in_dim(), 52); // 16 + 32 + 4
+        assert_eq!(spec.time_step_min, 0.0); // the reference applies no runtime dt clamp
         assert_eq!(
             spec.expected_tensors().len(),
             3 + (1 + 8) + (1 + 6) + (1 + 4)

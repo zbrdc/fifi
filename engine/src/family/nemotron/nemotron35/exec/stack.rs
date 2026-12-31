@@ -455,7 +455,9 @@ fn mamba_dims_for(spec: &NemotronExecSpec) -> crate::family::step::mamba::MambaD
         n_groups: m.groups as usize,
         conv_kernel: m.conv_kernel as usize,
         eps: spec.geometry.layer_norm_epsilon as f32,
-        time_step_min: 0.001,
+        // The Nemotron-H config's `time_step_min` bounds the dt_bias init only; the runtime limit
+        // is `(0.0, inf)` (3.5) or `[0.0, 1e30]` (3 Nano Omni).
+        time_step_min: 0.0,
     }
 }
 
@@ -1828,7 +1830,7 @@ impl<S: WeightSource> NemotronStack<S> {
                 n_groups: m.groups,
                 conv_kernel: m.conv_kernel,
                 eps: g.layer_norm_epsilon as f32,
-                time_step_min: 0.001,
+                time_step_min: 0.0,
             },
         })
     }

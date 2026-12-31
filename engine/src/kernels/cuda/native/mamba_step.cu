@@ -145,7 +145,7 @@ __global__ void ssm_step_fast_kernel(
         float xi = 0.0f;
         if (lane == 0) {
             const float raw = dt[h] + dt_bias[h];
-            const float sp = raw > 20.0f ? raw : logf(1.0f + expf(raw));
+            const float sp = raw > 20.0f ? raw : log1pf(expf(raw));
             step = fmaxf(sp, time_step_min);
             const float a = -expf(a_log[h]);
             decay = expf(step * a);
@@ -692,7 +692,7 @@ __global__ void ssm_prefill_reg_kernel(
             float xi = 0.0f;
             if (lane == 0) {
                 const float raw = p_row[dt_col] + dt_b;
-                const float sp = raw > 20.0f ? raw : logf(1.0f + expf(raw));
+                const float sp = raw > 20.0f ? raw : log1pf(expf(raw));
                 step = fmaxf(sp, time_step_min);
                 decay = expf(step * a_neg);
                 xi = c_row[row];
@@ -813,7 +813,7 @@ __global__ void ssm_prefill_grp_shared_kernel(
                 float xi = 0.0f;
                 if (lane == 0) {
                     const float raw = p_row[dt_col] + dt_b;
-                    const float sp = raw > 20.0f ? raw : logf(1.0f + expf(raw));
+                    const float sp = raw > 20.0f ? raw : log1pf(expf(raw));
                     step = fmaxf(sp, time_step_min);
                     decay = expf(step * a_neg);
                     xi = c_row[row];
@@ -1356,7 +1356,7 @@ __global__ void ssd_chunk_states_kernel(
             const float dt_b = dt_bias[h];
             const float a_neg = -expf(a_log[h]);
             const float raw = proj[(t_base + static_cast<size_t>(tx)) * proj_dim + dt_col] + dt_b;
-            const float sp = raw > 20.0f ? raw : logf(1.0f + expf(raw));
+            const float sp = raw > 20.0f ? raw : log1pf(expf(raw));
             const float step = fmaxf(sp, time_step_min);
             dt_sh[tx] = step;
             exp_end_sh[tx] = step * a_neg;
@@ -1577,7 +1577,7 @@ __global__ void ssd_chunk_output_kernel(
         g_sh[tx] = gi;
         if (static_cast<size_t>(tx) < q_len) {
             const float raw = proj[(t_base + static_cast<size_t>(tx)) * proj_dim + dt_col] + dt_bias[h];
-            const float sp = raw > 20.0f ? raw : logf(1.0f + expf(raw));
+            const float sp = raw > 20.0f ? raw : log1pf(expf(raw));
             dt_sh[tx] = fmaxf(sp, time_step_min);
             exp_g_sh[tx] = expf(gi);
         } else {
