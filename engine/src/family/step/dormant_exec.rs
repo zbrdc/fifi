@@ -15725,7 +15725,7 @@ mod tests {
                        host_attn: bool,
                        hybrid_nvme: bool,
                        tag: u8|
-         -> (Vec<Vec<f32>>, u64, u64, u64, u64, u64) {
+         -> (Vec<Vec<f32>>, u64, u64, u64, u64, u64, u64, u64) {
             let block_bytes = bt * 2 * hkv * (hd + (hd / 32) * 2);
             let nvme_tmp = hybrid_nvme.then(|| {
                 let d = tempfile::tempdir().expect("tempdir");
