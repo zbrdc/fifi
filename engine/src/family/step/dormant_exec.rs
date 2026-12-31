@@ -741,6 +741,7 @@ impl DormantTelemetry {
     }
 }
 
+#[derive(Clone)]
 struct CompactSlot {
     hot_cells: usize,
     scales_offset: usize,
@@ -842,6 +843,58 @@ impl CompactSlot {
             self.advance_linear_prefix();
         }
         true
+    }
+}
+
+/// Inputs that size one session's parked compact table.
+struct SessionTableSpec {
+    capacity_rows: usize,
+    block_tokens: usize,
+    hot_pool_blocks: Option<usize>,
+    heads_kv: usize,
+    head_dim: usize,
+    n_slots: usize,
+}
+
+/// One session's parked compact table, one slot per layer stage. The table is `None` for an
+/// executor without a bounded hot pool. Every session's table carries the executor's capacity
+/// blocks, because a part never exceeds the executor's capacity.
+fn session_compact_tables(spec: &SessionTableSpec) -> Option<Vec<CompactSlot>> {
+    let hot_pool_blocks = spec.hot_pool_blocks?;
+    let full_blocks = spec.capacity_rows.div_ceil(spec.block_tokens.max(1));
+    Some(
+        (0..spec.n_slots)
+            .map(|_| {
+                CompactSlot::new(
+                    full_blocks,
+                    hot_pool_blocks,
+                    spec.block_tokens,
+                    spec.heads_kv,
+                    spec.head_dim,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The compact mapping one session owns. It holds the session's slot tables, the reuse caches
+/// that describe them, and the logical rows the tables carry. The executor holds the active
+/// session's mapping. Every other session parks its own in [`ExecSessionState`].
+struct SessionMapping {
+    compact: Option<Vec<CompactSlot>>,
+    reuse: Vec<SlotReuseCache>,
+    logical_rows: usize,
+}
+
+impl SessionMapping {
+    /// Installs `incoming` and returns the mapping it displaces, so the caller parks the outgoing
+    /// session's table with the outgoing session.
+    fn swap_with(&mut self, incoming: SessionMapping) -> SessionMapping {
+        SessionMapping {
+            compact: std::mem::replace(&mut self.compact, incoming.compact),
+            reuse: std::mem::replace(&mut self.reuse, incoming.reuse),
+            logical_rows: std::mem::replace(&mut self.logical_rows, incoming.logical_rows),
+        }
     }
 }
 
@@ -971,6 +1024,10 @@ struct ExecSessionState {
     initial_recurrent_basis: [u8; 32],
     explicit_token_range: (usize, usize),
     pending_running_reset: bool,
+    /// This session's compact mapping while another session is active.
+    compact: Option<Vec<CompactSlot>>,
+    reuse: Vec<SlotReuseCache>,
+    logical_rows: usize,
 }
 
 /// RAII ownership handle tying one [`crate::family::step::loop_step::step::sessions::LoopPart`]
@@ -1043,6 +1100,8 @@ pub(crate) struct StepDormantExecutor {
     compact: RefCell<Option<Vec<CompactSlot>>>,
     slot_scratch: Vec<SlotScratch>,
     reuse: RefCell<Vec<SlotReuseCache>>,
+    /// Logical rows the active session's compact table was sized for.
+    logical_rows: RefCell<usize>,
     host_scores_raw: RefCell<Vec<u8>>,
     host_indices: RefCell<Vec<u32>>,
     host_counts: RefCell<Vec<u32>>,
@@ -2311,6 +2370,7 @@ impl StepDormantExecutor {
             compact: RefCell::new(initial_compact),
             slot_scratch,
             reuse: RefCell::new(reuse),
+            logical_rows: RefCell::new(full_cache_rows),
             host_scores_raw: RefCell::new(Vec::new()),
             host_indices: RefCell::new(if is_sparse {
                 vec![0; heads_kv * max_row]
@@ -2831,7 +2891,8 @@ impl StepDormantExecutor {
         self.invalidate_all_reuse();
         self.force_adaptive_next.set(true);
         let bt = self.config.block_tokens;
-        let full_blocks = self.full_cache_rows.div_ceil(bt);
+        let logical_rows = *self.logical_rows.borrow();
+        let full_blocks = logical_rows.div_ceil(bt.max(1));
         let hot_plane_bytes =
             plane_bytes(bounded.hot_pool_rows, self.heads_kv, self.head_dim, true);
         let n_slots = self.stages.borrow().len();
@@ -2850,7 +2911,17 @@ impl StepDormantExecutor {
                     self.head_dim,
                 )
             })
-            .collect();
+            .collect::<Vec<CompactSlot>>();
+        // The fresh table belongs to the active session, so the executor's active fields and any
+        // parked state for that session have to name the same table.
+        if let Some(sess) = self
+            .exec_sessions
+            .borrow_mut()
+            .get_mut(&self.active_session_id.get())
+        {
+            sess.compact = Some(fresh_slots.clone());
+            sess.logical_rows = logical_rows;
+        }
         *self.compact.borrow_mut() = Some(fresh_slots);
         Ok(())
     }
@@ -2896,6 +2967,46 @@ impl StepDormantExecutor {
         }
     }
 
+    /// Builds the mapping one session parks while another session is active. Its table carries
+    /// the executor's capacity blocks. Its reuse caches mirror the executor's active table, so an
+    /// installed table keeps the slot indexing the dispatch paths use.
+    fn new_session_mapping(&self) -> SessionMapping {
+        let n_slots = self.stages.borrow().len();
+        let compact = session_compact_tables(&SessionTableSpec {
+            capacity_rows: self.full_cache_rows,
+            block_tokens: self.config.block_tokens,
+            hot_pool_blocks: self
+                .bounded
+                .as_ref()
+                .filter(|_| !self.cow_backed)
+                .map(|b| b.hot_pool_blocks),
+            heads_kv: self.heads_kv,
+            head_dim: self.head_dim,
+            n_slots,
+        });
+        let reuse = {
+            let active = self.reuse.borrow();
+            (0..active.len())
+                .map(|slot| SlotReuseCache {
+                    valid: false,
+                    cached_cand_hi: 0,
+                    gpu_written_up_to: 0,
+                    steps_since_select: 0,
+                    mid_phys: active[slot]
+                        .mid_phys
+                        .iter()
+                        .map(|v| Vec::with_capacity(v.capacity()))
+                        .collect(),
+                })
+                .collect()
+        };
+        SessionMapping {
+            compact,
+            reuse,
+            logical_rows: self.full_cache_rows,
+        }
+    }
+
     pub(crate) fn new_session_guard(self: &Rc<Self>) -> Result<DormantSessionGuard, EngError> {
         let sid = self.next_session_id.get();
         self.next_session_id.set(
@@ -2915,6 +3026,7 @@ impl StepDormantExecutor {
                 }
             }
         }
+        let mapping = self.new_session_mapping();
         self.exec_sessions.borrow_mut().insert(
             sid,
             ExecSessionState {
@@ -2922,6 +3034,9 @@ impl StepDormantExecutor {
                 initial_recurrent_basis: gdn_zero_basis(),
                 explicit_token_range: (0, 0),
                 pending_running_reset: false,
+                compact: mapping.compact,
+                reuse: mapping.reuse,
+                logical_rows: mapping.logical_rows,
             },
         );
         Ok(DormantSessionGuard {
@@ -3104,7 +3219,7 @@ impl StepDormantExecutor {
         self.settle_bounded_staging()?;
         #[cfg(unix)]
         self.drain_layer_ahead_prefetch()?;
-        let next_exec = self
+        let mut next_exec = self
             .exec_sessions
             .borrow_mut()
             .remove(&session_id)
@@ -3123,6 +3238,22 @@ impl StepDormantExecutor {
                 }
             }
         }
+        // The compact mapping is per session: install the incoming session's table and park the
+        // outgoing one, so the incoming session never reads or allocates through the outgoing
+        // session's table.
+        let mut active = SessionMapping {
+            compact: self.compact.borrow_mut().take(),
+            reuse: std::mem::take(&mut *self.reuse.borrow_mut()),
+            logical_rows: *self.logical_rows.borrow(),
+        };
+        let outgoing = active.swap_with(SessionMapping {
+            compact: next_exec.compact.take(),
+            reuse: std::mem::take(&mut next_exec.reuse),
+            logical_rows: next_exec.logical_rows,
+        });
+        *self.compact.borrow_mut() = active.compact;
+        *self.reuse.borrow_mut() = active.reuse;
+        *self.logical_rows.borrow_mut() = active.logical_rows;
         let prev_exec = ExecSessionState {
             prefix_chain: std::mem::replace(
                 &mut *self.prefix_chain.borrow_mut(),
@@ -3138,6 +3269,9 @@ impl StepDormantExecutor {
             pending_running_reset: self
                 .pending_running_reset
                 .replace(next_exec.pending_running_reset),
+            compact: outgoing.compact,
+            reuse: outgoing.reuse,
+            logical_rows: outgoing.logical_rows,
         };
         self.exec_sessions.borrow_mut().insert(prev_sid, prev_exec);
         self.active_session_id.set(session_id);
@@ -18386,5 +18520,83 @@ mod tests {
         .unwrap();
         let indexed = make(false).with_indexer(idx);
         assert!(indexed.check_kv_experimental_with(false).is_ok());
+    }
+
+    fn mapping_spec(capacity_rows: usize, hot_pool_blocks: Option<usize>) -> SessionTableSpec {
+        SessionTableSpec {
+            capacity_rows,
+            block_tokens: 16,
+            hot_pool_blocks,
+            heads_kv: 2,
+            head_dim: 128,
+            n_slots: 2,
+        }
+    }
+
+    fn mapping_phys(mapping: &SessionMapping, block: usize) -> Option<usize> {
+        mapping
+            .compact
+            .as_ref()
+            .and_then(|slots| slots[0].phys_of(block))
+    }
+
+    #[test]
+    fn two_sessions_keep_disjoint_compact_tables() {
+        let spec = mapping_spec(4096, Some(8));
+        let mut active = SessionMapping {
+            compact: session_compact_tables(&spec),
+            reuse: Vec::new(),
+            logical_rows: spec.capacity_rows,
+        };
+        let mut incoming = SessionMapping {
+            compact: session_compact_tables(&spec),
+            reuse: Vec::new(),
+            logical_rows: spec.capacity_rows,
+        };
+        // The two sessions claim their first logical blocks in different orders, so the same
+        // logical block lands on a different physical block in each table.
+        let active_first = active.compact.as_mut().expect("active table")[0]
+            .alloc_phys(0)
+            .expect("active phys");
+        let active_second = active.compact.as_mut().expect("active table")[0]
+            .alloc_phys(1)
+            .expect("active phys");
+        let incoming_first = incoming.compact.as_mut().expect("incoming table")[0]
+            .alloc_phys(1)
+            .expect("incoming phys");
+        assert_eq!(active_first, incoming_first);
+        assert_ne!(active_second, incoming_first);
+        let active_block1 = mapping_phys(&active, 1);
+
+        let parked = active.swap_with(incoming);
+        // The installed table is the incoming session's, and allocating through it cannot reach the
+        // parked table.
+        assert_eq!(mapping_phys(&active, 1), Some(incoming_first));
+        assert_eq!(mapping_phys(&parked, 1), active_block1);
+        let installed = active.compact.as_mut().expect("installed table");
+        let _ = installed[0].alloc_phys(5);
+        assert_eq!(mapping_phys(&parked, 1), active_block1);
+        assert_eq!(mapping_phys(&parked, 5), None);
+
+        // Switching back restores the outgoing session's table with its own mapping.
+        let _ = active.swap_with(parked);
+        assert_eq!(mapping_phys(&active, 1), active_block1);
+        assert_eq!(mapping_phys(&active, 5), None);
+    }
+
+    #[test]
+    fn parked_table_size_follows_executor_capacity() {
+        let small = session_compact_tables(&mapping_spec(4096, Some(8))).expect("bounded table");
+        let large = session_compact_tables(&mapping_spec(8192, Some(8))).expect("bounded table");
+        let no_pool = session_compact_tables(&mapping_spec(4096, None));
+        assert_eq!(small.len(), 2);
+        assert_eq!(large.len(), 2);
+        for slot in &small {
+            assert_eq!(slot.logical_to_phys.len(), 4096usize.div_ceil(16));
+        }
+        for slot in &large {
+            assert_eq!(slot.logical_to_phys.len(), 8192usize.div_ceil(16));
+        }
+        assert!(no_pool.is_none());
     }
 }
