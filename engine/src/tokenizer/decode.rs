@@ -194,46 +194,69 @@ impl CallRegion {
             if self.in_call && self.mistral {
                 // Mistral has no close marker: the parser ends the call at the balanced argument
                 // object, and the text after it is content or the next call.
-                self.body.push_str(&window[pos..]);
-                let Some(end) = mistral_call_end(&self.body) else {
+                let Some(rest) = self.take_mistral_rest(&window[pos..]) else {
                     self.tail.clear();
                     return;
                 };
-                window = self.body.split_off(end);
-                self.body.clear();
-                self.in_call = false;
+                window = rest;
                 pos = 0;
                 continue;
             }
-            let hit = if self.in_call {
-                // An open call ends at its close marker only.
-                self.calls
-                    .close_marker()
-                    .and_then(|marker| window[pos..].find(marker).map(|at| (at, marker)))
-            } else {
-                active_markers(framing, self.calls, self.reasoning)
-                    .as_slice()
-                    .iter()
-                    .filter_map(|marker| window[pos..].find(marker).map(|at| (at, *marker)))
-                    .min_by_key(|(at, _)| *at)
-            };
-            let Some((at, marker)) = hit else {
+            let Some((at, marker)) = self.next_marker(framing, &window, pos) else {
                 break;
             };
             pos += at + marker.len();
-            if self.in_call {
-                self.in_call = false;
-            } else if self.calls.open_marker() == Some(marker) {
-                self.in_call = true;
+            self.apply(framing, marker);
+        }
+        self.keep_tail(&window, pos);
+    }
+
+    /// Appends `text` to the open Mistral call. `Some` holds the text after the call once the balanced argument object has arrived.
+    fn take_mistral_rest(&mut self, text: &str) -> Option<String> {
+        self.body.push_str(text);
+        let end = mistral_call_end(&self.body)?;
+        let rest = self.body.split_off(end);
+        self.body.clear();
+        self.in_call = false;
+        Some(rest)
+    }
+
+    /// The earliest marker at `pos`: the close marker of an open call, else the earliest active marker of the framing.
+    fn next_marker(
+        &self,
+        framing: ReasoningFraming,
+        window: &str,
+        pos: usize,
+    ) -> Option<(usize, &'static str)> {
+        if self.in_call {
+            let marker = self.calls.close_marker()?;
+            return window[pos..].find(marker).map(|at| (at, marker));
+        }
+        active_markers(framing, self.calls, self.reasoning)
+            .as_slice()
+            .iter()
+            .filter_map(|marker| window[pos..].find(marker).map(|at| (at, *marker)))
+            .min_by_key(|(at, _)| *at)
+    }
+
+    /// Applies a marker found outside an open call: it opens a call or toggles a delimited reasoning block.
+    fn apply(&mut self, framing: ReasoningFraming, marker: &str) {
+        if self.in_call {
+            self.in_call = false;
+        } else if self.calls.open_marker() == Some(marker) {
+            self.in_call = true;
+            self.reasoning = false;
+        } else if let ReasoningFraming::Delimited { open, close, .. } = framing {
+            if marker == open {
+                self.reasoning = true;
+            } else if marker == close {
                 self.reasoning = false;
-            } else if let ReasoningFraming::Delimited { open, close, .. } = framing {
-                if marker == open {
-                    self.reasoning = true;
-                } else if marker == close {
-                    self.reasoning = false;
-                }
             }
         }
+    }
+
+    /// Keeps the unconsumed text that a later feed can still extend, at most `longest - 1` bytes on a character boundary.
+    fn keep_tail(&mut self, window: &str, pos: usize) {
         let keep = self.longest.saturating_sub(1);
         let mut start = pos.max(window.len().saturating_sub(keep));
         while start > pos && !window.is_char_boundary(start) {
