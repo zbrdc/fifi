@@ -397,6 +397,10 @@ fn build_fixture(
     let mut half_w: [[Vec<f32>; 2]; 2] = Default::default();
     for b in 0..2 {
         for h in 0..2 {
+            // Block 0's spec has no attention half. Build only the tensors it references.
+            if b == 0 && h == 0 {
+                continue;
+            }
             let tag = if h == 0 { "attn" } else { "ffn" };
             let seed = 0x1000 + (b as u64) * 100 + (h as u64) * 17;
             half_r[b][h] = rand_vec(BRANCHES, seed + 1, 0.4);
@@ -595,13 +599,11 @@ fn build_spec(store: Option<UngatedExpertStore>, with_static_hyper: bool) -> Ste
         Layer {
             norms: [None, None],
             site: Site::StaticHyper {
+                // Block 0 has no mixer, so its site declares no attention half: the recipe requires
+                // that half exactly when the mixer is active, and the oracle reads only the
+                // feed-forward half here.
                 halves: [
-                    Some([
-                        "blk.0.hc_attn_read.weight".into(),
-                        "blk.0.attn_norm.weight".into(),
-                        "blk.0.hc_attn_mix_t.weight".into(),
-                        "blk.0.hc_attn_write.weight".into(),
-                    ]),
+                    None,
                     Some([
                         "blk.0.hc_ffn_read.weight".into(),
                         "blk.0.ffn_norm.weight".into(),
