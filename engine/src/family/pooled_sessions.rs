@@ -9670,6 +9670,130 @@ mod tests {
     }
 
     #[test]
+    fn a_reasoning_effort_applies_to_the_part_a_resize_gives_a_warm_session() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = Fake::new(false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let cancel = AtomicBool::new(false);
+
+        // A turn runs and parks warm: its part waits in the warm list and the slot holds none.
+        let prompt: Vec<u32> = (1..=32u32).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut generation = generation(2);
+        engine.decode(&mut s1, &mut generation).expect("decode");
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park warm");
+        assert_eq!(engine.warm_idle.len(), 1);
+        assert!(s1.slot.inner.borrow().part.is_none());
+
+        // A turn with no prefix to preserve sizes the slot with a new part. The worker applies
+        // the request's effort once the turn is sized: the new part carries it at once.
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 8, Some(4), false)
+            .expect("second turn sizing");
+        assert!(engine.session_has_part(&s1));
+        let effort = Some(crate::tokenizer::ReasoningEffort::Low);
+        engine
+            .set_reasoning_effort(&mut s1, effort)
+            .expect("effort on the resized slot");
+        assert_eq!(engine.step.forward_steer_efforts, [effort]);
+    }
+
+    #[test]
+    fn an_effort_applied_at_once_survives_the_part_an_adoption_replaces() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = Fake::new(false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let mut s2 = engine.new_session().expect("a second session");
+        let cancel = AtomicBool::new(false);
+
+        // Both sessions run the same turn. The second parks warm: its part waits in the warm
+        // list and its slot keeps none. The first keeps its own part in its slot.
+        let prompt: Vec<u32> = (1..=32u32).collect();
+        let mut history = Vec::new();
+        for session in [&mut s1, &mut s2] {
+            engine
+                .reset_for_request(session, prompt.len() + 16, Some(4), true)
+                .expect("first turn");
+            engine.prefill(session, &prompt).expect("prefill");
+            let mut generation = generation(2);
+            engine.decode(session, &mut generation).expect("decode");
+            history = engine.history(session).to_vec();
+        }
+        engine
+            .park_idle_session(&mut s2, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park warm");
+        assert_eq!(engine.warm_idle.len(), 1);
+        assert!(s2.slot.inner.borrow().part.is_none());
+        assert!(s1.slot.inner.borrow().part.is_some());
+
+        // The first session's next turn keeps its part, so its effort applies at once.
+        let mut continuation = history.clone();
+        continuation.extend_from_slice(&[3, 4]);
+        engine
+            .reset_for_request(&mut s1, continuation.len() + 8, Some(4), true)
+            .expect("second turn sizing");
+        let effort = Some(crate::tokenizer::ReasoningEffort::Low);
+        engine
+            .set_reasoning_effort(&mut s1, effort)
+            .expect("effort while the slot has a part");
+        assert_eq!(engine.step.forward_steer_efforts, [effort]);
+
+        // The adoption replaces that part with the warm one. The replaced part carried the
+        // effort, so the adopted part must carry it as well.
+        let restored = engine
+            .restore_prefix_under(&mut s1, &continuation, continuation.len() - 1)
+            .expect("adopt the warm entry");
+        assert_eq!(restored, history.len());
+        assert_eq!(engine.warm_idle.len(), 0);
+        assert_eq!(engine.step.forward_steer_efforts, [effort, effort]);
+
+        // The next turn starts with no effort of its own, and its activations apply none.
+        engine
+            .reset_for_request(&mut s1, continuation.len() + 8, Some(4), true)
+            .expect("third turn sizing");
+        assert!(s1.slot.inner.borrow().turn_forward_steer.is_none());
+        engine
+            .restore_prefix_under(&mut s1, &continuation, continuation.len() - 1)
+            .expect("restore without an effort");
+        assert_eq!(engine.step.forward_steer_efforts, [effort, effort]);
+
+        // A parked session carries no effort into the next turn.
+        engine
+            .set_reasoning_effort(&mut s1, effort)
+            .expect("effort before parking");
+        assert_eq!(engine.step.forward_steer_efforts, [effort, effort, effort]);
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park warm");
+        assert!(s1.slot.inner.borrow().turn_forward_steer.is_none());
+    }
+
+    #[test]
     fn a_growth_step_that_cannot_be_enforced_evicts_a_warm_session_before_refusing() {
         let tel = Arc::new(SessionParkTelemetry::default());
         tel.set_policy(crate::family::session_park::SessionParkPolicy {
