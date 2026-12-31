@@ -1,7 +1,25 @@
-# Clangd include paths for the CUDA kernel sources, mirroring the nvcc
-# command build.rs issues (see build_cuda): without these, every .cu under
-# src/kernels/cuda/native reports 'abi.h not found' and cascades unknown
-# identifiers, because no compile database covers .cu files.
+# Clangd has no compile database for the CUDA kernel sources: build.rs runs nvcc
+# itself, from engine/. Clangd builds a fallback command for each file instead,
+# and that command runs in the file's own directory, so a relative include is
+# read from there. For that reason the include build.rs issues,
+# -Isrc/kernels/cuda/native, does not serve clangd: from native/prefill or
+# native/resident it points at nothing, and abi.h, which lies in native/, is not
+# found. Each fragment below adds an include at the depth of the files that read
+# it. A source directly under native/ reaches the vendored headers four levels
+# up and needs no native include: it finds abi.h beside it through the
+# quote-include search, which starts in the file's own directory. A source one
+# level below reaches abi.h through the parent and the vendored headers five
+# levels up. The vendored headers are those of vendor/xavier-qwen/src, the
+# second include build.rs issues.
+If:
+  PathMatch:
+    - "src/kernels/cuda/native/[^/]*\\.cu"
 CompileFlags:
-  Add:
-    - "-Isrc/kernels/cuda/native"
+  Add: ["-I../../../../vendor/xavier-qwen/src"]
+---
+If:
+  PathMatch:
+    - "src/kernels/cuda/native/prefill/[^/]*\\.cu"
+    - "src/kernels/cuda/native/resident/[^/]*\\.cu"
+CompileFlags:
+  Add: ["-I..", "-I../../../../../vendor/xavier-qwen/src"]
