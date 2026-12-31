@@ -14,7 +14,9 @@ use crate::family::session::{DecodeSession, Kept, Limits, TokenStepper};
 use crate::family::session_park::{
     AnchorKind, ParkReason, SessionParkConfig, SessionParkStore, SessionParkTelemetry,
 };
-use crate::family::step::dormant_exec::StepPlanSpec;
+use crate::family::step::dormant_exec::{
+    DormantExecConfig, DormantGpuBackingMode, DormantPhysicalPlan, StepPlanSpec,
+};
 use crate::family::step::loop_shape::{LoopShape, RopePlan};
 use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo};
 use crate::family::step::trunk_recipe::{Blocks, Model, Visit, every_nth_attends, layers};
@@ -1749,5 +1751,212 @@ fn cuda_loop_step_prefill_chunk_invariance_and_q8_dispatch_bounds() {
                 "default {name}: m>=9 schedule must match unchunked_31 bit-for-bit"
             );
         }
+    }
+}
+
+/// Swaps a real part between two real dormant sessions through `swap_part_checked`.
+///
+/// The executor-level test in `dormant_exec` drives `select_session` directly and pins the
+/// mapping swap. This test drives the swap a host performs. It queues outgoing main-stream work
+/// before the swap. The incoming session then writes the same staging plane behind the fence.
+/// It also pins the refusal of a failed settle.
+#[test]
+fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() {
+    const NAME: &str = "cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle";
+    if !device_present(NAME) {
+        return;
+    }
+    const CACHE_ROWS: usize = 1024;
+    const BLOCK_TOKENS: usize = 64;
+    const HOT_BLOCKS: usize = 8;
+    const HOT_ROWS: usize = HOT_BLOCKS * BLOCK_TOKENS;
+    /// Copies in the main-stream chain. The queued device traffic is `CHAIN_COPIES * READ_BYTES`
+    /// bytes of device-to-device copies, and every one of them reads the staging plane, so the
+    /// chain is still queued when the swap enqueues the next session's staging write.
+    const CHAIN_COPIES: usize = 4096;
+    const READ_BYTES: usize = 64;
+
+    let ctx = Rc::new(CudaContext::new().unwrap());
+    let (model, routing, loaded, embeds) = build_synthetic_model(&ctx, CACHE_ROWS);
+    let cfg = DormantExecConfig {
+        block_tokens: BLOCK_TOKENS,
+        compact_vram: true,
+        ..DormantExecConfig::for_test()
+    };
+    let plan = DormantPhysicalPlan {
+        logical_rows: CACHE_ROWS,
+        logical_blocks: CACHE_ROWS.div_ceil(BLOCK_TOKENS),
+        logical_kv_bytes: 0,
+        backing: DormantGpuBackingMode::BoundedHotPool {
+            hot_pool_blocks: HOT_BLOCKS,
+            hot_pool_rows: HOT_ROWS,
+            page_cells: BLOCK_TOKENS,
+            wave_q_batch: 1,
+        },
+        gpu_kv_bytes: 0,
+        gpu_recall_working_set_bytes: 0,
+        gpu_simultaneous_bytes: 0,
+        gpu_sparse_bytes: 0,
+        gpu_total_bytes: 0,
+        host_pinned_staging_bytes: 0,
+        host_park_commitment_bytes: 0,
+        required_cold_bytes: 0,
+        effective_ram_cold_bytes: 0,
+        nvme_required_bytes: 0,
+        nvme_usable_bytes: 0,
+        device_kv_budget_bytes: None,
+        sessions: 2,
+    };
+    let step = LoopStep::open_model_with_dormant_plan(
+        Rc::clone(&ctx),
+        &loaded,
+        &model,
+        routing,
+        CACHE_ROWS,
+        true,
+        Some(cfg),
+        plan,
+    )
+    .expect("bounded dormant step");
+    let host = SynthHost {
+        stepper: DeviceStepper::over(SynthDevice {
+            step,
+            embeds: Arc::clone(&embeds),
+        })
+        .expect("stepper"),
+        eos: Arc::from(vec![EOS]),
+        park: None,
+    };
+    // Two pooled sessions, each holding a part of its own: the pool allocates one part per
+    // session, and `new_part` attaches one dormant session guard to each part.
+    let (mut pooled, _first_session) =
+        PooledSessions::new(host, DecodeSession::default(), 4, false).expect("pooled");
+    let mut second_session = pooled.new_session().expect("second pooled session");
+
+    let first_bytes: Vec<u8> = (0..READ_BYTES).map(|i| i as u8).collect();
+    let second_bytes: Vec<u8> = first_bytes.iter().map(|b| b ^ 0xFF).collect();
+    let result = ctx.allocate(READ_BYTES).expect("result buffer");
+
+    // Arm 1: the outgoing session's main-stream reads of the staging plane are queued, the part
+    // swaps to the other session, and the incoming session's write of the same plane is enqueued
+    // on the staging copy stream afterwards.
+    let (waits_before, active_before) = {
+        let host_ref = pooled.step_ref();
+        let step = &host_ref.stepper.device().step;
+        let exec = step.dormant_executor().expect("bounded executor");
+        let plane = exec.test_stage_plane(0).expect("staging plane");
+        assert!(
+            plane.bytes() >= READ_BYTES,
+            "the staging plane holds the bytes this test reads"
+        );
+        plane
+            .write_at(step.stream(), 0, &first_bytes)
+            .expect("seed the staging plane");
+        for _ in 0..CHAIN_COPIES {
+            ctx.copy_device(
+                step.stream(),
+                plane.range(0, READ_BYTES).expect("plane range"),
+                result.range(0, READ_BYTES).expect("result range"),
+            )
+            .expect("chain copy");
+        }
+        (exec.test_switch_fence_waits(), exec.active_session_id())
+    };
+    let mut part = PartHost::new_part(pooled.step_mut(), CACHE_ROWS).expect("a second part");
+    PartHost::swap_part_checked(pooled.step_mut(), &mut part).expect("the first swap runs");
+    let mut out = vec![0u8; READ_BYTES];
+    {
+        let host_ref = pooled.step_ref();
+        let step = &host_ref.stepper.device().step;
+        let exec = step.dormant_executor().expect("bounded executor");
+        assert_eq!(
+            exec.test_switch_fence_waits(),
+            waits_before + 1,
+            "the staging copy stream waits on the session-switch fence of a real part swap"
+        );
+        assert_ne!(
+            exec.active_session_id(),
+            active_before,
+            "the swap installs the other session"
+        );
+        let copy_stream = exec
+            .test_stage_copy_stream()
+            .expect("the staging copy stream");
+        let plane = exec.test_stage_plane(0).expect("staging plane");
+        plane
+            .write_at_enqueue(copy_stream, 0, &second_bytes)
+            .expect("the incoming session's staging write");
+        step.stream().synchronize().expect("main stream");
+        copy_stream.synchronize().expect("staging copy stream");
+        result
+            .read_at(step.stream(), 0, &mut out)
+            .expect("read the result buffer");
+    }
+    assert_eq!(
+        out, first_bytes,
+        "the queued main-stream reads see the outgoing session's bytes, never the later staging write"
+    );
+
+    // Arm 2: an armed drain failure refuses the swap, and the previous session stays installed.
+    let (cells_before, fed_before) = (part.cells(), part.fed());
+    {
+        let host_ref = pooled.step_ref();
+        let exec = host_ref
+            .stepper
+            .device()
+            .step
+            .dormant_executor()
+            .expect("bounded executor");
+        exec.test_arm_fail_next_drain("first");
+    }
+    let first = PartHost::swap_part_checked(pooled.step_mut(), &mut part)
+        .expect_err("a failed settle refuses the swap");
+    assert_eq!(
+        part.cells(),
+        cells_before,
+        "a refused swap exchanges nothing: the part keeps its cells"
+    );
+    assert_eq!(
+        part.fed(),
+        fed_before,
+        "a refused swap exchanges nothing: the part keeps its fed positions"
+    );
+    {
+        let host_ref = pooled.step_ref();
+        let exec = host_ref
+            .stepper
+            .device()
+            .step
+            .dormant_executor()
+            .expect("bounded executor");
+        assert_eq!(
+            exec.active_session_id(),
+            active_before,
+            "a refused swap leaves the previous session installed"
+        );
+        let latched = exec.check_latched().expect_err("the latch holds the fault");
+        assert_eq!(latched, first, "the latch holds the settle's error");
+    }
+    let pooled_err = pooled
+        .prefill(&mut second_session, &[0u32])
+        .expect_err("a latched executor refuses the next pooled operation");
+    assert_eq!(
+        pooled_err, first,
+        "the next pooled operation that checks the latch reports the same error"
+    );
+    {
+        let host_ref = pooled.step_ref();
+        let step = &host_ref.stepper.device().step;
+        let exec = step.dormant_executor().expect("bounded executor");
+        exec.test_arm_fail_next_drain("second");
+        let second = exec
+            .settle_for_session_switch(step.stream())
+            .expect_err("the armed drain fails again");
+        assert_ne!(second, first, "the second failure is a distinct error");
+        assert_eq!(
+            exec.check_latched().expect_err("the latch is kept"),
+            first,
+            "the first error survives a second failure"
+        );
     }
 }
