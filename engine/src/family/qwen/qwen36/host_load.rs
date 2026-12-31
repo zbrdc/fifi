@@ -476,6 +476,7 @@ mod tests {
         layers_attention: &[AttentionKind::DeltaNet, AttentionKind::Full],
         sliding_window: 0,
         kv_shared_layers: 0,
+        kv_donor: None,
         linear: Some(LinearAttention {
             key_heads: 1,
             key_head_dim: 32,

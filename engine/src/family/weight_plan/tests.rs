@@ -41,6 +41,7 @@ static SPEC: FamilySpec = FamilySpec {
     layers_attention: &[AttentionKind::Full, AttentionKind::Full],
     sliding_window: 0,
     kv_shared_layers: 0,
+    kv_donor: None,
     linear: None,
     hyper: None,
     indexer: None,

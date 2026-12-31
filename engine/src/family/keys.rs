@@ -240,6 +240,7 @@ fn validate_attention_layout(spec: &FamilySpec) -> Result<(), EngError> {
         }
         spec.shared_kv_source(layer)?;
     }
+    spec.validate_kv_donor()?;
     Ok(())
 }
 
@@ -448,6 +449,7 @@ mod tests {
         layers_attention: &[AttentionKind::DeltaNet, AttentionKind::Full],
         sliding_window: 0,
         kv_shared_layers: 0,
+        kv_donor: None,
         linear: Some(LinearAttention {
             key_heads: 2,
             key_head_dim: 16,
@@ -733,6 +735,7 @@ mod tests {
             layers_attention: &[AttentionKind::Full],
             sliding_window: 0,
             kv_shared_layers: 0,
+            kv_donor: None,
             linear: None,
             hyper: None,
             indexer: None,

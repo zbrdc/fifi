@@ -426,6 +426,7 @@ mod tests {
             layers_attention: &[AttentionKind::Full],
             sliding_window: 0,
             kv_shared_layers: 0,
+            kv_donor: None,
             linear: None,
             feed_forward: Some(DenseMlp {
                 intermediate: 128,

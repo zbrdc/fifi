@@ -176,6 +176,23 @@ impl IndexerGeometry {
     }
 }
 
+/// A donor/consumer KV topology. A donor layer keeps the full K/V history. Each consumer layer
+/// keeps a bounded window of its own K/V plus `sink` leading positions. It reads long-range
+/// history from the donor.
+///
+/// This is the topology of a model whose attention layers share one long-range history. The
+/// descriptor declares it, [`FamilySpec::validate_kv_donor`] checks it, and the step layout prices
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvDonorTopology {
+    /// `(consumer layer, donor layer)` pairs, strictly ascending by consumer layer.
+    pub consumers: &'static [(u32, u32)],
+    /// Positions a consumer keeps in its own K/V window, excluding `sink`.
+    pub window: u32,
+    /// Leading positions every consumer keeps in addition to its window.
+    pub sink: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FamilySpec {
     pub name: &'static str,
@@ -221,6 +238,9 @@ pub struct FamilySpec {
     /// slot of the last physical layer of the same attention kind. Zero for every layer storing its
     /// own K/V.
     pub kv_shared_layers: u32,
+    /// Donor/consumer KV topology of the family. `None` for every family whose layers store their
+    /// own K/V or share it through `kv_shared_layers`.
+    pub kv_donor: Option<KvDonorTopology>,
     /// Required for any layer using `AttentionKind::DeltaNet`.
     pub linear: Option<LinearAttention>,
     pub hyper: Option<HyperConnection>,
@@ -300,6 +320,118 @@ impl FamilySpec {
                 ))
             })
     }
+
+    /// The donor layer whose long-range K/V `layer` reads. The result is `None` for a layer that
+    /// is not a consumer. A donor may sit after its consumers.
+    pub(crate) fn kv_donor_source(&self, layer: u32) -> Option<u32> {
+        let topology = self.kv_donor.as_ref()?;
+        topology
+            .consumers
+            .iter()
+            .find(|(consumer, _)| *consumer == layer)
+            .map(|(_, donor)| *donor)
+    }
+
+    /// Checks the donor topology against the layer count and the layer table. The topology names
+    /// at least one consumer. Every consumer and donor stores its own K/V. Both ends of a pair
+    /// share one attention kind. A donor is never a consumer or a sliding layer. No end is a
+    /// shared-K/V layer. One kind at both ends also fixes one K/V geometry. A `Full` layer
+    /// resolves the global head count and width. Every other kind resolves the base ones.
+    pub(crate) fn validate_kv_donor(&self) -> Result<(), EngError> {
+        let Some(topology) = self.kv_donor.as_ref() else {
+            return Ok(());
+        };
+        if topology.consumers.is_empty() {
+            return Err(EngError::Checkpoint(format!(
+                "family {} declares a donor KV topology with no consumers",
+                self.name
+            )));
+        }
+        if topology.window == 0 {
+            return Err(EngError::Checkpoint(format!(
+                "family {} declares a donor KV topology with a zero window",
+                self.name
+            )));
+        }
+        if !topology
+            .consumers
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0)
+        {
+            return Err(EngError::Checkpoint(format!(
+                "family {} lists donor KV consumers out of order or twice",
+                self.name
+            )));
+        }
+        for &(consumer, donor) in topology.consumers {
+            self.validate_kv_donor_pair(consumer, donor)?;
+        }
+        Ok(())
+    }
+
+    /// Checks one `(consumer, donor)` pair of the donor topology.
+    fn validate_kv_donor_pair(&self, consumer: u32, donor: u32) -> Result<(), EngError> {
+        let consumer_kind = self.kv_donor_kind(consumer)?;
+        let donor_kind = self.kv_donor_kind(donor)?;
+        if consumer == donor {
+            return Err(EngError::Checkpoint(format!(
+                "family {} names layer {consumer} as its own KV donor",
+                self.name
+            )));
+        }
+        if consumer_kind != donor_kind {
+            return Err(EngError::Checkpoint(format!(
+                "family {} consumer layer {consumer} of kind {consumer_kind:?} reads donor layer {donor} of kind {donor_kind:?}",
+                self.name
+            )));
+        }
+        if consumer_kind == AttentionKind::DeltaNet {
+            return Err(EngError::Checkpoint(format!(
+                "family {} donor KV layer {consumer} of kind {consumer_kind:?} stores no K/V",
+                self.name
+            )));
+        }
+        if donor_kind == AttentionKind::Sliding {
+            return Err(EngError::Checkpoint(format!(
+                "family {} donor layer {donor} is sliding and keeps no long-range K/V",
+                self.name
+            )));
+        }
+        let first_shared = self.first_shared_layer();
+        if consumer >= first_shared || donor >= first_shared {
+            return Err(EngError::Checkpoint(format!(
+                "family {} donor KV pair ({consumer}, {donor}) names a shared-K/V layer at or above {first_shared}",
+                self.name
+            )));
+        }
+        if self.kv_donor_source(donor).is_some() {
+            return Err(EngError::Checkpoint(format!(
+                "family {} donor layer {donor} is itself a KV consumer",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// The attention kind of a donor-topology layer, bounds-checked against the layer count and
+    /// the layer table.
+    fn kv_donor_kind(&self, layer: u32) -> Result<AttentionKind, EngError> {
+        if layer >= self.layers {
+            return Err(EngError::Checkpoint(format!(
+                "family {} donor KV layer {layer} is outside the layer count {}",
+                self.name, self.layers
+            )));
+        }
+        self.layers_attention
+            .get(layer as usize)
+            .copied()
+            .ok_or_else(|| {
+                EngError::Checkpoint(format!(
+                    "family {} donor KV layer {layer} is outside the attention table",
+                    self.name
+                ))
+            })
+    }
 }
 
 const QWEN3_6_35B_A3B_LAYERS: [AttentionKind; 40] = [
@@ -373,6 +505,7 @@ pub const QWEN3_6_35B_A3B: FamilySpec = FamilySpec {
     layers_attention: &QWEN3_6_35B_A3B_LAYERS,
     sliding_window: 0,
     kv_shared_layers: 0,
+    kv_donor: None,
     linear: Some(LinearAttention {
         key_heads: 16,
         key_head_dim: 128,
@@ -434,6 +567,7 @@ pub const QWEN3_8_27B_DENSE: FamilySpec = FamilySpec {
     layers_attention: &QWEN3_8_27B_DENSE_LAYERS,
     sliding_window: 0,
     kv_shared_layers: 0,
+    kv_donor: None,
     linear: Some(LinearAttention {
         key_heads: 16,
         key_head_dim: 128,
@@ -531,6 +665,7 @@ pub const QWEN3_8_FLASH_NEXT: FamilySpec = FamilySpec {
     layers_attention: &QWEN3_8_FLASH_NEXT_LAYERS,
     sliding_window: 0,
     kv_shared_layers: 0,
+    kv_donor: None,
     linear: Some(LinearAttention {
         key_heads: 16,
         key_head_dim: 128,
@@ -606,6 +741,7 @@ pub const QWEN4_35B_A3B: FamilySpec = FamilySpec {
     layers_attention: &QWEN4_35B_A3B_LAYERS,
     sliding_window: 0,
     kv_shared_layers: 0,
+    kv_donor: None,
     linear: Some(LinearAttention {
         key_heads: 16,
         key_head_dim: 128,
@@ -725,6 +861,7 @@ pub const NEMOTRON_BOLT_E4B: FamilySpec = FamilySpec {
     layers_attention: &NEMOTRON_BOLT_E4B_LAYERS,
     sliding_window: 512,
     kv_shared_layers: 18,
+    kv_donor: None,
     linear: None,
     hyper: None,
     indexer: None,
@@ -765,6 +902,7 @@ pub const GEMMA4_31B_IT: FamilySpec = FamilySpec {
     layers_attention: &GEMMA4_31B_IT_LAYERS,
     sliding_window: 1024,
     kv_shared_layers: 0,
+    kv_donor: None,
     linear: None,
     hyper: None,
     indexer: None,
@@ -806,6 +944,7 @@ pub const MINICPM5_15B_A2_5B: FamilySpec = FamilySpec {
     layers_attention: &MINICPM5_LAYERS,
     sliding_window: 0,
     kv_shared_layers: 0,
+    kv_donor: None,
     linear: None,
     hyper: None,
     indexer: None,
@@ -1145,6 +1284,7 @@ mod tests {
             layers_attention,
             sliding_window,
             kv_shared_layers,
+            kv_donor: None,
             linear: None,
             hyper: None,
             indexer: None,
@@ -1322,6 +1462,181 @@ mod tests {
         let spec = shared_test_spec(&DELTA, 0, 1);
         let error = TierAssignment::from_keys(&[], &spec).expect_err("DeltaNet shares no K/V");
         assert!(format!("{error:?}").contains("stores no K/V"));
+    }
+
+    const DONOR_LAYERS: [AttentionKind; 5] = [
+        AttentionKind::Qsa,
+        AttentionKind::Qsa,
+        AttentionKind::Full,
+        AttentionKind::Qsa,
+        AttentionKind::Qsa,
+    ];
+
+    static FORWARD_CONSUMERS: [(u32, u32); 1] = [(0, 3)];
+    static SELF_CONSUMERS: [(u32, u32); 1] = [(2, 2)];
+    static CHAIN_CONSUMERS: [(u32, u32); 2] = [(0, 3), (3, 4)];
+    static MISMATCH_CONSUMERS: [(u32, u32); 1] = [(0, 2)];
+    static UNORDERED_CONSUMERS: [(u32, u32); 2] = [(3, 4), (0, 3)];
+    static OUTSIDE_CONSUMERS: [(u32, u32); 1] = [(0, 9)];
+    static DELTA_CONSUMERS: [(u32, u32); 1] = [(0, 1)];
+    static SLIDING_CONSUMERS: [(u32, u32); 1] = [(0, 1)];
+
+    /// A five-layer family whose layer 0 reads layer 3 as its donor, so the donor sits after its
+    /// consumer.
+    fn donor_spec(consumers: &'static [(u32, u32)], window: u32, sink: u32) -> FamilySpec {
+        let mut spec = shared_test_spec(&DONOR_LAYERS, 0, 0);
+        spec.kv_donor = Some(KvDonorTopology {
+            consumers,
+            window,
+            sink,
+        });
+        spec
+    }
+
+    #[test]
+    fn a_forward_donor_reference_validates() {
+        let spec = donor_spec(&FORWARD_CONSUMERS, 2_048, 1_024);
+        spec.validate_kv_donor().expect("a forward reference");
+        assert_eq!(spec.kv_donor_source(0), Some(3));
+        assert_eq!(spec.kv_donor_source(3), None);
+        TierAssignment::from_keys(&[], &spec).expect("the checkpoint validator accepts it");
+    }
+
+    #[test]
+    fn a_donor_topology_refuses_a_self_reference() {
+        let error = donor_spec(&SELF_CONSUMERS, 2_048, 1_024)
+            .validate_kv_donor()
+            .expect_err("a self reference");
+        assert!(
+            format!("{error:?}").contains("its own KV donor"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_donor_topology_refuses_a_consumer_donor_chain() {
+        let error = donor_spec(&CHAIN_CONSUMERS, 2_048, 1_024)
+            .validate_kv_donor()
+            .expect_err("a donor that is itself a consumer");
+        assert!(
+            format!("{error:?}").contains("is itself a KV consumer"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_donor_topology_refuses_a_kind_mismatch() {
+        let error = donor_spec(&MISMATCH_CONSUMERS, 2_048, 1_024)
+            .validate_kv_donor()
+            .expect_err("a Qsa consumer over a Full donor");
+        assert!(
+            format!("{error:?}").contains("of kind Qsa reads donor layer 2 of kind Full"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_donor_topology_refuses_a_layer_without_k_v() {
+        const DELTA: [AttentionKind; 2] = [AttentionKind::DeltaNet, AttentionKind::DeltaNet];
+        let mut spec = shared_test_spec(&DELTA, 0, 0);
+        spec.kv_donor = Some(KvDonorTopology {
+            consumers: &DELTA_CONSUMERS,
+            window: 2_048,
+            sink: 1_024,
+        });
+        let error = spec
+            .validate_kv_donor()
+            .expect_err("DeltaNet stores no K/V");
+        assert!(format!("{error:?}").contains("stores no K/V"), "{error:?}");
+    }
+
+    #[test]
+    fn a_donor_topology_refuses_a_shared_k_v_layer() {
+        // Layers 3 and 4 are shared-K/V layers, so they store no K/V of their own.
+        let mut spec = shared_test_spec(&DONOR_LAYERS, 0, 2);
+        spec.kv_donor = Some(KvDonorTopology {
+            consumers: &FORWARD_CONSUMERS,
+            window: 2_048,
+            sink: 1_024,
+        });
+        let error = spec
+            .validate_kv_donor()
+            .expect_err("a shared layer stores no K/V of its own");
+        assert!(
+            format!("{error:?}").contains("shared-K/V layer"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_donor_topology_refuses_a_zero_window() {
+        let error = donor_spec(&FORWARD_CONSUMERS, 0, 1_024)
+            .validate_kv_donor()
+            .expect_err("a zero window");
+        assert!(format!("{error:?}").contains("zero window"), "{error:?}");
+    }
+
+    #[test]
+    fn a_donor_topology_refuses_an_empty_consumer_list() {
+        let error = donor_spec(&[], 2_048, 1_024)
+            .validate_kv_donor()
+            .expect_err("no consumers");
+        assert!(format!("{error:?}").contains("no consumers"), "{error:?}");
+    }
+
+    #[test]
+    fn a_donor_topology_refuses_a_sliding_donor() {
+        const SLIDING: [AttentionKind; 2] = [AttentionKind::Sliding, AttentionKind::Sliding];
+        let mut spec = shared_test_spec(&SLIDING, 64, 0);
+        spec.kv_donor = Some(KvDonorTopology {
+            consumers: &SLIDING_CONSUMERS,
+            window: 2_048,
+            sink: 1_024,
+        });
+        let error = spec
+            .validate_kv_donor()
+            .expect_err("a sliding layer keeps no long-range K/V");
+        assert!(
+            format!("{error:?}").contains("keeps no long-range K/V"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_donor_topology_refuses_unordered_consumers() {
+        let error = donor_spec(&UNORDERED_CONSUMERS, 2_048, 1_024)
+            .validate_kv_donor()
+            .expect_err("consumers out of order");
+        assert!(
+            format!("{error:?}").contains("out of order or twice"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_donor_topology_refuses_a_layer_outside_the_layer_count() {
+        let error = donor_spec(&OUTSIDE_CONSUMERS, 2_048, 1_024)
+            .validate_kv_donor()
+            .expect_err("a layer outside the layer count");
+        assert!(
+            format!("{error:?}").contains("outside the layer count"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn the_checkpoint_validator_refuses_a_broken_donor_topology() {
+        let spec = donor_spec(&SELF_CONSUMERS, 2_048, 1_024);
+        assert!(TierAssignment::from_keys(&[], &spec).is_err());
+    }
+
+    #[test]
+    fn a_family_without_a_donor_topology_is_unchanged() {
+        assert!(NEMOTRON_BOLT_E4B.kv_donor.is_none());
+        NEMOTRON_BOLT_E4B
+            .validate_kv_donor()
+            .expect("no topology is valid");
+        assert_eq!(NEMOTRON_BOLT_E4B.kv_donor_source(24), None);
     }
 
     #[test]
