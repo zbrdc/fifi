@@ -216,16 +216,52 @@ fn empty_input_gives_empty_output() {
 
 #[test]
 fn unsupported_type_is_an_error() {
-    let mut dst = vec![0f32; 32];
-    // Only types plan() still refuses belong here (Q4_1 and Q5_1 have no decoder).
-    // The Inkling port's Iq1S and Q2_K changes are subsumed by main's IQ series.
-    for ty in [GgufType::Q41, GgufType::Q51] {
+    // plan() refuses exactly the seven types without a decoder, in id order: Q5_1, the sized
+    // integers, F64 and Q1_0. Q4_1 left the list in ececcea707. A decoder that lands for one of
+    // the seven fails here until the list is updated.
+    let mut refused = Vec::new();
+    for id in 0..64u32 {
+        let Ok(ty) = GgufType::from_id(id) else {
+            continue;
+        };
         let src = vec![0u8; ty.block_bytes() as usize];
-        assert!(matches!(
+        let mut dst = vec![0f32; ty.block_elems() as usize];
+        if matches!(
             dequantize_into(ty, &src, &mut dst),
             Err(EngError::Checkpoint(_))
-        ));
+        ) {
+            refused.push(ty);
+        }
     }
+    assert_eq!(
+        refused,
+        [
+            GgufType::Q51,
+            GgufType::I8,
+            GgufType::I16,
+            GgufType::I32,
+            GgufType::I64,
+            GgufType::F64,
+            GgufType::Q10,
+        ]
+    );
+}
+
+#[test]
+fn q4_1_decodes_a_hand_computed_block() {
+    // d = 2.0, m = 1.0; qs[j] = j | ((15 - j) << 4): elements 0..16 read the low nibble j and
+    // elements 16..32 the high nibble 15 - j, each y = nibble * d + m.
+    let mut block = vec![0x00, 0x40, 0x00, 0x3c];
+    block.extend((0u8..16).map(|j| j | ((15 - j) << 4)));
+    let v = dequantize(GgufType::Q41, &block).unwrap();
+    assert_eq!(v.len(), 32);
+    let got: Vec<u32> = v.iter().map(|x| x.to_bits()).collect();
+    let want: Vec<u32> = (0..16)
+        .map(|j| 2.0 * j as f32 + 1.0)
+        .chain((0..16).map(|j| 31.0 - 2.0 * j as f32))
+        .map(f32::to_bits)
+        .collect();
+    assert_eq!(got, want);
 }
 
 #[test]
