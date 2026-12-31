@@ -7623,6 +7623,10 @@ mod tests {
         evict_trained_ceiling: Option<usize>,
         ceiling_override: Option<usize>,
         new_parts: usize,
+        /// The `swap_part_checked` call that is refused, counting from one; `None` refuses none.
+        refuse_swap_on: Option<usize>,
+        /// The `swap_part_checked` calls the step has been asked for.
+        swap_checked_calls: usize,
         async_h2d_report: Option<crate::sched::job::PrefixReport>,
         progressive_kv: Option<StepProgressiveKvCoordinator>,
         growth_log: Vec<(usize, u64, usize)>,
@@ -7722,6 +7726,8 @@ mod tests {
                 evict_trained_ceiling: None,
                 ceiling_override: None,
                 new_parts: 0,
+                refuse_swap_on: None,
+                swap_checked_calls: 0,
                 forward_steer_efforts: Vec::new(),
                 async_h2d_report: None,
                 progressive_kv: None,
@@ -8210,6 +8216,18 @@ mod tests {
 
         fn swap_part(&mut self, part: &mut FakePart) {
             std::mem::swap(&mut self.running, part);
+        }
+
+        fn swap_part_checked(&mut self, part: &mut FakePart) -> Result<()> {
+            self.swap_checked_calls += 1;
+            if self.refuse_swap_on == Some(self.swap_checked_calls) {
+                return Err(EngError::Backend {
+                    operation: "fake swap",
+                    message: "injected refused swap".into(),
+                });
+            }
+            self.swap_part(part);
+            Ok(())
         }
 
         fn shrink_part(&mut self, part: &mut FakePart, cells: usize) -> Result<u64> {
@@ -10605,6 +10623,102 @@ mod tests {
             .expect("stash");
         assert_eq!(engine.warm_idle.len(), 1);
         (engine, s1)
+    }
+
+    // The parked fixture holds no resident session, so `deactivate` inside an eviction swaps
+    // nothing and the eviction's own two swaps are the next two calls of the step.
+    #[test]
+    fn a_refused_swap_back_leaves_the_warm_entry_crossed_and_exchanges_nothing() {
+        let (mut engine, _s1) =
+            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let calls_before = engine.step.swap_checked_calls;
+        let running_cells = engine.step.running.cells;
+        let running_fed = engine.step.running.fed;
+        let idle_cells = engine.idle.as_ref().map(|part| part.cells);
+        // The entry's own swap runs; the swap-back that follows it is refused.
+        engine.step.refuse_swap_on = Some(calls_before + 2);
+        let err = engine
+            .evict_one_warm_idle(0, ParkReason::MemoryPressure)
+            .expect_err("the refused swap-back surfaces");
+        assert!(
+            matches!(err, EngError::Backend { .. }),
+            "{}",
+            err.describe()
+        );
+        assert_eq!(engine.warm_idle.len(), 1, "the entry stays in warm_idle");
+        assert!(
+            engine.warm_idle[0].crossed,
+            "the entry keeps the crossed mark"
+        );
+        assert_eq!(
+            engine.step.swap_checked_calls,
+            calls_before + 2,
+            "no swap was attempted after the refusal"
+        );
+        assert_eq!(
+            engine.step.running.cells, running_cells,
+            "the step kept the part it ran"
+        );
+        assert_eq!(
+            engine.step.running.fed, running_fed,
+            "the step's part kept its fed positions"
+        );
+        assert_eq!(
+            engine.idle.as_ref().map(|part| part.cells),
+            idle_cells,
+            "no idle part was written"
+        );
+        assert!(
+            engine.step.anchors.is_empty(),
+            "the refused path wrote no anchor"
+        );
+    }
+
+    #[test]
+    fn a_crossed_entry_is_repaired_before_the_next_swap_and_a_refused_repair_stops_it() {
+        let (mut engine, _s1) =
+            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let calls_before = engine.step.swap_checked_calls;
+        engine.step.refuse_swap_on = Some(calls_before + 2);
+        engine
+            .evict_one_warm_idle(0, ParkReason::MemoryPressure)
+            .expect_err("the swap-back is refused");
+        assert!(engine.warm_idle[0].crossed, "the entry is crossed");
+        // The next operation repairs first, and the repair is the only swap it attempts while
+        // the step keeps refusing it.
+        engine.step.refuse_swap_on = Some(calls_before + 3);
+        let err = engine
+            .evict_one_warm_idle(0, ParkReason::MemoryPressure)
+            .expect_err("the refused repair stops the operation");
+        assert!(
+            matches!(err, EngError::Backend { .. }),
+            "{}",
+            err.describe()
+        );
+        assert_eq!(
+            engine.step.swap_checked_calls,
+            calls_before + 3,
+            "the repair was the only swap attempted"
+        );
+        assert_eq!(engine.warm_idle.len(), 1, "no entry was adopted or evicted");
+        assert!(
+            engine.warm_idle[0].crossed,
+            "the entry stays crossed while the repair is refused"
+        );
+        // The step stops refusing: the next operation repairs, then runs its own swaps.
+        engine.step.refuse_swap_on = None;
+        let calls = engine.step.swap_checked_calls;
+        engine
+            .evict_one_warm_idle(0, ParkReason::MemoryPressure)
+            .expect("the repair ran and the operation proceeded");
+        assert!(
+            engine.step.swap_checked_calls > calls + 1,
+            "the repair and the operation's own swaps both ran"
+        );
+        assert!(
+            engine.warm_idle.iter().all(|entry| !entry.crossed),
+            "no entry stays crossed"
+        );
     }
 
     #[test]
