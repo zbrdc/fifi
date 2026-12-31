@@ -1956,9 +1956,10 @@ impl<E: PartHost> PooledSessions<E> {
             if self.crossed_any {
                 // A crossed container's part and the part under the step keep their cells until
                 // the repair. The logical contraction has already been applied, so the pool
-                // shrink and the ceiling update of this step are not retried. The receipt
-                // reports the bytes the uncrossed parts already gave back, which is not the
-                // bytes this step deferred. The backoff delays the next sweep; a sweep that
+                // shrink and the ceiling update of this step are not retried. `bytes` is the
+                // figure the stages above reached, as in the contracted receipt. It can hold
+                // the coordinator's planned bytes for a part that was not shrunk, so it is not
+                // the bytes this step deferred. The backoff delays the next sweep; a sweep that
                 // starts while the repair is still refused defers again.
                 let backoff = self.moe_restore_cooldown.max(Duration::from_secs(5));
                 self.kv_contraction_backoff_until
@@ -1968,7 +1969,7 @@ impl<E: PartHost> PooledSessions<E> {
                     family = E::LABEL,
                     resource = "kv_cache",
                     cells = step.new_physical_tokens,
-                    reclaimed_bytes = reclaimed_bytes,
+                    bytes = reclaimed_bytes,
                     outcome = "physical_contract_deferred",
                     "progressive KV physical contraction deferred while a container is crossed"
                 );
@@ -4694,8 +4695,10 @@ impl<E: PartHost> PooledSessions<E> {
             };
             // A crossed slot's lease describes the part the step runs, as in the ledger's
             // crossed row: its unbacked cells are booked against that part, and the held part
-            // adds no active slack.
-            let pending = if inner.crossed {
+            // adds no active slack. `repair_crossed` reports a crossed slot without a part, so
+            // that state reaches no caller that repaired first; the part test keeps the two
+            // functions equal in every state.
+            let pending = if inner.crossed && inner.part.is_some() {
                 let pending_target = inner
                     .pending_target_cells
                     .unwrap_or(inner.lease.cells())
@@ -5338,7 +5341,19 @@ impl<E: PartHost> PooledSessions<E> {
         self.repair_crossed()?;
         self.deactivate_if_resident(st)?;
         let old_cid = st.slot.inner.borrow().credit_id;
-        let _ = self.finish_progressive_turn(old_cid, st.core.history().len());
+        // A refused finish leaves the coordinator at its pre-operation snapshot. No swap follows
+        // here, so the stash goes on and reports the refusal.
+        if let Err(err) = self.finish_progressive_turn(old_cid, st.core.history().len()) {
+            tracing::warn!(
+                operation = "progressive_kv_warm_idle_stash",
+                family = E::LABEL,
+                resource = "kv_cache",
+                outcome = "turn_finish_refused",
+                crossed = self.crossed_any,
+                reason = %err.describe(),
+                "progressive KV turn finish refused before the warm-idle stash"
+            );
+        }
         let new_credit_id = next_serial();
         let zero_lease = self.pool.lease(0).expect("zero-cell lease");
         let extracted = {
@@ -6546,6 +6561,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         }
         let actual_leased = st.slot.inner.borrow().lease.cells();
         if self.step.progressive_kv().is_some() && actual_leased < cells {
+            // The reset below activates the slot, which repairs first and surfaces a refusal of
+            // this reservation, so the refusal needs no receipt here.
             let _ = self.reserve_progressive_turn(credit_id, 0, actual_leased);
         }
         if let Err(err) = self.reset(st) {
@@ -6702,7 +6719,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     fn boundary(&mut self, st: &mut PooledSession<E::Part>) {
         let credit_id = st.slot.inner.borrow().credit_id;
         // The hook cannot return a refusal. A refused finish leaves the coordinator at its
-        // pre-operation snapshot and resizes nothing, so the boundary goes on and reports it.
+        // pre-operation snapshot. An earlier stage of the growth step may already have moved the
+        // expert budget or given idle KV back, so the boundary goes on and reports the refusal.
         if let Err(err) = self.finish_progressive_turn(credit_id, st.core.history().len()) {
             tracing::warn!(
                 operation = "progressive_kv_boundary",
@@ -11216,7 +11234,8 @@ mod tests {
         let (crossed_pending, crossed_bytes) = measure(&engine, &s2.slot);
         // Clearing the mark on the same state gives the row the treatment of a slot that is
         // not crossed. A swap-back that had succeeded would have exchanged the parts, so this
-        // compares the two treatments of one row.
+        // compares the two treatments of one row. The engine's flag goes with the mark to keep
+        // the engine consistent; the measured functions read the mark.
         s2.slot.inner.borrow_mut().crossed = false;
         engine.crossed_any = false;
         let (uncrossed_pending, uncrossed_bytes) = measure(&engine, &s2.slot);
@@ -11253,7 +11272,8 @@ mod tests {
         };
         assert!(held_slack > 0, "the fixture's held part has slack");
         let crossed_slack = engine.backed_active_slack_cells();
-        // The same state with the mark cleared counts the held part as active.
+        // The same state with the mark cleared counts the held part as active. The engine's
+        // flag goes with the mark; the helper reads the mark.
         s2.slot.inner.borrow_mut().crossed = false;
         engine.crossed_any = false;
         let uncrossed_slack = engine.backed_active_slack_cells();
