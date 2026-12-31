@@ -570,6 +570,17 @@ impl<B> State<B> {
         self.rows
     }
 
+    /// Physical rows of the linear attention KV planes that a bounded hot pool allocates below the
+    /// logical capacity. `None` for a dense, derived-ring, or externally pooled state.
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn bounded_kv_rows(&self) -> Option<usize> {
+        if self.derived_ring || self.external_kv.is_some() {
+            return None;
+        }
+        let first = self.visit_meta.iter().find(|spec| spec.sliding.is_none())?;
+        (first.physical_rows < self.rows).then_some(first.physical_rows)
+    }
+
     /// The session-state epoch (contract 4): how many rewinds, restores and rollbacks the
     /// step's running state has taken.
     #[allow(
@@ -3049,6 +3060,119 @@ impl State<DefaultBuffer> {
             self.copy_grown_visit_planes(ctx, stream, &grown, slot, fed)?;
         }
         Ok(grown)
+    }
+
+    /// Reallocates the carried state to `layout` with every linear attention KV plane bounded to
+    /// `physical_rows`. The planes keep one size across growth, so this copies them whole. A copy
+    /// of `fed` rows would read past the pool. It refuses a target whose physical rows differ from
+    /// the source.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn grow_cuda_bounded_kv(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        layout: &StepStateLayout,
+        fed: usize,
+        physical_rows: usize,
+    ) -> Result<Self, EngError> {
+        let old_rows = self.rows;
+        let new_rows = layout.rows();
+        if fed > old_rows || fed > new_rows {
+            return Err(EngError::BadRequest(format!(
+                "step state bounded grow: fed {fed} exceeds old {old_rows} or new {new_rows} rows"
+            )));
+        }
+        let grown = Self::from_layout_bounded_kv(
+            &super::scratch::Zeroed(super::scratch::OnDevice(ctx)),
+            layout,
+            physical_rows,
+        )?;
+        self.validate_grow_layout(&grown)?;
+        if let (Some(src), Some(dst)) = (&self.ring, &grown.ring) {
+            ctx.copy_device(
+                stream,
+                src.range(0, src.bytes())?,
+                dst.range(0, dst.bytes())?,
+            )?;
+        }
+        if let (Some(src), Some(dst)) = (&self.record, &grown.record) {
+            ctx.copy_device(
+                stream,
+                src.range(0, src.bytes())?,
+                dst.range(0, dst.bytes())?,
+            )?;
+        }
+        // Contract 4 keeps growth computationally transparent: the grown state keeps the epoch and
+        // the kind of the state it replaces and records the next backing generation. A failed copy
+        // below drops `grown` and leaves this state, epoch and generation as they were.
+        grown
+            .epoch
+            .store(self.epoch(), std::sync::atomic::Ordering::Relaxed);
+        grown.last_transition.store(
+            self.last_transition
+                .load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        grown.backing.store(
+            self.backing_generation(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        grown.rebacked();
+        if fed == 0 {
+            return Ok(grown);
+        }
+        if let (Some(src), Some(dst)) = (&self.raw_rings, &grown.raw_rings) {
+            ctx.copy_device(
+                stream,
+                src.range(0, src.bytes())?,
+                dst.range(0, dst.bytes())?,
+            )?;
+        }
+        for slot in 0..self.visit_meta.len() {
+            self.copy_bounded_grown_visit_planes(ctx, stream, &grown, slot, fed)?;
+        }
+        Ok(grown)
+    }
+
+    /// Copies the whole physical planes of attention visit `slot` into a bounded `grown` state.
+    #[cfg(feature = "native-cuda")]
+    fn copy_bounded_grown_visit_planes(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        grown: &Self,
+        slot: usize,
+        fed: usize,
+    ) -> Result<(), EngError> {
+        let src_spec = &self.visit_meta[slot];
+        let dst_spec = &grown.visit_meta[slot];
+        if src_spec.physical_rows != dst_spec.physical_rows {
+            return Err(EngError::BadRequest(format!(
+                "step state bounded grow: attention visit {slot} physical rows change ({} -> {})",
+                src_spec.physical_rows, dst_spec.physical_rows
+            )));
+        }
+        let src_k = &self.keys[slot];
+        let dst_k = &grown.keys[slot];
+        ctx.copy_device(
+            stream,
+            src_k.range(0, src_k.bytes())?,
+            dst_k.range(0, dst_k.bytes())?,
+        )?;
+        if let (Some(sv), Some(dv)) = (&self.values[slot], &grown.values[slot]) {
+            ctx.copy_device(stream, sv.range(0, sv.bytes())?, dv.range(0, dv.bytes())?)?;
+        }
+        // The pooled key buffer of a bounded visit covers its physical rows only, so a part that
+        // fed more rows copies the rows the buffer holds.
+        if let (Some(si), Some(di), Some(indexer)) = (
+            &self.index_keys[slot],
+            &grown.index_keys[slot],
+            src_spec.indexer,
+        ) {
+            let bytes = indexer.index_key_bytes(fed.min(src_spec.physical_rows))?;
+            ctx.copy_device(stream, si.range(0, bytes)?, di.range(0, bytes)?)?;
+        }
+        Ok(())
     }
 
     /// Validates that `grown` keeps the same fixed buffers and per-visit geometry as `self`.

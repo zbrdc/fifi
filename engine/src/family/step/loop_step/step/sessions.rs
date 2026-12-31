@@ -609,6 +609,20 @@ impl LoopStep<'_> {
     /// Allocates a fresh zeroed sequence part holding `cells` KV positions.
     pub(crate) fn new_part(&self, cells: usize) -> Result<LoopPart, EngError> {
         self.check_sessions()?;
+        // A bounded hot pool fixes its compact geometry at construction, so every part must hold
+        // exactly the pool's rows.
+        let bounded_rows = self
+            .dormant
+            .as_ref()
+            .and_then(StepDormantExecutor::bounded_part_kv_rows);
+        if let Some(rows) = bounded_rows
+            && cells < rows
+        {
+            return Err(EngError::BadRequest(format!(
+                "{}: a bounded hot pool of {rows} KV rows does not fit a session part of {cells} cells",
+                self.family
+            )));
+        }
         let layout = self.state_layout_for(cells)?;
         let params = self.ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let vmm_f16 = (!self.q8_kv && self.dormant.is_none())
@@ -645,6 +659,7 @@ impl LoopStep<'_> {
                 &layout,
                 &params,
                 vmm_f16,
+                bounded_rows,
             )?
         };
         let dormant_session = self
@@ -844,9 +859,21 @@ impl LoopStep<'_> {
         }
         self.stream.synchronize()?;
         let layout = self.state_layout_for(cells)?;
-        let grown = part
-            .state
-            .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
+        // A bounded part keeps the pool's plane geometry across growth, so the grown state is
+        // bounded too. A dense copy here would move the part off the executor's geometry.
+        let bounded_rows = self
+            .dormant
+            .as_ref()
+            .and_then(StepDormantExecutor::bounded_part_kv_rows);
+        let grown = match bounded_rows {
+            Some(rows) => {
+                part.state
+                    .grow_cuda_bounded_kv(&self.ctx, &self.stream, &layout, part.fed, rows)?
+            }
+            None => part
+                .state
+                .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?,
+        };
         part.graphs.invalidate();
         part.state = grown;
         part.state_backing_generation = part.state.backing_generation();
@@ -867,6 +894,16 @@ impl LoopStep<'_> {
             || part.state.is_vmm_f16()
             || part.state.is_external_kv()
             || part.state.is_derived_ring()
+        {
+            return Ok(0);
+        }
+        // A bounded part holds the pool's rows whatever its logical capacity is, so contraction
+        // would reallocate dense planes and move the part off the executor's geometry.
+        if self
+            .dormant
+            .as_ref()
+            .and_then(StepDormantExecutor::bounded_part_kv_rows)
+            .is_some()
         {
             return Ok(0);
         }

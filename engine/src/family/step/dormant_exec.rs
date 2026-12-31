@@ -2752,6 +2752,15 @@ impl StepDormantExecutor {
         self.bounded.as_ref().map(|b| b.hot_pool_blocks)
     }
 
+    /// Physical rows every session part's KV plane pair holds under a bounded hot pool. The
+    /// executor fixes its compact geometry from this value, so every part must match it.
+    pub(crate) fn bounded_part_kv_rows(&self) -> Option<usize> {
+        self.bounded
+            .as_ref()
+            .filter(|_| !self.cow_backed)
+            .map(|b| b.hot_pool_rows)
+    }
+
     fn reset_bounded_hot_pool(
         &self,
         stream: &DeviceStream,
@@ -3484,7 +3493,15 @@ impl StepDormantExecutor {
             }
             return Ok(());
         }
-        let scales_offset = plane_scales_offset(cache_rows, self.heads_kv, self.head_dim);
+        // The bounded append and dispatch paths read their scale base from the compact mapping, so
+        // this reader takes the same base instead of deriving one from the state's rows.
+        let scales_offset = match self.compact.borrow().as_ref() {
+            Some(slots) => slots.get(slot).map_or_else(
+                || plane_scales_offset(cache_rows, self.heads_kv, self.head_dim),
+                |cs| cs.scales_offset,
+            ),
+            None => plane_scales_offset(cache_rows, self.heads_kv, self.head_dim),
+        };
         let planes = kv_planes_with_bases(k, v, scales_offset);
         let plan = crate::sched::dormant_recall::RecallPlan {
             promotions: capped.clone(),

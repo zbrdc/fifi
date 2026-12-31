@@ -3328,8 +3328,8 @@ mod cuda {
     }
 
     /// Allocates one sequence part's [`State`] paired with its optional [`StepCowPart`]. Uses
-    /// external-KV for active `cow_pool`, elastic VMM F16 for provided `vmm_f16`, or owned
-    /// conventional planes otherwise.
+    /// external-KV for active `cow_pool`, bounded planes for `bounded_kv_rows`, elastic VMM F16 for
+    /// provided `vmm_f16`, or owned conventional planes otherwise.
     pub(crate) fn alloc_step_part_state(
         cow_pool: Option<&StepCowPool>,
         ctx: &CudaContext,
@@ -3337,11 +3337,17 @@ mod cuda {
         layout: &StepStateLayout,
         params: &DeviceBuffer,
         vmm_f16: Option<(&Arc<ResourceLedger>, &'static str, usize, VmmSwitchConfig)>,
+        bounded_kv_rows: Option<usize>,
     ) -> Result<(State, Option<StepCowPart>), EngError> {
         if let Some(pool) = cow_pool {
             Ok((
                 State::from_layout_external_kv(&Zeroed(OnDevice(ctx)), layout)?,
                 Some(pool.new_part(ctx, stream, params)?),
+            ))
+        } else if let Some(rows) = bounded_kv_rows {
+            Ok((
+                State::from_layout_bounded_kv(&Zeroed(OnDevice(ctx)), layout, rows)?,
+                None,
             ))
         } else if let Some((ledger, family, max_rows, switch_cfg)) = vmm_f16
             && switch_cfg.enabled
@@ -3371,6 +3377,13 @@ mod cuda {
         if state.is_derived_ring() {
             return Err(EngError::BadRequest(
                 "prefix snapshot export is not yet supported for derived-ring KV backing".into(),
+            ));
+        }
+        // A bounded plane pair holds the pool's rows only, so a dense export of `fed` rows reads
+        // past the plane.
+        if state.bounded_kv_rows().is_some() {
+            return Err(EngError::BadRequest(
+                "prefix snapshot export is not supported for bounded hot-pool KV planes".into(),
             ));
         }
         if let Some(cow) = active_cow {
@@ -3418,6 +3431,12 @@ mod cuda {
         if state.is_derived_ring() {
             return Err(EngError::BadRequest(
                 "prefix snapshot import is not yet supported for derived-ring KV backing".into(),
+            ));
+        }
+        // A bounded plane pair holds the pool's rows only, so a dense import writes past the plane.
+        if state.bounded_kv_rows().is_some() {
+            return Err(EngError::BadRequest(
+                "prefix snapshot import is not supported for bounded hot-pool KV planes".into(),
             ));
         }
         if let (Some(pool), Some(cow)) = (cow_pool, active_cow) {
