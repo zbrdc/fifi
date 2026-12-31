@@ -302,6 +302,21 @@ impl ThinkingSchema {
     }
 }
 
+/// `source` without its `{# ... #}` comments. A comment names no variable and renders nothing.
+fn strip_jinja_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("{#") {
+        out.push_str(&rest[..start]);
+        match rest[start + 2..].find("#}") {
+            Some(end) => rest = &rest[start + 2 + end + 2..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn is_thinking_off(control: ThinkingControl) -> bool {
     matches!(control.mode, ThinkingMode::Off) || control.effort == Some(ReasoningEffort::None)
 }
@@ -785,16 +800,21 @@ impl ChatProtocol {
     }
 
     /// Thinking schema for a checkpoint loaded on the generic protocol, decided from its own
-    /// chat template. The constant schema claims a toggle the template may not have. A source
-    /// that reads `enable_thinking` or `reasoning_effort` keeps it. A source that emits the
-    /// `<think>` marker itself is model-controlled. A source with neither cannot think.
+    /// chat template. The constant schema claims a toggle the template may not have. Template
+    /// code that names `enable_thinking` or `reasoning_effort` keeps it. Code that emits the
+    /// `<think>` marker itself is model-controlled. A template with neither cannot think. A
+    /// template that does not render the load probe keeps the constant schema.
     pub(crate) fn generic_thinking_for(source: &str, template: &ChatTemplate) -> ThinkingSchema {
-        if source.contains("enable_thinking") || source.contains("reasoning_effort") {
+        let code = strip_jinja_comments(source);
+        if code.contains("enable_thinking") || code.contains("reasoning_effort") {
             return ThinkingSchema::BooleanFlag { default_on: false };
         }
         let ReasoningFraming::Delimited { open, .. } = Self::GENERIC.framing else {
-            return ThinkingSchema::Unsupported;
+            return ThinkingSchema::BooleanFlag { default_on: false };
         };
+        if code.contains(open) {
+            return ThinkingSchema::ModelControlled;
+        }
         let probe = [PromptMessage {
             role: Role::User,
             content: Some("probe".to_string()),
@@ -803,14 +823,10 @@ impl ChatProtocol {
             tool_call_id: None,
             tool_calls: Vec::new(),
         }];
-        let emits_marker = source.contains(open)
-            || template
-                .render_load_probe(&probe, None)
-                .is_ok_and(|rendered| rendered.contains(open));
-        if emits_marker {
-            ThinkingSchema::ModelControlled
-        } else {
-            ThinkingSchema::Unsupported
+        match template.render_load_probe(&probe, None) {
+            Ok(rendered) if rendered.contains(open) => ThinkingSchema::ModelControlled,
+            Ok(_) => ThinkingSchema::Unsupported,
+            Err(_) => ThinkingSchema::BooleanFlag { default_on: false },
         }
     }
 

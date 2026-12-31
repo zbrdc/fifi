@@ -17,8 +17,8 @@
 use sha2::{Digest, Sha256};
 
 use super::boundary_derive_tests::{
-    TEMPLATE_PLAIN, TOKENIZER_JSON, TOKENIZER_JSON_LSTRIP, fixture_bundle, fixture_bundle_with,
-    msgs,
+    TEMPLATE_PLAIN, THINKING_SWITCH_NOOP, TOKENIZER_JSON, TOKENIZER_JSON_LSTRIP, fixture_bundle,
+    fixture_bundle_with, msgs,
 };
 use super::bundle::resend_verify_enabled;
 use crate::tokenizer::{
@@ -147,7 +147,7 @@ fn tool_named(name: &str) -> ToolSpec {
 /// from a prefix or empty-delta refusal.
 #[test]
 fn warm_key_blocks_reuse_one_variable_at_a_time() {
-    let (_d, bundle) = fixture_bundle(TEMPLATE_TURN_BODY_ONLY);
+    let (_d, bundle) = fixture_bundle(&format!("{TEMPLATE_TURN_BODY_ONLY}{THINKING_SWITCH_NOOP}"));
     let tools = vec![tool_named("read_file")];
     let turn_one = msgs(&[("system", "You are careful."), ("user", "hello")]);
     let turn_two = msgs(&[

@@ -1590,7 +1590,7 @@ fn generic_bundles_report_the_thinking_their_own_template_has() {
         "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}",
         "{%- if add_generation_prompt -%}<|im_start|>assistant\n{{ '<think' + '>' }}{%- endif -%}",
     );
-    let tokens = [("<think>", false), ("", false)];
+    let tokens = [("<think>", false), ("<think>", false)];
     let load = |template: &str| {
         TokenizerBundle::from_parts(
             build_synthetic_parts(&tokens, template, "<|im_end|>"),
@@ -1650,6 +1650,21 @@ fn generic_bundles_report_the_thinking_their_own_template_has() {
         )
         .expect("default is allowed");
 
+    // A comment names no variable: the plain template stays unsupported with the switch in one.
+    let commented = load(&format!(
+        "{{# enable_thinking: an Instruct template #}}{PLAIN_TEMPLATE}"
+    ));
+    assert_eq!(commented.protocol().thinking, ThinkingSchema::Unsupported);
+
+    // A template that does not render the load probe keeps the constant schema.
+    let unprobeable = load(&format!(
+        "{PLAIN_TEMPLATE}{{{{ raise_exception('probe') }}}}"
+    ));
+    assert_eq!(
+        unprobeable.protocol().thinking,
+        ThinkingSchema::BooleanFlag { default_on: false }
+    );
+
     for template in [MARKER_TEMPLATE, SPLIT_MARKER_TEMPLATE] {
         let marker = load(template);
         assert_eq!(marker.protocol().thinking, ThinkingSchema::ModelControlled);
@@ -1660,8 +1675,14 @@ fn generic_bundles_report_the_thinking_their_own_template_has() {
     }
 
     // A typed protocol is reported as declared, whatever its template says.
+    let xml_tokens = [
+        ("<think>", false),
+        ("<think>", false),
+        ("<tool_call>", false),
+        ("</tool_call>", false),
+    ];
     let typed = TokenizerBundle::from_parts_for(
-        build_synthetic_parts(&tokens, QWEN_TEMPLATE, "<|im_end|>"),
+        build_synthetic_parts(&xml_tokens, QWEN_TEMPLATE, "<|im_end|>"),
         None,
         Vec::new(),
         QWEN_PROTOCOL,

@@ -42,6 +42,11 @@ pub(crate) const TEMPLATE_SPECIAL: &str = concat!(
     r#"{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"#,
     r#"{% if add_generation_prompt %}<|end|>hello{% endif %}"#,
 );
+/// A thinking switch a template reads and renders nothing from. A generic bundle takes its
+/// thinking protocol from its own chat template, so a fixture that encodes with an explicit mode
+/// needs one. Append it to a template: the render stays the same for every mode.
+pub(crate) const THINKING_SWITCH_NOOP: &str =
+    "{% if enable_thinking is defined and not enable_thinking %}{% endif %}";
 /// A template whose generation prompt starts with plain BPE text (no added
 /// token at the boundary): the derivation MUST fall back — accepting it
 /// would trust a boundary a merge can cross.
@@ -150,7 +155,7 @@ pub(crate) fn msgs(pairs: &[(&str, &str)]) -> Vec<PromptMessage> {
 
 #[test]
 fn derived_tip_equals_three_pass_on_atomic_boundary() {
-    let (_d, bundle) = fixture_bundle(TEMPLATE_SPECIAL);
+    let (_d, bundle) = fixture_bundle(&format!("{TEMPLATE_SPECIAL}{THINKING_SWITCH_NOOP}"));
     let messages = msgs(&[("user", "hello world"), ("assistant", "hello")]);
     for thinking in [Thinking::Default, Thinking::On, Thinking::Off] {
         let three = bundle

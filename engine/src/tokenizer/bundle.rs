@@ -1796,14 +1796,14 @@ mod tests {
 
     #[test]
     fn warm_turn_cache_isolates_active_and_displaced_tenants_and_shares_trusted_namespace() {
-        use super::super::boundary_derive_tests::{fixture_bundle, msgs};
+        use super::super::boundary_derive_tests::{THINKING_SWITCH_NOOP, fixture_bundle, msgs};
         use crate::tokenizer::Thinking;
 
         const TURN_TEMPLATE: &str = concat!(
             r#"{% for m in messages %}<|end|>{{ m.role }}:{{ m.content }}{% endfor %}"#,
             r#"{% if add_generation_prompt %}<|end|>hello{% endif %}"#,
         );
-        let (_dir, bundle) = fixture_bundle(TURN_TEMPLATE);
+        let (_dir, bundle) = fixture_bundle(&format!("{TURN_TEMPLATE}{THINKING_SWITCH_NOOP}"));
         let mut cache = WarmTurnCache::new();
         cache.seed_resends = true;
         cache.resend_extra_bytes = usize::MAX;

@@ -34,7 +34,7 @@ use crate::family::serve_config::{
 };
 use crate::sched::worker::{Engine, EngineNote, ReadyNote, ShutdownReport};
 use crate::storage_guard;
-use crate::tokenizer::TokenizerBundle;
+use crate::tokenizer::{ChatProtocol, TokenizerBundle};
 use axum::serve::ListenerExt;
 use std::future::Future;
 use std::path::Path;
@@ -602,6 +602,13 @@ fn start_engines(file: &Config) -> Result<(Vec<Engine>, Vec<EngineEntry>), Start
 /// add route (`POST /v1/engines`) starts engines through the same checks and notes as boot — one
 /// loader, one evidence trail. `file_prefix_reuse` is the configuration file's flag, the one input
 /// the loop body took from the document.
+/// Whether the family's accepted protocols allow the protocol a bundle bound. A bundle loaded on
+/// the generic protocol takes its thinking schema from its own chat template, so the generic
+/// constant accepts it by name. Every other protocol has to be the constant itself.
+fn protocol_is_accepted(accepted: ChatProtocol, bound: ChatProtocol) -> bool {
+    accepted == bound || (accepted == ChatProtocol::GENERIC && bound.name == accepted.name)
+}
+
 pub(crate) fn start_one(
     config: &crate::family::serve_config::EngineConfig,
     file_prefix_reuse: Option<bool>,
@@ -692,7 +699,11 @@ pub(crate) fn start_one(
         })?
     };
     let accepted = crate::family::protocols_for_family(&config.family);
-    if !accepted.is_empty() && !accepted.contains(&bundle.protocol()) {
+    if !accepted.is_empty()
+        && !accepted
+            .iter()
+            .any(|protocol| protocol_is_accepted(*protocol, bundle.protocol()))
+    {
         let expected = accepted
             .iter()
             .map(|protocol| protocol.name)
@@ -2666,6 +2677,26 @@ mod tests {
             !record_requested(None),
             "an absent variable keeps ordinary output"
         );
+    }
+
+    #[test]
+    fn a_generic_bundle_with_its_own_thinking_schema_passes_the_family_check() {
+        use crate::family::QWEN_PROTOCOL;
+        use crate::tokenizer::{ChatProtocol, ThinkingSchema};
+
+        for thinking in [ThinkingSchema::Unsupported, ThinkingSchema::ModelControlled] {
+            let derived = ChatProtocol {
+                thinking,
+                ..ChatProtocol::GENERIC
+            };
+            assert!(super::protocol_is_accepted(ChatProtocol::GENERIC, derived));
+            assert!(!super::protocol_is_accepted(QWEN_PROTOCOL, derived));
+        }
+        assert!(super::protocol_is_accepted(QWEN_PROTOCOL, QWEN_PROTOCOL));
+        assert!(!super::protocol_is_accepted(
+            ChatProtocol::GENERIC,
+            QWEN_PROTOCOL
+        ));
     }
 
     #[test]

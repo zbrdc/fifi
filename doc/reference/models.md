@@ -112,3 +112,15 @@ Each engine advertises its thinking protocol on `GET /v1/system` under `engines[
 | `flint` | `model` | no | none (model-controlled, and explicit overrides return `400`) |
 | `nemochonk` | `on` | no | `low`, `high` (default), `max` |
 | `muse_glimmer` | `on` | no | `low`, `medium`, `high`, `xhigh` (default) |
+
+A checkpoint whose family has no protocol of its own (`fake`, `vulkan_dense`, and any other family) loads on the generic protocol. That protocol takes its thinking protocol from the checkpoint's own chat template.
+
+| The chat template | Default | Toggleable | Supported `reasoning_effort` values |
+| --- | --- | --- | --- |
+| names `enable_thinking` or `reasoning_effort` | `off` | yes | `none`, `high` |
+| emits `<think>` itself | `model` | no | none (model-controlled, and explicit overrides return `400`) |
+| has neither | `off` | no | none (unsupported, and explicit overrides return `400`) |
+
+A Jinja comment does not name a variable. A template that does not render a single user message keeps the toggle.
+
+`ENGINESRV_STRICT_THINKING=0` makes an engine accept an override it does not support. The override then has no effect.

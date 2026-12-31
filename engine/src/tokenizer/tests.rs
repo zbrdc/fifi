@@ -2049,8 +2049,11 @@ fn template_processing_bundle(template: &str) -> (TokenizerBundle, String) {
 /// the pin can kill a flip of it.
 #[test]
 fn the_prompt_encode_never_auto_inserts_special_tokens() {
+    use super::boundary_derive_tests::THINKING_SWITCH_NOOP;
+
     let content_only = "{% for m in messages %}{{ m.content }}{% endfor %}";
-    let (bundle, fixture_json) = template_processing_bundle(content_only);
+    let (bundle, fixture_json) =
+        template_processing_bundle(&format!("{content_only}{THINKING_SWITCH_NOOP}"));
     let raw: tokenizers::Tokenizer = serde_json::from_str(&fixture_json).expect("raw tokenizer");
     let end_id = raw.token_to_id("<|end|>").expect("special id resolves");
     let plain: Vec<u32> = raw
@@ -3744,10 +3747,15 @@ fn qwen_untrusted_content_cannot_add_protocol_tokens() {
 #[test]
 fn shared_chatml_user_and_tool_content_keeps_only_trusted_protocol_tokens() {
     // Nemotron shares this ChatML path; Flint must keep its pinned grammar/template behavior.
-    let bundle = chatml_protocol_bundle(concat!(
-        "{% for message in messages %}<|im_start|>{{ message.role }}\n",
-        "{{ message.content }}<|im_end|>\n{% endfor %}",
-        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    use super::boundary_derive_tests::THINKING_SWITCH_NOOP;
+
+    let bundle = chatml_protocol_bundle(&format!(
+        "{}{THINKING_SWITCH_NOOP}",
+        concat!(
+            "{% for message in messages %}<|im_start|>{{ message.role }}\n",
+            "{{ message.content }}<|im_end|>\n{% endfor %}",
+            "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+        )
     ));
     let control_ids = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
         .map(|token| bundle.tokenizer().token_id(token).expect("protocol id"));

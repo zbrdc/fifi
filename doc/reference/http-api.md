@@ -84,7 +84,7 @@ Request fields on `POST /v1/chat/completions`:
 | `tools` | none | OpenAI function tool definitions. |
 | `tool_choice` | `auto` | `none`, `auto`, `required`, or a named function object. A forced choice cannot be combined with a JSON output constraint. |
 | `response_format` | `text` | `text`, `json_object` or `json_schema`. JSON constraints cannot be combined with a forced `tool_choice`. An engine that does not enforce output constraints refuses them with `400`; `GET /v1/system` reports `grammar_constrained` per engine. |
-| `x-thinking` | `default` | `on`, `off`, or `default` (`400` on model-controlled `flint`). |
+| `x-thinking` | `default` | `on`, `off`, or `default` (`400` on an engine that does not accept a thinking override, such as model-controlled `flint`). |
 | `chat_template_kwargs` | none | Accepts `enable_thinking` (`true` or `false`). |
 | `reasoning_effort` | none | `none`, `minimal`, `low`, `medium`, `high`, or `xhigh` matching `engines[].capabilities.thinking.efforts` on `GET /v1/system`. |
 | `x-engine` | none | Target engine `id` directly (overrides `model`; unknown ID returns `404`). |
