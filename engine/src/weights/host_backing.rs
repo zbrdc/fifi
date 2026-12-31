@@ -1666,7 +1666,8 @@ mod tests {
         }
         let mut f = File::open(&path).expect("open");
         // Under page-cache pressure the kernel can evict a freshly written file's pages before the
-        // probe (#646). Read them back, so that the eviction below is what probes cold.
+        // first probe (#646). Read them back, so that the cold result below comes from the eviction
+        // and not from the pressure.
         {
             use std::io::Read as _;
             f.read_exact(&mut payload).expect("read back");
@@ -1677,20 +1678,36 @@ mod tests {
             0
         ));
         let _ = crate::weights::page_cache::drop_file_range(&f, 0, len as u64);
-        // On tmpfs, POSIX_FADV_DONTNEED is a no-op and read_bytes stays 0; on block storage
-        // the evicted file must probe cold.
-        let before = proc_thread_io_read_bytes();
-        let warm_after_evict =
-            probe_files_warm_in_page_cache(std::slice::from_ref(&f), &[len as u64], 0);
-        let after = proc_thread_io_read_bytes();
-        if let (Some(b), Some(a)) = (before, after)
-            && a.saturating_sub(b) >= 4096 * COLD_PROBE_MAX_DISK_HITS as u64
-        {
+        // The probe samples from one step into the file, so the first page is never sampled. One
+        // read of that page measures the eviction without touching a sampled page: a storage read
+        // of 4096 bytes or more shows block storage and an eviction that took effect. On tmpfs,
+        // POSIX_FADV_DONTNEED is a no-op and the read stays in memory, so the cold assertion has
+        // no subject there (#650). A partial eviction is an anomaly: the pages are clean before
+        // the eviction, so the production answer must be cold (#650, review row 2).
+        if storage_read_at_first_page(&f) {
             assert!(
-                !warm_after_evict,
+                !probe_files_warm_in_page_cache(std::slice::from_ref(&f), &[len as u64], 0),
                 "evicted block-backed file must probe cold"
             );
         }
+    }
+
+    /// Reads the first page of `file` and returns `true` for a read that reached storage, 4096
+    /// bytes or more of `read_bytes`.
+    #[cfg(target_os = "linux")]
+    fn storage_read_at_first_page(file: &File) -> bool {
+        use std::os::unix::fs::FileExt;
+        let Some(before) = proc_thread_io_read_bytes() else {
+            return false;
+        };
+        let mut byte = [0u8; 1];
+        if file.read_exact_at(&mut byte, 0).is_err() {
+            return false;
+        }
+        let Some(after) = proc_thread_io_read_bytes() else {
+            return false;
+        };
+        after.saturating_sub(before) >= 4096
     }
 
     #[test]
