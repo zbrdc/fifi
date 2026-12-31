@@ -1014,6 +1014,7 @@ mod mapped_projection_tests {
         let unsupported = [
             GgufType::Q41,
             GgufType::Q51,
+            GgufType::Q10,
             GgufType::I8,
             GgufType::I16,
             GgufType::I32,

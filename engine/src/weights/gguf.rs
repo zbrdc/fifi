@@ -52,7 +52,9 @@ fn bad<T>(message: impl Into<String>) -> Result<T, EngError> {
 ///
 /// Type ids and block geometry follow `ggml/include/ggml.h` and
 /// `ggml/src/ggml-common.h` at llama.cpp commit `fb4b2737`.
-/// NVFP4 also follows the Flint reference at `a37cc461`.
+/// NVFP4 also follows the Flint reference at `a37cc461`. Q1_0 follows the reference at `9145ddb9`.
+/// The reader sizes every listed type. Only [`GgufType::has_native_kernel`] types have kernels,
+/// and every loader refuses the other types by name (`tensor <name> has unsupported type <NAME>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GgufType {
     F32,
@@ -70,6 +72,8 @@ pub enum GgufType {
     Q80,
     Mxfp4,
     Nvfp4,
+    /// 1-bit quants with one f16 scale per 128-element block (9/8 bits per weight).
+    Q10,
     Q20,
     Q2K,
     Q3K,
@@ -160,7 +164,7 @@ impl GgufType {
     }
 
     /// Single source of truth pairing every [`GgufType`] variant with its ggml id and name.
-    const TYPE_META: [(Self, u32, &'static str); 30] = [
+    const TYPE_META: [(Self, u32, &'static str); 31] = [
         (Self::F32, 0, "F32"),
         (Self::F16, 1, "F16"),
         (Self::Q40, 2, "Q4_0"),
@@ -190,6 +194,7 @@ impl GgufType {
         (Self::Bf16, 30, "BF16"),
         (Self::Mxfp4, 39, "MXFP4"),
         (Self::Nvfp4, 40, "NVFP4"),
+        (Self::Q10, 41, "Q1_0"),
         (Self::Q20, 42, "Q2_0"),
     ];
 
@@ -274,6 +279,7 @@ impl GgufType {
             | Self::Iq4Nl
             | Self::Mxfp4 => 32,
             Self::Q20 | Self::Nvfp4 => 64,
+            Self::Q10 => 128,
             Self::Q2K
             | Self::Q3K
             | Self::Q4K
@@ -297,7 +303,7 @@ impl GgufType {
             Self::F16 | Self::Bf16 | Self::I16 => 2,
             Self::F32 | Self::I32 => 4,
             Self::F64 | Self::I64 => 8,
-            Self::Q40 | Self::Q20 | Self::Iq4Nl => 18,
+            Self::Q40 | Self::Q20 | Self::Q10 | Self::Iq4Nl => 18,
             Self::Q41 => 20,
             Self::Q50 => 22,
             Self::Q51 => 24,
@@ -1385,6 +1391,18 @@ pub(crate) fn shared_identity_header(
 #[cfg(test)]
 mod tests {
     use super::GgufType;
+
+    #[test]
+    fn q1_0_carries_its_ggml_id_and_block_geometry_without_a_kernel() {
+        // ggml at 2b36825: block_q1_0 is one f16 scale plus QK1_0 / 8 one-bit bytes.
+        assert_eq!(GgufType::from_id(41), Ok(GgufType::Q10));
+        let ty = GgufType::Q10;
+        assert_eq!(ty.id(), 41);
+        assert_eq!(ty.name(), "Q1_0");
+        assert_eq!((ty.block_elems(), ty.block_bytes()), (128, 18));
+        assert!(!ty.has_native_kernel());
+        assert!(!ty.is_plain_float());
+    }
 
     #[test]
     fn host_mapped_expert_quant_matches_native_kernel_coverage() {

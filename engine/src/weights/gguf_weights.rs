@@ -1482,6 +1482,23 @@ mod tests {
         }
     }
 
+    /// One one-dimensional tensor `w` whose type field is the raw ggml id, so the header bytes
+    /// do not pass through the type table under test.
+    fn gguf_with_type_id(elements: u64, type_id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&string("w"));
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&elements.to_le_bytes());
+        out.extend_from_slice(&type_id.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.resize(out.len().div_ceil(ALIGN) * ALIGN, 0);
+        out.extend_from_slice(payload);
+        out
+    }
+
     fn expect_checkpoint<T: std::fmt::Debug>(result: Result<T, EngError>, expect: &str) {
         match result {
             Err(EngError::Checkpoint(message)) => {
@@ -1833,6 +1850,29 @@ mod tests {
             "unsupported type Q4_1",
         );
         GgufWeights::open_any_type(&path, LIMITS, None).expect("types are the caller's to judge");
+    }
+
+    #[test]
+    fn a_q1_0_header_entry_is_sized_and_refused_by_name_until_a_kernel_exists() {
+        // Three 128-element blocks of one-bit quants at 18 bytes each.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write(&dir, &gguf_with_type_id(384, 41, &[0u8; 54]));
+        expect_checkpoint(
+            GgufWeights::open(&path, LIMITS, None),
+            "tensor w has unsupported type Q1_0",
+        );
+        let weights = GgufWeights::open_any_type(&path, LIMITS, None)
+            .expect("a sized type opens without a kernel");
+        let tensor = weights.header().tensor("w").expect("the header lists w");
+        assert_eq!(tensor.ggml_type(), GgufType::Q10);
+        assert_eq!(tensor.element_count(), 384);
+        assert_eq!(tensor.byte_len(), 54);
+        // A row length that is a multiple of 32 but not of 128 names the block size.
+        let path = write(&dir, &gguf_with_type_id(96, 41, &[0u8; 18]));
+        expect_checkpoint(
+            GgufWeights::open_any_type(&path, LIMITS, None),
+            "row length 96 is not a multiple of the Q1_0 block size 128",
+        );
     }
 
     #[test]
