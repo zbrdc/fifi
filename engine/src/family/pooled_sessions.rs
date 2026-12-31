@@ -1669,9 +1669,10 @@ impl<E: PartHost> PooledSessions<E> {
         // on the physical expert owner before resizing any KV backing; failure leaves KV intact.
         // Protect every unrelated outstanding device commitment while planning the migration.
         let started = Instant::now();
-        // Each stage writes its own refusal: the three stages answer one error, so the caller
-        // cannot tell them apart (#252).
-        let refused = |stage: &'static str| {
+        // Each stage writes its own refusal with the error's text: the three stages answer one error,
+        // so the caller cannot tell them apart (#252), and the expert-budget line carries the
+        // planner's disposition (#253).
+        let refused = |stage: &'static str, error: impl std::fmt::Display| {
             tracing::info!(
                 operation = "progressive_kv_growth_step",
                 family = E::LABEL,
@@ -1680,6 +1681,7 @@ impl<E: PartHost> PooledSessions<E> {
                 stage,
                 elapsed_us = started.elapsed().as_micros() as u64,
                 outcome = "refused",
+                error = %error,
                 "progressive KV growth step refused; the caller rolls the coordinator back"
             );
         };
@@ -1687,17 +1689,17 @@ impl<E: PartHost> PooledSessions<E> {
         let protected_commitments = self.protected_device_outstanding_commitments(0, 0);
         self.step
             .enforce_expert_budget(step.new_expert_budget_bytes, protected_commitments)
-            .inspect_err(|_| refused("expert_budget"))?;
+            .inspect_err(|e| refused("expert_budget", e.describe()))?;
         let expert_us = expert_started.elapsed().as_micros() as u64;
         let idle_started = Instant::now();
         self.reclaim_idle_kv_only(0, step.added_kv_bytes)
-            .inspect_err(|_| refused("idle_kv_reclaim"))?;
+            .inspect_err(|e| refused("idle_kv_reclaim", e.describe()))?;
         let idle_us = idle_started.elapsed().as_micros() as u64;
         self.invalidate_all_graphs();
         let kv_started = Instant::now();
         self.step
             .apply_progressive_kv_growth(&step)
-            .inspect_err(|_| refused("kv_backing"))?;
+            .inspect_err(|e| refused("kv_backing", e.describe()))?;
         tracing::info!(
             operation = "progressive_kv_growth_step",
             family = E::LABEL,

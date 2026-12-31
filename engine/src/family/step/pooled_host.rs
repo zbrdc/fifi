@@ -454,6 +454,36 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     }
 }
 
+/// The fail-closed refusal of a progressive-KV expert budget: the resident routed experts still
+/// exceed `target_bytes` after a demand reclaim freed `freed` bytes. The message names the
+/// planner's machine-readable disposition, which tells a cost-bound deferral apart from a planner
+/// that found no candidate.
+fn expert_budget_refusal(
+    target_bytes: u64,
+    after: u64,
+    freed: u64,
+    disposition: crate::family::mem::moe_evict::ReclaimDisposition,
+) -> EngError {
+    use crate::family::mem::moe_evict::ReclaimDisposition;
+
+    // A plan that reads feasible can still leave the target unmet when the applied reclaim freed
+    // less than its estimate. The assessment repeats that plan, so the refusal names the case.
+    let planner = match disposition {
+        ReclaimDisposition::Feasible(_) => {
+            "planner feasible after reclaim: the applied plan freed less than its estimate"
+                .to_owned()
+        }
+        other => format!(
+            "planner {}, reason {}",
+            other.outcome_str(),
+            other.reason_str()
+        ),
+    };
+    EngError::MemoryPlan(format!(
+        "progressive KV expert budget {target_bytes} B cannot be met: {after} B routed-expert VRAM remains after reclaiming {freed} B ({planner})"
+    ))
+}
+
 /// Shared [`PartHost`] + [`ExecutorOps`] + [`DiskOwner`] adapter over any [`PooledDeviceStep`].
 pub(crate) struct PooledStepHost<D: PooledDeviceStep> {
     stepper: DeviceStepper<D>,
@@ -1435,9 +1465,15 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         }
         let after = self.expert_resident_bytes();
         if after > target_bytes {
-            return Err(EngError::MemoryPlan(format!(
-                "progressive KV expert budget {target_bytes} B cannot be met: {after} B routed-expert VRAM remains after reclaiming {freed} B"
-            )));
+            // Name the planner's machine-readable disposition so the refusal tells a cost-bound
+            // deferral from a planner that found no candidate (#253).
+            let disposition = self.assess_reclaim_for_demand(deficit, protected_commitments, false);
+            return Err(expert_budget_refusal(
+                target_bytes,
+                after,
+                freed,
+                disposition,
+            ));
         }
         Ok(before.saturating_sub(after))
     }
@@ -3315,5 +3351,42 @@ mod tests {
         )
         .expect("pooled_reuse_gguf_disk");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn expert_budget_refusal_names_the_planner_disposition() {
+        use crate::family::mem::moe_evict::{EvictPlanReason, ReclaimDisposition};
+
+        let refusal = expert_budget_refusal(
+            1 << 30,
+            2 << 30,
+            0,
+            ReclaimDisposition::PolicyDeferred {
+                reason: EvictPlanReason::BudgetCapped,
+            },
+        );
+        let EngError::MemoryPlan(message) = refusal else {
+            panic!("expected a memory-plan refusal, got {refusal:?}");
+        };
+        assert_eq!(
+            message,
+            "progressive KV expert budget 1073741824 B cannot be met: 2147483648 B routed-expert VRAM remains after reclaiming 0 B (planner policy_deferred, reason budget_capped)"
+        );
+
+        let refusal = expert_budget_refusal(
+            1 << 30,
+            2 << 30,
+            1 << 20,
+            ReclaimDisposition::ResourceConstrained {
+                reason: "no_expert_store",
+            },
+        );
+        let EngError::MemoryPlan(message) = refusal else {
+            panic!("expected a memory-plan refusal, got {refusal:?}");
+        };
+        assert_eq!(
+            message,
+            "progressive KV expert budget 1073741824 B cannot be met: 2147483648 B routed-expert VRAM remains after reclaiming 1048576 B (planner resource_constrained, reason no_expert_store)"
+        );
     }
 }
