@@ -1,7 +1,10 @@
 use super::{
-    ChatTemplate, DecodeBatch, DecodeFinish, IncrementalDecoder, OutputAssembler, OutputDelta,
-    PromptMessage, Role, StopHit, StopMatcher, Thinking, Tokenizer, TokenizerBundle, TokenizerPin,
-    ToolCallSpec, ToolSpec, WarmTurnCache,
+    CallGrammar, ChatProtocol, ChatTemplate, DecodeBatch, DecodeFinish, IncrementalDecoder,
+    OutputAssembler, OutputDelta, PreservedMarkers, PromptMessage, Role, StopHit, StopMatcher,
+    Thinking, Tokenizer, TokenizerBundle, TokenizerPin, ToolCallSpec, ToolSpec, WarmTurnCache,
+    toolcall::{
+        Start, ToolCall, ToolCallParser, ToolEvent, ToolSchemas, parse_complete_for_protocol,
+    },
 };
 use crate::EngError;
 use crate::exec_fake::FakeExecutor;
@@ -469,6 +472,172 @@ fn incremental_decoder_rejects_ids_outside_the_vocab() {
         matches!(&error, EngError::Checkpoint(message) if message.contains("outside")),
         "error: {error:?}"
     );
+}
+
+/// One token per character, plus the special tokens `<end>`, `<tool_call>` and `</tool_call>`.
+const CALL_TOKENIZER_JSON: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":32,"content":"<end>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":33,"content":"<tool_call>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":34,"content":"</tool_call>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false}],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"<":0,">":1,"/":2,"_":3,"=":4,"Ċ":5,"a":6,"b":7,"c":8,"d":9,"e":10,"f":11,"h":12,"i":13,"k":14,"l":15,"m":16,"n":17,"o":18,"p":19,"r":20,"t":21,"u":22,"x":23,"[":24,"]":25,"T":26,"O":27,"L":28,"C":29,"A":30,"S":31},"merges":[]}}"#;
+
+fn call_tokenizer() -> Tokenizer {
+    Tokenizer::from_bytes(CALL_TOKENIZER_JSON.as_bytes()).expect("parse call fixture tokenizer")
+}
+
+/// The ids of `text` as ordinary tokens. `<end>` in `text` stays ordinary, unlike the special
+/// token of the same spelling.
+fn ordinary_ids(tok: &Tokenizer, text: &str) -> Vec<u32> {
+    text.chars()
+        .map(|ch| {
+            let byte_level = if ch == '\n' {
+                "Ċ".to_string()
+            } else {
+                ch.to_string()
+            };
+            tok.token_id(&byte_level)
+                .unwrap_or_else(|| panic!("no token for {ch:?}"))
+        })
+        .collect()
+}
+
+fn decode_all(decoder: &mut IncrementalDecoder, ids: &[u32]) -> String {
+    let mut text = String::new();
+    for &id in ids {
+        text.push_str(&decoder.push(id).expect("push"));
+    }
+    text.push_str(&decoder.finish().expect("finish"));
+    text
+}
+
+fn call_decoder(tok: &Tokenizer, protocol: ChatProtocol, start: Start) -> IncrementalDecoder {
+    IncrementalDecoder::new(tok).with_chat_parsing(protocol, start)
+}
+
+#[test]
+fn a_special_token_inside_an_automatic_call_keeps_its_text() {
+    let tok = call_tokenizer();
+    let special = tok.token_id("<end>").expect("special id");
+    let mut ids = vec![special];
+    ids.extend(ordinary_ids(&tok, "<tool_call>x"));
+    ids.push(special);
+    ids.extend(ordinary_ids(&tok, "x</tool_call>"));
+    ids.push(special);
+    let text = decode_all(
+        &mut call_decoder(&tok, ChatProtocol::GENERIC, Start::Content),
+        &ids,
+    );
+    assert_eq!(text, "<tool_call>x<end>x</tool_call>");
+}
+
+#[test]
+fn a_call_marker_inside_reasoning_does_not_open_a_call() {
+    let tok = call_tokenizer();
+    let special = tok.token_id("<end>").expect("special id");
+    let mut ids = ordinary_ids(&tok, "<tool_call>x");
+    ids.push(special);
+    ids.extend(ordinary_ids(&tok, "</think>"));
+    ids.extend(ordinary_ids(&tok, "<tool_call>x"));
+    ids.push(special);
+    let text = decode_all(
+        &mut call_decoder(&tok, ChatProtocol::GENERIC, Start::Reasoning),
+        &ids,
+    );
+    assert_eq!(text, "<tool_call>x</think><tool_call>x<end>");
+}
+
+#[test]
+fn a_call_without_a_close_marker_keeps_special_text_to_the_end() {
+    let tok = call_tokenizer();
+    let special = tok.token_id("<end>").expect("special id");
+    let mut ids = ordinary_ids(&tok, "[TOOL_CALLS]x");
+    ids.push(special);
+    let mistral = ChatProtocol {
+        calls: CallGrammar::MistralArgs,
+        ..ChatProtocol::GENERIC
+    };
+    let text = decode_all(&mut call_decoder(&tok, mistral, Start::Reasoning), &ids);
+    assert_eq!(text, "[TOOL_CALLS]x<end>");
+}
+
+#[test]
+fn a_preserved_call_marker_closes_the_call() {
+    let tok = call_tokenizer();
+    let preserved = PreservedMarkers::resolve(&tok, &["<tool_call>", "</tool_call>"]);
+    let open = tok.token_id("<tool_call>").expect("open id");
+    let close = tok.token_id("</tool_call>").expect("close id");
+    let special = tok.token_id("<end>").expect("special id");
+    let mut ids = vec![open];
+    ids.extend(ordinary_ids(&tok, "x"));
+    ids.push(special);
+    ids.push(close);
+    ids.push(special);
+    let mut decoder = IncrementalDecoder::with_preserved(&tok, preserved)
+        .with_chat_parsing(ChatProtocol::XML_THINK_DEFAULT, Start::Content);
+    let text = decode_all(&mut decoder, &ids);
+    assert_eq!(text, "<tool_call>x<end></tool_call>");
+}
+
+/// The calls of a token stream. The first list is the streaming reply: one piece per token. The
+/// second list is the non-streaming reply: the whole text at once.
+fn calls_of(ids: &[u32]) -> (Vec<ToolCall>, Vec<ToolCall>) {
+    let tok = call_tokenizer();
+    let schemas = ToolSchemas::from_tools(&[]);
+    let mut decoder = call_decoder(&tok, ChatProtocol::GENERIC, Start::Content);
+    let mut parser = ToolCallParser::for_protocol(
+        Start::Content,
+        schemas.clone(),
+        "call_",
+        ChatProtocol::GENERIC,
+    );
+    let mut events = Vec::new();
+    let mut text = String::new();
+    for &id in ids {
+        let piece = decoder.push(id).expect("push");
+        text.push_str(&piece);
+        events.extend(parser.push(&piece));
+    }
+    let tail = decoder.finish().expect("finish");
+    text.push_str(&tail);
+    events.extend(parser.push(&tail));
+    events.extend(parser.finish());
+    let streamed = events
+        .into_iter()
+        .filter_map(|event| match event {
+            ToolEvent::Call(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+    let whole = parse_complete_for_protocol(
+        &text,
+        Start::Content,
+        schemas,
+        "call_",
+        ChatProtocol::GENERIC,
+    )
+    .tool_calls;
+    (streamed, whole)
+}
+
+#[test]
+fn a_special_token_gives_the_call_ordinary_tokens_would_give() {
+    let tok = call_tokenizer();
+    let special = tok.token_id("<end>").expect("special id");
+    let head = "<tool_call>\n<function=echo>\n<parameter=text>\nab";
+    let tail = "cd\n</parameter>\n</function>\n</tool_call>";
+    let mut with_special = ordinary_ids(&tok, head);
+    with_special.push(special);
+    with_special.extend(ordinary_ids(&tok, tail));
+    let mut with_ordinary = ordinary_ids(&tok, head);
+    with_ordinary.extend(ordinary_ids(&tok, "<end>"));
+    with_ordinary.extend(ordinary_ids(&tok, tail));
+
+    let expected = ToolCall {
+        id: "call_0".to_string(),
+        name: "echo".to_string(),
+        arguments: r#"{"text":"ab<end>cd"}"#.to_string(),
+    };
+    for ids in [with_special, with_ordinary] {
+        let (streamed, whole) = calls_of(&ids);
+        assert_eq!(streamed, vec![expected.clone()]);
+        assert_eq!(whole, vec![expected.clone()]);
+    }
 }
 
 fn stop(stops: &[&str]) -> StopMatcher {

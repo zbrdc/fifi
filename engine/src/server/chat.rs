@@ -808,7 +808,7 @@ fn build_choice_job(
                 &plan.head.call_prefix(),
                 plan.entry.bundle.protocol(),
             ),
-            plan.entry.bundle.chat_decoder(),
+            plan.entry.bundle.chat_decoder(*start),
         ),
         ReplyMode::Raw => (
             ReplyParser::raw(),

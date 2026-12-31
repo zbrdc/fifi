@@ -496,7 +496,7 @@ fn preserved_markers_emit_special_protocol_tokens_while_skipping_eos_and_turn_sp
     assert!(!plain.contains("<think>"), "{plain:?}");
     assert!(!plain.contains("<tool_call>"), "{plain:?}");
 
-    let mut chat_dec = bundle.chat_decoder();
+    let mut chat_dec = bundle.chat_decoder(Start::Content);
     let mut out = String::new();
     for id in ids {
         out.push_str(&chat_dec.push(id).expect("push"));
@@ -786,7 +786,7 @@ fn protocol_real_checkpoints_load_and_preserve_token_id_parity() {
             .encode_prompt_with_start(&turns, &[], Thinking::Default)
             .unwrap();
         assert_eq!(start, Start::Content);
-        let mut dec = bundle.chat_decoder();
+        let mut dec = bundle.chat_decoder(start);
         assert_eq!(dec.push(200_001).unwrap(), "<|message_model|>");
         assert_eq!(dec.push(200_008).unwrap(), "<|content_thinking|>");
         assert_eq!(dec.push(200_010).unwrap(), "<|end_message|>");
@@ -879,7 +879,7 @@ fn assert_streaming_equivalence(
 
     // 3. Token-by-token `IncrementalDecoder` (`bundle.chat_decoder()`) + `ToolCallParser`.
     let ids = bundle.tokenizer().encode(sample).expect("encode sample");
-    let mut decoder = bundle.chat_decoder();
+    let mut decoder = bundle.chat_decoder(start);
     let mut parser = ToolCallParser::for_protocol(start, schemas.clone(), "call_", protocol);
     let mut events = Vec::new();
     for id in ids {
@@ -1218,7 +1218,7 @@ fn protocol_real_raon1_and_gemma4_end_to_end() {
             "<parameter=content>\nfn main() {}\n</parameter>\n</function>\n</tool_call><|im_end|>",
         );
         let ids = bundle.tokenizer().encode(reply).unwrap();
-        let mut dec = bundle.chat_decoder();
+        let mut dec = bundle.chat_decoder(Start::Reasoning);
         let mut parser = ToolCallParser::for_protocol(
             Start::Reasoning,
             schemas.clone(),
@@ -1270,7 +1270,7 @@ fn protocol_real_raon1_and_gemma4_end_to_end() {
             "<|tool_call>call:write_file{content:<|\"|>fn main() {}<|\"|>,path:<|\"|>hello.rs<|\"|>}<tool_call|><turn|>",
         );
         let ids = bundle.tokenizer().encode(reply).unwrap();
-        let mut dec = bundle.chat_decoder();
+        let mut dec = bundle.chat_decoder(Start::Content);
         let mut parser =
             ToolCallParser::for_protocol(Start::Content, schemas, "call_", bundle.protocol());
         let mut events = Vec::new();
@@ -1427,7 +1427,7 @@ fn protocol_real_inkling_loop_and_mini_unification() {
         "<|message_model|><|content_text|>A function calling itself.<|end_message|><|content_model_end_sampling|>",
     );
     let ids = loop_bundle.tokenizer().encode(generated).unwrap();
-    let mut dec = loop_bundle.chat_decoder();
+    let mut dec = loop_bundle.chat_decoder(Start::Content);
     let mut parser =
         ToolCallParser::for_protocol(Start::Content, schemas, "call_", loop_bundle.protocol());
     let mut events = Vec::new();

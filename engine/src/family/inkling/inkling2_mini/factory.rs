@@ -613,7 +613,7 @@ mod tests {
             rendered.replace("Thinking effort level: 0<", "Thinking effort level: 0.9<")
         );
         assert_eq!(bundle.eos_token_ids(), &[200_006]);
-        let mut decoder = bundle.chat_decoder();
+        let mut decoder = bundle.chat_decoder(crate::tokenizer::toolcall::Start::Content);
         assert_eq!(decoder.push(200_008).unwrap(), "<|content_thinking|>");
         assert_eq!(decoder.push(200_010).unwrap(), "<|end_message|>");
         assert_eq!(decoder.push(200_004).unwrap(), "<|content_text|>");

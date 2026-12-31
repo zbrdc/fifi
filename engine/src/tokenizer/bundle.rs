@@ -623,8 +623,10 @@ impl TokenizerBundle {
         &self.preserved
     }
 
-    pub fn chat_decoder(&self) -> IncrementalDecoder {
+    /// The decoder of a chat reply. The `start` value is the one the reply parser takes.
+    pub fn chat_decoder(&self, start: Start) -> IncrementalDecoder {
         IncrementalDecoder::with_preserved(&self.tokenizer, self.preserved.clone())
+            .with_chat_parsing(self.template.protocol, start)
     }
 
     pub fn identity(&self) -> &TokenizerIdentity {

@@ -411,7 +411,7 @@ impl ToolCallParser {
     }
 }
 
-struct ActiveMarkers {
+pub(super) struct ActiveMarkers {
     items: [&'static str; 7],
     len: usize,
 }
@@ -431,12 +431,16 @@ impl ActiveMarkers {
         }
     }
 
-    fn as_slice(&self) -> &[&'static str] {
+    pub(super) fn as_slice(&self) -> &[&'static str] {
         &self.items[..self.len]
     }
 }
 
-fn active_markers(framing: ReasoningFraming, calls: CallGrammar, reasoning: bool) -> ActiveMarkers {
+pub(super) fn active_markers(
+    framing: ReasoningFraming,
+    calls: CallGrammar,
+    reasoning: bool,
+) -> ActiveMarkers {
     let mut out = ActiveMarkers::new();
     match framing {
         ReasoningFraming::Delimited { open, close, .. } => {
