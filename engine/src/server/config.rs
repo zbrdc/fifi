@@ -647,8 +647,9 @@ impl PreflightSummary {
 /// Checks a configuration file in preflight mode (`fifisrv --check-config`) without allocating
 /// GPU/device memory or binding a TCP port.
 ///
-/// Checks config JSON syntax and schema, the loopback listen address, and the primary
-/// and per-tenant key environment variables (without revealing values). The function also checks
+/// Checks config JSON syntax and schema, the listen address, and the primary
+/// and per-tenant key environment variables (without revealing values). A non-loopback address
+/// passes only with the `allow_lan` opt-in. The function also checks
 /// the engine definitions, a set `web_dir`, and that every configured local `model_dir`
 /// and `tokenizer_dir` exists on disk. It returns all accumulated validation errors on failure.
 pub fn preflight_config_errors(
@@ -1203,6 +1204,18 @@ mod tests {
         assert!(listen_address_of("0.0.0.0:8100", false).is_err());
         assert!(listen_address_of("0.0.0.0:8100", true).is_ok());
         assert!(listen_address_of("127.0.0.1:8100", false).is_ok());
+        // The refusal names the opt-in, so an operator reads the remedy.
+        let error = listen_address_of("0.0.0.0:8100", false).unwrap_err().0;
+        assert!(error.contains("allow_lan"), "{error}");
+        // An explicit false beside a non-loopback address is refused like the absent default.
+        let text = VALID
+            .replace("127.0.0.1:8100", "0.0.0.0:8100")
+            .replace(r#""listen""#, r#""allow_lan": false, "listen""#);
+        let error = message(load(&text));
+        assert!(
+            error.contains("loopback") && error.contains("allow_lan"),
+            "{error}"
+        );
     }
 
     #[test]

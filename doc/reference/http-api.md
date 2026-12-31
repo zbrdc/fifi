@@ -1,6 +1,8 @@
 # HTTP API
 
-`fifisrv` serves the routes below on its configured loopback `listen` address (default `127.0.0.1:18791` on `fifisrv serve`).
+`fifisrv` serves the routes below on its configured `listen` address (default `127.0.0.1:18791` on `fifisrv serve`).
+The address is loopback by default. A configuration file needs `allow_lan` for a non-loopback address.
+`fifisrv serve` accepts a loopback address only.
 The full schema contract is in [`api/openapi.yaml`](../../api/openapi.yaml).
 
 ## Routes

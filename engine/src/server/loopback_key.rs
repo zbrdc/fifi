@@ -368,6 +368,47 @@ mod tests {
     }
 
     #[test]
+    fn an_opted_in_non_loopback_start_still_needs_its_key_variable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("fifi").join("loopback-key");
+        // The compatibility variable is set and the configured one is not.
+        let lookup = |name: &str| match name {
+            "FIFI_API_KEY" => Some("tutorial-key".to_string()),
+            _ => None,
+        };
+        for listen in ["0.0.0.0:18791", "192.168.1.5:18791"] {
+            let config: Config = serde_json::from_value(serde_json::json!({
+                "listen": listen,
+                "allow_lan": true,
+                "api_key_env": "ENGINESRV_API_KEY",
+                "engines": [{"id": "e", "model_dir": "m", "tokenizer_dir": "t", "family": "fake"}]
+            }))
+            .expect("config");
+            for simplified in [false, true] {
+                let mut said = Vec::new();
+                let result = listen_and_key(
+                    &config,
+                    simplified,
+                    &Host {
+                        env: &lookup,
+                        key_file: Some(file.clone()),
+                        terminal: true,
+                    },
+                    &mut |line| said.push(line.to_string()),
+                );
+                let error = result.unwrap_err().0;
+                assert!(error.contains("ENGINESRV_API_KEY"), "{listen}: {error}");
+                assert!(!error.contains("tutorial-key"), "{listen}: {error}");
+                assert!(said.is_empty(), "{listen}: {said:?}");
+                assert!(
+                    !file.exists() && !file.parent().expect("parent").exists(),
+                    "{listen}: no key file for a non-loopback start"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_set_variable_is_the_key_and_no_file_is_made() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("loopback-key");

@@ -1478,6 +1478,24 @@ mod tests {
         assert!(parse(&["--context", "1"]).is_ok());
     }
 
+    /// The simplified start never opts in to a non-loopback listen, and the configuration it
+    /// prints leaves the key out. A printed file then starts under the loopback-only rule.
+    #[test]
+    fn the_built_configuration_never_opts_in_to_a_non_loopback_listen() {
+        for family in ["qwen3_6_35b_a3b", "flint"] {
+            let config = super::bare_config(&ModelServeArgs::default(), family);
+            assert!(
+                !config.allow_lan,
+                "{family}: the simplified start stays loopback-only"
+            );
+            let printed = super::config_json(&config);
+            assert!(
+                !printed.contains("allow_lan"),
+                "{family}: a printed configuration omits the key: {printed}"
+            );
+        }
+    }
+
     /// The gate the hub planner runs on a header stub before any download is the same one `vet`
     /// runs after resolution: on a build with no backend, a real model directory is refused with
     /// the preflight's own checks and next step.

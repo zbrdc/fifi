@@ -41,9 +41,10 @@ prints it only with `FIFI_CAPABILITY_RECORD` set to `1`, `true`, or `on`.
   selected GGUF and the estimate uses its byte count. Exit 0 reports a servable
   model.
 - `config validate <path> [--json]` — the same startup preflight as
-  `--check-config`, run against a file: JSON syntax, schema bounds, loopback
-  listen address, `api_key_env` and `tenant_keys_env` presence, `web_dir/index.html`,
-  and the model and tokenizer directories. It does not touch GPUs or bind a port.
+  `--check-config`, run against a file: JSON syntax, schema bounds, the listen
+  address rule, `api_key_env` and `tenant_keys_env` presence, `web_dir/index.html`,
+  and the model and tokenizer directories. A non-loopback `listen` needs `allow_lan`.
+  It does not touch GPUs or bind a port.
   Exit 0 reports a configuration that would start.
 - `config effective` — the resolved configuration with the origin of every
   value (`config file`, `environment`, `derived`, `default`, or

@@ -58,10 +58,11 @@ check   Preflight one model directory or GGUF file: compatibility verdict, the
         free memory. Exit 0 when servable, 1 otherwise.
 config validate
         The startup preflight of a configuration file: JSON syntax and
-        schema, the loopback listen address, the key environment
+        schema, the listen address rule, the key environment
         variables named by api_key_env and tenant_keys_env (their values
         are never printed), web_dir/index.html, and that every model_dir
-        and tokenizer_dir exists. `--json` prints the machine-readable
+        and tokenizer_dir exists. A non-loopback listen needs allow_lan.
+        `--json` prints the machine-readable
         summary. Exit 0 when the file would start.
 config effective
         Print the resolved configuration with the origin of every
