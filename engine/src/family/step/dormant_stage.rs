@@ -1422,6 +1422,54 @@ fn is_owned_slab_name(name: &str, sweep_prefixes: &[&str]) -> bool {
     name.ends_with(".slab") && sweep_prefixes.iter().any(|prefix| name.starts_with(prefix))
 }
 
+/// Retries one listed obligation. It opens without following links, requires an owned regular file,
+/// holds the exclusive lock through the unlink, and unlinks only the recorded identity. Returns the
+/// bytes reclaimed, or `None` to keep the obligation for the next attempt.
+#[cfg(unix)]
+fn retry_listed_obligation(path: &Path, obligation: &UnlinkObligation, uid: u32) -> Option<u64> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+    else {
+        return None;
+    };
+    let Ok(meta) = file.metadata() else {
+        return None;
+    };
+    if !meta.is_file() || meta.uid() != uid {
+        return None;
+    }
+    // A live owner holds this slab. The obligation stays; the next retry rechecks it.
+    if !try_lock_exclusive_with_retry(&file) {
+        return None;
+    }
+    if obligation.dev == 0 && obligation.ino == 0 {
+        // The original identity was unavailable; refuse to unlink a path that may be reused.
+        return None;
+    }
+    if (meta.dev(), meta.ino()) != (obligation.dev, obligation.ino) {
+        // The path was reused by a different backing. Keep the original identity as a veto
+        // until the path is absent; the live replacement is not a deletion candidate.
+        return None;
+    }
+    // Recheck the path immediately before unlink: the directory entry may have been replaced
+    // after the locked handle was opened.
+    let Ok(current) = std::fs::symlink_metadata(path) else {
+        return None;
+    };
+    if (current.dev(), current.ino()) != (obligation.dev, obligation.ino) {
+        return None;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Some(obligation.bytes),
+        Err(_) => None,
+    }
+}
+
 /// Retries recorded unlinks. Only an owned, no-follow, exclusively locked directory entry
 /// whose name matches `sweep_prefixes` can be a deletion candidate. The ledger supplies the
 /// expected identity and byte charge, never a deletion path. The function drops an entry outside
@@ -1434,7 +1482,6 @@ pub(crate) fn retry_unlink_obligations(
     sweep_prefixes: &[&str],
 ) -> Result<u64, EngError> {
     use std::collections::HashMap;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     ensure_no_unresolved_staging(dir)?;
     // A renamed directory keeps ledger records with the old full path. Refuse before any
@@ -1493,54 +1540,9 @@ pub(crate) fn retry_unlink_obligations(
         let Some(obligation) = pending.remove(&path) else {
             continue;
         };
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
-            .open(&path)
-        else {
-            pending.insert(path, obligation);
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
-            pending.insert(path, obligation);
-            continue;
-        };
-        if !meta.is_file() || meta.uid() != uid {
-            pending.insert(path, obligation);
-            continue;
-        }
-        if !try_lock_exclusive_with_retry(&file) {
-            // A live owner holds this slab. The obligation stays; the next retry rechecks it.
-            pending.insert(path, obligation);
-            continue;
-        }
-        if obligation.dev == 0 && obligation.ino == 0 {
-            // The original identity was unavailable; refuse to unlink a path that may be reused.
-            pending.insert(path, obligation);
-            continue;
-        }
-        if (meta.dev(), meta.ino()) != (obligation.dev, obligation.ino) {
-            // The path was reused by a different backing. Keep the original identity as a veto
-            // until the path is absent; the live replacement is not a deletion candidate.
-            pending.insert(path, obligation);
-            continue;
-        }
-        // Recheck the path immediately before unlink: the directory entry may have been replaced
-        // after the locked handle was opened.
-        let Ok(current) = std::fs::symlink_metadata(&path) else {
-            pending.insert(path, obligation);
-            continue;
-        };
-        if (current.dev(), current.ino()) != (obligation.dev, obligation.ino) {
-            pending.insert(path, obligation);
-            continue;
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => reclaimed = reclaimed.saturating_add(obligation.bytes),
-            Err(_) => {
+        match retry_listed_obligation(&path, &obligation, uid) {
+            Some(bytes) => reclaimed = reclaimed.saturating_add(bytes),
+            None => {
                 pending.insert(path, obligation);
             }
         }
