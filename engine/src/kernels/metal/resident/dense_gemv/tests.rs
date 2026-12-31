@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use half::{bf16, f16};
 
-use super::{DenseDtype, DenseGemvCall, DenseGemvShape, dense_gemv_bytes};
+use super::{DenseDtype, DenseGemvCall, DenseGemvShape, GEMV_MAX_COLS, dense_gemv_bytes};
 use crate::EngError;
 use crate::kernels::metal::MetalContext;
 use crate::kernels::metal::testkit::{Padded, Rig, Rng, SENT_BITS, f32_bytes, floats, sentinel};
@@ -210,7 +210,7 @@ fn the_edge_shapes_match_the_f64_reference() {
         // Off the vector path: 100 columns.
         (DenseDtype::F16, DenseGemvShape::packed(2, 7, 100)),
         // The widest column count.
-        (DenseDtype::F16, DenseGemvShape::packed(1, 9, 12288)),
+        (DenseDtype::F16, DenseGemvShape::packed(1, 9, GEMV_MAX_COLS)),
         (DenseDtype::F16, DenseGemvShape::packed(1, 1, 1)),
         // Five threadgroups and five rows of a sixth.
         (DenseDtype::Bf16, DenseGemvShape::packed(5, 45, 2560)),
