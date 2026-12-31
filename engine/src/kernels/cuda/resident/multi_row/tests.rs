@@ -11,6 +11,7 @@ use super::{
     Append16MultiCall, AppendMultiCall, ConvMultiCall, DecodeGemmaMultiCall, DecodeMultiCall,
     DeltaMultiCall, KvRow, PrepMultiCall,
 };
+use crate::family::step::loop_step::step::short_direct_q8_split_limit;
 use crate::kernels::cuda::resident::attn_decode::{AttnDecodeCall, AttnShape, AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_gemma::{
     AttnDecodeGemmaCall, AttnDecodeGemmaSplit,
@@ -24,6 +25,7 @@ use crate::kernels::cuda::resident::attn_prep::{
 use crate::kernels::cuda::resident::gdn_conv::{ConvCall, ConvShape};
 use crate::kernels::cuda::resident::gdn_delta::{DeltaCall, DeltaShape, DeltaWeights, GDN_EPS};
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
+use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 use crate::kernels::cuda::resident::step_params::StepParams;
 use crate::kernels::cuda::testkit::{self, Rng};
 use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceBuffer, DeviceStream};
@@ -317,7 +319,9 @@ fn delta_flash_next_48v_multi_rows_and_capture_match_single_row() {
 const N_HEAD: usize = 16;
 const N_KV: usize = 2;
 const D: usize = 256;
-const CELLS: usize = 192;
+/// Plane cells per row. The count passes the 2048 edge of the short direct rule, so one chain
+/// case holds rows on both sides of every bucket edge. A multiple of the 64-key tile.
+const CELLS: usize = 2112;
 const ATTN_LD: usize = (N_HEAD * 2 + N_KV * 2) * D;
 const CODE_BYTES: usize = N_KV * CELLS * D;
 const SCALE_BYTES: usize = N_KV * CELLS * (D / 32) * 2;
@@ -428,15 +432,40 @@ fn assert_rows_equal(rig: &Rig, many: &[RowBuffers], single: &[RowBuffers], labe
     }
 }
 
+/// The carrier of one chain case: the plain Int8G32 planes, a Hadamard seed, or the plain
+/// planes under the single-row decode's short rule.
+#[derive(Clone, Copy)]
+enum Form {
+    Plain,
+    Hadamard(u64),
+    Short,
+}
+
 /// prep, append and decode of `positions.len()` rows, in one launch each against row by row.
 fn chain_case(rig: &Rig, positions: &[i32], seed: u64) {
-    chain_case_with(rig, positions, seed, None);
+    chain_case_form(rig, positions, seed, Form::Plain);
 }
 
 /// `chain_case` with a Hadamard carrier. The single rows run the fused entries of the seed
 /// (`kv8_append_hadamard`, `attn_decode_q8_hadamard`). The many rows run the Hadamard entries of
 /// the multi launches. Every compared byte is the same.
 fn chain_case_with(rig: &Rig, positions: &[i32], seed: u64, sign: Option<u64>) {
+    chain_case_form(
+        rig,
+        positions,
+        seed,
+        sign.map_or(Form::Plain, Form::Hadamard),
+    );
+}
+
+/// `chain_case` over one carrier. `Form::Short` is the step's short direct rule. The many rows
+/// take the short entry of the multi launch. Each single row takes the launch of its own position
+/// bucket: `attn_decode_q8_with_q8` with the split limit of that bucket.
+fn chain_case_form(rig: &Rig, positions: &[i32], seed: u64, form: Form) {
+    let sign = match form {
+        Form::Hadamard(s) => Some(s),
+        _ => None,
+    };
     let n = positions.len();
     let mut rng = Rng::new(seed);
     let rows: Vec<RowBytes> = positions
@@ -522,12 +551,16 @@ fn chain_case_with(rig: &Rig, positions: &[i32], seed: u64, sign: Option<u64>) {
         part: part_m.range(0, part_bytes).unwrap(),
         out: out_m.range(0, n * q_row).unwrap(),
     };
-    match sign {
-        Some(s) => rig
+    match form {
+        Form::Hadamard(s) => rig
             .ctx
             .attn_decode_q8_multi_hadamard(&rig.stream, decode_many, s)
             .expect("decode many"),
-        None => rig
+        Form::Short => rig
+            .ctx
+            .attn_decode_q8_multi_short(&rig.stream, decode_many)
+            .expect("decode many"),
+        Form::Plain => rig
             .ctx
             .attn_decode_q8_multi(&rig.stream, decode_many)
             .expect("decode many"),
@@ -538,6 +571,34 @@ fn chain_case_with(rig: &Rig, positions: &[i32], seed: u64, sign: Option<u64>) {
         rig.read(&v_m, n * kv_row_bytes),
         rig.read(&out_m, n * q_row),
     );
+    // The step's window re-quantizes the rows' f32 output for its o-projection; the single-row
+    // decode reads the packed q8 output the kernel writes. The rows' output is the bytes of the
+    // single-row launches for the o-projection only if both q8 outputs agree too.
+    let width = N_HEAD * D;
+    let q8_row_bytes = q8_1_bytes(width, 1).unwrap();
+    let q8_many = match form {
+        Form::Short => {
+            let buf = rig.filled(SENTINEL, q8_1_bytes(width, n).unwrap());
+            for start in (0..n).step_by(64) {
+                let count = (n - start).min(64);
+                rig.ctx
+                    .quantize_q8_1(
+                        &rig.stream,
+                        crate::kernels::cuda::resident::quantize_q8_1::QuantizeCall {
+                            x: out_m.range(start * q_row, count * q_row).unwrap(),
+                            y: buf
+                                .range(start * q8_row_bytes, count * q8_row_bytes)
+                                .unwrap(),
+                            k: width,
+                            ncols: count,
+                        },
+                    )
+                    .expect("quantize rows");
+            }
+            Some(rig.read(&buf, n * q8_row_bytes))
+        }
+        _ => None,
+    };
 
     // The same rows, one at a time, on copies of the same bytes.
     let single: Vec<RowBuffers> = rows.iter().map(|r| upload_row(rig, r)).collect();
@@ -547,11 +608,22 @@ fn chain_case_with(rig: &Rig, positions: &[i32], seed: u64, sign: Option<u64>) {
             rig.filled(SENTINEL, kv_row_bytes),
             rig.filled(SENTINEL, kv_row_bytes),
         );
-        let part_bytes_1 = attn_q8_part_bytes(1, N_KV, D, split.max_splits).unwrap();
+        // The split limit of this row's own single-row launch: the base limit, or under the
+        // short rule the limit of its position bucket.
+        let row_split = match form {
+            Form::Short => AttnSplit {
+                max_splits: short_direct_q8_split_limit(positions[r] as usize, split.max_splits),
+                min_keys: split.min_keys,
+            },
+            _ => split,
+        };
+        let part_bytes_1 = attn_q8_part_bytes(1, N_KV, D, row_split.max_splits).unwrap();
         let (part, out) = (
             rig.filled(SENTINEL, part_bytes_1),
             rig.filled(SENTINEL, q_row),
         );
+        // The packed q8 output the single-row short kernel requires.
+        let out_q8 = rig.filled(SENTINEL, q8_1_bytes(N_HEAD * D, 1).unwrap());
         let proj_row = proj_b.range(r * ATTN_LD * 4, ATTN_LD * 4).unwrap();
         rig.ctx
             .attn_prep_rows(
@@ -607,7 +679,7 @@ fn chain_case_with(rig: &Rig, positions: &[i32], seed: u64, sign: Option<u64>) {
         let decode_single = AttnDecodeQ8Call {
             shape: decode_shape(1),
             span: AttnSpan::FULL,
-            split,
+            split: row_split,
             scale: 1.0 / 16.0,
             q: q.range(0, q_row).unwrap(),
             proj: Some(proj_b.range(r * ATTN_LD * 4, ATTN_LD * 4).unwrap()),
@@ -619,12 +691,23 @@ fn chain_case_with(rig: &Rig, positions: &[i32], seed: u64, sign: Option<u64>) {
             part: part.range(0, part_bytes_1).unwrap(),
             out: out.range(0, q_row).unwrap(),
         };
-        match sign {
-            Some(s) => rig
+        match form {
+            Form::Hadamard(s) => rig
                 .ctx
                 .attn_decode_q8_hadamard(&rig.stream, decode_single, s)
                 .expect("decode single"),
-            None => rig
+            // `rotary_row_q8` of a step whose o-projection reads the packed q8 output.
+            Form::Short => rig
+                .ctx
+                .attn_decode_q8_with_q8(
+                    &rig.stream,
+                    decode_single,
+                    Some(out_q8.range(0, q8_1_bytes(N_HEAD * D, 1).unwrap()).unwrap()),
+                    None,
+                    None,
+                )
+                .expect("decode single"),
+            Form::Plain => rig
                 .ctx
                 .attn_decode_q8(&rig.stream, decode_single)
                 .expect("decode single"),
@@ -649,6 +732,15 @@ fn chain_case_with(rig: &Rig, positions: &[i32], seed: u64, sign: Option<u64>) {
             out_many[r * q_row..(r + 1) * q_row],
             "attention out, row {r}"
         );
+        // A refused row writes its NaN and returns before the q8 store, so it has no q8 output.
+        let refused = positions[r] < 0 || positions[r] as usize + 1 > CELLS;
+        if let (Some(q8_rows), false) = (&q8_many, refused) {
+            assert_eq!(
+                rig.read(&out_q8, q8_row_bytes),
+                q8_rows[r * q8_row_bytes..(r + 1) * q8_row_bytes],
+                "packed q8 output, row {r}"
+            );
+        }
     }
     assert_rows_equal(rig, &many, &single, "planes and step words");
 }
@@ -700,6 +792,76 @@ fn hadamard_rows_in_one_launch_are_the_bytes_of_single_row_fused_launches() {
         ),
     ] {
         chain_case_with(&rig, &positions, seed, Some(sign));
+    }
+}
+
+/// The short direct rule of the step (#504). With the rule on, a row with a position word below
+/// 256 is the bytes
+/// of its own single-row `attn_decode_q8_with_q8` launch. That launch has one split and takes the
+/// short kernel. The rows of one launch sit at different positions, as the pooled window's do.
+#[test]
+fn short_rows_in_one_launch_are_the_bytes_of_single_row_short_launches() {
+    if !testkit::device_present("short-rule many rows against single-row short launches") {
+        return;
+    }
+    let rig = Rig::new();
+    chain_case_form(&rig, &[40], 0x6d52_0321, Form::Short);
+    chain_case_form(&rig, &[0, 1, 63, 100, 191], 0x6d52_0322, Form::Short);
+    chain_case_form(&rig, &[191, 0, 64, 1, 190, 65], 0x6d52_0323, Form::Short);
+    // A refused row among short rows is refused the same way on its own.
+    chain_case_form(
+        &rig,
+        &[10, CELLS as i32, 77, -1, 100],
+        0x6d52_0324,
+        Form::Short,
+    );
+    // Rows on both sides of every bucket edge in one launch: the short kernel writes the
+    // rows below 256, the split kernels the others, each with its own bucket's limit.
+    chain_case_form(
+        &rig,
+        &[100, 255, 256, 300, 511, 512, 700, 2047, 2048, 2100],
+        0x6d52_0325,
+        Form::Short,
+    );
+    chain_case_form(
+        &rig,
+        &[2048, 255, 2111, 256, 511, -1, 2047, 0],
+        0x6d52_0326,
+        Form::Short,
+    );
+}
+
+/// The device rule of the rows split limit is the host rule of `decode_row_splits`: the HOST
+/// twin of `row_split_limit` agrees with `short_direct_q8_split_limit` at every bucket edge.
+#[test]
+fn row_split_limit_pins_the_host_rule() {
+    use crate::kernels::cuda::native::resident::multi_row::attn_decode_q8_row_split_limit;
+    let base = AttnSplit::Q8.max_splits as i32;
+    for pos in [
+        0i32, 1, 100, 255, 256, 257, 300, 511, 512, 513, 2047, 2048, 2049, 4096,
+    ] {
+        let expect = short_direct_q8_split_limit(pos as usize, base as usize);
+        assert_eq!(
+            attn_decode_q8_row_split_limit(pos, base) as usize,
+            expect,
+            "pos {pos}, base {base}"
+        );
+    }
+    // A base limit below a bucket keeps the base: the eligibility refuses such a step.
+    for (pos, small) in [
+        (255i32, 0i32),
+        (300, 8),
+        (300, 16),
+        (1500, 24),
+        (4096, 0),
+        (4096, 82),
+    ] {
+        let expect = short_direct_q8_split_limit(pos as usize, small as usize);
+        assert_eq!(
+            attn_decode_q8_row_split_limit(pos, small) as usize,
+            expect,
+            "pos {pos}, base {small}"
+        );
     }
 }
 
@@ -763,6 +925,27 @@ fn decode_rows_with_a_window_and_a_ring_are_the_bytes_of_single_row_launches() {
             )
             .expect("many rows");
         let many_out = rig.read(&out, n * q_row);
+        if span.window != 0 || span.ring != 0 {
+            // The short entry keeps every row on the split kernels under a window or a ring.
+            let out_s = rig.filled(SENTINEL, n * q_row);
+            rig.ctx
+                .attn_decode_q8_multi_short(
+                    &rig.stream,
+                    DecodeMultiCall {
+                        shape: decode_shape(n),
+                        span,
+                        split,
+                        scale: 1.0 / 16.0,
+                        q: q_b.range(0, n * q_row).unwrap(),
+                        proj: None,
+                        rows: &table,
+                        part: part.range(0, part_bytes).unwrap(),
+                        out: out_s.range(0, n * q_row).unwrap(),
+                    },
+                )
+                .expect("many rows, short entry");
+            assert_eq!(rig.read(&out_s, n * q_row), many_out);
+        }
         for (r, row) in many.iter().enumerate() {
             let part_1 = attn_q8_part_bytes(1, N_KV, D, split.max_splits).unwrap();
             let (part, out) = (rig.filled(SENTINEL, part_1), rig.filled(SENTINEL, q_row));

@@ -350,6 +350,16 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             })?;
         let attended_buf = step.rows.attn_out();
         let attended_f32 = bytes_range(attended_buf, n * width * F32)?;
+        let attended_rows = StepRows::both(&step.rows.q8a, attended_buf);
+        // The short kernel of the single-row decode (`rotary_row_q8`): eligible, a packed q8
+        // output the o-projection reads, a width that takes one, and a plain linear layer (that
+        // row path refuses a window or a ring, and the short kernel has no window mask). Each row
+        // then runs what its own single-row launch runs, and the window keeps one graph.
+        let short_rows = step.short_direct_q8_eligible()
+            && width.is_multiple_of(512)
+            && io.reads_q8(resolved.o, attended_rows, n)
+            && window == 0
+            && ring == 0;
         multi_row_attend_dispatch(
             &step.ctx,
             &step.stream,
@@ -367,13 +377,13 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             ring,
             n,
             resolved.row_splits,
+            short_rows,
             resolved.scale,
             [hq, hkv, hd, ld],
             [query, self.1.k_rows, self.1.v_rows, proj, attended_f32],
             &step.rows.part,
             kv_table,
         )?;
-        let attended_rows = StepRows::both(&step.rows.q8a, attended_buf);
         if io.reads_q8(resolved.o, attended_rows, n) {
             CudaDev::quantize_q8_1_rows(&io, attended_f32, attended_rows.q8, width, n)?;
         }

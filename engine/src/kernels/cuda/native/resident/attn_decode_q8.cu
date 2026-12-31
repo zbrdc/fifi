@@ -91,6 +91,9 @@ struct Args {
     uint64_t sign_seed = inference::kHadamardSkipSeed;
     void *out_q8 = nullptr;
     bool rounded_q8 = true;
+    // The many-rows entry with the single-row decode's short rule on: a row whose position word
+    // is below kShortPos runs the short kernel; every row takes its own position bucket's plan.
+    bool short_rows = false;
 };
 
 // The planes and the visible-key word of one grid row: the launch's own for a single sequence
@@ -103,6 +106,7 @@ struct RowView {
     const unsigned short *v_scales;
     int kv_len;
     int cells;  // plane cells per head of this row's planes
+    int pos;    // a row's own position word; 0 for a single-sequence launch
 };
 
 template <bool kMany>
@@ -112,9 +116,10 @@ __device__ inline RowView row_of(const Args &a, int t) {
         return {(const signed char *)r.k_codes, (const unsigned short *)r.k_scales,
                 (const signed char *)r.v_codes, (const unsigned short *)r.v_scales,
                 *(const int *)((const char *)r.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET),
-                (int)r.cells};
+                (int)r.cells,
+                *(const int *)((const char *)r.step + INFERENCE_CUDA_STEP_POS_OFFSET)};
     } else {
-        return {a.k_codes, a.k_scales, a.v_codes, a.v_scales, *a.kv_len, a.cells};
+        return {a.k_codes, a.k_scales, a.v_codes, a.v_scales, *a.kv_len, a.cells, 0};
     }
 }
 
@@ -135,6 +140,44 @@ template <bool kMany>
 __device__ inline bool kv_ok(const Args &a, int kv_len, int cells) {
     // A many-rows launch appends one token per row, so a linear cache needs no headroom.
     return kv_len >= 1 && (a.ring > 0 ? kv_len < (1 << 30) : kv_len <= cells - (kMany ? 0 : a.m - 1));
+}
+
+// The single-row decode buckets its graph by position and lowers its split limit on the short
+// buckets (LoopStep::decode_row_splits): 1 split below position 256, 16 below 512, 32 below 2048.
+// A many-rows launch keeps one position-independent graph, so every row applies the rule to its
+// own position word at run time and its plan is the one that row's single-row launch takes. The
+// HOST twin below ships in every build, so the pin test that ties the two runs in each test build.
+constexpr int kShortPos = 256;
+
+// Whether the short rule is on for this launch: the many-rows entry with the host's short flag,
+// a plain linear span. The short kernel has no window mask, and the single-row short launch
+// takes plain linear layers only (its row path refuses a window or a ring), so a windowed or
+// ring launch keeps every row on the split kernels with the base limit, as without the flag.
+template <bool kMany>
+__host__ __device__ inline bool short_rule_on(const Args &a) {
+    return kMany && a.short_rows && a.window == 0 && a.ring == 0;
+}
+
+template <bool kMany>
+__host__ __device__ inline int row_split_limit(const Args &a, int pos) {
+    if constexpr (!kMany) {
+        return a.max_splits;
+    } else {
+        if (!short_rule_on<kMany>(a) || pos >= 2048) {
+            return a.max_splits;
+        }
+        if (pos < kShortPos) {
+            return (1 < a.max_splits) ? 1 : a.max_splits;  // 1.min(base)
+        }
+        const int bucket = (pos < 512) ? 16 : 32;
+        return (bucket < a.max_splits) ? bucket : a.max_splits;
+    }
+}
+
+// Whether the short kernel writes this row: the rule is on and the row sits below its range.
+template <bool kMany>
+__device__ inline bool short_row(const Args &a, int pos) {
+    return short_rule_on<kMany>(a) && pos < kShortPos;
 }
 
 // Visible keys of token t: the last min(n_keys, window) positions. first = position of key 0.
@@ -165,11 +208,14 @@ __global__ void __launch_bounds__(256, G == 8 ? 2 : 1) attn_q8_part_k(Args a) {
     if (!kv_ok<kMany>(a, kv_len, rw.cells)) {
         return;
     }
+    if (short_row<kMany>(a, rw.pos)) {
+        return;  // the short kernel wrote this row
+    }
     const int n_keys = kMany ? kv_len : kv_len + t;
     int first, count;
     visible(a, n_keys, first, count);
     int chunk, n_active;
-    split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+    split_plan(count, row_split_limit<kMany>(a, rw.pos), a.min_keys, chunk, n_active);
     if (s >= n_active) {
         return;
     }
@@ -390,11 +436,14 @@ __global__ void __launch_bounds__(256, 2) attn_q8_register_v_part_k(Args a) {
     if (!kv_ok<kMany>(a, kv_len, rw.cells)) {
         return;
     }
+    if (short_row<kMany>(a, rw.pos)) {
+        return;  // the short kernel wrote this row
+    }
     const int n_keys = kMany ? kv_len : kv_len + t;
     int first, count;
     visible(a, n_keys, first, count);
     int chunk, n_active;
-    split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+    split_plan(count, row_split_limit<kMany>(a, rw.pos), a.min_keys, chunk, n_active);
     if (s >= n_active) {
         return;
     }
@@ -567,11 +616,14 @@ __global__ void __launch_bounds__(256, 2) attn_q8_register_v_prefetch_k(Args a) 
     if (!kv_ok<kMany>(a, kv_len, rw.cells)) {
         return;
     }
+    if (short_row<kMany>(a, rw.pos)) {
+        return;  // the short kernel wrote this row
+    }
     const int n_keys = kMany ? kv_len : kv_len + t;
     int first, count;
     visible(a, n_keys, first, count);
     int chunk, n_active;
-    split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+    split_plan(count, row_split_limit<kMany>(a, rw.pos), a.min_keys, chunk, n_active);
     if (s >= n_active) {
         return;
     }
@@ -826,11 +878,17 @@ __global__ void __launch_bounds__(256, 2) attn_q8_peak_part_k(Args a) {
         if (!kv_ok<kMany>(a, kv_len, rw_cells)) {
             return;
         }
+        const int rw_pos = kMany
+                               ? *(const int *)((const char *)a.rows[t].step + INFERENCE_CUDA_STEP_POS_OFFSET)
+                               : 0;
+        if (short_row<kMany>(a, rw_pos)) {
+            return;  // the short kernel wrote this row
+        }
         const int n_keys = kMany ? kv_len : kv_len + t;
         int first, count;
         visible(a, n_keys, first, count);
         int chunk, n_active;
-        split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+        split_plan(count, row_split_limit<kMany>(a, rw_pos), a.min_keys, chunk, n_active);
         if (s >= n_active) {
             return;
         }
@@ -1311,6 +1369,9 @@ __global__ void __launch_bounds__(D) attn_q8_combine_k(Args a) {
         *o = __int_as_float(0x7fc00000);  // NaN: the caller's non-finite check ends the job
         return;
     }
+    if (short_row<kMany>(a, rw.pos)) {
+        return;  // the short kernel wrote this row
+    }
     int count;
     if constexpr (kBatchSplit && !kMany) {
         int batch_first, dummy_cnt;
@@ -1322,7 +1383,7 @@ __global__ void __launch_bounds__(D) attn_q8_combine_k(Args a) {
         visible(a, n_keys, first, count);
     }
     int chunk, n_active;
-    split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+    split_plan(count, row_split_limit<kMany>(a, rw.pos), a.min_keys, chunk, n_active);
     const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
     const size_t cell0 = ((size_t)t * a.n_kv_head + kvh) * a.max_splits;
     const float *ml = a.part + (cell0 * G + g) * 2;
@@ -1378,11 +1439,14 @@ __global__ void __launch_bounds__(256, 2) attn_q8_g4_part_k(Args a) {
     if (!kv_ok<kMany>(a, kv_len, rw.cells)) {
         return;
     }
+    if (short_row<kMany>(a, rw.pos)) {
+        return;  // the short kernel wrote this row
+    }
     const int n_keys = kMany ? kv_len : kv_len + t;
     int first, count;
     visible(a, n_keys, first, count);
     int chunk, n_active;
-    split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+    split_plan(count, row_split_limit<kMany>(a, rw.pos), a.min_keys, chunk, n_active);
     if (s >= n_active) {
         return;
     }
@@ -1912,11 +1976,14 @@ __global__ void __launch_bounds__(D) attn_q8_g4_combine_k(Args a) {
         *o = __int_as_float(0x7fc00000);
         return;
     }
+    if (short_row<kMany>(a, rw.pos)) {
+        return;  // the short kernel wrote this row
+    }
     const int n_keys = kMany ? kv_len : kv_len + t;
     int first, count;
     visible(a, n_keys, first, count);
     int chunk, n_active;
-    split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+    split_plan(count, row_split_limit<kMany>(a, rw.pos), a.min_keys, chunk, n_active);
     const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
     const size_t cell0 = ((size_t)t * a.n_kv_head + kvh) * a.max_splits;
     const float *ml = a.part + (cell0 * G + g) * 2;
@@ -2077,7 +2144,7 @@ bool peak_arm_receipt() {
  * softmax in registers, reducing once via 8-warp SMEM, applying optional gate/sinks, and writing
  * both `out` and packed `out_q8` in a single pass with zero `part` scratch or `attn_q8_combine_k`.
  * Geometry-generic over head_dim {128, 256} and every GQA group (n_head / n_kv_head). */
-template <int D>
+template <int D, bool kMany = false>
 __global__ void __launch_bounds__(256) attn_q8_short_k(Args a) {
     static_assert(D == 128 || D == 256, "head_dim 128 or 256");
     constexpr int kDpT = D / 8;       // 16 (D=128) or 32 (D=256)
@@ -2095,14 +2162,22 @@ __global__ void __launch_bounds__(256) attn_q8_short_k(Args a) {
     const int group = a.n_head / a.n_kv_head;
     const int kvh = h / group;
 
-    const int kv_len = *a.kv_len;
-    if (!kv_ok<false>(a, kv_len, a.cells)) {
+    const RowView rw = row_of<kMany>(a, t);
+    const int kv_len = rw.kv_len;
+    if (!kv_ok<kMany>(a, kv_len, rw.cells)) {
         if (tid < D) {
             a.out[((size_t)t * a.n_head + h) * D + tid] = __int_as_float(0x7fc00000);
         }
         return;
     }
-    const int n_keys = kv_len + t;
+    if constexpr (kMany) {
+        // The many-rows form shares this body; a row past the short range belongs to the split
+        // kernels of the same launch.
+        if (!short_row<kMany>(a, rw.pos)) {
+            return;
+        }
+    }
+    const int n_keys = kMany ? kv_len : kv_len + t;
     int first, count;
     visible(a, n_keys, first, count);
 
@@ -2124,12 +2199,12 @@ __global__ void __launch_bounds__(256) attn_q8_short_k(Args a) {
     }
 
     const bool linear = (a.ring == 0);
-    const size_t code_stride = (size_t)a.cells * D;
-    const size_t scale_stride = (size_t)a.cells * kGroups;
-    const signed char *k_base = a.k_codes + (size_t)kvh * code_stride + sub * kDpT;
-    const unsigned short *ks_base = a.k_scales + (size_t)kvh * scale_stride + grp;
-    const signed char *v_base = a.v_codes + (size_t)kvh * code_stride + sub * kDpT;
-    const unsigned short *vs_base = a.v_scales + (size_t)kvh * scale_stride + grp;
+    const size_t code_stride = (size_t)rw.cells * D;
+    const size_t scale_stride = (size_t)rw.cells * kGroups;
+    const signed char *k_base = rw.k_codes + (size_t)kvh * code_stride + sub * kDpT;
+    const unsigned short *ks_base = rw.k_scales + (size_t)kvh * scale_stride + grp;
+    const signed char *v_base = rw.v_codes + (size_t)kvh * code_stride + sub * kDpT;
+    const unsigned short *vs_base = rw.v_scales + (size_t)kvh * scale_stride + grp;
 
     float m_run = -INFINITY;
     float l_run = 0.0f;
@@ -2518,10 +2593,31 @@ Failure enqueue_g4_hadamard(const Args &a, cudaStream_t s) {
 // The Hadamard entries of the many-rows path: the kernels of the two entries above with the row
 // table of the rows path, so each row is the bytes of its own single-row fused launch (the query
 // is rotated in registers and pre-scaled, the combine applies the inverse and the gate). The
-// group=8 head_dim 256 entry keeps the plain part kernel; the peak arm stays single-sequence.
+// group=8 head_dim 256 entry takes the single-row entry's peak arm under the same switches.
 template <int D, int G = kGroup>
 Failure enqueue_rows_hadamard(const Args &a, cudaStream_t s) {
     Failure failure;
+    if constexpr (D == 256) {
+        if (register_v_enabled() && v_prefetch_enabled() && peak_enabled()) {
+            static const bool carved = [] {
+                cudaFuncSetAttribute(
+                    reinterpret_cast<const void *>(attn_q8_peak_part_k<256, true, true, G>),
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                (void)cudaGetLastError();
+                return true;
+            }();
+            (void)carved;
+            attn_q8_peak_part_k<256, true, true, G>
+                <<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            if (failure.ok()) {
+                attn_q8_combine_k<D, true, true, G><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+                failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            }
+            return failure;
+        }
+    }
     attn_q8_part_k<D, true, true, G><<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     if (failure.ok()) {
@@ -2580,6 +2676,50 @@ static Args make_decode_args(const inference_cuda_attn_decode_q8_args *in, const
             rounded_q8};
 }
 
+// The arm of one launch by carrier, KV-head ratio and head dimension. `kMany` selects the
+// many-rows form of an arm; the Hadamard arms keep their own names there.
+template <bool kMany, int D>
+static Failure hadamard_arm(const Args &a, cudaStream_t s) {
+    if constexpr (kMany) {
+        return enqueue_rows_hadamard<D>(a, s);
+    } else {
+        return enqueue_hadamard<D>(a, s);
+    }
+}
+
+template <bool kMany, int D>
+static Failure hadamard_g4_arm(const Args &a, cudaStream_t s) {
+    if constexpr (kMany) {
+        return enqueue_rows_g4_hadamard<D>(a, s);
+    } else {
+        return enqueue_g4_hadamard<D>(a, s);
+    }
+}
+
+template <bool kMany, int D, int G>
+static Failure hadamard_g16_arm(const Args &a, cudaStream_t s) {
+    if constexpr (kMany) {
+        return enqueue_rows_hadamard<D, G>(a, s);
+    } else {
+        return enqueue_hadamard<D, G>(a, s);
+    }
+}
+
+template <bool kMany>
+static Failure enqueue_by_shape(const Args &a, cudaStream_t s, int head_dim, bool g4, bool g16,
+                                bool hadamard) {
+    return hadamard
+        ? (g4 ? (head_dim == 128 ? hadamard_g4_arm<kMany, 128>(a, s)
+                                 : hadamard_g4_arm<kMany, 256>(a, s))
+              : (g16 ? hadamard_g16_arm<kMany, 128, 16>(a, s)
+                     : (head_dim == 128 ? hadamard_arm<kMany, 128>(a, s)
+                                        : hadamard_arm<kMany, 256>(a, s))))
+        : (g4 ? (head_dim == 128 ? enqueue_g4<128, kMany>(a, s) : enqueue_g4<256, kMany>(a, s))
+              : (g16 ? enqueue<128, kMany, 16>(a, s)
+                     : (head_dim == 128 ? enqueue<128, kMany>(a, s)
+                                        : enqueue<256, kMany>(a, s))));
+}
+
 static int launch_decode_opts(const inference_cuda_attn_decode_q8_args *in, void *out_q8,
                               bool rounded_q8, const float *sinks, uint64_t sign_seed, void *stream,
                               int *out_stage) {
@@ -2605,15 +2745,7 @@ static int launch_decode_opts(const inference_cuda_attn_decode_q8_args *in, void
             report_stage(out_stage, failure.stage);
             return (int)failure.err;
         }
-        const Failure failure = hadamard
-            ? (g4 ? (in->head_dim == 128 ? enqueue_g4_hadamard<128>(a, s)
-                                         : enqueue_g4_hadamard<256>(a, s))
-                  : (g16 ? enqueue_hadamard<128, 16>(a, s)
-                         : (in->head_dim == 128 ? enqueue_hadamard<128>(a, s)
-                                                : enqueue_hadamard<256>(a, s))))
-            : (g4 ? (in->head_dim == 128 ? enqueue_g4<128>(a, s) : enqueue_g4<256>(a, s))
-                  : (g16 ? enqueue<128, false, 16>(a, s)
-                         : (in->head_dim == 128 ? enqueue<128>(a, s) : enqueue<256>(a, s))));
+        const Failure failure = enqueue_by_shape<false>(a, s, in->head_dim, g4, g16, hadamard);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
@@ -2647,16 +2779,20 @@ extern "C" int inference_cuda_attn_decode_q8_with_q8_launch(
 
 // The many-rows entry: n rows, each the single token of a sequence of its own (multi_row.h). The
 // part scratch is laid out as for m = n tokens, row t in the slot token t has in a single launch.
-// The body of both many-rows entries. With a seed other than the skip seed every row runs the
-// fused Hadamard kernels of the single-sequence entry (the bytes of `attn_decode_q8_hadamard`
+// The body of the three many-rows entries. With a seed other than the skip seed every row runs
+// the fused Hadamard kernels of the single-sequence entry (the bytes of `attn_decode_q8_hadamard`
 // on that row alone); the shared-KV m = 2..5 kernel has no Hadamard form, so the rows always
-// take the per-row split plan.
+// take the per-row split plan. The short rule of the single-row entry is plain Int8G32 only: a
+// Hadamard carrier never takes it.
 static int attn_decode_q8_multi(const inference_cuda_attn_decode_q8_multi_args *in,
-                                uint64_t sign_seed, void *stream, int *out_stage) {
+                                uint64_t sign_seed, bool short_rows, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (in == NULL || stream == NULL || in->q == NULL || in->rows == NULL || in->part == NULL ||
             in->out == NULL || in->n < 1 || in->n > INFERENCE_CUDA_MULTI_ROW_MAX) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (short_rows && sign_seed != inference::kHadamardSkipSeed) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         // The shared rules of the single entry, on a stand-in whose kv_len word is any non-null
@@ -2698,21 +2834,27 @@ static int attn_decode_q8_multi(const inference_cuda_attn_decode_q8_multi_args *
         a.scale = in->scale;
         a.rows = in->rows;
         a.sign_seed = sign_seed;
+        a.short_rows = short_rows;
         const cudaStream_t s = (cudaStream_t)stream;
         const bool g4 = in->n_head == 4 * in->n_kv_head;
         const bool g16 = in->head_dim == 128 && in->n_head == 16 * in->n_kv_head;
         const bool hadamard = sign_seed != inference::kHadamardSkipSeed;
-        const Failure failure = hadamard
-            ? (g4 ? (in->head_dim == 128 ? enqueue_rows_g4_hadamard<128>(a, s)
-                                        : enqueue_rows_g4_hadamard<256>(a, s))
-                  : (g16 ? enqueue_rows_hadamard<128, 16>(a, s)
-                         : (in->head_dim == 128 ? enqueue_rows_hadamard<128>(a, s)
-                                                : enqueue_rows_hadamard<256>(a, s))))
-            : (g4
-                   ? (in->head_dim == 128 ? enqueue_g4<128, true>(a, s)
-                                          : enqueue_g4<256, true>(a, s))
-                   : (g16 ? enqueue<128, true, 16>(a, s)
-                          : (in->head_dim == 128 ? enqueue<128, true>(a, s) : enqueue<256, true>(a, s))));
+        Failure failure;
+        if (short_rows) {
+            // The short kernel takes the rows below the range; the split kernels below skip those
+            // rows, so one position-independent graph serves every row's own single-row plan.
+            if (in->head_dim == 128) {
+                attn_q8_short_k<128, true><<<dim3(a.n_head, a.m), 256, 0, s>>>(a);
+            } else {
+                attn_q8_short_k<256, true><<<dim3(a.n_head, a.m), 256, 0, s>>>(a);
+            }
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            if (!failure.ok()) {
+                report_stage(out_stage, failure.stage);
+                return (int)failure.err;
+            }
+        }
+        failure = enqueue_by_shape<true>(a, s, in->head_dim, g4, g16, hadamard);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
@@ -2722,13 +2864,28 @@ static int attn_decode_q8_multi(const inference_cuda_attn_decode_q8_multi_args *
 
 extern "C" int inference_cuda_attn_decode_q8_multi_launch(
     const inference_cuda_attn_decode_q8_multi_args *in, void *stream, int *out_stage) {
-    return attn_decode_q8_multi(in, inference::kHadamardSkipSeed, stream, out_stage);
+    return attn_decode_q8_multi(in, inference::kHadamardSkipSeed, false, stream, out_stage);
+}
+
+// The plain Int8G32 entry with the single-row decode's short rule on (see row_split_limit).
+extern "C" int inference_cuda_attn_decode_q8_multi_short_launch(
+    const inference_cuda_attn_decode_q8_multi_args *in, void *stream, int *out_stage) {
+    return attn_decode_q8_multi(in, inference::kHadamardSkipSeed, true, stream, out_stage);
 }
 
 extern "C" int inference_cuda_attn_decode_q8_multi_hadamard_launch(
     const inference_cuda_attn_decode_q8_multi_args *in, uint64_t sign_seed, void *stream,
     int *out_stage) {
-    return attn_decode_q8_multi(in, sign_seed, stream, out_stage);
+    return attn_decode_q8_multi(in, sign_seed, false, stream, out_stage);
+}
+
+// HOST twin of the many-rows split limit (row_split_limit above), in every build so the Rust pin
+// test runs in each test build: the limit of a row at position `pos` under the short rule.
+extern "C" int inference_cuda_attn_decode_q8_row_split_limit(int pos, int max_splits) {
+    Args a = {};
+    a.max_splits = max_splits;
+    a.short_rows = true;
+    return row_split_limit<true>(a, pos);
 }
 #ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
 // Test/harness-only arm control, on THIS thread only (see t_force_prefetch).

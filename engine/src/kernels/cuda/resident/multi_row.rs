@@ -35,9 +35,10 @@ use crate::kernels::cuda::native::resident::multi_row::{
     Append16MultiRaw, AppendMultiRaw, ConvMultiRaw, DecodeMultiRaw, DeltaMultiRaw, GemmaMultiRaw,
     KV_ROW_BYTES, KvRowRaw, MULTI_ROW_MAX, PrepMultiRaw, STATE_ENTRY_BYTES, STEP_BYTES,
     attn_decode_gemma_multi_launch, attn_decode_gemma_multi_launch_q8, attn_decode_multi_launch,
-    attn_decode_q8_multi_hadamard_launch, attn_decode_q8_multi_launch, attn_prep_multi_launch,
-    gdn_conv_multi_launch, gdn_delta_multi_launch, kv8_append_multi_hadamard_launch,
-    kv8_append_multi_launch, kv16_append_multi_launch,
+    attn_decode_q8_multi_hadamard_launch, attn_decode_q8_multi_launch,
+    attn_decode_q8_multi_short_launch, attn_prep_multi_launch, gdn_conv_multi_launch,
+    gdn_delta_multi_launch, kv8_append_multi_hadamard_launch, kv8_append_multi_launch,
+    kv16_append_multi_launch,
 };
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_gemma::{AttnDecodeGemmaSplit, admit_gemma_heads};
@@ -974,7 +975,7 @@ impl CudaContext {
         stream: &DeviceStream,
         call: DecodeMultiCall<'_>,
     ) -> Result<(), EngError> {
-        self.attn_decode_q8_multi_inner(stream, call, None)
+        self.attn_decode_q8_multi_inner(stream, call, None, false)
     }
 
     /// The KV8 decode attention of each row of `call.rows` with the fused Hadamard form of
@@ -987,7 +988,20 @@ impl CudaContext {
         call: DecodeMultiCall<'_>,
         sign_seed: u64,
     ) -> Result<(), EngError> {
-        self.attn_decode_q8_multi_inner(stream, call, Some(sign_seed))
+        self.attn_decode_q8_multi_inner(stream, call, Some(sign_seed), false)
+    }
+
+    /// The KV8 decode attention of each row with the single-row decode's short rule on. A row
+    /// with a position word below 256 runs the short kernel. Every row takes the split plan of
+    /// its own position bucket. Each row's output is the bytes of
+    /// [`CudaContext::attn_decode_q8_with_q8`] on that row alone. This launch writes no q8 row.
+    /// A window or a ring keeps every row on the split kernels.
+    pub(crate) fn attn_decode_q8_multi_short(
+        &self,
+        stream: &DeviceStream,
+        call: DecodeMultiCall<'_>,
+    ) -> Result<(), EngError> {
+        self.attn_decode_q8_multi_inner(stream, call, None, true)
     }
 
     fn attn_decode_q8_multi_inner(
@@ -995,6 +1009,7 @@ impl CudaContext {
         stream: &DeviceStream,
         call: DecodeMultiCall<'_>,
         sign_seed: Option<u64>,
+        short_rows: bool,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let n = call.rows.len();
@@ -1022,6 +1037,7 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| match sign_seed {
             Some(seed) => attn_decode_q8_multi_hadamard_launch(raw_stream, raw, seed),
+            None if short_rows => attn_decode_q8_multi_short_launch(raw_stream, raw),
             None => attn_decode_q8_multi_launch(raw_stream, raw),
         })
     }

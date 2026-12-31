@@ -2670,7 +2670,10 @@ impl<'a> LoopStep<'a> {
         CompactedExpertStore::fence_step_vmm(&self.ctx, &self.stream, cow, exp, &self.state)
     }
 
-    fn short_direct_q8_eligible(&self) -> bool {
+    /// Whether this step's single-row decode runs the short direct Q8 kernel below 256 keys.
+    /// The switch is on and the carrier is plain Int8G32 with more than 16 splits. `head_dim`
+    /// is 128 or 256. The verify window and dormant recall are both off.
+    pub(super) fn short_direct_q8_eligible(&self) -> bool {
         if !self.short_direct_q8
             || !self.q8_kv
             || !self.kv_transform.is_none()
@@ -2713,15 +2716,7 @@ impl<'a> LoopStep<'a> {
             .copied()
             .flatten()
             .map_or(pos, |w| pos.min(w));
-        if effective_pos < 256 {
-            1.min(base_splits)
-        } else if effective_pos < 512 {
-            16.min(base_splits)
-        } else if effective_pos < 2048 {
-            32.min(base_splits)
-        } else {
-            base_splits
-        }
+        short_direct_q8_split_limit(effective_pos, base_splits)
     }
 
     pub(super) fn reset_section_marks(&self) {
@@ -4158,6 +4153,22 @@ mod kv_request_tests {
 /// Capability-scoped switch for single-pass short-context KV8 decode (`attn_q8_short_k`).
 /// Defaults on for discrete `sm_80+` CUDA. Set `0`, `false`, `off`, or `no` to roll back.
 pub(crate) const STEP_SHORT_Q8_DIRECT_VAR: &str = "FIFI_STEP_SHORT_Q8_DIRECT";
+
+/// The split limit of a decode at `effective_pos` under the short direct rule. Below 256 the
+/// limit is one split (the short kernel), then 16 below 512 and 32 below 2048. From 2048 the
+/// limit is the base limit. The many-rows entry applies the same rule to each row at run time.
+/// A pin test ties the two copies.
+pub(crate) fn short_direct_q8_split_limit(effective_pos: usize, base_splits: usize) -> usize {
+    if effective_pos < 256 {
+        1.min(base_splits)
+    } else if effective_pos < 512 {
+        16.min(base_splits)
+    } else if effective_pos < 2048 {
+        32.min(base_splits)
+    } else {
+        base_splits
+    }
+}
 
 fn resolve_short_direct_q8(
     raw: Option<&std::ffi::OsStr>,

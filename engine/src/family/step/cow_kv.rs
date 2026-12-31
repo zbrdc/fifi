@@ -3279,6 +3279,7 @@ mod cuda {
         ring: usize,
         n: usize,
         row_splits: usize,
+        short_rows: bool,
         scale: f32,
         dims: [usize; 4],
         bufs: [DeviceRange<'_>; 5],
@@ -3321,8 +3322,8 @@ mod cuda {
             )
         } else {
             hadamard::multi_row_attend(
-                ctx, stream, q8_kv, tx, slot, window, ring, n, row_splits, scale, dims, bufs, part,
-                kv_table,
+                ctx, stream, q8_kv, tx, slot, window, ring, n, row_splits, short_rows, scale, dims,
+                bufs, part, kv_table,
             )
         }
     }
@@ -8195,6 +8196,7 @@ mod tests {
                     0,
                     N_SEQ,
                     ROW_SPLITS,
+                    false,
                     scale,
                     [hq, hkv, hd, ld],
                     [

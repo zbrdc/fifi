@@ -173,6 +173,14 @@ int inference_cuda_attn_decode_q8_multi_hadamard_launch(
     const inference_cuda_attn_decode_q8_multi_args *args, uint64_t sign_seed, void *stream,
     int *out_stage);
 
+/* attn_decode_q8 for n rows of n sequences with the single-row decode's short rule on (plain
+ * Int8G32 only): a row whose position word is below 256 runs attn_q8_short_k for that row, and
+ * every row takes the split plan of its own position bucket (LoopStep::decode_row_splits). The
+ * f32 output of a row is the bytes of attn_decode_q8_with_q8 on that row alone; this entry
+ * writes no q8 row, and a window or a ring keeps every row on the split kernels. */
+int inference_cuda_attn_decode_q8_multi_short_launch(
+    const inference_cuda_attn_decode_q8_multi_args *args, void *stream, int *out_stage);
+
 /* attn_decode (the fp16 cache) for n rows of n sequences: row r sees the kv_len word of rows[r].step
  * keys of its own planes; rows[r].k_codes and rows[r].v_codes name the fp16 K and V planes
  * [cells][n_kv_head][head_dim] of attn_decode.h, 16-byte aligned as the single entry demands

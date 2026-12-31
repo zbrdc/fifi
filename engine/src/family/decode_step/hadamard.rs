@@ -478,7 +478,10 @@ pub(crate) const fn multi_row_attend_min_keys(q8_kv: bool) -> usize {
 /// Executes batched multi-sequence F16 or Q8 append + decode attention while armed. Non-native
 /// or non-fused carrier transforms and F16 transforms are refused fail-closed. A Hadamard carrier
 /// runs the fused single-row kernels per row: rotation, pre-scaled query, inverse and gate stay in
-/// the kernels. Each row is then the bytes of the single-row decode of that row.
+/// the kernels. With `short_rows`, a plain Q8 carrier applies the short direct rule per row.
+/// With a position word below 256 a row runs the short kernel. Above it, a row takes the split
+/// plan of its own position bucket. The f32 output of each row is then the bytes of the
+/// single-row decode of that row. The q8 row comes from the step's row quantizer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn multi_row_attend(
     ctx: &CudaContext,
@@ -490,12 +493,15 @@ pub(crate) fn multi_row_attend(
     ring: usize,
     n: usize,
     row_splits: usize,
+    short_rows: bool,
     scale: f32,
     [heads_q, heads_kv, head_dim, ld]: [usize; 4],
     [q, k_rows, v_rows, proj, attended]: [DeviceRange<'_>; 5],
     part_buf: &DeviceBuffer,
     kv_table: &KvRows<'_>,
 ) -> Result<(), EngError> {
+    // The short rule is the plain carrier's: the single-row entry refuses it for any transform.
+    let short_rows = short_rows && q8_kv && tx.is_none();
     if !q8_kv && !tx.is_none() {
         return Err(EngError::BadRequest(format!(
             "loop step batched window F16 cache does not support KV transform {}",
@@ -585,14 +591,22 @@ pub(crate) fn multi_row_attend(
                 message: format!("attn_decode_q8_multi_hadamard: {}", error.describe()),
             })
     } else if q8_kv {
-        ctx.attn_decode_q8_multi(stream, call)
-            .map_err(|error| EngError::Backend {
-                operation: "batched window",
-                message: format!("attn_decode_q8_multi: {}", error.describe()),
-            })?;
-        finish_attn_out(
-            ctx, stream, tx, slot, n, heads_q, head_dim, ld, attended, proj,
-        )
+        let decoded = if short_rows {
+            ctx.attn_decode_q8_multi_short(stream, call)
+                .map_err(|error| EngError::Backend {
+                    operation: "batched window",
+                    message: format!("attn_decode_q8_multi_short: {}", error.describe()),
+                })
+        } else {
+            ctx.attn_decode_q8_multi(stream, call)
+                .map_err(|error| EngError::Backend {
+                    operation: "batched window",
+                    message: format!("attn_decode_q8_multi: {}", error.describe()),
+                })
+        };
+        // A Hadamard carrier on Q8 rows is fused (the request above refuses any other), so
+        // this branch never owes the inverse and the gate of `finish_attn_out`.
+        decoded
     } else {
         ctx.attn_decode_multi(stream, call)
             .map_err(|error| EngError::Backend {

@@ -233,6 +233,15 @@ unsafe extern "C" {
     ) -> c_int;
     #[link_name = "inference_cuda_attn_decode_q8_multi_launch"]
     fn decode_raw(args: *const DecodeArgsRaw, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_attn_decode_q8_multi_short_launch"]
+    fn decode_short_raw(
+        args: *const DecodeArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[cfg(test)]
+    #[link_name = "inference_cuda_attn_decode_q8_row_split_limit"]
+    fn row_split_limit_raw(pos: c_int, max_splits: c_int) -> c_int;
     #[link_name = "inference_cuda_attn_decode_q8_multi_hadamard_launch"]
     fn decode_hadamard_raw(
         args: *const DecodeArgsRaw,
@@ -656,31 +665,52 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_multi_launch(
     stream: &RawStream,
     call: DecodeMultiRaw<'_>,
 ) -> Result<(), DeviceFailure> {
-    decode_multi_launch(stream, call, decode_raw, None)
+    decode_multi_launch(stream, call, Some(decode_raw), None)
 }
 
 /// The Hadamard form of the entry above. Each row's query is rotated and pre-scaled in registers.
-/// The combine applies the inverse and the gate. The result is the bytes of
-/// `attn_decode_q8_hadamard_launch` on that row alone.
+/// The combine applies the inverse and the gate. The f32 result is the bytes of
+/// `attn_decode_q8_hadamard_launch` on that row alone. This entry writes no q8 row: the step
+/// quantizes `out` with `quantize_q8_1_rows`, which the chain test pins to the in-kernel store.
 pub(in crate::kernels::cuda) fn attn_decode_q8_multi_hadamard_launch(
     stream: &RawStream,
     call: DecodeMultiRaw<'_>,
     sign_seed: u64,
 ) -> Result<(), DeviceFailure> {
-    decode_multi_launch(stream, call, decode_raw, Some(sign_seed))
+    decode_multi_launch(stream, call, None, Some(sign_seed))
+}
+
+/// The plain entry with the single-row decode's short rule on. A row below 256 keys runs the
+/// short kernel. Every row takes the split plan of its own position bucket. With the rule on,
+/// each row's f32 output is the bytes of `inference_cuda_attn_decode_q8_with_q8_launch` on that
+/// row alone. The q8 row comes from `quantize_q8_1_rows`. A launch with a window or a ring keeps
+/// every row on the split kernels: the short kernel is for plain linear slots.
+pub(in crate::kernels::cuda) fn attn_decode_q8_multi_short_launch(
+    stream: &RawStream,
+    call: DecodeMultiRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    decode_multi_launch(stream, call, Some(decode_short_raw), None)
+}
+
+/// HOST twin of the per-row split limit under the short rule. It ships in every build, so the
+/// pin test that ties the device rule to `LoopStep::decode_row_splits` runs in each test build.
+#[cfg(test)]
+pub(in crate::kernels::cuda) fn attn_decode_q8_row_split_limit(pos: i32, max_splits: i32) -> i32 {
+    // Safety: pure arithmetic inside.
+    unsafe { row_split_limit_raw(pos, max_splits) }
 }
 
 pub(in crate::kernels::cuda) fn attn_decode_multi_launch(
     stream: &RawStream,
     call: DecodeMultiRaw<'_>,
 ) -> Result<(), DeviceFailure> {
-    decode_multi_launch(stream, call, decode16_raw, None)
+    decode_multi_launch(stream, call, Some(decode16_raw), None)
 }
 
 fn decode_multi_launch(
     stream: &RawStream,
     call: DecodeMultiRaw<'_>,
-    entry: DecodeEntry,
+    entry: Option<DecodeEntry>,
     sign_seed: Option<u64>,
 ) -> Result<(), DeviceFailure> {
     let f = size_of::<f32>();
@@ -749,11 +779,13 @@ fn decode_multi_launch(
     // to 8, the rest to 4) with `out` and `part` apart from each other and from every read range;
     // the entry repeats the shape checks of the single-row entry; the plane and step addresses in
     // the table were proved by the safe layer; `args` and `stage` are live for the call. A seed is
-    // the Hadamard entry of the KV8 planes; the fp16 caller passes none.
+    // the Hadamard entry of the KV8 planes and comes with no plain entry; the fp16 caller passes
+    // the plain entry and no seed.
     let status = unsafe {
-        match sign_seed {
-            Some(seed) => decode_hadamard_raw(&args, seed, stream.as_ptr(), &mut stage),
-            None => entry(&args, stream.as_ptr(), &mut stage),
+        match (sign_seed, entry) {
+            (Some(seed), _) => decode_hadamard_raw(&args, seed, stream.as_ptr(), &mut stage),
+            (None, Some(entry)) => entry(&args, stream.as_ptr(), &mut stage),
+            (None, None) => return Err(invalid_argument()),
         }
     };
     checked(status, stage)
