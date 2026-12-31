@@ -4125,7 +4125,7 @@ mod cuda {
         for (state, guard, tok, pos) in parts {
             let sid = guard.map_or(0, DormantSessionGuard::session_id);
             if let Err(err) = d
-                .select_session(sid)
+                .select_session(sid, stream)
                 .and_then(|()| d.note_tokens(ctx, stream, state, pos, &[tok]))
                 .and_then(|()| d.ensure_hot_through_state(ctx, stream, state, pos + 1))
             {
@@ -4133,7 +4133,7 @@ mod cuda {
                 break;
             }
         }
-        let restore_res = d.select_session(prev_sid);
+        let restore_res = d.select_session(prev_sid, stream);
         if let Some(err) = recall_err {
             return Err(err);
         }
@@ -4155,14 +4155,14 @@ mod cuda {
         for (state, guard, pos) in parts {
             let sid = guard.map_or(0, DormantSessionGuard::session_id);
             if let Err(err) = d
-                .select_session(sid)
+                .select_session(sid, stream)
                 .and_then(|()| d.after_decode_step(ctx, stream, state, pos))
             {
                 step_err = Some(err);
                 break;
             }
         }
-        let restore_res = d.select_session(prev_sid);
+        let restore_res = d.select_session(prev_sid, stream);
         if let Some(err) = step_err {
             return Err(err);
         }

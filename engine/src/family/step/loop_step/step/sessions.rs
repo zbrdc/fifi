@@ -765,17 +765,23 @@ impl LoopStep<'_> {
     /// That staging is executor-wide, and the outgoing session's transfers and kernels still read
     /// the outgoing state.
     pub(crate) fn swap_part(&mut self, part: &mut LoopPart) {
+        // The switch settles once, inside `select_session`, while the outgoing state is still
+        // installed. It runs ahead of every swap below, so a latched fault or a failed settle
+        // leaves the previous part and session installed rather than swapped onto unsettled work.
+        if self.check_dormant_latch().is_err() {
+            return;
+        }
         if let Some(d) = &self.dormant {
-            // This function swaps the buffers first and selects the incoming session last, so the
-            // settle has to happen here, while the outgoing state is still installed.
-            let res = d.settle_for_session_switch(&self.stream);
+            let sid = part
+                .dormant_session
+                .as_ref()
+                .map_or(0, DormantSessionGuard::session_id);
+            let res = d.select_session(sid, &self.stream);
             debug_assert!(
                 res.is_ok(),
-                "swap_part settle_for_session_switch failed: {res:?}"
+                "swap_part select_session({sid}) failed: {res:?}"
             );
             if res.is_err() {
-                // A failed settle latches the device backend, so the switch is abandoned with the
-                // previous part and session still installed rather than swapped onto unsettled work.
                 return;
             }
         }
@@ -819,16 +825,15 @@ impl LoopStep<'_> {
             &mut self.state_backing_generation,
             &mut part.state_backing_generation,
         );
-        if let Some(d) = &self.dormant {
-            let sid = self
-                .active_dormant_session
-                .as_ref()
-                .map_or(0, DormantSessionGuard::session_id);
-            let res = d.select_session(sid);
-            debug_assert!(
-                res.is_ok(),
-                "swap_part select_session({sid}) failed: {res:?}"
-            );
+    }
+
+    /// Returns the dormant executor's latched fault. A step without a dormant executor returns
+    /// `Ok(())`. The request entry calls it before a step, so a switch whose settle failed never
+    /// produces device work.
+    pub(crate) fn check_dormant_latch(&self) -> Result<(), EngError> {
+        match &self.dormant {
+            Some(d) => d.check_latched(),
+            None => Ok(()),
         }
     }
 
@@ -872,9 +877,9 @@ impl LoopStep<'_> {
                 .dormant_session
                 .as_ref()
                 .map_or(0, DormantSessionGuard::session_id);
-            d.select_session(part_sid)?;
+            d.select_session(part_sid, &self.stream)?;
             let res = d.ensure_hot_through_state(&self.ctx, &self.stream, &part.state, part.fed);
-            let restore_res = d.select_session(prev_sid);
+            let restore_res = d.select_session(prev_sid, &self.stream);
             res?;
             restore_res?;
         }
@@ -944,9 +949,9 @@ impl LoopStep<'_> {
                 .dormant_session
                 .as_ref()
                 .map_or(0, DormantSessionGuard::session_id);
-            d.select_session(part_sid)?;
+            d.select_session(part_sid, &self.stream)?;
             let res = d.ensure_hot_through_state(&self.ctx, &self.stream, &part.state, part.fed);
-            let restore_res = d.select_session(prev_sid);
+            let restore_res = d.select_session(prev_sid, &self.stream);
             res?;
             restore_res?;
         }

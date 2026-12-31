@@ -996,6 +996,10 @@ struct BoundedHotExec {
     stage_copy_done: [DeviceEvent; 2],
     stage_append_done: DeviceEvent,
     stage_compute_done: [DeviceEvent; 2],
+    /// Recorded on the main stream at every session switch. The staging copy stream waits on it
+    /// before any later staging, so the incoming session's staging is ordered behind the outgoing
+    /// session's main-stream work.
+    session_switch_done: DeviceEvent,
     stage_in_use: Cell<[bool; 2]>,
     cold_ping_pong: RefCell<PinnedPingPong>,
     host_attn: Option<RefCell<HostColdAttnState>>,
@@ -1122,6 +1126,11 @@ pub(crate) struct StepDormantExecutor {
     explicit_token_range: Cell<(usize, usize)>,
     pending_running_reset: Cell<bool>,
     force_adaptive_next: Cell<bool>,
+    /// First fault a settle recorded. It is never cleared: a switch that abandoned its settle
+    /// must not be followed by a step.
+    fatal: RefCell<Option<EngError>>,
+    #[cfg(test)]
+    fail_next_drain: Cell<bool>,
     #[cfg(test)]
     last_sparse_prefill_selected: RefCell<Vec<usize>>,
     #[cfg(test)]
@@ -1879,6 +1888,7 @@ fn build_bounded_hot_exec(
     let stage_copy_done = [ctx.event()?, ctx.event()?];
     let stage_append_done = ctx.event()?;
     let stage_compute_done = [ctx.event()?, ctx.event()?];
+    let session_switch_done = ctx.event()?;
     let cold_slot_bytes = page_cells
         .checked_mul(stages[0].layout().token_bytes())
         .ok_or_else(|| bad_request("cold ping-pong byte size overflow"))?
@@ -1958,6 +1968,7 @@ fn build_bounded_hot_exec(
             stage_copy_done,
             stage_append_done,
             stage_compute_done,
+            session_switch_done,
             stage_in_use: Cell::new([false, false]),
             cold_ping_pong: RefCell::new(cold_ping_pong),
             host_attn,
@@ -2407,6 +2418,9 @@ impl StepDormantExecutor {
             explicit_token_range: Cell::new((0, 0)),
             pending_running_reset: Cell::new(false),
             force_adaptive_next: Cell::new(true),
+            fatal: RefCell::new(None),
+            #[cfg(test)]
+            fail_next_drain: Cell::new(false),
             #[cfg(test)]
             last_sparse_prefill_selected: RefCell::new(Vec::new()),
             #[cfg(test)]
@@ -2676,6 +2690,7 @@ impl StepDormantExecutor {
         let stage_copy_done = [ctx.event()?, ctx.event()?];
         let stage_append_done = ctx.event()?;
         let stage_compute_done = [ctx.event()?, ctx.event()?];
+        let session_switch_done = ctx.event()?;
         let paged_shape = AttnQ8Shape {
             m: 1,
             n_head: heads_q,
@@ -2725,6 +2740,7 @@ impl StepDormantExecutor {
             stage_copy_done,
             stage_append_done,
             stage_compute_done,
+            session_switch_done,
             stage_in_use: Cell::new([false, false]),
             cold_ping_pong: RefCell::new(cold_ping_pong),
             host_attn: None,
@@ -2735,25 +2751,6 @@ impl StepDormantExecutor {
         Ok(exec)
     }
 
-    /// Quiesces the executor-wide bounded staging.
-    ///
-    /// It drains the cold ping-pong transfers and the host cold-attention buffers. It waits for
-    /// the stage copy stream. It then marks both stage slots free. The staging buffers and paged
-    /// scratches hold no session content, so nothing is reset here. A session switch only has to
-    /// prove one thing. No transfer or kernel of the outgoing session may still use the staging.
-    fn settle_bounded_staging(&self) -> Result<(), EngError> {
-        let Some(bounded) = &self.bounded else {
-            return Ok(());
-        };
-        bounded.cold_ping_pong.borrow_mut().drain_pending()?;
-        bounded.stage_copy_stream.synchronize()?;
-        if let Some(ha) = &bounded.host_attn {
-            ha.borrow_mut().drain_pending()?;
-        }
-        bounded.stage_in_use.set([false, false]);
-        Ok(())
-    }
-
     /// Settles the executor-wide staging for a session switch and re-records every stage event on
     /// `stream`. A later wait then orders behind the outgoing session's queued work. An event
     /// whose last record was never made, or was made inside a capture, stops being an error to
@@ -2761,11 +2758,43 @@ impl StepDormantExecutor {
     ///
     /// The caller runs this while the outgoing session's state is still installed. A swapped-in
     /// state may not be the one those kernels read.
+    ///
+    /// The first fault is latched: a later step reads it back through [`Self::check_latched`]
+    /// instead of stepping onto staging whose settle failed.
     pub(crate) fn settle_for_session_switch(&self, stream: &DeviceStream) -> Result<(), EngError> {
-        self.settle_bounded_staging()?;
+        let res = self.settle_staging_behind_switch_fence(stream);
+        if let Err(err) = res {
+            let mut fatal = self.fatal.borrow_mut();
+            if fatal.is_none() {
+                *fatal = Some(err.clone());
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Fences the switch, then quiesces the executor-wide staging behind that fence.
+    ///
+    /// The main stream records the fence and the staging copy stream waits on it. The incoming
+    /// session's staging is then ordered behind the outgoing session's main-stream work. The
+    /// drains, the stage slots and the re-recorded stage events all follow the fence. The staging
+    /// buffers and paged scratches hold no session content, so nothing is reset here.
+    fn settle_staging_behind_switch_fence(&self, stream: &DeviceStream) -> Result<(), EngError> {
         let Some(bounded) = &self.bounded else {
             return Ok(());
         };
+        stream.record(&bounded.session_switch_done)?;
+        bounded.stage_copy_stream.wait(&bounded.session_switch_done)?;
+        #[cfg(test)]
+        if self.fail_next_drain.replace(false) {
+            return Err(bad_request("dormant settle drain failed (test fault hook)"));
+        }
+        bounded.cold_ping_pong.borrow_mut().drain_pending()?;
+        if let Some(ha) = &bounded.host_attn {
+            ha.borrow_mut().drain_pending()?;
+        }
+        bounded.stage_copy_stream.synchronize()?;
+        bounded.stage_in_use.set([false, false]);
         for ev in &bounded.stage_copy_done {
             stream.record(ev)?;
         }
@@ -2774,6 +2803,25 @@ impl StepDormantExecutor {
         }
         stream.record(&bounded.stage_append_done)?;
         Ok(())
+    }
+
+    /// Returns the first fault this executor latched. An executor that latched none returns
+    /// `Ok(())`.
+    ///
+    /// Every step entry point calls this before any device work, so a failed settle is never
+    /// followed by a step.
+    pub(crate) fn check_latched(&self) -> Result<(), EngError> {
+        match self.fatal.borrow().as_ref() {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Arms the settle's first drain to fail once. Test-only fault hook: the drain type offers no
+    /// cheaper fault than an error return, so the hook short-circuits the drain call itself.
+    #[cfg(test)]
+    pub(crate) fn test_arm_fail_next_drain(&self) {
+        self.fail_next_drain.set(true);
     }
 
     fn invalidate_all_reuse(&self) {
@@ -2800,6 +2848,9 @@ impl StepDormantExecutor {
     }
 
     pub(crate) fn can_capture_graph(&self, pos: usize) -> bool {
+        if self.fatal.borrow().is_some() {
+            return false;
+        }
         if let Some(bounded) = &self.bounded {
             // Preserve the GPU-resident CUDA Graph fast path whenever all positions fit linearly
             // inside the bounded hot pool (`0` cold blocks); stop one token before `hot_pool_rows`
@@ -3008,6 +3059,7 @@ impl StepDormantExecutor {
     }
 
     pub(crate) fn new_session_guard(self: &Rc<Self>) -> Result<DormantSessionGuard, EngError> {
+        self.check_latched()?;
         let sid = self.next_session_id.get();
         self.next_session_id.set(
             sid.checked_add(1)
@@ -3205,18 +3257,22 @@ impl StepDormantExecutor {
         Ok(())
     }
 
-    pub(crate) fn select_session(&self, session_id: u64) -> Result<(), EngError> {
+    pub(crate) fn select_session(
+        &self,
+        session_id: u64,
+        stream: &DeviceStream,
+    ) -> Result<(), EngError> {
+        self.check_latched()?;
         let prev_sid = self.active_session_id.get();
         if session_id == prev_sid {
             return Ok(());
         }
         // The staging is executor-wide, so the outgoing session's transfers and kernels have to be
         // settled before any stage switches. This runs ahead of every mutation of this function,
-        // so a failed settle leaves the previous session installed. The stage events are
-        // re-recorded by `settle_for_session_switch` when the caller has a stream to fence on;
-        // every wait left after this point either follows a record of its own flow or is guarded
-        // by `stage_in_use`, which the settle clears.
-        self.settle_bounded_staging()?;
+        // so a failed settle leaves the previous session installed. The settle fences `stream`
+        // and re-records the stage events on it, so every wait left after this point either
+        // follows a record of its own flow or is ordered behind the switch fence.
+        self.settle_for_session_switch(stream)?;
         #[cfg(unix)]
         self.drain_layer_ahead_prefetch()?;
         let mut next_exec = self
@@ -3637,6 +3693,7 @@ impl StepDormantExecutor {
         state: &State,
         visible_keys: usize,
     ) -> Result<(), EngError> {
+        self.check_latched()?;
         if self.cow_backed {
             return Ok(());
         }
@@ -4535,6 +4592,7 @@ impl StepDormantExecutor {
         part: &DeviceBuffer,
         attended: DeviceRange<'_>,
     ) -> Result<(), EngError> {
+        self.check_latched()?;
         self.run_waves_prefill(
             io,
             dims,
@@ -5739,6 +5797,7 @@ impl StepDormantExecutor {
         query: DeviceRange<'_>,
         attended: DeviceRange<'_>,
     ) -> Result<bool, EngError> {
+        self.check_latched()?;
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let bt = self.config.block_tokens;
         let visible_keys = p0 + 1;
