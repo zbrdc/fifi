@@ -389,7 +389,21 @@ fn load_raon1_parts(
     } else {
         (max_context, context_limit)
     };
-    let ceiling = crate::family::engine_announce::plan_context(
+    // The budgeted store charges its staging reserve against what stays free after the step
+    // floor. A ceiling that leaves exactly the routed bytes compacts the store by that reserve,
+    // and a compacted store without the mailbox loses CUDA-graph replay. The ceiling therefore
+    // reserves the store's overhead first when the card has room for it, which leaves room for
+    // every expert. A card without room plans the compacting ceiling, where the store sheds slots
+    // to fund the step. The overhead is the staging reserve plus one KV block of 256 rows, a
+    // cushion for the dense loader's alignment drift.
+    let store_overhead = if evict_cfg.enabled {
+        evict_cfg
+            .staging_reserve_bytes
+            .saturating_add(256_u64.saturating_mul(kv_per_position))
+    } else {
+        0
+    };
+    let ceiling = crate::family::engine_announce::plan_context_with_reserve(
         "raon1",
         crate::family::engine_announce::ContextBudget {
             free,
@@ -400,50 +414,85 @@ fn load_raon1_parts(
             floor: MIN_CONTEXT,
             align: 256,
         },
+        store_overhead,
     )?;
     announce(ceiling);
-    let reserve = Reserve {
-        kv_cache: ceiling as u64 * kv_per_position,
-        work: work_base + routed_bytes,
-        headroom: DEVICE.raon_headroom,
-    };
     let t_weights = std::time::Instant::now();
-    let loader = BorrowedLoader::new(&ctx)?;
-    let weights = loader.load_sliced_dense(
-        model.weights(),
-        &load_names,
-        &dense_refs,
-        &[],
-        LoadOptions {
-            reserve,
-            drop_page_cache: None,
-            layout: WeightLayout::Native,
-        },
-        &[],
-        host_expert_bytes,
-    )?;
-    crate::family::mem::alloc_sampler::sample("raon1_weights");
-    let expert_store = if evict_cfg.enabled {
+    let (weights, expert_store) = if evict_cfg.enabled {
+        // The budgeted startup loads the non-routed weights itself and sizes the store against
+        // what stays free for the step. The dense load therefore reserves the step floor alone;
+        // the routed experts are the store's, and it plans its own slots.
+        let step_reserve = Reserve {
+            kv_cache: ceiling as u64 * kv_per_position,
+            work: work_base,
+            headroom: DEVICE.raon_headroom,
+        };
+        let step_floor_bytes = step_reserve
+            .kv_cache
+            .saturating_add(step_reserve.work)
+            .saturating_add(step_reserve.headroom);
         let situ_join = ffn::Join::Situ {
             beta: hy.situ_beta,
             linear_beta: hy.situ_linear_beta,
         };
-        let store = CompactedExpertStore::from_gguf_with_join(
-            &ctx,
-            model.weights_arc(),
-            Some(path),
-            &layers,
-            spec_moe_dims(spec),
-            situ_join,
-            CHUNK,
-            kv_per_position,
-            evict_cfg,
-        )?;
+        let (weights, store) =
+            crate::family::step::expert_store::open_evict_store_without_routed_budgeted(
+                &ctx,
+                &model.weights_arc(),
+                Some(path),
+                &layers,
+                spec_moe_dims(spec),
+                situ_join,
+                CHUNK,
+                kv_per_position,
+                evict_cfg,
+                step_floor_bytes,
+                |load_ctx: &Rc<CudaContext>| {
+                    let weights = BorrowedLoader::new(load_ctx)?.load_sliced_dense(
+                        model.weights(),
+                        &load_names,
+                        &dense_refs,
+                        &[],
+                        LoadOptions {
+                            reserve: step_reserve,
+                            drop_page_cache: None,
+                            layout: WeightLayout::Native,
+                        },
+                        &[],
+                        host_expert_bytes,
+                    )?;
+                    crate::family::mem::alloc_sampler::sample("raon1_weights");
+                    Ok(weights)
+                },
+                // Raon-1's planner (`plan_device_kv_tier_for_store`) measures free VRAM with no
+                // planning probe alive, so no probe footprint adds to the step floor.
+                |_weights: &CudaWeights| Ok(0),
+            )?;
         crate::family::mem::alloc_sampler::sample("raon1_expert_store");
         evict_cfg.log_armed("raon1", store.routed_layer_count());
-        Some(store)
+        (weights, Some(store))
     } else {
-        None
+        let reserve = Reserve {
+            kv_cache: ceiling as u64 * kv_per_position,
+            work: work_base + routed_bytes,
+            headroom: DEVICE.raon_headroom,
+        };
+        let loader = BorrowedLoader::new(&ctx)?;
+        let weights = loader.load_sliced_dense(
+            model.weights(),
+            &load_names,
+            &dense_refs,
+            &[],
+            LoadOptions {
+                reserve,
+                drop_page_cache: None,
+                layout: WeightLayout::Native,
+            },
+            &[],
+            host_expert_bytes,
+        )?;
+        crate::family::mem::alloc_sampler::sample("raon1_weights");
+        (weights, None)
     };
     let weights_upload_ms = t_weights.elapsed().as_secs_f64() * 1e3;
     let t_mla = std::time::Instant::now();

@@ -2490,7 +2490,7 @@ pub(crate) fn retain_active_vmm_ledger(
 
 /// Loads every tensor of `model_layers` that is not a routed expert stack, plus the output head.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-fn load_non_routed_weights(
+pub(crate) fn load_non_routed_weights(
     ctx: &std::rc::Rc<CudaContext>,
     gguf: &Arc<GgufWeights>,
     model_layers: &[Layer],
@@ -2548,35 +2548,12 @@ fn budgeted_startup_budget(
     (keep_free, free_after_dense.saturating_sub(step_reserve))
 }
 
-/// Loads non-routed weights to CUDA alongside a [`CompactedExpertStore`] that owns every routed
-/// expert stack across `model_layers`. It sizes the store's initial resident slots from the
-/// device budget left after those weights load.
-///
-/// The default constructor resolves `initial_slots: None` to `dims.experts` resident slots per
-/// layer. That cannot run with routed experts that exceed free VRAM. The planned slots keep the
-/// hot bank inside the budget and stream the cold experts from the checkpoint mapping.
-///
-/// The store reads the raw stage pool switch from the environment, like the default constructor.
-/// The switch's qualified default therefore applies, and an explicit off stays off.
-/// The direct-compacted startup instead forces the pool on for never-uploaded stacks.
-/// The compacted overlap, the pinned host cache and the eviction mailbox are off.
-/// VMM is off while the plan compacts the routed experts.
-/// A full-fit plan keeps the environment value.
-///
-/// The budget keeps the step floor, the planning probe's device footprint and the staging
-/// reserve free. The store allocates its staging itself, so acceptance tests the step floor plus
-/// the probe footprint. Both must still be free after the store opens.
-///
-/// The step planner measures free VRAM while its planning probe is alive, so its device budget is
-/// the raw free minus that probe's footprint. `measure_probe_footprint` opens and drops that probe
-/// once, after the non-routed weights load, and returns the device bytes the probe held. Without
-/// those bytes the planner refuses a store that left exactly the step floor free.
-///
-/// A checkpoint whose experts fit free VRAM but not this budget compacts here. The default
-/// constructor would have loaded it fully. That is intended, because the step reserve wins.
+/// [`open_evict_store_without_routed_budgeted`] for the shared loader and the Swiglu join.
+/// Such a family loads its non-routed weights through [`load_non_routed_weights`]. The Qwen,
+/// Flint and MiniCPM5 card loads open their stores here.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn open_evict_store_without_routed_budgeted<F>(
+pub(crate) fn open_evict_store_without_routed_budgeted_swiglu<F>(
     ctx: &std::rc::Rc<CudaContext>,
     gguf: &Arc<GgufWeights>,
     gguf_path: Option<&Path>,
@@ -2598,7 +2575,84 @@ pub(crate) fn open_evict_store_without_routed_budgeted<F>(
 where
     F: FnOnce(&crate::family::project::cuda::CudaWeights) -> Result<u64, EngError>,
 {
-    let loaded = load_non_routed_weights(ctx, gguf, model_layers, head_dim)?;
+    open_evict_store_without_routed_budgeted(
+        ctx,
+        gguf,
+        gguf_path,
+        model_layers,
+        dims,
+        ffn::Join::Swiglu,
+        piece_rows,
+        kv_bytes_per_cell,
+        evict_cfg,
+        step_floor_reserve_bytes,
+        |load_ctx| load_non_routed_weights(load_ctx, gguf, model_layers, head_dim),
+        measure_probe_footprint,
+    )
+}
+
+/// Loads non-routed weights to CUDA with `load_non_routed` alongside a [`CompactedExpertStore`]
+/// that owns every routed expert stack across `model_layers`. It sizes the store's initial
+/// resident slots from the device budget left after those weights load.
+///
+/// `load_non_routed` lets a family keep its own non-routed load. The shared loader
+/// ([`load_non_routed_weights`]) reads the recipe's tensor list. A family that uploads part of
+/// its weights itself passes its own loader. `join` is the routed-expert gate/up activation the
+/// store's stacks use. A family on the shared loader and Swiglu opens through
+/// [`open_evict_store_without_routed_budgeted_swiglu`].
+///
+/// The default constructor resolves `initial_slots: None` to `dims.experts` resident slots per
+/// layer. That cannot run with routed experts that exceed free VRAM. The planned slots keep the
+/// hot bank inside the budget and stream the cold experts from the checkpoint mapping.
+///
+/// The store reads the raw stage pool switch from the environment, like the default constructor.
+/// The switch's qualified default therefore applies, and an explicit off stays off.
+/// The direct-compacted startup instead forces the pool on for never-uploaded stacks.
+/// The compacted overlap, the pinned host cache and the eviction mailbox are off.
+/// VMM is off while the plan compacts the routed experts.
+/// A full-fit plan keeps the environment value.
+///
+/// The budget keeps the step floor, the planning probe's device footprint and the staging
+/// reserve free. The store allocates its staging itself, so acceptance tests the step floor plus
+/// the probe footprint. Both must still be free after the store opens.
+///
+/// The step planner measures free VRAM while its planning probe is alive, so its device budget is
+/// the raw free minus that probe's footprint. `measure_probe_footprint` opens and drops that probe
+/// once, after the non-routed weights load, and returns the device bytes the probe held. Without
+/// those bytes the planner refuses a store that left exactly the step floor free. A planner that
+/// measures free VRAM with nothing else alive passes a closure that returns zero.
+///
+/// A checkpoint whose experts fit free VRAM but not this budget compacts here. The default
+/// constructor would have loaded it fully. That is intended, because the step reserve wins.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_evict_store_without_routed_budgeted<L, F>(
+    ctx: &std::rc::Rc<CudaContext>,
+    gguf: &Arc<GgufWeights>,
+    gguf_path: Option<&Path>,
+    model_layers: &[Layer],
+    dims: moe::Dims,
+    join: ffn::Join,
+    piece_rows: usize,
+    kv_bytes_per_cell: u64,
+    evict_cfg: MoeEvictConfig,
+    step_floor_reserve_bytes: u64,
+    load_non_routed: L,
+    measure_probe_footprint: F,
+) -> Result<
+    (
+        crate::family::project::cuda::CudaWeights,
+        CompactedExpertStore,
+    ),
+    EngError,
+>
+where
+    L: FnOnce(
+        &std::rc::Rc<CudaContext>,
+    ) -> Result<crate::family::project::cuda::CudaWeights, EngError>,
+    F: FnOnce(&crate::family::project::cuda::CudaWeights) -> Result<u64, EngError>,
+{
+    let loaded = load_non_routed(ctx)?;
     let (layer_expert_bytes, routed_total_bytes, _has_non_spillable) =
         routed_layer_expert_bytes(gguf, model_layers, dims)?;
     let free_after = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
@@ -2642,7 +2696,7 @@ where
             gguf_path,
             model_layers,
             dims,
-            ffn::Join::Swiglu,
+            join,
             piece_rows,
             kv_bytes_per_cell,
             evict_cfg,
@@ -3062,7 +3116,8 @@ impl CompactedExpertStore {
     /// background threads until an eviction actually commits.
     ///
     /// Startup sizes the store itself, so only the device tests open it through this constructor.
-    /// [`Self::from_gguf_with_join`] is the one production constructor that does not budget itself.
+    /// Like [`Self::from_gguf_with_join`], it joins gate and up with Swiglu and reserves no step
+    /// floor.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_gguf(
@@ -3089,10 +3144,12 @@ impl CompactedExpertStore {
     }
 
     /// Uploads the routed expert stacks, configuring the routed-expert gate/up activation join
-    /// (e.g. [`ffn::Join::Situ`] for Raon-1) so CPU mailbox cold misses match GPU execution.
+    /// so CPU mailbox cold misses match GPU execution.
     ///
-    /// It reserves no step floor and uploads every expert. Its last production caller, Raon-1,
-    /// can therefore still leave the step planner too little free memory (TODO(#641)).
+    /// It reserves no step floor and uploads every expert, so only the device tests open it.
+    /// The budgeted card loads open their store through [`open_evict_store_without_routed_budgeted`]
+    /// or through [`open_evict_store_without_routed_budgeted_swiglu`]. Raon-1 uses the first.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_gguf_with_join(
         ctx: &CudaContext,

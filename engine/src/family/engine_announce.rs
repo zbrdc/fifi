@@ -142,6 +142,26 @@ pub(crate) fn plan_context(family: &str, budget: ContextBudget) -> Result<usize,
     Ok(cells)
 }
 
+/// Computes the context with [`plan_context`] for a budget whose fixed part may carry an extra
+/// `reserve`. The reserve is tried first, so a card with room for it keeps the larger reserve. A
+/// card that cannot fund the requested or the minimum context with it plans without it. An error
+/// that does not depend on the fixed part fails both attempts and surfaces from the second.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn plan_context_with_reserve(
+    family: &str,
+    budget: ContextBudget,
+    reserve: u64,
+) -> Result<usize, EngError> {
+    if reserve == 0 {
+        return plan_context(family, budget);
+    }
+    match budget.fixed.checked_add(reserve) {
+        Some(fixed) => plan_context(family, ContextBudget { fixed, ..budget })
+            .or_else(|_| plan_context(family, budget)),
+        None => plan_context(family, budget),
+    }
+}
+
 /// Validates an optional explicit context limit against `1..=cap`. Returns `cap` for an
 /// unset limit.
 pub(crate) fn bounded_context(
@@ -1099,6 +1119,48 @@ mod tests {
         assert!(matches!(receiver.try_recv(), Ok(Err(_))));
         assert!(receiver.try_recv().is_err());
         announce_failure::<u32, ()>(&failed, None);
+    }
+
+    #[test]
+    fn plan_context_with_reserve_tries_the_reserve_first() {
+        let base = ContextBudget {
+            free: 10_000,
+            fixed: 2_000,
+            per_position: 10,
+            trained: 1_024,
+            requested: None,
+            floor: 256,
+            align: 256,
+        };
+        // Room for the reserve: (8000 - 1000) / 10 = 700 positions, aligned down to 512.
+        assert_eq!(plan_context_with_reserve("test", base, 1_000).unwrap(), 512);
+        // No reserve plans the plain ceiling.
+        assert_eq!(plan_context_with_reserve("test", base, 0).unwrap(), 768);
+        // A reserve that leaves exactly the floor is kept: (8000 - 5440) / 10 = 256 positions.
+        assert_eq!(plan_context_with_reserve("test", base, 5_440).unwrap(), 256);
+        // One byte more of reserve cannot fund the floor, so the plain ceiling is planned.
+        assert_eq!(plan_context_with_reserve("test", base, 5_441).unwrap(), 768);
+        // An explicit request is served the same way: 768 positions fit without the reserve only.
+        let wanted = ContextBudget {
+            requested: Some(768),
+            ..base
+        };
+        assert_eq!(
+            plan_context_with_reserve("test", wanted, 5_441).unwrap(),
+            768
+        );
+        // An error that does not depend on the fixed part surfaces from the second attempt.
+        let above = ContextBudget {
+            requested: Some(2_048),
+            ..base
+        };
+        assert!(plan_context_with_reserve("test", above, 1_000).is_err());
+        // A reserve that overflows the fixed part is not tried.
+        let huge = ContextBudget {
+            fixed: u64::MAX,
+            ..base
+        };
+        assert!(plan_context_with_reserve("test", huge, 1).is_err());
     }
 
     #[test]

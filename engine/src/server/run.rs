@@ -1513,7 +1513,7 @@ fn start_flint(
                             gated_shared: false,
                         };
                         let (loaded, store) =
-                            crate::family::step::expert_store::open_evict_store_without_routed_budgeted(
+                            crate::family::step::expert_store::open_evict_store_without_routed_budgeted_swiglu(
                                 ctx,
                                 gguf,
                                 Some(path),
