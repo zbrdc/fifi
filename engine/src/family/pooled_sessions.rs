@@ -3888,8 +3888,23 @@ impl<E: PartHost> PooledSessions<E> {
         let back = self
             .step
             .swap_part_checked(&mut self.warm_idle[warm_idx].part);
-        // The work's own fault wins; a refused swap back is reported when the work succeeded.
-        res.and(back)
+        match back {
+            Ok(()) => res,
+            Err(err) => {
+                // The executor refused to put the part that was under the step back. The step
+                // keeps the entry's part and the entry holds the part that was under the step:
+                // the pair is crossed, and a stage-switch refusal does not latch, so the pool
+                // could go on running in that state. The crossed entry is therefore not put
+                // back: it leaves `warm_idle` with its lease and credit, and its part becomes
+                // the pool's idle part. The work's own fault still wins.
+                let crossed = self.warm_idle.remove(warm_idx);
+                if self.idle.is_none() {
+                    self.idle = Some(crossed.part);
+                }
+                self.sync_allocated_cells();
+                res.and(Err(err))
+            }
+        }
     }
 
     fn materialize_owner_anywhere(&mut self, owner_part_id: u64) -> Result<()> {
@@ -4062,10 +4077,14 @@ impl<E: PartHost> PooledSessions<E> {
             }
         })();
         if let Err(err) = self.step.swap_part_checked(&mut entry.part) {
-            // The executor refused to put the resident part back. Nothing is dropped: the entry
-            // stays in `warm_idle` and the caller sees the fault.
-            let insert_at = idx.min(self.warm_idle.len());
-            self.warm_idle.insert(insert_at, entry);
+            // The executor refused to put the part that was under the step back. The step keeps
+            // the entry's part and the entry holds the part that was under the step: the pair is
+            // crossed, and a stage-switch refusal does not latch, so the pool could go on
+            // running in that state. The crossed entry is therefore not put back: it leaves
+            // `warm_idle` with its lease and credit, and its part becomes the pool's idle part.
+            if self.idle.is_none() {
+                self.idle = Some(entry.part);
+            }
             self.sync_allocated_cells();
             return Err(err);
         }
