@@ -1001,6 +1001,10 @@ struct BoundedHotExec {
     /// session's main-stream work.
     session_switch_done: DeviceEvent,
     stage_in_use: Cell<[bool; 2]>,
+    /// Test-only: how many session-switch fences the staging copy stream waited on. The wait is
+    /// a cross-stream ordering, so no host-visible state reports it without this counter.
+    #[cfg(test)]
+    switch_fence_waits: Cell<u64>,
     cold_ping_pong: RefCell<PinnedPingPong>,
     host_attn: Option<RefCell<HostColdAttnState>>,
     paged_scratches: RefCell<Vec<PagedQ8Scratch>>,
@@ -1131,6 +1135,8 @@ pub(crate) struct StepDormantExecutor {
     fatal: RefCell<Option<EngError>>,
     #[cfg(test)]
     fail_next_drain: Cell<bool>,
+    #[cfg(test)]
+    fail_next_drain_reason: Cell<&'static str>,
     #[cfg(test)]
     last_sparse_prefill_selected: RefCell<Vec<usize>>,
     #[cfg(test)]
@@ -1970,6 +1976,8 @@ fn build_bounded_hot_exec(
             stage_compute_done,
             session_switch_done,
             stage_in_use: Cell::new([false, false]),
+            #[cfg(test)]
+            switch_fence_waits: Cell::new(0),
             cold_ping_pong: RefCell::new(cold_ping_pong),
             host_attn,
             paged_scratches: RefCell::new(paged_scratches),
@@ -2422,6 +2430,8 @@ impl StepDormantExecutor {
             #[cfg(test)]
             fail_next_drain: Cell::new(false),
             #[cfg(test)]
+            fail_next_drain_reason: Cell::new(""),
+            #[cfg(test)]
             last_sparse_prefill_selected: RefCell::new(Vec::new()),
             #[cfg(test)]
             prefill_timing_armed: Cell::new(false),
@@ -2742,6 +2752,8 @@ impl StepDormantExecutor {
             stage_compute_done,
             session_switch_done,
             stage_in_use: Cell::new([false, false]),
+            #[cfg(test)]
+            switch_fence_waits: Cell::new(0),
             cold_ping_pong: RefCell::new(cold_ping_pong),
             host_attn: None,
             paged_scratches: RefCell::new(paged_scratches),
@@ -2786,8 +2798,15 @@ impl StepDormantExecutor {
         stream.record(&bounded.session_switch_done)?;
         bounded.stage_copy_stream.wait(&bounded.session_switch_done)?;
         #[cfg(test)]
+        bounded
+            .switch_fence_waits
+            .set(bounded.switch_fence_waits.get() + 1);
+        #[cfg(test)]
         if self.fail_next_drain.replace(false) {
-            return Err(bad_request("dormant settle drain failed (test fault hook)"));
+            return Err(bad_request(format!(
+                "dormant settle drain failed (test fault hook): {}",
+                self.fail_next_drain_reason.get()
+            )));
         }
         bounded.cold_ping_pong.borrow_mut().drain_pending()?;
         if let Some(ha) = &bounded.host_attn {
@@ -2820,8 +2839,17 @@ impl StepDormantExecutor {
     /// Arms the settle's first drain to fail once. Test-only fault hook: the drain type offers no
     /// cheaper fault than an error return, so the hook short-circuits the drain call itself.
     #[cfg(test)]
-    pub(crate) fn test_arm_fail_next_drain(&self) {
+    pub(crate) fn test_arm_fail_next_drain(&self, reason: &'static str) {
         self.fail_next_drain.set(true);
+        self.fail_next_drain_reason.set(reason);
+    }
+
+    /// Test-only: how many session-switch fences the staging copy stream waited on.
+    #[cfg(test)]
+    pub(crate) fn test_switch_fence_waits(&self) -> u64 {
+        self.bounded
+            .as_ref()
+            .map_or(0, |bounded| bounded.switch_fence_waits.get())
     }
 
     fn invalidate_all_reuse(&self) {
@@ -18758,6 +18786,168 @@ mod tests {
         let _ = active.swap_with(parked);
         assert_eq!(mapping_phys(&active, 1), active_block1);
         assert_eq!(mapping_phys(&active, 5), None);
+    }
+
+    #[test]
+    fn session_switch_settles_behind_the_fence_and_latches_a_failed_settle() {
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::session_switch_settles_behind_the_fence_and_latches_a_failed_settle",
+        ) {
+            return;
+        }
+        const BT: usize = 64;
+        const HOT_BLOCKS: usize = 8;
+        const HOT_ROWS: usize = HOT_BLOCKS * BT;
+        const CAP: usize = 1024;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const HD: usize = 128;
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0x31; 32],
+            tokenizer_digest: [0x32; 32],
+            adapter_digest: [0x33; 32],
+            rope_and_layout_digest: [0x34; 32],
+            tenant_scope: [0; 32],
+        });
+        let cfg = DormantExecConfig {
+            mode: DormantMode::Exact,
+            block_tokens: BT,
+            sink_blocks: 1,
+            recent_blocks: 1,
+            low_watermark_blocks: 4,
+            high_watermark_blocks: 6,
+            compact_vram: true,
+            park_budget_bytes: 64 * 1024 * 1024,
+            ..DormantExecConfig::for_test()
+        };
+        let dp = DormantPhysicalPlan {
+            logical_rows: CAP,
+            logical_blocks: CAP.div_ceil(BT),
+            logical_kv_bytes: 0,
+            backing: DormantGpuBackingMode::BoundedHotPool {
+                hot_pool_blocks: HOT_BLOCKS,
+                hot_pool_rows: HOT_ROWS,
+                page_cells: BT,
+                wave_q_batch: 1,
+            },
+            gpu_kv_bytes: 0,
+            gpu_recall_working_set_bytes: 0,
+            gpu_simultaneous_bytes: 0,
+            gpu_sparse_bytes: 0,
+            gpu_total_bytes: 0,
+            host_pinned_staging_bytes: 0,
+            host_park_commitment_bytes: 0,
+            required_cold_bytes: 0,
+            effective_ram_cold_bytes: 0,
+            nvme_required_bytes: 0,
+            nvme_usable_bytes: 0,
+            device_kv_budget_bytes: None,
+            sessions: 2,
+        };
+        let exec = Rc::new(
+            StepDormantExecutor::new_with_peer_pool_and_plan(
+                &ctx, 1, HQ, HKV, HD, CAP, 0, cfg, ns, None, Some(dp),
+            )
+            .expect("bounded exec"),
+        );
+        let guard_a = exec.new_session_guard().expect("session a");
+        let guard_b = exec.new_session_guard().expect("session b");
+        let (a_id, b_id) = (guard_a.session_id(), guard_b.session_id());
+        assert_ne!(a_id, b_id, "the two guards name two sessions");
+
+        // Install session a, then give the two sessions different tables by claiming their first
+        // logical blocks in different orders, exactly as the host mapping test does.
+        exec.select_session(a_id, &stream).expect("install session a");
+        let (a0, a1) = {
+            let mut active = exec.compact.borrow_mut();
+            let slots = active.as_mut().expect("bounded compact table");
+            let a0 = slots[0].alloc_phys(0).expect("session a block 0");
+            let a1 = slots[0].alloc_phys(1).expect("session a block 1");
+            (a0, a1)
+        };
+        let b1 = {
+            let mut sessions = exec.exec_sessions.borrow_mut();
+            let parked = sessions.get_mut(&b_id).expect("parked session b");
+            parked.compact.as_mut().expect("parked table b")[0]
+                .alloc_phys(1)
+                .expect("session b block 1")
+        };
+        assert_ne!(
+            a1, b1,
+            "the two sessions must map logical block 1 to different physical blocks"
+        );
+
+        // Arm 1: a switch with the staging marked in use settles behind the switch fence.
+        let bounded = exec.bounded.as_ref().expect("bounded staging");
+        bounded.stage_in_use.set([true, false]);
+        let waits_before = exec.test_switch_fence_waits();
+        exec.select_session(b_id, &stream).expect("switch to session b");
+        assert_eq!(exec.active_session_id(), b_id, "the incoming session is active");
+        assert_eq!(
+            exec.test_switch_fence_waits(),
+            waits_before + 1,
+            "the staging copy stream waits on the session-switch fence before it is released"
+        );
+        assert_eq!(
+            bounded.stage_in_use.get(),
+            [false, false],
+            "the settle clears the staging slots only after the fence"
+        );
+        {
+            let active = exec.compact.borrow();
+            let slots = active.as_ref().expect("installed table b");
+            assert_eq!(slots[0].phys_of(1), Some(b1), "the active table is session b's");
+            assert_eq!(slots[0].phys_of(0), None, "session b never claimed block 0");
+        }
+        {
+            let sessions = exec.exec_sessions.borrow();
+            let parked = sessions.get(&a_id).expect("parked session a");
+            let slots = parked.compact.as_ref().expect("parked table a");
+            assert_eq!(slots[0].phys_of(0), Some(a0), "the outgoing table is parked unchanged");
+            assert_eq!(slots[0].phys_of(1), Some(a1), "the outgoing table is parked unchanged");
+        }
+
+        // Arm 2: a failed settle fails the switch, latches, and leaves session b installed.
+        exec.test_arm_fail_next_drain("first");
+        let first = exec
+            .select_session(a_id, &stream)
+            .expect_err("a failed settle must fail the switch");
+        assert_eq!(
+            exec.active_session_id(),
+            b_id,
+            "a failed settle leaves the previous session installed"
+        );
+        {
+            let active = exec.compact.borrow();
+            assert_eq!(
+                active.as_ref().expect("installed table b")[0].phys_of(1),
+                Some(b1),
+                "a failed settle leaves the previous session's table installed"
+            );
+        }
+        let latched = exec.check_latched().expect_err("the latch holds the fault");
+        assert_eq!(latched, first, "the latch holds the settle's error");
+        let later = exec
+            .select_session(a_id, &stream)
+            .expect_err("a latched executor refuses a later switch");
+        assert_eq!(later, first, "a later entry point reports the latched fault");
+
+        // A second failure must not replace the first error in the latch.
+        exec.test_arm_fail_next_drain("second");
+        let second = exec
+            .settle_for_session_switch(&stream)
+            .expect_err("the armed drain fails again");
+        assert_ne!(second, first, "the second failure is a distinct error");
+        assert_eq!(
+            exec.check_latched().expect_err("latch kept"),
+            first,
+            "the latch keeps the first fault"
+        );
+
+        drop(guard_a);
+        drop(guard_b);
     }
 
     #[test]
