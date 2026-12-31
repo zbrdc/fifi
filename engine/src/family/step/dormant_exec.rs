@@ -11537,10 +11537,7 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
             ),
         };
         let budget_label = match dp.device_kv_budget_bytes {
-            Some(budget) => format!(
-                ", plan_budget={:.1} MiB",
-                budget as f64 / (1024.0 * 1024.0)
-            ),
+            Some(budget) => format!(", plan_budget={:.1} MiB", budget as f64 / (1024.0 * 1024.0)),
             None => String::new(),
         };
         eprintln!(
