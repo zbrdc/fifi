@@ -618,21 +618,15 @@ impl LoopStep<'_> {
     /// Allocates a fresh zeroed sequence part holding `cells` KV positions.
     pub(crate) fn new_part(&self, cells: usize) -> Result<LoopPart, EngError> {
         self.check_sessions()?;
-        // A bounded hot pool fixes its compact geometry at construction, so every part must hold
-        // exactly the pool's rows.
+        // A bounded hot pool fixes its plane geometry at construction, so every part holds exactly
+        // the pool's physical rows whatever its logical cells are. The layout is built for the
+        // larger of the two, so a part with fewer cells than the pool's rows keeps the pool's
+        // planes over a dense prefix, and a part with more cells stays cold above them.
         let bounded_rows = self
             .dormant
             .as_ref()
             .and_then(|d| d.bounded_part_kv_rows());
-        if let Some(rows) = bounded_rows
-            && cells < rows
-        {
-            return Err(EngError::BadRequest(format!(
-                "{}: a bounded hot pool of {rows} KV rows does not fit a session part of {cells} cells",
-                self.family
-            )));
-        }
-        let layout = self.state_layout_for(cells)?;
+        let layout = self.state_layout_for(bounded_rows.map_or(cells, |rows| cells.max(rows)))?;
         let params = self.ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let vmm_f16 = (!self.q8_kv && self.dormant.is_none())
             .then(|| {
@@ -885,13 +879,17 @@ impl LoopStep<'_> {
             restore_res?;
         }
         self.stream.synchronize()?;
-        let layout = self.state_layout_for(cells)?;
         // A bounded part keeps the pool's plane geometry across growth, so the grown state is
-        // bounded too. A dense copy here would move the part off the executor's geometry.
+        // bounded too. A dense copy here would move the part off the executor's geometry. The
+        // grown layout is built for the larger of the target cells and the pool's rows, so
+        // `grow_cuda_bounded_kv` gets a target whose logical rows hold the pool's physical rows,
+        // and its source physical rows are the pool's because every part is allocated through
+        // `new_part` with them.
         let bounded_rows = self
             .dormant
             .as_ref()
             .and_then(|d| d.bounded_part_kv_rows());
+        let layout = self.state_layout_for(bounded_rows.map_or(cells, |rows| cells.max(rows)))?;
         let grown = match bounded_rows {
             Some(rows) => {
                 part.state

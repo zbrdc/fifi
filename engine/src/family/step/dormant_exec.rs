@@ -3490,7 +3490,8 @@ impl StepDormantExecutor {
         n: usize,
     ) -> Result<(), EngError> {
         let visible_keys = p0 + n;
-        self.ensure_hot_through(ctx, stream, slot, k, v, cache_rows, visible_keys)
+        // This path carries no state, so it reads the scale base from the planes it was handed.
+        self.ensure_hot_through(ctx, stream, slot, k, v, cache_rows, visible_keys, false)
     }
 
     /// Restores any `CappedStub` blocks overlapping `[0..visible_keys)` across every attention
@@ -3521,6 +3522,7 @@ impl StepDormantExecutor {
                 cache.v,
                 cache.rows,
                 visible_keys,
+                state.bounded_kv_rows().is_some(),
             )?;
         }
         Ok(())
@@ -3536,6 +3538,7 @@ impl StepDormantExecutor {
         v: &DeviceBuffer,
         cache_rows: usize,
         visible_keys: usize,
+        bounded_kv: bool,
     ) -> Result<(), EngError> {
         let mut stages = self.stages.borrow_mut();
         let stage = stages
@@ -3562,14 +3565,19 @@ impl StepDormantExecutor {
             return Ok(());
         }
         // The bounded append and dispatch paths read their scale base from the compact mapping, so
-        // this reader takes the same base instead of deriving one from the state's rows.
-        let scales_offset = match self.compact.borrow().as_ref() {
-            Some(slots) => slots.get(slot).map_or_else(
-                || plane_scales_offset(cache_rows, self.heads_kv, self.head_dim),
-                |cs| cs.scales_offset,
-            ),
-            None => plane_scales_offset(cache_rows, self.heads_kv, self.head_dim),
+        // this reader takes the same base for a state whose planes are bounded to that pool. A
+        // state the pool does not bound carries its own planes, and its scale base is the one its
+        // own physical rows give.
+        let pool_scales_offset = if bounded_kv {
+            self.compact
+                .borrow()
+                .as_ref()
+                .and_then(|slots| slots.get(slot).map(|cs| cs.scales_offset))
+        } else {
+            None
         };
+        let scales_offset = pool_scales_offset
+            .unwrap_or_else(|| plane_scales_offset(cache_rows, self.heads_kv, self.head_dim));
         let planes = kv_planes_with_bases(k, v, scales_offset);
         let plan = crate::sched::dormant_recall::RecallPlan {
             promotions: capped.clone(),
@@ -3926,8 +3934,9 @@ impl StepDormantExecutor {
         cache: Cache<'_, Cuda>,
         args: HotDenseArgs<'_>,
     ) -> Result<(), EngError> {
+        // This path carries no state, so it reads the scale base from the planes it was handed.
         self.ensure_hot_through(
-            io.ctx, io.stream, cache.slot, cache.k, cache.v, cache.rows, args.up_to,
+            io.ctx, io.stream, cache.slot, cache.k, cache.v, cache.rows, args.up_to, false,
         )?;
         self.launch_dense_q8_decode(
             io,

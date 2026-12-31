@@ -5213,6 +5213,86 @@ mod tests {
         );
     }
 
+    /// A part whose cells sit below the pool's rows keeps the pool's physical planes over a dense
+    /// prefix, which is the geometry `new_part` builds for it.
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn a_part_below_the_pool_rows_holds_the_pool_rows_dense_equivalent() {
+        if !crate::kernels::cuda::device_present(
+            "a_part_below_the_pool_rows_holds_the_pool_rows_dense_equivalent",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let (kv_heads, head_dim) = (2usize, 64usize);
+        let row_shape = KvRowShape {
+            heads_kv: kv_heads as u64,
+            head_dim: head_dim as u64,
+        };
+        let (cells, pool_rows) = (1024usize, 4096usize);
+        // `new_part` builds the layout for the larger of the cells and the pool's rows and
+        // allocates the state for the pool's rows.
+        let layout = uniform_layout(1, 16, 32, 1, cells.max(pool_rows), row_shape, true);
+        let state = State::from_layout_bounded_kv(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+            &layout,
+            pool_rows,
+        )
+        .expect("bounded alloc");
+        assert_eq!(state.rows(), cells.max(pool_rows));
+        assert_eq!(
+            state.bounded_kv_rows(),
+            None,
+            "a part whose physical rows equal its logical rows is dense-equivalent"
+        );
+        let cache = state.cache(0).expect("cache");
+        assert_eq!(cache.rows, pool_rows, "the planes hold the pool's rows");
+        assert_eq!(
+            cache.k.bytes(),
+            crate::family::step::attend::plane_bytes(pool_rows, kv_heads, head_dim, true)
+        );
+    }
+
+    /// Growing a part that started below the pool's rows keeps the pool's physical planes while
+    /// its logical rows rise, which is the geometry `grow_part` builds for the grown target.
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn growing_a_part_from_below_the_pool_rows_keeps_the_pool_rows() {
+        if !crate::kernels::cuda::device_present(
+            "growing_a_part_from_below_the_pool_rows_keeps_the_pool_rows",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let (kv_heads, head_dim) = (2usize, 64usize);
+        let row_shape = KvRowShape {
+            heads_kv: kv_heads as u64,
+            head_dim: head_dim as u64,
+        };
+        let (cells, grown_cells, pool_rows) = (1024usize, 8192usize, 4096usize);
+        let old_layout = uniform_layout(1, 16, 32, 1, cells.max(pool_rows), row_shape, true);
+        let new_layout = uniform_layout(1, 16, 32, 1, grown_cells.max(pool_rows), row_shape, true);
+        let state = State::from_layout_bounded_kv(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+            &old_layout,
+            pool_rows,
+        )
+        .expect("bounded alloc");
+        let plane = crate::family::step::attend::plane_bytes(pool_rows, kv_heads, head_dim, true);
+        let cache = state.cache(0).expect("cache");
+        assert_eq!(cache.k.bytes(), plane);
+
+        let grown = state
+            .grow_cuda_bounded_kv(&ctx, &stream, &new_layout, cells, pool_rows)
+            .expect("bounded grow");
+        assert_eq!(grown.rows(), grown_cells.max(pool_rows));
+        assert_eq!(grown.bounded_kv_rows(), Some(pool_rows));
+        let grown_cache = grown.cache(0).expect("grown cache");
+        assert_eq!(grown_cache.rows, pool_rows);
+        assert_eq!(grown_cache.k.bytes(), plane);
+    }
+
     #[cfg(feature = "native-cuda")]
     #[test]
     fn grow_cuda_preserves_q8_and_f16_planes_and_delta_state() {
