@@ -10281,6 +10281,16 @@ pub(crate) fn plan_dormant_physical_backing_with_auto(
     } else {
         sessions.max(1) as u64
     };
+    // Pooled construction allocates one part, swaps it in, drops the resident state and allocates
+    // again, so a transient pool exists beside the funded parts until the first part is dropped.
+    // Admission has to cover the peak the executor reaches and not only its steady state, so a
+    // plan above one session charges that one extra pool. A single-session plan keeps its charge,
+    // because single-session serving builds no pooled part at all.
+    let pool_charge_sessions: u64 = if pool_sessions > 1 {
+        pool_sessions + 1
+    } else {
+        pool_sessions
+    };
 
     let (
         backing,
@@ -10298,7 +10308,7 @@ pub(crate) fn plan_dormant_physical_backing_with_auto(
         let gpu_kv = layers
             .checked_mul(2)
             .and_then(|v| v.checked_mul(plane_bytes(hot_pool_rows, hkv, hd, true) as u64))
-            .and_then(|v| v.checked_mul(pool_sessions))
+            .and_then(|v| v.checked_mul(pool_charge_sessions))
             .ok_or_else(|| EngError::MemoryPlan("dormant hot GPU KV overflow".into()))?;
         let working_set = bounded_working_set_bytes(page_cells, spec.heads_q, hkv, hd)?;
         let sparse_bytes = dormant_sparse_gpu_bytes(spec, cfg, logical_rows, logical_blocks)?;
@@ -17639,8 +17649,12 @@ mod tests {
         ));
         assert_eq!(one.sessions, 1);
         assert_eq!(two.sessions, 2);
-        assert_eq!(two.gpu_kv_bytes, one.gpu_kv_bytes * 2);
-        assert_eq!(two.gpu_total_bytes, one.gpu_total_bytes + one.gpu_kv_bytes);
+        // Two funded pools plus the one transient pool pooled construction allocates.
+        assert_eq!(two.gpu_kv_bytes, one.gpu_kv_bytes * 3);
+        assert_eq!(
+            two.gpu_total_bytes,
+            one.gpu_total_bytes + one.gpu_kv_bytes * 2
+        );
         // Sparse mode plans no pool for two sessions and keeps its dense charge.
         let mut sparse = cfg.clone();
         sparse.mode = DormantMode::Sparse;
@@ -17663,7 +17677,8 @@ mod tests {
             .expect("bounded reserve plan");
         assert_eq!(one.sessions, 1);
         assert_eq!(two.sessions, 2);
-        assert_eq!(two.gpu_kv_bytes, one.gpu_kv_bytes * 2);
+        // Two funded pools plus the one transient pool pooled construction allocates.
+        assert_eq!(two.gpu_kv_bytes, one.gpu_kv_bytes * 3);
         // An unnamed session count still reserves one pool.
         let unnamed = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, 524_288, 4, false, 256)
             .expect("unnamed reserve plan")
