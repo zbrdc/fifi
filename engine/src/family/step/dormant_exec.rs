@@ -9762,6 +9762,8 @@ pub(crate) struct DormantPhysicalPlan {
     /// Device bytes the caller could still spend on this plan. `None` means the caller measured
     /// no budget.
     pub(crate) device_kv_budget_bytes: Option<u64>,
+    /// Session parts this plan funds. A bounded plan charges one hot-pool plane pair per part.
+    pub(crate) sessions: usize,
 }
 
 fn align_up_u64(val: u64, align: u64) -> Option<u64> {
@@ -9915,6 +9917,26 @@ fn dense_simultaneous_bytes(
             v.checked_mul(plane_bytes(compact_rows, spec.heads_kv, spec.head_dim, true) as u64)
         })
         .ok_or_else(|| EngError::MemoryPlan("dormant simultaneous compact overflow".into()))
+}
+
+/// Whether a bounded hot pool can back `sessions` session parts at `logical_rows`.
+/// One session keeps every mode that plans a pool today. More than one session requires exact
+/// mode, because each part then holds its own plane pair.
+fn bounded_hot_pool_ok(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    q8_kv: bool,
+    logical_rows: usize,
+    prefill_chunk_rows: usize,
+    sessions: usize,
+) -> bool {
+    let bt = cfg.block_tokens.max(1);
+    cfg.compact_vram
+        && cfg.peer.is_none()
+        && (sessions <= 1 || cfg.mode == DormantMode::Exact)
+        && bounded_hot_geometry_ok(spec, q8_kv, bt)
+        && sparse_bounded_geometry_ok(spec, cfg, logical_rows)
+        && bounded_hot_pool_blocks(cfg, prefill_chunk_rows) < logical_rows.div_ceil(bt)
 }
 
 fn bounded_page_cells_for(
@@ -10157,13 +10179,21 @@ pub(crate) fn plan_dormant_physical_backing_with_auto(
     let hot_pool_blocks = auto_blocks.unwrap_or(floor_blocks);
     let gpu_cow_on =
         crate::family::session_park::gpu_cow_wanted_with_default(false).unwrap_or(false);
-    let use_bounded = cfg.compact_vram
-        && cfg.peer.is_none()
-        && (sessions <= 1
-            || (cfg.mode == DormantMode::Exact && cow_backed_block_tokens_ok(gpu_cow_on, bt)))
-        && bounded_hot_geometry_ok(spec, q8_kv, bt)
-        && sparse_bounded_geometry_ok(spec, cfg, logical_rows)
-        && hot_pool_blocks < logical_blocks;
+    let use_bounded = bounded_hot_pool_ok(
+        spec,
+        cfg,
+        q8_kv,
+        logical_rows,
+        inputs.prefill_chunk_rows,
+        sessions,
+    );
+    // Every pooled part allocates its own plane pair. A CoW-backed executor keeps one pair, because
+    // its parts hold no private planes.
+    let pool_sessions: u64 = if cow_backed_block_tokens_ok(gpu_cow_on, bt) {
+        1
+    } else {
+        sessions.max(1) as u64
+    };
 
     let (
         backing,
@@ -10181,6 +10211,7 @@ pub(crate) fn plan_dormant_physical_backing_with_auto(
         let gpu_kv = layers
             .checked_mul(2)
             .and_then(|v| v.checked_mul(plane_bytes(hot_pool_rows, hkv, hd, true) as u64))
+            .and_then(|v| v.checked_mul(pool_sessions))
             .ok_or_else(|| EngError::MemoryPlan("dormant hot GPU KV overflow".into()))?;
         let working_set = bounded_working_set_bytes(page_cells, spec.heads_q, hkv, hd)?;
         let sparse_bytes = dormant_sparse_gpu_bytes(spec, cfg, logical_rows, logical_blocks)?;
@@ -10316,6 +10347,7 @@ pub(crate) fn plan_dormant_physical_backing_with_auto(
         nvme_required_bytes,
         nvme_usable_bytes,
         device_kv_budget_bytes: inputs.device_kv_budget_bytes,
+        sessions: sessions.max(1),
     })
 }
 
@@ -10336,25 +10368,27 @@ pub(crate) fn dormant_startup_gpu_reserve_plan_with_cfg(
     exact_sessions: bool,
     prefill_chunk_rows: usize,
 ) -> Result<Option<DormantPhysicalPlan>, EngError> {
-    if !cfg.compact_vram || cfg.peer.is_some() || (exact_sessions && sessions > 1) {
+    if !cfg.compact_vram || cfg.peer.is_some() {
         return Ok(None);
     }
     let q8_kv = spec.is_int8_g32_kv()?;
-    let bt = cfg.block_tokens.max(1);
-    if !bounded_hot_geometry_ok(spec, q8_kv, bt)
-        || !sparse_bounded_geometry_ok(spec, cfg, target_kv)
-    {
-        return Ok(None);
-    }
-    let hot_pool_blocks = bounded_hot_pool_blocks(cfg, prefill_chunk_rows);
-    if hot_pool_blocks >= target_kv.div_ceil(bt) {
+    // An unnamed session count still reserves one pool: the funded count is unknown here.
+    let planned_sessions = if exact_sessions { sessions.max(1) } else { 1 };
+    if !bounded_hot_pool_ok(spec, cfg, q8_kv, target_kv, prefill_chunk_rows, planned_sessions) {
         return Ok(None);
     }
     let inputs = DormantPhysicalInputs::probe(Some(cfg), prefill_chunk_rows)?;
     // The reserve is taken before weights load and measures no device budget, so it plans the
     // fixed pool; the session planner sizes against its measured budget.
-    let plan =
-        plan_dormant_physical_backing_with_auto(spec, cfg, q8_kv, target_kv, 1, inputs, false)?;
+    let plan = plan_dormant_physical_backing_with_auto(
+        spec,
+        cfg,
+        q8_kv,
+        target_kv,
+        planned_sessions,
+        inputs,
+        false,
+    )?;
     match plan.backing {
         DormantGpuBackingMode::BoundedHotPool { .. } => Ok(Some(plan)),
         DormantGpuBackingMode::Dense => Ok(None),
@@ -11208,6 +11242,25 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                     spec.family
                 ))
             })?;
+        // A bounded plan gives every session part its own hot-pool plane pair, so a part below the
+        // pool cannot hold the executor's geometry.
+        let bounded_part_rows = dormant
+            .filter(|cfg| {
+                candidate > 1
+                    && bounded_hot_pool_ok(
+                        spec,
+                        cfg,
+                        q8_kv,
+                        requested.unwrap_or(trained),
+                        dormant_inputs.prefill_chunk_rows,
+                        candidate,
+                    )
+            })
+            .map(|cfg| {
+                bounded_hot_pool_blocks(cfg, dormant_inputs.prefill_chunk_rows)
+                    .saturating_mul(cfg.block_tokens.max(1))
+            })
+            .unwrap_or(0);
         let effective_floor = if candidate > 1 {
             let min_pool = candidate
                 .checked_mul(crate::family::cell_pool::INITIAL_CELLS)
@@ -11225,7 +11278,7 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                 )));
             }
             if requested.is_none() {
-                floor.max(min_pool)
+                floor.max(min_pool).max(bounded_part_rows)
             } else {
                 floor
             }
@@ -11241,11 +11294,14 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
             let bt = cfg.block_tokens.max(1);
             let global_slots = spec.global_attend_slots();
             let hot_pool_blocks = bounded_hot_pool_blocks(cfg, dormant_inputs.prefill_chunk_rows);
-            let bounded_eligible = cfg.compact_vram
-                && cfg.peer.is_none()
-                && candidate <= 1
-                && bounded_hot_geometry_ok(spec, q8_kv, bt)
-                && sparse_bounded_geometry_ok(spec, cfg, requested.unwrap_or(trained));
+            let bounded_eligible = bounded_hot_pool_ok(
+                spec,
+                cfg,
+                q8_kv,
+                requested.unwrap_or(trained),
+                dormant_inputs.prefill_chunk_rows,
+                candidate,
+            );
             let target_rows = if let Some(req) = requested {
                 req
             } else {
@@ -11274,7 +11330,7 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                             .saturating_add(usize::try_from(cold_blocks).unwrap_or(usize::MAX))
                             .saturating_mul(bt)
                     };
-                if bounded_eligible && hot_pool_blocks < trained.div_ceil(bt) {
+                if bounded_eligible {
                     let max_paged = PAGED_SPLITS
                         .saturating_mul(scale_blocks_for_block_tokens(BOUNDED_MAX_PAGE_BLOCKS, bt))
                         .saturating_mul(bt);
@@ -11414,6 +11470,12 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                     capped
                 }
             };
+            if bounded_part_rows > target_rows {
+                return Err(EngError::MemoryPlan(format!(
+                    "{}: a bounded hot pool of {bounded_part_rows} rows does not fit the {target_rows} planned rows of a session part",
+                    spec.family
+                )));
+            }
             let dp = plan_dormant_physical_backing_with_auto(
                 spec,
                 cfg,
@@ -15320,6 +15382,7 @@ mod tests {
                 nvme_required_bytes: 0,
                 nvme_usable_bytes: 0,
                 device_kv_budget_bytes: None,
+                sessions: 1,
             };
             let exec_b = StepDormantExecutor::new_with_peer_pool_and_plan(
                 &ctx,
@@ -16018,6 +16081,7 @@ mod tests {
                 nvme_required_bytes: 0,
                 nvme_usable_bytes: 0,
                 device_kv_budget_bytes: None,
+                sessions: 1,
             };
             let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
                 &ctx,
@@ -16426,6 +16490,7 @@ mod tests {
                 nvme_required_bytes: 0,
                 nvme_usable_bytes: 0,
                 device_kv_budget_bytes: None,
+                sessions: 1,
             };
             let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
                 &ctx,
@@ -16853,6 +16918,7 @@ mod tests {
                     nvme_required_bytes: 0,
                     nvme_usable_bytes: 0,
                     device_kv_budget_bytes: None,
+                    sessions: 1,
                 };
                 let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
                     &ctx,
@@ -17460,6 +17526,62 @@ mod tests {
             dormant: Some((exec, 0)),
             cow: None,
         }
+    }
+
+    #[test]
+    fn dormant_bounded_plan_charges_one_hot_pool_per_session() {
+        let spec = qwen36_plan_spec();
+        let cfg = exact_dormant_cfg(1024, 2048, Some(8192), true);
+        let inputs = DormantPhysicalInputs {
+            host_avail_bytes: Some(32u64 << 30),
+            nvme_fs_free_bytes: Some(128u64 << 30),
+            prefill_chunk_rows: 256,
+            device_kv_budget_bytes: None,
+        };
+        let one = plan_dormant_physical_backing(&spec, &cfg, true, 524_288, 1, inputs)
+            .expect("one-session plan");
+        let two = plan_dormant_physical_backing(&spec, &cfg, true, 524_288, 2, inputs)
+            .expect("two-session plan");
+        assert!(matches!(
+            one.backing,
+            DormantGpuBackingMode::BoundedHotPool { .. }
+        ));
+        assert!(matches!(
+            two.backing,
+            DormantGpuBackingMode::BoundedHotPool { .. }
+        ));
+        assert_eq!(one.sessions, 1);
+        assert_eq!(two.sessions, 2);
+        assert_eq!(two.gpu_kv_bytes, one.gpu_kv_bytes * 2);
+        assert_eq!(two.gpu_total_bytes, one.gpu_total_bytes + one.gpu_kv_bytes);
+        // Sparse mode plans no pool for two sessions and keeps its dense charge.
+        let mut sparse = cfg.clone();
+        sparse.mode = DormantMode::Sparse;
+        let sparse_two = plan_dormant_physical_backing(&spec, &sparse, true, 524_288, 2, inputs)
+            .expect("sparse two-session plan");
+        assert!(matches!(sparse_two.backing, DormantGpuBackingMode::Dense));
+        assert_eq!(sparse_two.sessions, 2);
+        assert_eq!(sparse_two.gpu_kv_bytes, sparse_two.logical_kv_bytes);
+    }
+
+    #[test]
+    fn dormant_startup_reserve_plans_a_pool_for_named_sessions() {
+        let spec = qwen36_plan_spec();
+        let cfg = exact_dormant_cfg(1024, 2048, Some(8192), true);
+        let one = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, 524_288, 1, true, 256)
+            .expect("one-session reserve plan")
+            .expect("bounded reserve plan");
+        let two = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, 524_288, 2, true, 256)
+            .expect("two-session reserve plan")
+            .expect("bounded reserve plan");
+        assert_eq!(one.sessions, 1);
+        assert_eq!(two.sessions, 2);
+        assert_eq!(two.gpu_kv_bytes, one.gpu_kv_bytes * 2);
+        // An unnamed session count still reserves one pool.
+        let unnamed = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, 524_288, 4, false, 256)
+            .expect("unnamed reserve plan")
+            .expect("bounded reserve plan");
+        assert_eq!(unnamed.sessions, 1);
     }
 
     fn plan_sub64_bounded(
