@@ -26,6 +26,11 @@ static DISPATCH: Mutex<()> = Mutex::new(());
 /// The adapter leases the process holds.
 pub(super) static SLOTS: AtomicUsize = AtomicUsize::new(0);
 
+/// The process leases alive in a test build. The reset of a failed test restores the slot count
+/// from it.
+#[cfg(test)]
+pub(super) static LIVE_LEASES: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
     static DISPATCH_HELD: Cell<bool> = const { Cell::new(false) };
 }
@@ -93,12 +98,38 @@ impl Lease {
                 operation: super::INITIALIZE_OPERATION,
                 message: "this process already holds two Metal adapter leases".into(),
             })?;
+        // The reset of a failed test counts the live process leases.
+        #[cfg(test)]
+        if std::ptr::eq(slots, &SLOTS) {
+            LIVE_LEASES.fetch_add(1, Ordering::Release);
+        }
         Ok(Rc::new(Self { slots, failed }))
     }
 }
 
+/// Admits one more adapter of the process's backend: the lease of every context and of the raw
+/// rigs of the native tests. A test that takes a lease after a failed test starts from a usable
+/// backend. A native failure keeps the backend terminal.
+pub(super) fn acquire_process_lease() -> Result<Rc<Lease>, EngError> {
+    #[cfg(test)]
+    super::reset_terminal_for_test();
+    Lease::acquire(&SLOTS, &super::TERMINAL)
+}
+
+/// Forgets that a test panicked inside a dispatch guard. The reset of a test build calls this on
+/// every process lease, and the next guard locks the mutex again.
+#[cfg(test)]
+pub(super) fn clear_dispatch_poison_for_test() {
+    DISPATCH.clear_poison();
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
+        // The reset of a failed test counts the live process leases.
+        #[cfg(test)]
+        if std::ptr::eq(self.slots, &SLOTS) {
+            LIVE_LEASES.fetch_sub(1, Ordering::Release);
+        }
         let _dispatch = DispatchGuard::enter(self.failed);
         // A terminal backend may still own device memory of this lease, so the slot stays
         // reserved for the rest of the process.
@@ -111,6 +142,10 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TODO(fix-597-guard-test-cascade): a failing guard test still poisons DISPATCH and can latch
+    // the shadow flags of the other three guard tests. Give the shadow tests their own dispatch
+    // mutex. Owner: the Metal guard owner. Wake: a guard test that fails spuriously.
 
     #[test]
     fn dispatch_guards_nest_on_one_thread() {

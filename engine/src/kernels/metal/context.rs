@@ -29,7 +29,7 @@ use std::{
 use crate::EngError;
 
 use super::frame::{BUFFERS_IN_FLIGHT, DISPATCHES_PER_BUFFER, Frame};
-use super::guard::{DispatchGuard, Lease, SLOTS};
+use super::guard::{DispatchGuard, Lease, acquire_process_lease};
 use super::native::{self, Binding, RawBuffer, RawCommand, RawKernel, RawRuntime};
 use super::{
     ADAPTER_OPERATION, ALLOCATE_OPERATION, COMPILE_OPERATION, INITIALIZE_OPERATION,
@@ -122,7 +122,7 @@ impl MetalContext {
     /// Opens the default device and its queue and takes a process lease for them. A host with
     /// no device is a `Backend` error that does not make the backend terminal.
     pub(crate) fn new() -> Result<Self, EngError> {
-        let lease = Lease::acquire(&SLOTS, &TERMINAL)?;
+        let lease = acquire_process_lease()?;
         let runtime = {
             let _guard = DispatchGuard::enter(&TERMINAL);
             native::runtime_new().map_err(|status| {

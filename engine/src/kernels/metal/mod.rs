@@ -127,6 +127,10 @@ const EXECUTE_OPERATION: &str = "execute";
 
 static TERMINAL: AtomicBool = AtomicBool::new(false);
 
+/// A native failure latched the backend, as opposed to an unwind. Only a test reads it.
+#[cfg(test)]
+static NATIVE_FAILED: AtomicBool = AtomicBool::new(false);
+
 fn ensure_usable(terminal: &AtomicBool) -> Result<(), EngError> {
     if terminal.load(Ordering::Acquire) {
         return Err(EngError::Backend {
@@ -140,6 +144,8 @@ fn ensure_usable(terminal: &AtomicBool) -> Result<(), EngError> {
 /// Latches the backend terminal and names the operation of the failed native call.
 fn terminal_failure(operation: &'static str) -> EngError {
     TERMINAL.store(true, Ordering::Release);
+    #[cfg(test)]
+    NATIVE_FAILED.store(true, Ordering::Release);
     let detail = native::last_error();
     EngError::Backend {
         operation,
@@ -148,5 +154,24 @@ fn terminal_failure(operation: &'static str) -> EngError {
         } else {
             detail
         },
+    }
+}
+
+/// Gives the next test a usable backend after a test failed while it held a lease. The release of
+/// that lease enters a dispatch guard during the unwind, and the guard latches the terminal flag.
+/// A failure under a held guard also poisons the dispatch mutex, and the reset drops that poison.
+/// The slot count is restored from the leases still alive. A native failure keeps the backend
+/// terminal, as in production. Only a test build calls this, once per process lease.
+#[cfg(test)]
+fn reset_terminal_for_test() {
+    if NATIVE_FAILED.load(Ordering::Acquire) {
+        return;
+    }
+    guard::clear_dispatch_poison_for_test();
+    if TERMINAL.swap(false, Ordering::AcqRel) {
+        guard::SLOTS.store(
+            guard::LIVE_LEASES.load(Ordering::Acquire),
+            Ordering::Release,
+        );
     }
 }

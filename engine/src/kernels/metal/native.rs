@@ -648,7 +648,7 @@ mod tests {
 
     use super::*;
     use crate::kernels::metal::TERMINAL;
-    use crate::kernels::metal::guard::{DispatchGuard, Lease, SLOTS};
+    use crate::kernels::metal::guard::{DispatchGuard, Lease, acquire_process_lease};
 
     const SOURCE: &CStr = c"#include <metal_stdlib>\nusing namespace metal;\nkernel void affine_step(device float *x [[buffer(0)]], constant float &by [[buffer(1)]],\n                                uint i [[thread_position_in_grid]]) {\n  x[i] = x[i] * 2.0f + by;\n}\n";
     const NAME: &CStr = c"affine_step";
@@ -674,7 +674,7 @@ mod tests {
 
     impl Rig {
         fn new() -> Self {
-            let lease = Lease::acquire(&SLOTS, &TERMINAL).expect("a lease");
+            let lease = acquire_process_lease().expect("a lease");
             let _dispatch = DispatchGuard::enter(&TERMINAL);
             let runtime = runtime_new().expect("the runtime");
             let data = buffer_new(&runtime, 4 * VALUES).expect("a buffer");
