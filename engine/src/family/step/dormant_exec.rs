@@ -9740,7 +9740,8 @@ pub(crate) enum DormantGpuBackingMode {
     },
 }
 
-/// Authoritative physical tier breakdown for a dormant-recall admission decision.
+/// Authoritative physical tier breakdown for a dormant-recall admission decision. The admission
+/// gate refuses a plan whose bytes exceed the measured device budget. The planner does not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DormantPhysicalPlan {
     pub(crate) logical_rows: usize,
@@ -9846,17 +9847,17 @@ fn hot_pool_auto_qualified_default() -> bool {
     false
 }
 
-/// Resolves `FIFI_KV_DORMANT_HOT_POOL_AUTO`: an explicit value wins and an unset variable takes
-/// the qualified default. `0` or `false` keeps the fixed pool for rollback.
+/// Resolves `FIFI_KV_DORMANT_HOT_POOL_AUTO` through the shared tri-state resolver. An explicit
+/// value wins and an unset or empty variable takes the qualified default. `0`, `false`, `off` and
+/// `no` keep the fixed pool for rollback.
 fn hot_pool_auto_from(raw: Option<&str>) -> Result<bool, EngError> {
-    match raw {
-        None => Ok(hot_pool_auto_qualified_default()),
-        Some(v) => crate::env_switch::parse_bool_word(v, false).ok_or_else(|| {
-            bad_request(format!(
-                "FIFI_KV_DORMANT_HOT_POOL_AUTO accepts 1, true, on, 0, false or off; got {v:?}"
-            ))
-        }),
-    }
+    crate::env_switch::resolve_tri_state_override(
+        "FIFI_KV_DORMANT_HOT_POOL_AUTO",
+        None,
+        raw,
+        hot_pool_auto_qualified_default(),
+    )
+    .map_err(bad_request)
 }
 
 fn hot_pool_auto_wanted() -> Result<bool, EngError> {
@@ -9871,7 +9872,8 @@ fn hot_pool_auto_wanted() -> Result<bool, EngError> {
 /// Sizes the bounded hot pool against the device budget the caller measured. `floor_blocks` is
 /// the fixed pool the watermarks and the prefill chunk require. The pool grows to cover the
 /// admitted rows while the whole GPU plan stays inside the budget. A budget that cannot hold the
-/// floor leaves the floor, and the caller refuses the plan as it does today.
+/// floor keeps the floor, and the admission gate refuses the plan as it does today. A geometry
+/// with no attention slots never plans a bounded pool, so the block size is positive here.
 fn bounded_hot_pool_blocks_for_budget(
     floor_blocks: usize,
     logical_blocks: usize,
@@ -9902,7 +9904,11 @@ fn dense_simultaneous_bytes(
     {
         return Ok(0);
     }
-    let compact_rows = cfg.high_watermark_blocks.saturating_add(2) * bt;
+    let compact_rows = cfg
+        .high_watermark_blocks
+        .saturating_add(2)
+        .checked_mul(bt)
+        .ok_or_else(|| EngError::MemoryPlan("dormant simultaneous compact rows overflow".into()))?;
     (spec.global_attend_slots() as u64)
         .checked_mul(2)
         .and_then(|v| {
@@ -10040,7 +10046,9 @@ fn dormant_sparse_gpu_bytes(
 }
 
 /// Plans physical GPU, host RAM, pinned staging, and local NVMe requirements for active dormant
-/// recall at `logical_rows`. Fails closed for any tier that cannot cover its commitment.
+/// recall at `logical_rows` with the fixed pool. Fails closed for any tier that cannot cover its
+/// commitment. The session planner calls [`plan_dormant_physical_backing_with_auto`] with the
+/// resolved switch, so this entry never reads the environment.
 pub(crate) fn plan_dormant_physical_backing(
     spec: &StepPlanSpec,
     cfg: &DormantExecConfig,
@@ -10049,15 +10057,7 @@ pub(crate) fn plan_dormant_physical_backing(
     sessions: usize,
     inputs: DormantPhysicalInputs,
 ) -> Result<DormantPhysicalPlan, EngError> {
-    plan_dormant_physical_backing_with_auto(
-        spec,
-        cfg,
-        q8_kv,
-        logical_rows,
-        sessions,
-        inputs,
-        hot_pool_auto_wanted()?,
-    )
+    plan_dormant_physical_backing_with_auto(spec, cfg, q8_kv, logical_rows, sessions, inputs, false)
 }
 
 /// [`plan_dormant_physical_backing`] with the automatic hot-pool sizing switch resolved by the
@@ -10116,7 +10116,9 @@ pub(crate) fn plan_dormant_physical_backing_with_auto(
                     inputs.device_kv_budget_bytes,
                 ))
             }
-            // Above the paged ceiling only the fixed pool is plannable.
+            // Above the paged ceiling the fixed path reports the error. A bad block size is the
+            // caller's error, so it is returned here.
+            Err(err @ EngError::BadRequest(_)) => return Err(err),
             Err(_) => None,
         }
     } else {
@@ -11379,13 +11381,14 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                     capped
                 }
             };
-            let dp = plan_dormant_physical_backing(
+            let dp = plan_dormant_physical_backing_with_auto(
                 spec,
                 cfg,
                 q8_kv,
                 target_rows,
                 candidate,
                 dormant_inputs,
+                hot_pool_auto_wanted()?,
             )?;
             let gpu_needed = base_fixed.checked_add(dp.gpu_total_bytes).ok_or_else(|| {
                 EngError::MemoryPlan(format!(
@@ -13571,10 +13574,12 @@ mod tests {
     fn hot_pool_auto_switch_is_tri_state() {
         assert!(!hot_pool_auto_qualified_default());
         assert!(!hot_pool_auto_from(None).expect("unset"));
+        assert!(!hot_pool_auto_from(Some("")).expect("empty is unset"));
         assert!(hot_pool_auto_from(Some("1")).expect("on"));
         assert!(hot_pool_auto_from(Some("on")).expect("on"));
         assert!(!hot_pool_auto_from(Some("0")).expect("off"));
         assert!(!hot_pool_auto_from(Some("false")).expect("off"));
+        assert!(!hot_pool_auto_from(Some("no")).expect("off"));
         assert!(hot_pool_auto_from(Some("maybe")).is_err());
     }
 
