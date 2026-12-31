@@ -127,6 +127,11 @@ const FIELD_ALLOWLIST: &[&str] = &[
     "count",
     "queued",
     "pieces",
+    // A progressive KV ask's attempt, the cells a restore held, and whether its part was
+    // missing (#252).
+    "attempt",
+    "held_cells",
+    "missing_part",
     // Timings.
     "elapsed_ms",
     "prefill_us",
@@ -134,6 +139,14 @@ const FIELD_ALLOWLIST: &[&str] = &[
     "build_us",
     "upload_us",
     "launch_us",
+    // A progressive KV ask and its growth step: the whole, and the expert, idle-KV and KV
+    // backing stages (#252).
+    "elapsed_us",
+    "expert_us",
+    "idle_kv_us",
+    "kv_us",
+    "ask_us",
+    "reclaim_us",
     "sync_us",
     "download_us",
     "decode_us",

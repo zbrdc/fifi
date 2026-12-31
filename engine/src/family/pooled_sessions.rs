@@ -1668,12 +1668,49 @@ impl<E: PartHost> PooledSessions<E> {
         // The arbitrator contracts the routed-expert budget when KV grows. Enforce that target
         // on the physical expert owner before resizing any KV backing; failure leaves KV intact.
         // Protect every unrelated outstanding device commitment while planning the migration.
+        let started = Instant::now();
+        // Each stage writes its own refusal: the three stages answer one error, so the caller
+        // cannot tell them apart (#252).
+        let refused = |stage: &'static str| {
+            tracing::info!(
+                operation = "progressive_kv_growth_step",
+                family = E::LABEL,
+                resource = "kv_cache",
+                cells = step.new_physical_tokens,
+                stage,
+                elapsed_us = started.elapsed().as_micros() as u64,
+                outcome = "refused",
+                "progressive KV growth step refused; the caller rolls the coordinator back"
+            );
+        };
+        let expert_started = Instant::now();
         let protected_commitments = self.protected_device_outstanding_commitments(0, 0);
         self.step
-            .enforce_expert_budget(step.new_expert_budget_bytes, protected_commitments)?;
-        self.reclaim_idle_kv_only(0, step.added_kv_bytes)?;
+            .enforce_expert_budget(step.new_expert_budget_bytes, protected_commitments)
+            .inspect_err(|_| refused("expert_budget"))?;
+        let expert_us = expert_started.elapsed().as_micros() as u64;
+        let idle_started = Instant::now();
+        self.reclaim_idle_kv_only(0, step.added_kv_bytes)
+            .inspect_err(|_| refused("idle_kv_reclaim"))?;
+        let idle_us = idle_started.elapsed().as_micros() as u64;
         self.invalidate_all_graphs();
-        self.step.apply_progressive_kv_growth(&step)?;
+        let kv_started = Instant::now();
+        self.step
+            .apply_progressive_kv_growth(&step)
+            .inspect_err(|_| refused("kv_backing"))?;
+        tracing::info!(
+            operation = "progressive_kv_growth_step",
+            family = E::LABEL,
+            resource = "kv_cache",
+            cells = step.new_physical_tokens,
+            bytes = step.added_kv_bytes,
+            expert_us,
+            idle_kv_us = idle_us,
+            kv_us = kv_started.elapsed().as_micros() as u64,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            outcome = "applied",
+            "progressive KV growth step applied"
+        );
         if step.new_physical_tokens > self.pool.total() {
             let extra = step.new_physical_tokens - self.pool.total();
             self.pool.grow_total(extra);
@@ -1922,7 +1959,10 @@ impl<E: PartHost> PooledSessions<E> {
         mut op: impl FnMut(&mut StepProgressiveKvCoordinator) -> Result<Option<KvGrowthStep>>,
     ) -> Result<()> {
         self.sweep_dropped_progressive_credits();
+        let mut attempt = 0u32;
         loop {
+            attempt += 1;
+            let started = Instant::now();
             // Snapshot per attempt: a reclaim between attempts releases credits the previous
             // snapshot would put back.
             let saved_coordinator = self.step.progressive_kv().cloned();
@@ -1940,8 +1980,38 @@ impl<E: PartHost> PooledSessions<E> {
                 Err(err) => Err(err),
             };
             match applied {
-                Ok(()) => return Ok(()),
-                Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
+                Ok(()) => {
+                    tracing::info!(
+                        operation = "progressive_kv_reclaim_loop",
+                        family = E::LABEL,
+                        resource = "kv_cache",
+                        attempt,
+                        elapsed_us = started.elapsed().as_micros() as u64,
+                        outcome = "applied",
+                        "coordinator ask applied"
+                    );
+                    return Ok(());
+                }
+                Err(EngError::MemoryPlan(reason)) => {
+                    // The loop event names the attempt and whether a reclaim followed the refused
+                    // ask; the growth-step event before it names the stage that refused (#252).
+                    let reclaim_started = Instant::now();
+                    let reclaimed = self.reclaim_one_idle_or_warm_for_pressure()?;
+                    tracing::info!(
+                        operation = "progressive_kv_reclaim_loop",
+                        family = E::LABEL,
+                        resource = "kv_cache",
+                        attempt,
+                        ask_us = started.elapsed().as_micros() as u64,
+                        reclaim_us = reclaim_started.elapsed().as_micros() as u64,
+                        outcome = if reclaimed { "reclaimed_one" } else { "no_candidate" },
+                        reason = %reason,
+                        "coordinator ask refused; idle or warm KV reclaimed before the next ask"
+                    );
+                    if !reclaimed {
+                        return Err(EngError::MemoryPlan(reason));
+                    }
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -1981,26 +2051,53 @@ impl<E: PartHost> PooledSessions<E> {
         min_cells: usize,
     ) -> Result<()> {
         self.sweep_dropped_progressive_credits();
+        let started = Instant::now();
         if min_cells < target_cells {
             if self.try_progressive_lease_target(credit_id, target_cells)? {
+                Self::trace_lease_target_ask(target_cells, "granted_at_target", started);
                 return Ok(());
             }
             // The coordinator is then asked for `min_cells` and not for `target_cells`. A decode
             // step past the cells the session holds asks again, first for `target_cells` and
             // then for the step's own positions, and the second ask can reclaim an idle or warm
-            // session. In three card runs of the incident ladder on 2026-12-26 UTC the trace
-            // held one `fallback_to_turn_cells` warning per run, at the start of the turn that
-            // needed the fallback, and no other. The runs do not record what the later asks
-            // answered.
-            // TODO(lease-target-ask-observability): only a growth-step refusal logs an event, so
-            // a repeated ask is invisible in the trace unless the growth step refuses it again.
-            return self.run_progressive_with_reclaim(|coord| {
+            // session. Every ask writes `progressive_kv_lease_target_ask` with its cells, its
+            // outcome and its time, so a repeated ask is visible in the trace (#252).
+            let asked = self.run_progressive_with_reclaim(|coord| {
                 coord.ensure_lease_target(credit_id, min_cells)
             });
+            Self::trace_lease_target_ask(
+                min_cells,
+                if asked.is_ok() {
+                    "granted_at_turn_cells"
+                } else {
+                    "refused"
+                },
+                started,
+            );
+            return asked;
         }
-        self.run_progressive_with_reclaim(|coord| {
+        let asked = self.run_progressive_with_reclaim(|coord| {
             coord.ensure_lease_target(credit_id, target_cells)
-        })
+        });
+        Self::trace_lease_target_ask(
+            target_cells,
+            if asked.is_ok() { "granted" } else { "refused" },
+            started,
+        );
+        asked
+    }
+
+    /// One event per lease-target ask (#252).
+    fn trace_lease_target_ask(cells: usize, outcome: &'static str, started: Instant) {
+        tracing::info!(
+            operation = "progressive_kv_lease_target_ask",
+            family = E::LABEL,
+            resource = "kv_cache",
+            cells,
+            outcome,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "progressive KV lease target asked"
+        );
     }
 
     /// Asks the coordinator for the lease target `target_cells` of `credit_id` and applies the
@@ -2029,9 +2126,8 @@ impl<E: PartHost> PooledSessions<E> {
                     // stage may already have given idle KV back, which the restored snapshot still
                     // counts as populated; that overstates what the device holds, so it can only
                     // refuse earlier.
-                    // TODO(lease-target-growth-step-stages): the three stages of the step answer
-                    // one error, so the caller cannot tell an expert-budget refusal from a later
-                    // stage that already gave idle KV back.
+                    // The stage that refused is in the `progressive_kv_growth_step` event
+                    // (#252).
                     Err(EngError::MemoryPlan(reason)) => {
                         tracing::warn!(
                             operation = "progressive_kv_lease_target",
@@ -2122,21 +2218,34 @@ impl<E: PartHost> PooledSessions<E> {
             .saturating_add(1)
             .max(INITIAL_CELLS)
             .min(limit_ceiling);
+        let started = Instant::now();
         let credit_id = st.slot.inner.borrow().credit_id;
         let missing_part = !self
             .resident
             .as_ref()
             .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
             && st.slot.inner.borrow().part.is_none();
+        let held = self.held_cells(st);
         if missing_part {
             if self.step.progressive_kv().is_some() {
                 self.ensure_progressive_lease_target(credit_id, need, target_tokens.min(need))?;
             }
             self.resize(st, need)?;
             self.reset(st)?;
-        } else if self.held_cells(st) < need {
+        } else if held < need {
             self.make_room(st, need)?;
         }
+        // The restore is the host side of a continuation, before its forward pass (#252).
+        tracing::info!(
+            operation = "pooled_session_restore_capacity",
+            family = E::LABEL,
+            resource = "kv_cache",
+            cells = need,
+            held_cells = held,
+            missing_part,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "pooled session restore capacity ensured"
+        );
         Ok(())
     }
 
@@ -14429,6 +14538,16 @@ mod tests {
             "bytes",
             "outcome",
             "reason",
+            "stage",
+            "attempt",
+            "held_cells",
+            "missing_part",
+            "elapsed_us",
+            "expert_us",
+            "idle_kv_us",
+            "kv_us",
+            "ask_us",
+            "reclaim_us",
         ];
 
         type CapturedEvents = Arc<Mutex<Vec<(String, Vec<String>)>>>;
