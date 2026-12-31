@@ -1098,7 +1098,6 @@ fn ensure_owner_only_spill_dir(dir: &Path, what: &str) -> Result<(), EngError> {
 static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(unix)]
-#[cfg(unix)]
 pub(crate) fn acquire_dir_sweep_lock(dir: &Path, what: &str) -> Result<File, EngError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let lock_path = dir.join(SLAB_SWEEP_LOCK_FILE);
@@ -1281,10 +1280,9 @@ pub(crate) fn open_locked_slab_checked(
 /// failed unlink. The inode still holds physical blocks, and an attached budget keeps its committed
 /// charge until the unlink succeeds. The ledger is a line-oriented `<bytes>\t<dev>\t<ino>\t<path>`
 /// file written with rename+fsync. The next open retries it before sweeping orphan slabs. A retry
-/// that finds a different inode at the path keeps the obligation as a veto. It does not unlink
+/// that finds a different inode at the path keeps the obligation as a record. It does not unlink
 /// the reused path. The orphan sweep judges that path by its lock. A retry drops the entry of an
 /// absent path. A corrupt ledger fails the open closed rather than silently leaking.
-#[cfg(unix)]
 struct UnlinkObligation {
     bytes: u64,
     dev: u64,
@@ -1482,10 +1480,12 @@ impl UnlinkKeep {
         }
     }
 
-    /// An expected keep needs no operator action. The design produces it: a live owner, a veto on
-    /// a reused path, a path that changed under the retry. Host load causes the other expected
-    /// keeps. Any other keep is an anomaly, and an obligation without identity is one: nothing
-    /// removes that slab without an operator.
+    /// An expected keep needs no operator action. The design produces it: a live owner, a reused
+    /// path, a path that changed under the retry. Host load causes the other expected
+    /// keeps. Any other keep is an anomaly. An obligation without identity is one: its retry
+    /// never unlinks a `(0, 0)` record, and such a record means an `fstat` failure at slab
+    /// open. The orphan sweep removes the slab after it is free, and a retry then drops the
+    /// entry.
     fn expected(&self) -> bool {
         match self {
             Self::LiveOwner | Self::PathReplacedDuringRetry | Self::PathReused => true,
@@ -1600,7 +1600,7 @@ fn retry_listed_obligation(
         return ObligationRetry::Kept(UnlinkKeep::IdentityUnavailable);
     }
     if (meta.dev(), meta.ino()) != (obligation.dev, obligation.ino) {
-        // The path was reused by a different backing. Keep the original identity as a veto
+        // The path was reused by a different backing. Keep the original identity as a record
         // until the path is absent; the live replacement is not a deletion candidate.
         return ObligationRetry::Kept(UnlinkKeep::PathReused);
     }
@@ -1676,8 +1676,8 @@ pub(crate) fn retry_unlink_obligations(
         return Ok(0);
     }
 
-    // The ledger is only a veto. Records outside this sweep's prefix are retained untouched:
-    // another store's retry settles them, and this sweep is not a judge of their paths.
+    // Records outside this sweep's prefix are retained untouched: another store's retry settles
+    // them, and this sweep is not a judge of their paths.
     let mut pending: HashMap<PathBuf, UnlinkObligation> = HashMap::new();
     let mut kept: Vec<UnlinkObligation> = Vec::new();
     for entry in entries {
@@ -8076,7 +8076,7 @@ mod tests {
         assert!(
             root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
                 .exists(),
-            "the stale obligation stays as a veto until the path is absent"
+            "the stale obligation stays as a record until the path is absent"
         );
     }
 
@@ -8600,7 +8600,7 @@ mod tests {
         assert!(
             root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
                 .exists(),
-            "an out-of-scope record is retained as a veto, never used for deletion"
+            "an out-of-scope record is retained, never used for deletion"
         );
     }
 
@@ -8762,8 +8762,6 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    #[cfg(unix)]
-    #[test]
     fn orphan_sweep_sweeps_an_unlocked_replacement_at_a_ledgered_name() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("spill");
@@ -8839,7 +8837,7 @@ mod tests {
         );
         assert!(
             ledger.exists(),
-            "the veto holds while the replacement lives"
+            "the entry stays on the ledger while the replacement lives"
         );
     }
 
@@ -8861,8 +8859,12 @@ mod tests {
 
         let _first = NvmeSpillFile::open(&root, 1, 4096).expect("first open");
         assert!(
+            ledger.exists(),
+            "the retry refuses the entry, and the sweep removes the slab"
+        );
+        assert!(
             !path.exists(),
-            "the retry refuses an obligation without identity; the sweep removes the free slab as an orphan"
+            "the sweep removes the free slab of an identity-less obligation as an orphan"
         );
         let _second = NvmeSpillFile::open(&root, 2, 4096).expect("second open");
         assert!(!ledger.exists(), "the entry drops when its path is absent");
@@ -8904,7 +8906,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn interleaved_store_sweep_keeps_another_prefixes_veto() {
+    fn interleaved_store_sweep_judges_only_its_own_prefixes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("spill");
         std::fs::create_dir_all(&root).expect("spill dir");
@@ -8914,6 +8916,7 @@ mod tests {
                 .expect("owner-only spill dir");
         }
         let path = root.join("fifi-dormant-shared.slab");
+        let ledger = root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE);
         std::fs::write(&path, vec![1u8; 16]).expect("original");
         record_unlink_obligation(&root, &path, 16).expect("record");
         std::fs::rename(&path, root.join("original-backing")).expect("move original");
@@ -8924,15 +8927,22 @@ mod tests {
                 crate::family::session_park::FreelistSpillStore::open(&root, 1024, Some(1024))
                     .expect("freelist store");
         }
-        let _dormant = NvmeSpillFile::open(&root, 4, 4096).expect("dormant store");
         assert!(
             path.exists(),
-            "another prefix's sweep must not drop the dormant veto"
+            "another prefix's store is no judge of a dormant slab path"
         );
         assert!(
-            root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
-                .exists(),
-            "the dormant veto survives the freelist sweep"
+            ledger.exists(),
+            "another prefix's sweep leaves the dormant entry untouched"
+        );
+        let _dormant = NvmeSpillFile::open(&root, 4, 4096).expect("dormant store");
+        assert!(
+            !path.exists(),
+            "the owning prefix's sweep removes the free replacement as an orphan"
+        );
+        assert!(
+            ledger.exists(),
+            "the entry drops at the next retry of the owning prefix"
         );
     }
 
