@@ -539,6 +539,15 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
 
     /// Exchanges the part the step runs with `part`.
     fn swap_part(&mut self, part: &mut Self::Part);
+    /// Returns the host's latched dormant settle fault. A host without a dormant executor returns
+    /// `Ok(())`.
+    ///
+    /// A swap on a latched executor is refused and leaves the previous part and session installed,
+    /// and `swap_part` cannot report that. Every caller therefore asks first and returns the fault
+    /// before it moves any part.
+    fn check_dormant_latch(&self) -> Result<()> {
+        Ok(())
+    }
     /// Gives `part` room for `cells` positions, keeping everything it holds: the sequence goes
     /// on where it was, in larger planes. `part` is out of the step. On an error the part is as
     /// it was.
@@ -1254,6 +1263,7 @@ impl<E: PartHost> PooledSessions<E> {
         let small = step.part_bytes_at(initial);
         let lease = pool.lease_for(initial, ceiling)?;
         let mut first = step.new_part(initial)?;
+        step.check_dormant_latch()?;
         step.swap_part(&mut first);
         step.sync_for_reclaim()?;
         E::invalidate_part_graphs(&mut first);
@@ -1344,6 +1354,9 @@ impl<E: PartHost> PooledSessions<E> {
         {
             return Ok(());
         }
+        // A latched executor refuses the swap, and the swap cannot say so. Asked here, before the
+        // part leaves its slot, so the slot keeps it.
+        self.step.check_dormant_latch()?;
         // A save staged for the part that leaves finishes before the parts change places.
         self.step.finish_save()?;
         let Some(mut part) = slot.inner.borrow_mut().part.take() else {
@@ -1415,7 +1428,9 @@ impl<E: PartHost> PooledSessions<E> {
             // and cells go back all the same. Discard it, do not publish: the entry would
             // name a session nothing can restore.
             self.step.discard_save();
-            self.force_deactivate();
+            // A latched executor refuses the swap; the orphaned part then stays in the step, which
+            // runs no further device work. The reclaim path has no caller to report to.
+            let _ = self.force_deactivate();
             if let Some(cid) = orphan_credit_id {
                 self.release_progressive_credit(cid);
             }
@@ -2582,18 +2597,21 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(());
         }
         self.step.finish_save()?;
-        self.force_deactivate();
-        Ok(())
+        self.force_deactivate()
     }
 
     /// The exchange of [`Self::deactivate`], whatever became of a staged save.
-    fn force_deactivate(&mut self) {
+    ///
+    /// A latched executor refuses the swap. Asked before anything is taken, so the resident
+    /// session and the idle part stay where they are and the caller sees the fault.
+    fn force_deactivate(&mut self) -> Result<()> {
+        self.step.check_dormant_latch()?;
         let Some(left) = self.resident.take() else {
-            return;
+            return Ok(());
         };
         if self.single {
             // The step's own planes are the session's: nothing to swap back.
-            return;
+            return Ok(());
         }
         let mut idle = self.idle.take().expect("the idle part is present");
         self.step.swap_part(&mut idle);
@@ -2613,6 +2631,7 @@ impl<E: PartHost> PooledSessions<E> {
             E::invalidate_part_graphs(&mut idle);
         }
         left.inner.borrow_mut().part = Some(idle);
+        Ok(())
     }
 
     /// Sizes the session's planes to `cells`. The old planes go to the card before allocating the
@@ -3842,6 +3861,7 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(());
         }
         self.deactivate()?;
+        self.step.check_dormant_latch()?;
         self.step.swap_part(&mut self.warm_idle[warm_idx].part);
         let res = self.materialize_resident_part(part_id, &valid_prefix, 0);
         self.step.swap_part(&mut self.warm_idle[warm_idx].part);
@@ -3968,6 +3988,8 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(false);
         }
         self.deactivate()?;
+        // Asked before the entry leaves `warm_idle`, so a refusal keeps it and its part in place.
+        self.step.check_dormant_latch()?;
         let mut entry = self.warm_idle.remove(idx);
         self.step.swap_part(&mut entry.part);
         // `true` when the host tier holds this entry's prefix. A history shorter than two
@@ -4248,6 +4270,11 @@ impl<E: PartHost> PooledSessions<E> {
             // reclaimed without an anchor.
             slot.inner.borrow_mut().part = Some(part);
             return Ok(true);
+        }
+        if let Err(err) = self.step.check_dormant_latch() {
+            // The part came out of the slot above: a refusal puts it back before it returns.
+            slot.inner.borrow_mut().part = Some(part);
+            return Err(err);
         }
         self.step.swap_part(&mut part);
         self.park_telemetry.set_save_hint(SaveHint::Full);
@@ -6831,7 +6858,7 @@ impl<E: PartHost> Drop for PooledSessions<E> {
     fn drop(&mut self) {
         // Every part leaves the step through its slot before the step's own drop synchronizes.
         let _ = self.deactivate();
-        self.force_deactivate();
+        let _ = self.force_deactivate();
         let _ = self.step.sync_for_reclaim();
         self.invalidate_all_graphs();
         self.warm_idle.clear();

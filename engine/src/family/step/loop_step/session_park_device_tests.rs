@@ -429,6 +429,9 @@ impl<'a> PartHost for SynthHost<'a> {
             .swap_part_cursor(&mut part.fed, &mut part.failed);
         self.stepper.device_mut().step.swap_part(part);
     }
+    fn check_dormant_latch(&self) -> Result<(), EngError> {
+        self.stepper.device().step.check_dormant_latch()
+    }
     fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {
         self.stepper.device_mut().step.grow_part(part, cells)
     }
