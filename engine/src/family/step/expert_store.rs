@@ -2566,10 +2566,10 @@ fn env_compacted_store_options(
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 const BUDGETED_STARTUP_ATTEMPTS: usize = 4;
 
-/// The budgeted startup's three device figures.
-/// The first is the bytes that must stay free once the store has opened.
-/// The second is the bytes the store itself must leave: the first plus its staging reserve.
-/// The third is the bytes its hot bank may use.
+/// The budgeted startup's two device figures.
+/// The first is the bytes that must stay free once the store has opened: the step floor plus the planning probe's footprint.
+/// The second is the bytes its hot bank may use.
+/// It is what is free after the dense weights, minus the first figure and the staging reserve.
 /// Every step saturates, so an impossible reserve yields an empty budget instead of an underflow.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn budgeted_startup_budget(
@@ -2577,10 +2577,10 @@ fn budgeted_startup_budget(
     step_floor_reserve_bytes: u64,
     probe_footprint: u64,
     staging_reserve: u64,
-) -> (u64, u64, u64) {
+) -> (u64, u64) {
     let keep_free = step_floor_reserve_bytes.saturating_add(probe_footprint);
     let step_reserve = keep_free.saturating_add(staging_reserve);
-    (keep_free, step_reserve, free_after_dense.saturating_sub(step_reserve))
+    (keep_free, free_after_dense.saturating_sub(step_reserve))
 }
 
 /// Like [`open_evict_store_without_routed`], sizing the store's initial resident slots from the
@@ -2638,7 +2638,7 @@ where
     let free_after = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
     let probe_footprint = measure_probe_footprint(&loaded)?;
     let staging_reserve = evict_cfg.staging_reserve_bytes;
-    let (keep_free, step_reserve, vram_budget) = budgeted_startup_budget(
+    let (keep_free, vram_budget) = budgeted_startup_budget(
         free_after,
         step_floor_reserve_bytes,
         probe_footprint,
@@ -2759,27 +2759,23 @@ mod budgeted_startup_tests {
     #[test]
     fn the_budget_keeps_the_floor_the_probe_and_the_staging_reserve() {
         // 1000 B free after the dense weights; a 100 B step floor, a 30 B probe, 70 B of staging.
-        let (keep_free, step_reserve, vram_budget) = budgeted_startup_budget(1000, 100, 30, 70);
+        let (keep_free, vram_budget) = budgeted_startup_budget(1000, 100, 30, 70);
         assert_eq!(keep_free, 130);
-        assert_eq!(step_reserve, 200);
         assert_eq!(vram_budget, 800);
     }
 
     #[test]
     fn a_reserve_larger_than_free_memory_yields_an_empty_budget() {
         // The hot bank gets no bytes rather than an underflow.
-        let (keep_free, step_reserve, vram_budget) = budgeted_startup_budget(150, 100, 30, 70);
+        let (keep_free, vram_budget) = budgeted_startup_budget(150, 100, 30, 70);
         assert_eq!(keep_free, 130);
-        assert_eq!(step_reserve, 200);
         assert_eq!(vram_budget, 0);
     }
 
     #[test]
     fn a_reserve_at_the_u64_ceiling_saturates_instead_of_wrapping() {
-        let (keep_free, step_reserve, vram_budget) =
-            budgeted_startup_budget(u64::MAX, u64::MAX - 10, 20, 30);
+        let (keep_free, vram_budget) = budgeted_startup_budget(u64::MAX, u64::MAX - 10, 20, 30);
         assert_eq!(keep_free, u64::MAX);
-        assert_eq!(step_reserve, u64::MAX);
         assert_eq!(vram_budget, 0);
     }
 }

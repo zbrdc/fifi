@@ -341,7 +341,10 @@ fn minicpm5_resolved_plan(
 ) -> Result<(bool, StepPlanSpec), EngError> {
     let (q8_default_on, resolution) = minicpm5_q8_policy(ctx, spec, context_tokens)?;
     let init = minicpm5_step_spec(spec, false, q8_default_on)?;
-    Ok((q8_default_on, init.plan_spec.with_precision_resolution(&resolution)))
+    Ok((
+        q8_default_on,
+        init.plan_spec.with_precision_resolution(&resolution),
+    ))
 }
 
 #[cfg(test)]
