@@ -834,6 +834,7 @@ mod tests {
                 16,
                 true,
                 false,
+                true,
             )
             .is_ok()
         );

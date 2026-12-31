@@ -7526,6 +7526,7 @@ fn loop_step_q8_hadamard_end_to_end() {
             256,
             false,
             false,
+            true,
         )
         .expect("eligible GQA=8 d=256 capability resolution"),
         KvTransformMeta::NONE,
@@ -7541,6 +7542,7 @@ fn loop_step_q8_hadamard_end_to_end() {
             256,
             false,
             false,
+            true,
         )
         .expect("unqualified GQA=4 capability resolution"),
         KvTransformMeta::NONE,
@@ -7555,6 +7557,7 @@ fn loop_step_q8_hadamard_end_to_end() {
             2,
             256,
             false,
+            true,
             true,
         )
         .expect("dormant capability resolution"),
@@ -7571,6 +7574,7 @@ fn loop_step_q8_hadamard_end_to_end() {
             256,
             false,
             false,
+            true,
         )
         .expect("explicit rollback resolution"),
         KvTransformMeta::NONE,

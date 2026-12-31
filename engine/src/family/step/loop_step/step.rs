@@ -574,6 +574,7 @@ fn resolve_step_kv_pair_and_transform(
     shape: &LoopShape,
     q8_kv: bool,
     has_dormant: bool,
+    has_gate: bool,
     explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
 ) -> Result<
     (
@@ -607,6 +608,7 @@ fn resolve_step_kv_pair_and_transform(
         shape.head_dim,
         spec.indexer.is_some(),
         has_dormant,
+        has_gate,
     )?;
     Ok((kv_pair, is_packed, kv_transform))
 }
@@ -2132,6 +2134,7 @@ impl<'a> LoopStep<'a> {
             &shape,
             q8_kv,
             dormant_cfg.is_some(),
+            has_gate,
             explicit_kv_transform,
         )?;
         spec = spec.with_kv_pair(kv_pair).with_kv_transform(kv_transform);

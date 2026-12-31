@@ -788,6 +788,22 @@ pub(crate) fn step_kv_transform_qualified_default(
     KvTransformMeta::NONE
 }
 
+/// Refuses a transform with a Hadamard basis on a step whose attention projections carry no gate.
+/// The kernels read the gate half of every head's row from the fused query weight. An ungated step
+/// meets this refusal at model open instead of at its first attention step.
+fn require_gated_projections(
+    tx: crate::family::kv_format::KvTransformMeta,
+    has_gate: bool,
+) -> Result<(), EngError> {
+    if has_gate || !tx.uses_hadamard() {
+        return Ok(());
+    }
+    Err(EngError::BadRequest(format!(
+        "{KV_HADAMARD_VAR}={} requires gated attention projections on shared LoopStep",
+        tx.tag()
+    )))
+}
+
 /// Admits an already-parsed [`KvTransformMeta`] against the resolved step geometry and modes,
 /// failing closed on any unsupported case.
 #[allow(
@@ -802,6 +818,7 @@ pub(crate) fn admit_step_kv_transform(
     head_dim: usize,
     has_indexer: bool,
     dormant_on: bool,
+    has_gate: bool,
 ) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
     use crate::family::kv_format::KvFormat;
 
@@ -847,6 +864,7 @@ pub(crate) fn admit_step_kv_transform(
             tx.tag()
         )));
     }
+    require_gated_projections(tx, has_gate)?;
     Ok(tx)
 }
 
@@ -867,6 +885,7 @@ pub(crate) fn resolve_step_kv_transform(
     head_dim: usize,
     has_indexer: bool,
     dormant_on: bool,
+    has_gate: bool,
 ) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
     use crate::family::kv_format::KvTransformMeta;
 
@@ -907,6 +926,7 @@ pub(crate) fn resolve_step_kv_transform(
         head_dim,
         has_indexer,
         dormant_on,
+        has_gate,
     )
 }
 
@@ -928,6 +948,7 @@ pub(crate) fn step_kv_transform_from_env(
     head_dim: usize,
     has_indexer: bool,
     dormant_on: bool,
+    has_gate: bool,
 ) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
     let raw = kv_hadamard_from_env(std::env::var(KV_HADAMARD_VAR))?;
     resolve_step_kv_transform(
@@ -939,6 +960,7 @@ pub(crate) fn step_kv_transform_from_env(
         head_dim,
         has_indexer,
         dormant_on,
+        has_gate,
     )
 }
 
@@ -956,6 +978,7 @@ pub(crate) fn admit_step_kv_transform_for_pair(
     head_dim: usize,
     has_indexer: bool,
     dormant_on: bool,
+    has_gate: bool,
 ) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
     use crate::family::kv_format::KvStoredRepr;
 
@@ -969,6 +992,7 @@ pub(crate) fn admit_step_kv_transform_for_pair(
             head_dim,
             has_indexer,
             dormant_on,
+            has_gate,
         );
     }
     if has_indexer {
@@ -992,6 +1016,7 @@ pub(crate) fn admit_step_kv_transform_for_pair(
     if tx.is_none() {
         return Ok(tx);
     }
+    require_gated_projections(tx, has_gate)?;
     tx.validate_for_formats(kv_pair.k, Some(kv_pair.v), head_dim as u64)?;
     if tx.repr != KvStoredRepr::Native {
         return Err(EngError::BadRequest(format!(
@@ -1027,6 +1052,7 @@ pub(crate) fn resolve_step_kv_transform_for_pair(
     head_dim: usize,
     has_indexer: bool,
     dormant_on: bool,
+    has_gate: bool,
 ) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
     use crate::family::kv_format::KvTransformMeta;
 
@@ -1040,6 +1066,7 @@ pub(crate) fn resolve_step_kv_transform_for_pair(
             head_dim,
             has_indexer,
             dormant_on,
+            has_gate,
         );
     }
     let tx = match explicit {
@@ -1079,6 +1106,7 @@ pub(crate) fn resolve_step_kv_transform_for_pair(
         head_dim,
         has_indexer,
         dormant_on,
+        has_gate,
     )
 }
 
@@ -1099,6 +1127,7 @@ pub(crate) fn resolve_step_kv_transform_for_open(
     head_dim: usize,
     has_indexer: bool,
     dormant_on: bool,
+    has_gate: bool,
 ) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
     match explicit {
         Some(tx) => admit_step_kv_transform(
@@ -1109,6 +1138,7 @@ pub(crate) fn resolve_step_kv_transform_for_open(
             head_dim,
             has_indexer,
             dormant_on,
+            has_gate,
         ),
         None => step_kv_transform_from_env(
             discrete_ampere_or_newer,
@@ -1118,6 +1148,7 @@ pub(crate) fn resolve_step_kv_transform_for_open(
             head_dim,
             has_indexer,
             dormant_on,
+            has_gate,
         ),
     }
 }
@@ -3137,28 +3168,30 @@ mod tests {
         // qualified discrete Ampere+ rotary Int8G32 geometry.
         for raw in [None, Some("auto")] {
             assert_eq!(
-                resolve_step_kv_transform(raw, true, true, 16, 2, 256, false, false).unwrap(),
+                resolve_step_kv_transform(raw, true, true, 16, 2, 256, false, false, true).unwrap(),
                 KvTransformMeta::NONE
             );
             // Unqualified hardware, format, geometry, or incompatible features stay NONE safely.
             assert_eq!(
-                resolve_step_kv_transform(raw, false, true, 16, 2, 256, false, false).unwrap(),
+                resolve_step_kv_transform(raw, false, true, 16, 2, 256, false, false, true)
+                    .unwrap(),
                 KvTransformMeta::NONE
             );
             assert_eq!(
-                resolve_step_kv_transform(raw, true, false, 16, 2, 256, false, false).unwrap(),
+                resolve_step_kv_transform(raw, true, false, 16, 2, 256, false, false, true)
+                    .unwrap(),
                 KvTransformMeta::NONE
             );
             assert_eq!(
-                resolve_step_kv_transform(raw, true, true, 16, 4, 256, false, false).unwrap(),
+                resolve_step_kv_transform(raw, true, true, 16, 4, 256, false, false, true).unwrap(),
                 KvTransformMeta::NONE
             );
             assert_eq!(
-                resolve_step_kv_transform(raw, true, true, 16, 2, 256, true, false).unwrap(),
+                resolve_step_kv_transform(raw, true, true, 16, 2, 256, true, false, true).unwrap(),
                 KvTransformMeta::NONE
             );
             assert_eq!(
-                resolve_step_kv_transform(raw, true, true, 16, 2, 256, false, true).unwrap(),
+                resolve_step_kv_transform(raw, true, true, 16, 2, 256, false, true, true).unwrap(),
                 KvTransformMeta::NONE
             );
         }
@@ -3166,8 +3199,18 @@ mod tests {
         // Explicit rollback disables everywhere, even on qualified configs.
         for rollback in ["0", "none", "off", "false", ""] {
             assert_eq!(
-                resolve_step_kv_transform(Some(rollback), true, true, 16, 2, 256, false, false)
-                    .unwrap(),
+                resolve_step_kv_transform(
+                    Some(rollback),
+                    true,
+                    true,
+                    16,
+                    2,
+                    256,
+                    false,
+                    false,
+                    true
+                )
+                .unwrap(),
                 KvTransformMeta::NONE
             );
         }
@@ -3176,12 +3219,12 @@ mod tests {
         // enforcing mandatory admission checks.
         for opt_in in ["1", "on", "true", "q8_dh256"] {
             assert_eq!(
-                resolve_step_kv_transform(Some(opt_in), true, true, 16, 2, 256, false, false)
+                resolve_step_kv_transform(Some(opt_in), true, true, 16, 2, 256, false, false, true)
                     .unwrap(),
                 KvTransformMeta::FWHT_Q8_D256
             );
             assert_eq!(
-                resolve_step_kv_transform(Some(opt_in), false, true, 8, 2, 256, false, false)
+                resolve_step_kv_transform(Some(opt_in), false, true, 8, 2, 256, false, false, true)
                     .unwrap(),
                 KvTransformMeta::FWHT_Q8_D256
             );
@@ -3190,42 +3233,131 @@ mod tests {
         // Reject F16, unsupported sub-byte research carriers, dormant recall, sparse indexers,
         // mismatched geometry, and unknown values fail-closed.
         assert!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, false, 16, 2, 256, false, false)
+            resolve_step_kv_transform(
+                Some("q8_dh256"),
+                true,
+                false,
+                16,
+                2,
+                256,
+                false,
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("1"), true, false, 16, 2, 256, false, false, true)
                 .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("1"), true, false, 16, 2, 256, false, false).is_err()
+            resolve_step_kv_transform(
+                Some("q4_sym_dh256"),
+                true,
+                true,
+                16,
+                2,
+                256,
+                false,
+                false,
+                true
+            )
+            .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("q4_sym_dh256"), true, true, 16, 2, 256, false, false)
+            resolve_step_kv_transform(Some("q8_dh128"), true, true, 16, 2, 256, false, false, true)
                 .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("q8_dh128"), true, true, 16, 2, 256, false, false)
+            resolve_step_kv_transform(Some("q8_dh256"), true, true, 16, 2, 128, false, false, true)
                 .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, true, 16, 2, 128, false, false)
+            resolve_step_kv_transform(Some("1"), true, true, 16, 2, 128, false, false, true)
                 .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("1"), true, true, 16, 2, 128, false, false).is_err()
-        );
-        assert!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, true, 12, 2, 256, false, false)
+            resolve_step_kv_transform(Some("q8_dh256"), true, true, 12, 2, 256, false, false, true)
                 .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, true, 16, 2, 256, true, false)
+            resolve_step_kv_transform(Some("q8_dh256"), true, true, 16, 2, 256, true, false, true)
                 .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, true, 16, 2, 256, false, true)
+            resolve_step_kv_transform(Some("q8_dh256"), true, true, 16, 2, 256, false, true, true)
                 .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("invalid_mode"), true, true, 16, 2, 256, false, false)
-                .is_err()
+            resolve_step_kv_transform(
+                Some("invalid_mode"),
+                true,
+                true,
+                16,
+                2,
+                256,
+                false,
+                false,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ungated_step_refuses_a_hadamard_transform_at_open() {
+        use crate::family::kv_format::{KvPlanePair, KvTransformMeta};
+
+        // The refusal names its cause on the unpacked path and on a packed pair alike.
+        let err = resolve_step_kv_transform(
+            Some("q8_dh256"),
+            true,
+            true,
+            16,
+            2,
+            256,
+            false,
+            false,
+            false,
+        )
+        .expect_err("an ungated step does not take a Hadamard transform");
+        assert!(
+            format!("{err:?}").contains("requires gated attention projections"),
+            "{err:?}"
+        );
+        let err = admit_step_kv_transform_for_pair(
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+            KvPlanePair::INT4_SYM_G32,
+            16,
+            2,
+            256,
+            false,
+            false,
+            false,
+        )
+        .expect_err("a packed pair needs gated projections for a Hadamard transform");
+        assert!(
+            format!("{err:?}").contains("requires gated attention projections"),
+            "{err:?}"
+        );
+        // No transform keeps the untransformed path open for an ungated step.
+        assert_eq!(
+            resolve_step_kv_transform(Some("0"), true, true, 16, 2, 256, false, false, false)
+                .unwrap(),
+            KvTransformMeta::NONE
+        );
+        assert!(
+            admit_step_kv_transform_for_pair(
+                KvTransformMeta::NONE,
+                KvPlanePair::INT4_SYM_G32,
+                16,
+                2,
+                256,
+                false,
+                false,
+                false,
+            )
+            .is_ok()
         );
     }
 
