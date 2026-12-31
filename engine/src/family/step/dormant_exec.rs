@@ -3749,6 +3749,9 @@ impl StepDormantExecutor {
         p0: usize,
         n: usize,
     ) -> Result<(), EngError> {
+        // The chunk preparation in `rows` calls this directly, so it is not reached only through
+        // an entry point that asks the latch: a latched executor restores no block.
+        self.check_latched()?;
         let visible_keys = p0 + n;
         // This path carries no state, so it reads the scale base from the planes it was handed.
         self.ensure_hot_through(ctx, stream, slot, k, v, cache_rows, visible_keys, false)

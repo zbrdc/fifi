@@ -949,6 +949,9 @@ pub(crate) struct PooledSessions<E: PartHost> {
     /// Warm VRAM-resident idle parts retained below `high_watermark_pct` in `Auto` mode.
     /// Declared before `step` so any retained parts (and their captured CUDA graphs) drop first.
     warm_idle: Vec<WarmIdleEntry<E::Part>>,
+    /// Whether a refused swap-back left a container crossed. `repair_crossed` returns at once
+    /// while this is false, so the common path scans nothing.
+    crossed_any: bool,
     /// The session whose part the step runs now. `None` while the idle part runs.
     resident: Option<Rc<SeqSlot<E::Part>>>,
     pool: Arc<CellPool>,
@@ -1200,6 +1203,7 @@ impl<E: PartHost> PooledSessions<E> {
             let this = Self {
                 idle: None,
                 warm_idle: Vec::new(),
+                crossed_any: false,
                 resident: Some(Rc::clone(&slot)),
                 pool,
                 base_pool_total,
@@ -1317,6 +1321,7 @@ impl<E: PartHost> PooledSessions<E> {
         let mut this = Self {
             idle: None,
             warm_idle: Vec::new(),
+            crossed_any: false,
             resident: None,
             pool,
             base_pool_total,
@@ -1370,30 +1375,63 @@ impl<E: PartHost> PooledSessions<E> {
     /// consume a warm entry or a slot's part, calls this first. On success the container holds
     /// its own part again and the flag clears. On a refusal the error returns unchanged.
     /// Nothing further is touched.
+    ///
+    /// `crossed_any` keeps the common path free of scans. A second crossed container, or a
+    /// crossed slot without a part, is a state no refused swap can produce. This function
+    /// reports that state and swaps nothing. A crossed slot that went away with its session
+    /// leaves nothing to fix, and the flag clears.
     fn repair_crossed(&mut self) -> Result<()> {
-        if let Some(idx) = self.warm_idle.iter().position(|e| e.crossed) {
-            self.step.swap_part_checked(&mut self.warm_idle[idx].part)?;
-            self.warm_idle[idx].crossed = false;
+        if !self.crossed_any {
             return Ok(());
         }
-        let slots: Vec<Rc<SeqSlot<E::Part>>> = self
-            .live_slots
-            .iter()
-            .chain(&self.idle_slots)
-            .filter_map(Weak::upgrade)
-            .collect();
-        for slot in slots {
-            let mut inner = slot.inner.borrow_mut();
-            if !inner.crossed {
+        let mut crossed_warm = None;
+        for (idx, entry) in self.warm_idle.iter().enumerate() {
+            if !entry.crossed {
                 continue;
             }
-            if let Some(part) = inner.part.as_mut() {
-                self.step.swap_part_checked(part)?;
+            if crossed_warm.is_some() {
+                return Err(Self::crossed_invariant());
             }
-            inner.crossed = false;
-            return Ok(());
+            crossed_warm = Some(idx);
         }
+        let mut crossed_slot = None;
+        for weak in self.live_slots.iter().chain(&self.idle_slots) {
+            let Some(slot) = weak.upgrade() else {
+                continue;
+            };
+            if !slot.inner.borrow().crossed {
+                continue;
+            }
+            if crossed_warm.is_some() || crossed_slot.is_some() {
+                return Err(Self::crossed_invariant());
+            }
+            crossed_slot = Some(slot);
+        }
+        match (crossed_warm, crossed_slot) {
+            (Some(idx), None) => {
+                self.step.swap_part_checked(&mut self.warm_idle[idx].part)?;
+                self.warm_idle[idx].crossed = false;
+            }
+            (None, Some(slot)) => {
+                let mut inner = slot.inner.borrow_mut();
+                let Some(part) = inner.part.as_mut() else {
+                    return Err(Self::crossed_invariant());
+                };
+                self.step.swap_part_checked(part)?;
+                inner.crossed = false;
+            }
+            _ => {}
+        }
+        self.crossed_any = false;
         Ok(())
+    }
+
+    /// The error for a crossed state that no refused swap can produce.
+    fn crossed_invariant() -> EngError {
+        EngError::Backend {
+            operation: "qwen36_cuda_sessions",
+            message: "a crossed container's part is inconsistent".to_owned(),
+        }
     }
 
     /// Makes `slot`'s part the one the step runs. A part that takes the step's place carries the
@@ -1589,10 +1627,11 @@ impl<E: PartHost> PooledSessions<E> {
                         continue;
                     };
                     let mut inner = slot.inner.borrow_mut();
-                    if inner
-                        .recurrent_credit
-                        .as_ref()
-                        .is_some_and(RecurrentSlotCredit::is_cell_slack)
+                    if !inner.crossed
+                        && inner
+                            .recurrent_credit
+                            .as_ref()
+                            .is_some_and(RecurrentSlotCredit::is_cell_slack)
                         && self.try_take_backed_slot()
                     {
                         inner.recurrent_credit = Some(RecurrentSlotCredit::Backed(Arc::clone(
@@ -1606,10 +1645,11 @@ impl<E: PartHost> PooledSessions<E> {
             if !promoted {
                 let free_backed = &self.recurrent_free_backed;
                 for entry in &mut self.warm_idle {
-                    if entry
-                        .recurrent_credit
-                        .as_ref()
-                        .is_some_and(RecurrentSlotCredit::is_cell_slack)
+                    if !entry.crossed
+                        && entry
+                            .recurrent_credit
+                            .as_ref()
+                            .is_some_and(RecurrentSlotCredit::is_cell_slack)
                         && Self::try_take_atomic_backed(free_backed)
                     {
                         entry.recurrent_credit =
@@ -1641,9 +1681,10 @@ impl<E: PartHost> PooledSessions<E> {
             return true;
         }
         if self.warm_idle.iter().any(|e| {
-            e.recurrent_credit
-                .as_ref()
-                .is_some_and(RecurrentSlotCredit::is_backed)
+            !e.crossed
+                && e.recurrent_credit
+                    .as_ref()
+                    .is_some_and(RecurrentSlotCredit::is_backed)
         }) {
             return true;
         }
@@ -1651,6 +1692,7 @@ impl<E: PartHost> PooledSessions<E> {
             weak.upgrade().is_some_and(|slot| {
                 let inner = slot.inner.borrow();
                 inner.idle
+                    && !inner.crossed
                     && inner
                         .recurrent_credit
                         .as_ref()
@@ -1960,6 +2002,9 @@ impl<E: PartHost> PooledSessions<E> {
         }
         for slot in slots {
             let mut inner = slot.inner.borrow_mut();
+            if inner.crossed {
+                continue;
+            }
             let Some(part) = inner.part.as_mut() else {
                 continue;
             };
@@ -2029,13 +2074,17 @@ impl<E: PartHost> PooledSessions<E> {
             || PartHost::pressure_demote_armed(&self.step)
         {
             for entry in &self.warm_idle {
+                if entry.crossed {
+                    continue;
+                }
                 total = total.saturating_add(add_id(entry.credit_id));
             }
         }
         for weak in &self.idle_slots {
             if let Some(slot) = weak.upgrade() {
                 let inner = slot.inner.borrow();
-                if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
+                if inner.idle && !inner.crossed && (inner.part.is_some() || inner.lease.cells() > 0)
+                {
                     total = total.saturating_add(add_id(inner.credit_id));
                 }
             }
@@ -2399,7 +2448,9 @@ impl<E: PartHost> PooledSessions<E> {
             live_parts.push(&mut entry.part);
         }
         for guard in &mut slot_guards {
-            if let Some(part) = guard.part.as_mut() {
+            if !guard.crossed
+                && let Some(part) = guard.part.as_mut()
+            {
                 live_parts.push(part);
             }
         }
@@ -3120,6 +3171,9 @@ impl<E: PartHost> PooledSessions<E> {
         let mut cells = 0usize;
         let mut bytes = 0u64;
         for entry in &self.warm_idle {
+            if entry.crossed {
+                continue;
+            }
             let slot_cells = entry.lease.cells();
             cells = cells
                 .saturating_add(slot_cells)
@@ -3129,7 +3183,8 @@ impl<E: PartHost> PooledSessions<E> {
         for weak in &self.idle_slots {
             if let Some(slot) = weak.upgrade() {
                 let inner = slot.inner.borrow();
-                if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
+                if inner.idle && !inner.crossed && (inner.part.is_some() || inner.lease.cells() > 0)
+                {
                     let slot_cells = inner.lease.cells();
                     cells = cells
                         .saturating_add(slot_cells)
@@ -3969,6 +4024,7 @@ impl<E: PartHost> PooledSessions<E> {
                 // would swap a part calls `repair_crossed` first and returns the refusal
                 // while that fails.
                 self.warm_idle[warm_idx].crossed = true;
+                self.crossed_any = true;
                 let fence = self.step.sync_for_reclaim();
                 self.sync_allocated_cells();
                 fence.and(res).and(Err(err))
@@ -4159,6 +4215,7 @@ impl<E: PartHost> PooledSessions<E> {
             // operation that would swap a part calls `repair_crossed` first and returns the
             // refusal while that fails.
             entry.crossed = true;
+            self.crossed_any = true;
             let fence = self.step.sync_for_reclaim();
             let insert_at = idx.min(self.warm_idle.len());
             self.warm_idle.insert(insert_at, entry);
@@ -4436,7 +4493,10 @@ impl<E: PartHost> PooledSessions<E> {
         // caller sees.
         let fence = if back.is_err() {
             slot.inner.borrow_mut().crossed = true;
-            Some(self.step.sync_for_reclaim())
+            self.crossed_any = true;
+            let fence = self.step.sync_for_reclaim();
+            self.sync_allocated_cells();
+            Some(fence)
         } else {
             None
         };
@@ -6792,7 +6852,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 self.warm_idle
                     .iter()
                     .filter_map(|e| {
-                        if e.tenant_scope != self.current_tenant_scope {
+                        if e.crossed || e.tenant_scope != self.current_tenant_scope {
                             return None;
                         }
                         let h = e.exact_history.as_deref()?;
@@ -6859,7 +6919,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                     .warm_idle
                     .iter()
                     .filter_map(|e| {
-                        if e.tenant_scope != self.current_tenant_scope {
+                        if e.crossed || e.tenant_scope != self.current_tenant_scope {
                             return None;
                         }
                         let h = e.exact_history.as_deref()?;
@@ -7028,9 +7088,8 @@ impl<E: PartHost> Drop for PooledSessions<E> {
         let _ = self.force_deactivate();
         let _ = self.step.sync_for_reclaim();
         self.invalidate_all_graphs();
-        // A crossed entry is not cleared here: it leaves with the executor's own drop, after
-        // the step synchronizes.
-        self.warm_idle.retain(|e| e.crossed);
+        // A crossed container's own part is still under the step when the repair is refused, and
+        // it leaves with the step's own drop, after this synchronization.
     }
 }
 
@@ -10685,11 +10744,19 @@ mod tests {
     fn a_crossed_entry_is_repaired_before_the_next_swap_and_a_refused_repair_stops_it() {
         let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
         let calls_before = engine.step.swap_checked_calls;
+        // The entry's own part, and the part that runs under the step while no session does.
+        let own = (engine.warm_idle[0].part.cells, engine.warm_idle[0].part.fed);
+        let under = (engine.step.running.cells, engine.step.running.fed);
         engine.step.refuse_swap_on = Some(calls_before + 2);
         engine
             .evict_one_warm_idle(0, ParkReason::MemoryPressure)
             .expect_err("the swap-back is refused");
         assert!(engine.warm_idle[0].crossed, "the entry is crossed");
+        assert_eq!(
+            (engine.step.running.cells, engine.step.running.fed),
+            own,
+            "the step runs the entry's own part"
+        );
         // The next operation repairs first, and the repair is the only swap it attempts while
         // the step keeps refusing it.
         engine.step.refuse_swap_on = Some(calls_before + 3);
@@ -10711,15 +10778,49 @@ mod tests {
             engine.warm_idle[0].crossed,
             "the entry stays crossed while the repair is refused"
         );
-        // The step stops refusing: the next operation repairs, then runs its own swaps.
+        assert_eq!(
+            (engine.warm_idle[0].part.cells, engine.warm_idle[0].part.fed),
+            under,
+            "the refused repair left the entry with the part that was under the step"
+        );
+        assert_eq!(
+            (engine.step.running.cells, engine.step.running.fed),
+            own,
+            "the refused repair left the step on the entry's own part"
+        );
+        // The step stops refusing: the repair puts the entry's own part back under it, and only
+        // then does the operation run its own swaps.
         engine.step.refuse_swap_on = None;
+        let calls = engine.step.swap_checked_calls;
+        engine.repair_crossed().expect("the repair ran");
+        assert_eq!(
+            engine.step.swap_checked_calls,
+            calls + 1,
+            "the repair is one swap"
+        );
+        assert!(
+            !engine.warm_idle[0].crossed,
+            "the entry is no longer crossed"
+        );
+        assert!(!engine.crossed_any, "no crossing is recorded");
+        assert_eq!(
+            (engine.warm_idle[0].part.cells, engine.warm_idle[0].part.fed),
+            own,
+            "the entry holds its own part again"
+        );
+        assert_eq!(
+            (engine.step.running.cells, engine.step.running.fed),
+            under,
+            "the step runs the part that was under it again"
+        );
         let calls = engine.step.swap_checked_calls;
         engine
             .evict_one_warm_idle(0, ParkReason::MemoryPressure)
-            .expect("the repair ran and the operation proceeded");
-        assert!(
-            engine.step.swap_checked_calls > calls + 1,
-            "the repair and the operation's own swaps both ran"
+            .expect("the operation proceeds after the repair");
+        assert_eq!(
+            engine.step.swap_checked_calls,
+            calls + 2,
+            "the operation's own two swaps ran, and no further repair"
         );
         assert!(
             engine.warm_idle.iter().all(|entry| !entry.crossed),
@@ -10807,6 +10908,80 @@ mod tests {
             !s2.slot.inner.borrow().crossed,
             "the repair cleared the mark"
         );
+    }
+
+    /// A crossed slot holds the part that was under the step, which may be a large live part.
+    /// No contraction may shrink it, because no container describes its cells while the step
+    /// runs another part, and a later fix would swap the shrunken part back under the step.
+    #[test]
+    fn a_crossed_slot_is_not_contracted_while_the_repair_is_refused() {
+        let (mut engine, s2) = pressure_anchor_slot_engine();
+        let calls_before = engine.step.swap_checked_calls;
+        let back_index = calls_before + anchor_swaps_of_a_clean_run();
+        engine.step.refuse_swap_on = Some(back_index);
+        engine
+            .save_slot_pressure_anchor(&s2.slot)
+            .expect_err("the refused swap-back surfaces");
+        assert!(s2.slot.inner.borrow().crossed, "the slot is crossed");
+        engine.step.linear_shrink = true;
+        {
+            let mut inner = s2.slot.inner.borrow_mut();
+            let part = inner.part.as_mut().expect("the crossed slot holds a part");
+            engine
+                .step
+                .grow_part(part, 4096)
+                .expect("the crossed part grows");
+        }
+        engine
+            .contract_linear_parts(1)
+            .expect("the contraction runs");
+        let inner = s2.slot.inner.borrow();
+        assert!(inner.crossed, "the contraction repaired nothing");
+        assert_eq!(
+            inner.part.as_ref().map_or(0, |part| part.cells),
+            4096,
+            "the crossed slot's part kept its cells"
+        );
+        drop(inner);
+        assert_eq!(
+            engine.step.swap_checked_calls, back_index,
+            "the contraction attempted no swap"
+        );
+    }
+
+    /// No refused swap can produce two crossed containers. The state is set directly to pin the
+    /// rule that `repair_crossed` reports it and swaps nothing.
+    #[test]
+    fn a_second_crossed_container_is_reported_and_nothing_is_swapped() {
+        let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let mut s2 = engine.new_session().expect("s2");
+        let cancel = AtomicBool::new(false);
+        engine
+            .reset_for_request(&mut s2, 4096, Some(4), false)
+            .expect("grow s2");
+        engine.prefill(&mut s2, &[1, 2, 3, 4]).expect("prefill s2");
+        engine
+            .park_idle_session(&mut s2, ParkReason::IdleTurnEnd, &cancel)
+            .expect("stash s2");
+        assert_eq!(engine.warm_idle.len(), 2, "two warm entries");
+        engine.warm_idle[0].crossed = true;
+        engine.warm_idle[1].crossed = true;
+        engine.crossed_any = true;
+        let calls = engine.step.swap_checked_calls;
+        let err = engine
+            .repair_crossed()
+            .expect_err("two crossed containers are reported");
+        assert!(
+            matches!(err, EngError::Backend { .. }),
+            "{}",
+            err.describe()
+        );
+        assert_eq!(engine.step.swap_checked_calls, calls, "nothing was swapped");
+        assert!(
+            engine.warm_idle.iter().all(|entry| entry.crossed),
+            "both entries stay crossed"
+        );
+        assert!(engine.crossed_any, "the crossing stays recorded");
     }
 
     #[test]
