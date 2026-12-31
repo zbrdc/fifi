@@ -85,6 +85,7 @@ Create `fifi.json` in the `engine` directory:
 The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` and the variable you named to require one, then start the server:
 
 ```sh
+export ENGINESRV_REQUIRE_API_KEY=1
 export FIFI_API_KEY=my-secret-key
 target/release/fifisrv --config fifi.json
 ```

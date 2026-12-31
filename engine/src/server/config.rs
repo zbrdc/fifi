@@ -655,12 +655,66 @@ impl PreflightSummary {
     }
 }
 
+/// The errors of the API key requirement for `config`, appended to `errors`. The switch decides
+/// alone: `api_key_env` names the variable that holds the key, it never turns the requirement on.
+fn key_requirement_errors(
+    config: &Config,
+    lookup: &impl Fn(&str) -> Option<String>,
+    errors: &mut Vec<String>,
+) {
+    let auth_required = match super::auth::api_key_required(lookup) {
+        Ok(required) => required,
+        Err(error) => {
+            errors.push(error.0);
+            true
+        }
+    };
+    if auth_required {
+        key_variable_errors(config, lookup, errors);
+        return;
+    }
+    // A non-loopback listen is reachable from the network segment, so it always requires a
+    // credential, whatever the switch says.
+    if let Ok(address) = config.listen_address()
+        && let Some(message) = keyless_listen_refusal(&address)
+    {
+        errors.push(message);
+    }
+}
+
+/// The key variables a start that requires a credential must find set and non-empty. The errors
+/// name the variables only.
+fn key_variable_errors(
+    config: &Config,
+    lookup: &impl Fn(&str) -> Option<String>,
+    errors: &mut Vec<String>,
+) {
+    if !config.api_key_env.is_empty()
+        && let Err(error) = config.api_key(lookup)
+    {
+        errors.push(error.0);
+    }
+    for (tenant, env_var) in &config.tenant_keys_env {
+        if tenant.is_empty() || tenant == super::auth::TenantId::DEFAULT_NAME || env_var.is_empty()
+        {
+            continue;
+        }
+        match lookup(env_var) {
+            Some(key) if !key.is_empty() => {}
+            _ => errors.push(format!(
+                "environment variable {env_var} for tenant {tenant} is not set or is empty"
+            )),
+        }
+    }
+}
+
 /// Checks a configuration file in preflight mode (`fifisrv --check-config`) without allocating
 /// GPU/device memory or binding a TCP port.
 ///
-/// Checks config JSON syntax and schema, the listen address, and the primary
-/// and per-tenant key environment variables (without revealing values). A non-loopback address
-/// passes only with the `allow_lan` opt-in. The function also checks
+/// Checks config JSON syntax and schema, and the listen address. For a start that requires a
+/// credential, the function also checks the primary and per-tenant key environment variables
+/// (without revealing values).
+/// A non-loopback address passes only with the `allow_lan` opt-in. The function also checks
 /// the engine definitions, a set `web_dir`, and that every configured local `model_dir`
 /// and `tokenizer_dir` exists on disk. It returns all accumulated validation errors on failure.
 pub fn preflight_config_errors(
@@ -677,44 +731,7 @@ pub fn preflight_config_errors(
     config.fold_kv_cache_collect(&mut errors);
     config.collect_check_errors(&mut errors);
 
-    // The key variables are checked only for a start that requires a credential.
-    let auth_required = match super::auth::api_key_required(&lookup) {
-        Ok(required) => required,
-        Err(error) => {
-            errors.push(error.0);
-            true
-        }
-    };
-    // A non-loopback listen is reachable from the network segment, so it always requires a
-    // credential, whatever the switch says.
-    if !auth_required
-        && let Ok(address) = config.listen_address()
-        && let Some(message) = keyless_listen_refusal(&address)
-    {
-        errors.push(message);
-    }
-    if auth_required
-        && !config.api_key_env.is_empty()
-        && let Err(error) = config.api_key(&lookup)
-    {
-        errors.push(error.0);
-    }
-    if auth_required {
-        for (tenant, env_var) in &config.tenant_keys_env {
-            if tenant.is_empty()
-                || tenant == super::auth::TenantId::DEFAULT_NAME
-                || env_var.is_empty()
-            {
-                continue;
-            }
-            match lookup(env_var) {
-                Some(key) if !key.is_empty() => {}
-                _ => errors.push(format!(
-                    "environment variable {env_var} for tenant {tenant} is not set or is empty"
-                )),
-            }
-        }
-    }
+    key_requirement_errors(&config, &lookup, &mut errors);
 
     if let Some(web_dir) = &config.web_dir
         && !web_dir.as_os_str().is_empty()

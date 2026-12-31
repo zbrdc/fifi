@@ -829,15 +829,88 @@ mod tests {
         assert_eq!(body["error"]["code"], "unauthorized");
     }
 
-    #[tokio::test]
-    async fn a_request_without_a_credential_passes_when_no_key_is_required() {
-        let engine = testkit::engine(Vec::new());
+    /// A state whose start requires no credential: an empty key and `auth_required` false.
+    fn keyless_state(script: Vec<Vec<u32>>) -> (Arc<AppState>, crate::sched::worker::Engine) {
+        let engine = testkit::engine(script);
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let entry = testkit::entry("e1", "model-a", &engine, 4_096);
-        let state = Arc::new(AppState::new("", vec![entry]).with_auth_required(false));
+        (
+            Arc::new(AppState::new("", vec![entry]).with_auth_required(false)),
+            engine,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_credential_passes_when_no_key_is_required() {
+        let (state, _engine) = keyless_state(Vec::new());
         let (status, _headers, _body) =
             testkit::send(&router(state), testkit::get("/v1/models", None)).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_chat_request_without_a_credential_passes_when_no_key_is_required() {
+        let (state, _engine) = keyless_state(testkit::script("Pong."));
+        let body = br#"{"model":"model-a","messages":[{"role":"user","content":"ping"}]}"#;
+        let (status, _headers, reply) = testkit::send(
+            &router(state),
+            testkit::post_bytes("/v1/chat/completions", None, body.to_vec()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            testkit::json_of(&reply)["choices"][0]["message"]["content"],
+            "Pong."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_messages_request_without_a_credential_passes_when_no_key_is_required() {
+        let (state, _engine) = keyless_state(testkit::script("Pong."));
+        let body =
+            br#"{"model":"model-a","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}"#;
+        let (status, _headers, reply) = testkit::send(
+            &router(state),
+            testkit::post_bytes("/v1/messages", None, body.to_vec()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(testkit::json_of(&reply)["content"][0]["text"], "Pong.");
+    }
+
+    #[tokio::test]
+    async fn a_loopback_web_session_is_minted_without_a_credential_when_no_key_is_required() {
+        use axum::extract::ConnectInfo;
+        use axum::http::{HeaderValue, header};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("index.html"), "<!doctype html>").expect("index");
+        let engine = testkit::engine(Vec::new());
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let state = Arc::new(
+            AppState::new("", vec![entry])
+                .with_auth_required(false)
+                .with_web_dir(dir.path().to_path_buf())
+                .with_loopback_listener(true),
+        );
+        // The loopback-peer and same-origin rules stay; only the key exchange is skipped.
+        let mut create = testkit::post_bytes("/v1/web-session", None, Vec::new());
+        create.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            51234,
+        )));
+        create
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        create.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:18791"),
+        );
+        let (status, headers, _body) = testkit::send(&router(state), create).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(headers.get(header::SET_COOKIE).is_some());
     }
 
     #[tokio::test]

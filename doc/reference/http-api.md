@@ -42,10 +42,10 @@ The full schema contract is in [`api/openapi.yaml`](../../api/openapi.yaml).
 
 ## Authentication and multi-tenancy
 
-No credential is required by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the API key described below. Any other value of that variable stops startup.
+No credential is required by default. Set `ENGINESRV_REQUIRE_API_KEY` to `1`, `true` or `on` to require the API key described below. Leave it unset, or set it to `0`, `false` or `off`, to require none. Any other value stops startup.
 
 Send the API key as `Authorization: Bearer <key>`.
-- **Primary operator key (`api_key_env`)**: Grants access to all authenticated routes, including `/v1/slo*`, `/v1/engines/{id}/stage`, and `/v1/web-session`. On `fifisrv serve` with `ENGINESRV_API_KEY` unset, the server auto-provisions `~/.config/fifi/loopback-key`. When `ENGINESRV_API_KEY` is unset it first accepts `FIFI_API_KEY`, the variable the getting-started configuration names.
+- **Primary operator key (`api_key_env`)**: Grants access to all authenticated routes, including `/v1/slo*`, `/v1/engines/{id}/stage`, and `/v1/web-session`. With the requirement on and `ENGINESRV_API_KEY` unset, `fifisrv serve` auto-provisions `~/.config/fifi/loopback-key`. When `ENGINESRV_API_KEY` is unset it first accepts `FIFI_API_KEY`, the variable the getting-started configuration names.
 - **Per-tenant keys (`tenant_keys_env`)**: Optional distinct bearer tokens per tenant. Tenant keys authenticate generation and read routes, isolate `/v1/sampler-trace` entries by tenant so one tenant cannot read another's traces, and receive `403 forbidden` on operator-only `/v1/slo*` and `/v1/engines/{id}/stage` routes.
 - **Anthropic header (`x-api-key`)**: Accepted on `/v1/messages` and `/v1/messages/count_tokens` in place of `Authorization: Bearer` (when `x-api-key` is present, only that header is checked; `fifi_session` cookies are not accepted on `/v1/messages*`).
 - **Loopback web session (`fifi_session`)**: Same-origin loopback browser cookie minted by `POST /v1/web-session` when `web_dir` is enabled.

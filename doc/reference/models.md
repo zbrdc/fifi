@@ -28,7 +28,7 @@ On CUDA (and Apple Silicon Metal), any valid `.gguf` quantization of `Qwen3.6-35
 
 ## SenseNova-Loop
 
-With `ENGINESRV_REQUIRE_API_KEY=1` and `ENGINESRV_API_KEY` set (or using auto-generated `loopback-key`), run:
+Run:
 
 ```sh
 fifisrv serve --model /path/to/SenseNova-Loop-9B-Q4_K_M.gguf --family sensenova

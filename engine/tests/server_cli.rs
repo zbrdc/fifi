@@ -54,12 +54,20 @@ fn write_config(dir: &Path, text: &str) -> PathBuf {
 /// `require_key` false leaves the default in place: the server starts and serves with no
 /// credential.
 fn command(args: &[&str], key: Option<&str>, require_key: bool) -> Command {
+    command_with_requirement(args, key, require_key.then_some("1"))
+}
+
+/// The command with `ENGINESRV_REQUIRE_API_KEY` set to `require`, or removed for `None`.
+fn command_with_requirement(args: &[&str], key: Option<&str>, require: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fifisrv"));
     command.args(args).env_remove(KEY_VARIABLE);
-    if require_key {
-        command.env(REQUIRE_VARIABLE, "1");
-    } else {
-        command.env_remove(REQUIRE_VARIABLE);
+    match require {
+        Some(value) => {
+            command.env(REQUIRE_VARIABLE, value);
+        }
+        None => {
+            command.env_remove(REQUIRE_VARIABLE);
+        }
     }
     if let Some(key) = key {
         command.env(KEY_VARIABLE, key);
@@ -89,7 +97,16 @@ fn fail(args: &[&str], key: Option<&str>) -> (Option<i32>, String) {
 }
 
 fn fail_with(args: &[&str], key: Option<&str>, require_key: bool) -> (Option<i32>, String) {
-    let mut child = command(args, key, require_key)
+    fail_requiring(args, key, require_key.then_some("1"))
+}
+
+/// `fail_with` for a start whose `ENGINESRV_REQUIRE_API_KEY` holds `require`.
+fn fail_requiring(
+    args: &[&str],
+    key: Option<&str>,
+    require: Option<&str>,
+) -> (Option<i32>, String) {
+    let mut child = command_with_requirement(args, key, require)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -180,6 +197,8 @@ fn start_with(dir: &Path, key: Option<&str>, require_key: bool) -> Running {
             key,
             require_key,
         )
+        // A key file under the temp dir, so a test can tell whether the start made one.
+        .env("XDG_CONFIG_HOME", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -273,6 +292,33 @@ fn a_start_that_requires_no_key_serves_a_request_without_a_credential() {
         "GET /v1/models HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
     );
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let body = r#"{"model":"demo","messages":[{"role":"user","content":"ping"}]}"#;
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let reply = exchange(&running.address, &request);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.contains(r#""content":"Pong.""#), "{reply}");
+    // The start makes no key: no key file is written.
+    assert!(!dir.path().join("fifi").join("loopback-key").exists());
+}
+
+#[test]
+fn an_unrecognized_key_requirement_value_stops_startup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_config(dir.path(), &config_text("127.0.0.1:0", "fake"));
+    let (code, stderr) = fail_requiring(
+        &["--config", path.to_str().expect("utf-8")],
+        Some(KEY),
+        Some("yes"),
+    );
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains(REQUIRE_VARIABLE), "{stderr}");
+    assert!(
+        stderr.contains("must be 1, true, on, 0, false or off"),
+        "{stderr}"
+    );
 }
 
 #[test]
