@@ -118,15 +118,34 @@ struct __align__(16) Tab {
     uint32_t w[N];
 };
 
-/* Copies the by-value table to shared memory: thread t loads and stores the 16-byte chunks
- * t, t + Threads, ... The loop is fully unrolled (the chunk count is a compile-time
- * constant), so a thread has all its constant-bank loads in flight before the first store. */
+/* Copies the by-value table to shared memory. A by-value kernel argument lives in the constant
+ * bank, which has no generic address: a read through a runtime index or through the argument's
+ * address makes the compiler copy the table into a stack frame first (#409). A table of at most
+ * kStageByValueWords words is staged through compile-time constant indices, which read the
+ * constant bank directly: thread t stores the 16-byte chunk t, so the form needs at most one
+ * chunk per thread of the block, which the guard checks. A larger table keeps the strided copy
+ * through the argument's address and its frame: its chunk count reaches or exceeds the block,
+ * and the unrolled form would emit a predicated load per chunk per thread. */
+constexpr int kStageByValueWords = 16;
+
 template <int N, int Threads>
 __device__ __forceinline__ void stage_table(const Tab<N> &t, uint32_t *sm) {
-    const int chunks = N / 4;
+    static_assert(N % 4 == 0, "the table is staged in 16-byte chunks");
+    if constexpr (N <= kStageByValueWords && N / 4 <= Threads) {
+        const int thread = (int)threadIdx.x;
 #pragma unroll
-    for (int c = (int)threadIdx.x; c < chunks; c += Threads) {
-        *reinterpret_cast<uint4 *>(&sm[4 * c]) = *reinterpret_cast<const uint4 *>(&t.w[4 * c]);
+        for (int c = 0; c < N / 4; ++c) {
+            if (c == thread) {
+                *reinterpret_cast<uint4 *>(&sm[4 * c]) =
+                    make_uint4(t.w[4 * c], t.w[4 * c + 1], t.w[4 * c + 2], t.w[4 * c + 3]);
+            }
+        }
+    } else {
+        const int chunks = N / 4;
+#pragma unroll
+        for (int c = (int)threadIdx.x; c < chunks; c += Threads) {
+            *reinterpret_cast<uint4 *>(&sm[4 * c]) = *reinterpret_cast<const uint4 *>(&t.w[4 * c]);
+        }
     }
 }
 
