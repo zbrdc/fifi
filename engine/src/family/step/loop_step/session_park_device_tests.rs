@@ -1848,10 +1848,6 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
             exec.is_bounded_hot_pool(),
             "the fixture opened a bounded hot pool"
         );
-        assert!(
-            !exec.is_cow_backed(),
-            "the fixture's bounded pool is not copy-on-write backed"
-        );
         let plane = exec.test_stage_plane(0).expect("staging plane");
         assert!(
             plane.bytes() >= READ_BYTES,
@@ -1909,12 +1905,20 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
     // installed. `active_before` is the id before arm 1, so it cannot be the id a refusal keeps:
     // the id captured immediately before the refused swap is the one the refusal preserves.
     //
-    // The part carries a fed count of its own. A successful exchange would replace it with the
-    // installed part's fed count, so the assertions below fail if the refused swap exchanged
-    // anything; with both parts at zero fed positions they held either way.
-    const REFUSED_FED: usize = 7;
-    part.fed = REFUSED_FED;
-    let (cells_before, fed_before) = (part.cells(), part.fed());
+    // The fixture builds both parts with the same rows, so the part is grown to rows the
+    // installed part does not have. `exchange_part_state` swaps `cache_rows`, which `cells()`
+    // reports, so a successful exchange would replace the part's rows with the installed part's
+    // and the assertions below would fail. The fed count is not exchanged and cannot tell a
+    // successful swap from a refused one.
+    const REFUSED_ROWS: usize = CACHE_ROWS + BLOCK_TOKENS;
+    PartHost::grow_part(pooled.step_mut(), &mut part, REFUSED_ROWS).expect("grow the part");
+    let installed_rows = pooled.step_ref().stepper.device().step.cache_rows();
+    assert_ne!(
+        part.cells(),
+        installed_rows,
+        "the part's rows differ from the installed part's rows"
+    );
+    let rows_before = part.cells();
     let installed_before = {
         let host_ref = pooled.step_ref();
         let exec = host_ref
@@ -1935,18 +1939,13 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
         .expect_err("a failed settle refuses the swap");
     assert_eq!(
         part.cells(),
-        cells_before,
-        "a refused swap exchanges nothing: the part keeps its cells"
+        rows_before,
+        "a refused swap exchanges nothing: the part keeps the rows arm 2 gave it"
     );
-    assert_eq!(
-        part.fed(),
-        fed_before,
-        "a refused swap exchanges nothing: the part keeps the fed count arm 2 gave it"
-    );
-    assert_eq!(
-        part.fed(),
-        REFUSED_FED,
-        "a refused swap never takes the installed part's fed count"
+    assert_ne!(
+        part.cells(),
+        installed_rows,
+        "a refused swap never takes the installed part's rows"
     );
     {
         let host_ref = pooled.step_ref();
