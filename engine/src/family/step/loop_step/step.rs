@@ -1425,9 +1425,7 @@ impl<'a> LoopStep<'a> {
         ctx: Option<&CudaContext>,
         model: &Model,
     ) -> Result<StepPlanSpec, EngError> {
-        let resolution = Self::kv_precision_resolution(ctx, model, Self::env_step_kv_request()?)?;
-        let spec = Self::plan_spec(model, Self::q8_from_resolution(&resolution))?;
-        spec.with_resolved_pair(&resolution)
+        Self::trunk_plan_spec(ctx, model).map(|(spec, _)| spec)
     }
 
     pub(crate) fn plan_spec(model: &Model, q8: bool) -> Result<StepPlanSpec, EngError> {
@@ -1537,10 +1535,7 @@ impl<'a> LoopStep<'a> {
         expert_store: &mut Option<CompactedExpertStore>,
         prefill_rows: usize,
     ) -> Result<Self, EngError> {
-        let request = Self::env_step_kv_request()?;
-        let resolution = Self::kv_precision_resolution(Some(&ctx), model, request)?;
-        let q8 = Self::q8_from_resolution(&resolution);
-        let spec = Self::plan_spec(model, q8)?.with_resolved_pair(&resolution)?;
+        let (spec, resolution) = Self::trunk_plan_spec(Some(&ctx), model)?;
         Self::open_spec_planned(
             ctx,
             weights,
@@ -1552,14 +1547,73 @@ impl<'a> LoopStep<'a> {
             exact_sessions,
             expert_store,
             prefill_rows,
-            |q8| {
-                let mut desc = StepSpec::trunk(model, routing, q8)?;
-                // The executor reads the pair the policy resolved, not the q8 flag alone, so a
-                // packed request reaches the kernels that implement it.
-                desc.plan_spec = desc.plan_spec.with_resolved_pair(&resolution)?;
-                Ok(desc)
-            },
+            |q8| Self::trunk_probe_spec(model, routing, &resolution, q8),
         )
+    }
+
+    /// The plan spec the trunk planner opens, with the precision resolution it is bound to.
+    fn trunk_plan_spec(
+        ctx: Option<&CudaContext>,
+        model: &Model,
+    ) -> Result<
+        (
+            StepPlanSpec,
+            crate::family::kv_format::policy::KvPrecisionResolution,
+        ),
+        EngError,
+    > {
+        let resolution = Self::kv_precision_resolution(ctx, model, Self::env_step_kv_request()?)?;
+        let spec = Self::plan_spec(model, Self::q8_from_resolution(&resolution))?
+            .with_resolved_pair(&resolution)?;
+        Ok((spec, resolution))
+    }
+
+    /// The spec the trunk planner's planning probe opens: the trunk spec carrying the KV pair the
+    /// precision policy resolved. The executor reads the pair, not the q8 flag alone, so a packed
+    /// request reaches the kernels that implement it.
+    fn trunk_probe_spec(
+        model: &Model,
+        routing: Routing,
+        resolution: &crate::family::kv_format::policy::KvPrecisionResolution,
+        q8: bool,
+    ) -> Result<StepSpec, EngError> {
+        let mut desc = StepSpec::trunk(model, routing, q8)?;
+        desc.plan_spec = desc.plan_spec.with_resolved_pair(resolution)?;
+        Ok(desc)
+    }
+
+    /// Device bytes the trunk planner's planning probe holds while alive, measured with the
+    /// planner's own probe builder and its own q8 decision. An expert store that sizes itself
+    /// before the planner runs reserves this much beside the step floor. The planner's device
+    /// budget is then not short by the probe.
+    ///
+    /// The parameters are the planner's own. They are the context and the weights it probes with,
+    /// the model and its routing, and the planner's `trained`, `requested` and `prefill_rows`.
+    pub(crate) fn trunk_planning_probe_footprint(
+        ctx: &Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        model: &Model,
+        routing: Routing,
+        trained: usize,
+        requested: Option<usize>,
+        prefill_rows: usize,
+    ) -> Result<u64, EngError> {
+        let (spec, resolution) = Self::trunk_plan_spec(Some(ctx), model)?;
+        // The planner probes with `q8_kv` of the plan spec it opens, not with the resolved flag.
+        let q8 = spec.q8_kv()?;
+        let max_ceiling = requested.map_or(trained, |req| req.min(trained));
+        Self::planning_probe_device_footprint(ctx.as_ref(), || {
+            let (probe, _) = Self::open_planning_probe(
+                Rc::clone(ctx),
+                WeightsBacking::Borrowed(weights),
+                &|q8| Self::trunk_probe_spec(model, routing, &resolution, q8),
+                q8,
+                true,
+                max_ceiling,
+                prefill_rows,
+            )?;
+            Ok(probe)
+        })
     }
 
     /// Opens the transient planning probe: one cache row, no dormant plan, no expert store.

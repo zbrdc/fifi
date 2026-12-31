@@ -1462,6 +1462,8 @@ fn start_flint(
                 init_plan_spec,
                 dflash2: None,
             };
+            // The planner probes with `q8_kv` of the plan spec it opens.
+            let probe_q8 = desc.init_plan_spec.q8_kv()?;
             let flint_for_load = flint.clone();
             let flint_for_step = flint;
             let (engine, context_limit) = crate::family::step::loop_step::serve::start_loop_card(
@@ -1486,7 +1488,23 @@ fn start_flint(
                             flint_for_load.heads_kv,
                             flint_for_load.head_dim,
                         )?;
+                    // The evict path budgets against the reserve the dense path loads against, so
+                    // both demand the same free bytes. A card that cannot keep it beside the
+                    // smallest hot bank is refused here rather than by the planner.
+                    let full_target_kv = requested.unwrap_or(flint_for_load.context);
+                    let target_kv = requested.unwrap_or_else(|| full_target_kv.min(32_768));
+                    let reserve_bytes =
+                        crate::family::flint::recipe::dormant_flint_startup_gpu_reserve_bytes(
+                            &flint_for_load,
+                            keep_free,
+                            slack,
+                            kv_per_cell,
+                            full_target_kv,
+                            target_kv,
+                            piece,
+                        )?;
                     if evict_cfg.enabled {
+                        use crate::family::step::loop_step::step::LoopStep;
                         let moe_dims = crate::family::step::moe::Dims {
                             hidden: flint_for_load.hidden,
                             inner: flint_for_load.expert_ff,
@@ -1495,7 +1513,7 @@ fn start_flint(
                             gated_shared: false,
                         };
                         let (loaded, store) =
-                            crate::family::step::expert_store::open_evict_store_without_routed(
+                            crate::family::step::expert_store::open_evict_store_without_routed_budgeted(
                                 ctx,
                                 gguf,
                                 Some(path),
@@ -1505,6 +1523,32 @@ fn start_flint(
                                 piece,
                                 kv_per_cell,
                                 evict_cfg,
+                                reserve_bytes,
+                                |weights: &crate::family::project::cuda::CudaWeights| {
+                                    // The step planner measures free VRAM while its planning
+                                    // probe is alive, so the store must leave that probe's
+                                    // device footprint free beside the step floor. Measure it
+                                    // with the planner's own probe builder. The probe is
+                                    // external-routed because this branch puts the store in place.
+                                    let max_ceiling =
+                                        requested.map_or(flint_for_load.context, |req| {
+                                            req.min(flint_for_load.context)
+                                        });
+                                    LoopStep::planning_probe_device_footprint(ctx, || {
+                                        let (probe, _) = LoopStep::open_planning_probe(
+                                            std::rc::Rc::clone(ctx),
+                                            crate::family::project::cuda::WeightsBacking::Borrowed(
+                                                weights,
+                                            ),
+                                            &|q8| flint_for_load.step_spec(slack, q8),
+                                            probe_q8,
+                                            true,
+                                            max_ceiling,
+                                            piece,
+                                        )?;
+                                        Ok(probe)
+                                    })
+                                },
                             )?;
                         Ok((loaded, Some(store)))
                     } else {
@@ -1516,18 +1560,6 @@ fn start_flint(
                             &model_layers,
                             flint_for_load.head_dim,
                         );
-                        let full_target_kv = requested.unwrap_or(flint_for_load.context);
-                        let target_kv = requested.unwrap_or_else(|| full_target_kv.min(32_768));
-                        let reserve_bytes =
-                            crate::family::flint::recipe::dormant_flint_startup_gpu_reserve_bytes(
-                                &flint_for_load,
-                                keep_free,
-                                slack,
-                                kv_per_cell,
-                                full_target_kv,
-                                target_kv,
-                                piece,
-                            )?;
                         let (loaded, _plan) =
                             crate::family::step::expert_store::load_planned_native_dense(
                                 "flint",

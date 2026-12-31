@@ -82,6 +82,7 @@ pub(crate) fn load_card_step(
     let t_open = Instant::now();
     let gguf = Arc::new(GgufWeights::open_any_type(file, limits, None)?);
     let (model, routing) = resolve_model(&gguf)?;
+    let trained = (effective_trained as usize).min(model.shape.context);
     geometry.check_capacity(model.shape.hidden)?;
     let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
     let (keep_base, table) = embed_table_keep_free(&gguf, !dflash2);
@@ -141,7 +142,7 @@ pub(crate) fn load_card_step(
                 gated_shared: true,
             };
             let (loaded, store) =
-                crate::family::step::expert_store::open_evict_store_without_routed(
+                crate::family::step::expert_store::open_evict_store_without_routed_budgeted(
                     &ctx,
                     &gguf,
                     Some(file),
@@ -151,6 +152,22 @@ pub(crate) fn load_card_step(
                     geometry.piece_rows,
                     kv_per_cell,
                     evict_cfg,
+                    reserve,
+                    |weights: &CudaWeights| {
+                        // The step planner measures free VRAM while its planning probe is alive,
+                        // so the store must leave that probe's device footprint free beside the
+                        // step floor. Measure it with the planner's own probe builder. The probe
+                        // is external-routed because this branch puts the store in place.
+                        LoopStep::trunk_planning_probe_footprint(
+                            &ctx,
+                            weights,
+                            &model,
+                            routing,
+                            trained,
+                            requested,
+                            geometry.piece_rows,
+                        )
+                    },
                 )?;
             evict_cfg.log_armed(model.family, store.routed_layer_count());
             (loaded, Some(store), None)
@@ -177,7 +194,6 @@ pub(crate) fn load_card_step(
     crate::family::mem::alloc_sampler::sample("q36_weights");
     let t_step = Instant::now();
     let loaded = Rc::new(loaded);
-    let trained = (effective_trained as usize).min(model.shape.context);
     let mut step = match LoopStep::open_planned_with_experts(
         Rc::clone(&ctx),
         Rc::clone(&loaded),

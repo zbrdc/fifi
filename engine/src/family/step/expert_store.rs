@@ -2488,41 +2488,6 @@ pub(crate) fn retain_active_vmm_ledger(
         .filter(|_| kv_vmm_active || expert_store.is_some_and(CompactedExpertStore::is_vmm_backed))
 }
 
-/// Loads non-routed weights to CUDA alongside a [`CompactedExpertStore`] owning every routed
-/// expert stack across `model_layers`.
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn open_evict_store_without_routed(
-    ctx: &std::rc::Rc<CudaContext>,
-    gguf: &Arc<GgufWeights>,
-    gguf_path: Option<&Path>,
-    model_layers: &[Layer],
-    head_dim: usize,
-    dims: moe::Dims,
-    piece_rows: usize,
-    kv_bytes_per_cell: u64,
-    evict_cfg: MoeEvictConfig,
-) -> Result<
-    (
-        crate::family::project::cuda::CudaWeights,
-        CompactedExpertStore,
-    ),
-    EngError,
-> {
-    let loaded = load_non_routed_weights(ctx, gguf, model_layers, head_dim)?;
-    let store = CompactedExpertStore::from_gguf(
-        ctx,
-        Arc::clone(gguf),
-        gguf_path,
-        model_layers,
-        dims,
-        piece_rows,
-        kv_bytes_per_cell,
-        evict_cfg,
-    )?;
-    Ok((loaded, store))
-}
-
 /// Loads every tensor of `model_layers` that is not a routed expert stack, plus the output head.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn load_non_routed_weights(
@@ -2583,8 +2548,9 @@ fn budgeted_startup_budget(
     (keep_free, free_after_dense.saturating_sub(step_reserve))
 }
 
-/// Like [`open_evict_store_without_routed`], sizing the store's initial resident slots from the
-/// device budget left after the non-routed weights load.
+/// Loads non-routed weights to CUDA alongside a [`CompactedExpertStore`] that owns every routed
+/// expert stack across `model_layers`. It sizes the store's initial resident slots from the
+/// device budget left after those weights load.
 ///
 /// The default constructor resolves `initial_slots: None` to `dims.experts` resident slots per
 /// layer. That cannot run with routed experts that exceed free VRAM. The planned slots keep the
@@ -3094,6 +3060,10 @@ impl CompactedExpertStore {
     /// Uploads all routed expert stacks from `gguf` into [`LayerResidency::Full`] and arms the
     /// cost-bounded [`MoeEvictController`]. Allocates zero cold-staging banks and spawns zero
     /// background threads until an eviction actually commits.
+    ///
+    /// Startup sizes the store itself, so only the device tests open it through this constructor.
+    /// [`Self::from_gguf_with_join`] is the one production constructor that does not budget itself.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_gguf(
         ctx: &CudaContext,
@@ -3118,8 +3088,11 @@ impl CompactedExpertStore {
         )
     }
 
-    /// Like [`Self::from_gguf`], configuring the routed-expert gate/up activation join (e.g.
-    /// [`ffn::Join::Situ`] for Raon-1) so CPU mailbox cold misses match GPU execution.
+    /// Uploads the routed expert stacks, configuring the routed-expert gate/up activation join
+    /// (e.g. [`ffn::Join::Situ`] for Raon-1) so CPU mailbox cold misses match GPU execution.
+    ///
+    /// It reserves no step floor and uploads every expert. Its last production caller, Raon-1,
+    /// can therefore still leave the step planner too little free memory (TODO(#641)).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_gguf_with_join(
         ctx: &CudaContext,
@@ -3147,8 +3120,8 @@ impl CompactedExpertStore {
         )
     }
 
-    /// Like [`Self::from_gguf_with_join`], accepting explicit [`CompactedStoreOptions`] without
-    /// reading process environment variables (used by tests and explicit runtime wiring).
+    /// Uploads the routed expert stacks with explicit [`CompactedStoreOptions`], without reading
+    /// process environment variables. The startup openers and the tests open the store here.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_gguf_with_options(
         ctx: &CudaContext,
