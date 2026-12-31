@@ -736,7 +736,7 @@ impl DormantTelemetry {
         if overlapped {
             self.cold_waves_overlapped += 1;
         }
-        self.cold_wave_host_waits += host_waits;
+        self.cold_wave_host_waits = self.cold_wave_host_waits.saturating_add(host_waits);
         self.cold_wave_host_wait_ns = self.cold_wave_host_wait_ns.saturating_add(host_wait_ns);
     }
 }
@@ -5700,9 +5700,10 @@ impl StepDormantExecutor {
             let stages = self.stages.borrow();
             let stage = &stages[cache.slot];
 
-            // True once a range is on `io.stream`, so a wave staged after it packs in parallel
-            // with GPU compute.
-            let gpu_work_in_flight = Cell::new(false);
+            // Ranges already pushed on `io.stream`, so a wave staged after them packs in parallel
+            // with GPU compute. The count comes from the pushes themselves, not from the loop's
+            // shape.
+            let pushed_ranges = Cell::new(0usize);
 
             let stage_prepared_wave = |plan: &super::dormant_stage::ColdWaveReadPlan,
                                        #[cfg(unix)] nvme_summary: Option<
@@ -5726,6 +5727,9 @@ impl StepDormantExecutor {
                 );
                 let in_use = bounded.stage_in_use.get();
                 let prev_done = in_use[buf_idx].then_some(&bounded.stage_compute_done[buf_idx]);
+                // Other users of this ping-pong pair wait without taking the counters, so only the
+                // waits this wave's staging adds are its own.
+                let (waits_before, wait_ns_before) = ping_pong.take_host_wait_stats();
                 let (staged, _bytes, wave_tokens) = stage.stage_prepared_cold_wave_async(
                     io.ctx,
                     &bounded.stage_copy_stream,
@@ -5742,7 +5746,11 @@ impl StepDormantExecutor {
                 let (host_waits, host_wait_ns) = ping_pong.take_host_wait_stats();
                 let mut tel = self.telemetry.borrow_mut();
                 tel.record_visit(staged, 0, 0, us);
-                tel.record_cold_wave(gpu_work_in_flight.get(), host_waits, host_wait_ns);
+                tel.record_cold_wave(
+                    pushed_ranges.get() > 0,
+                    host_waits.saturating_sub(waits_before),
+                    host_wait_ns.saturating_sub(wait_ns_before),
+                );
                 Ok(wave_tokens)
             };
 
@@ -5820,9 +5828,9 @@ impl StepDormantExecutor {
                         v_codes: hot_v_codes,
                         v_scales: hot_v_scales,
                     })?;
+                    pushed_ranges.set(pushed_ranges.get() + 1);
                 }
 
-                gpu_work_in_flight.set(!hot_ranges.is_empty());
                 // A pure-RAM Wave 0 stages here, not before the hot ranges: its pack then
                 // overlaps the hot-pool attention just launched.
                 if let Some((plan0, t0)) = deferred_wave0 {
@@ -5930,11 +5938,11 @@ impl StepDormantExecutor {
                         v_codes,
                         v_scales,
                     })?;
+                    pushed_ranges.set(pushed_ranges.get() + 1);
                     io.stream.record(&bounded.stage_compute_done[cur])?;
                     let mut in_use = bounded.stage_in_use.get();
                     in_use[cur] = true;
                     bounded.stage_in_use.set(in_use);
-                    gpu_work_in_flight.set(true);
 
                     if w + 1 < num_cold_waves {
                         let nxt = (w + 1) & 1;
@@ -8384,6 +8392,7 @@ impl StepDormantExecutor {
             recall_us_total: tel.recall_us_total.round().max(0.0) as u64,
             recall_us_samples: tel.recall_us_samples,
             recall_us_window_samples: sorted.len() as u64,
+            recall_us_window_cap: MAX_RECALL_SAMPLES as u64,
             cold_waves: tel.cold_waves,
             cold_waves_overlapped: tel.cold_waves_overlapped,
             cold_wave_host_waits: tel.cold_wave_host_waits,

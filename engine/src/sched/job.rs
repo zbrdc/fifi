@@ -174,17 +174,24 @@ pub(crate) struct DormantReport {
     pub(crate) recall_us_mean: u64,
     /// Sum of every recall visit's latency in microseconds since the executor's last reset.
     /// This total is cumulative for the engine. It is not a per-request total.
+    /// A pure-RAM cold wave 0 that stages after the hot ranges are pushed on the stream includes
+    /// the host time spent enqueuing those ranges.
     pub(crate) recall_us_total: u64,
     /// Recall visits behind `recall_us_total`, since the executor's last reset.
+    /// The same wave 0 scope applies.
     pub(crate) recall_us_samples: u64,
     /// Samples behind `recall_us_p50`/`p95`/`p99`/`mean`.
-    /// They are the most recent `MAX_RECALL_SAMPLES` visits (4,096), not the whole run.
+    /// They are the most recent `recall_us_window_cap` visits, not the whole run.
     pub(crate) recall_us_window_samples: u64,
+    /// The most samples the window keeps (4,096). `recall_us_window_samples` never exceeds it.
+    pub(crate) recall_us_window_cap: u64,
     /// Cold waves staged by the tiered decode path since the executor's last reset.
     pub(crate) cold_waves: u64,
-    /// Of those, waves whose pack started while GPU work was already in flight.
+    /// Of those, waves whose pack started after at least one range had been pushed on the
+    /// stream. This does not prove the kernels were still running.
     pub(crate) cold_waves_overlapped: u64,
-    /// Of those, waves whose pack blocked the host on the slot's outstanding transfer.
+    /// Of those, waves whose pack blocked the host on the slot's outstanding transfer, counted
+    /// for the wave's own staging only.
     pub(crate) cold_wave_host_waits: u64,
     /// Total microseconds the host spent in those waits.
     pub(crate) cold_wave_host_wait_us: u64,

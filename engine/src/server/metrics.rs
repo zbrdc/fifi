@@ -2663,6 +2663,7 @@ mod tests {
             recall_us_total: 6_000,
             recall_us_samples: 30,
             recall_us_window_samples: 30,
+            recall_us_window_cap: 4_096,
             cold_waves: 12,
             cold_waves_overlapped: 11,
             cold_wave_host_waits: 1,

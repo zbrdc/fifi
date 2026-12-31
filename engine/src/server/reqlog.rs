@@ -370,6 +370,10 @@ fn insert_prefill_bank(object: &mut serde_json::Map<String, Value>, bank: &Prefi
     object.insert("prefill_bank_upload_ns".to_string(), json!(bank.upload_ns));
 }
 
+/// The executor's dormant counters. Unlike `prefill_bank_*` they are cumulative since the
+/// executor's last reset, not a per-request delta. `dormant_recall_us_p50`/`p95`/`p99`/`mean`
+/// describe the most recent `dormant_recall_us_window_cap` visits, while
+/// `dormant_recall_us_total` and `dormant_recall_us_samples` cover every visit.
 fn insert_dormant(
     object: &mut serde_json::Map<String, Value>,
     dormant: &crate::sched::job::DormantReport,
@@ -439,6 +443,10 @@ fn insert_dormant(
     object.insert(
         "dormant_recall_us_window_samples".to_string(),
         json!(dormant.recall_us_window_samples),
+    );
+    object.insert(
+        "dormant_recall_us_window_cap".to_string(),
+        json!(dormant.recall_us_window_cap),
     );
     object.insert("dormant_cold_waves".to_string(), json!(dormant.cold_waves));
     object.insert(
@@ -2115,6 +2123,7 @@ mod tests {
             recall_us_total: 6_000,
             recall_us_samples: 30,
             recall_us_window_samples: 30,
+            recall_us_window_cap: 4_096,
             cold_waves: 12,
             cold_waves_overlapped: 11,
             cold_wave_host_waits: 1,
@@ -2138,6 +2147,7 @@ mod tests {
         assert_eq!(line["dormant_recall_us_total"], 6_000);
         assert_eq!(line["dormant_recall_us_samples"], 30);
         assert_eq!(line["dormant_recall_us_window_samples"], 30);
+        assert_eq!(line["dormant_recall_us_window_cap"], 4_096);
         assert_eq!(line["dormant_cold_waves"], 12);
         assert_eq!(line["dormant_cold_waves_overlapped"], 11);
         assert_eq!(line["dormant_cold_wave_host_waits"], 1);
