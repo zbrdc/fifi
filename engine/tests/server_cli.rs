@@ -197,8 +197,6 @@ fn start_with(dir: &Path, key: Option<&str>, require_key: bool) -> Running {
             key,
             require_key,
         )
-        // A key file under the temp dir, so a test can tell whether the start made one.
-        .env("XDG_CONFIG_HOME", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -300,8 +298,10 @@ fn a_start_that_requires_no_key_serves_a_request_without_a_credential() {
     let reply = exchange(&running.address, &request);
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(reply.contains(r#""content":"Pong.""#), "{reply}");
-    // The start makes no key: no key file is written.
-    assert!(!dir.path().join("fifi").join("loopback-key").exists());
+    // The start line tells a start that requires no key from one that requires a key.
+    let (code, stderr) = stop_with(running, "-TERM");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("api key: not required"), "{stderr}");
 }
 
 #[test]
