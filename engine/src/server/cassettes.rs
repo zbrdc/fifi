@@ -5,10 +5,11 @@
 //! Security and lifecycle contract:
 //! - Mounted behind `require_auth` and `ensure_no_store`, outside `proxy_to_worker`, so no crafted
 //!   body can bypass operator RBAC, exceed the 8 KiB body cap, or hijack routing to a worker.
+//!   Operator RBAC holds while the key requirement is on.
 //! - Default-off behind `FIFI_CASSETTES=1`. Disabled mode returns `503 Service Unavailable` on
 //!   mutations (`POST`/`DELETE`) and reports `enabled: false` on `GET` with zero extra overhead.
 //! - Admits only the primary operator key (`TenantId::DEFAULT_NAME`). Non-default tenant keys
-//!   receive `403 Forbidden`.
+//!   receive `403 Forbidden`. With the requirement off every caller is the default tenant.
 //! - Never echoes host filesystem paths or bearer tokens in JSON responses or event lines.
 //! - Uses each engine entry's shared [`CassetteRegistry`] as the single owner of loaded cassettes,
 //!   active ID, monotonic generation counter, and base-weight snapshots.

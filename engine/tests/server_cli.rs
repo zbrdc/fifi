@@ -190,18 +190,24 @@ fn start(dir: &Path) -> Running {
 }
 
 fn start_with(dir: &Path, key: Option<&str>, require_key: bool) -> Running {
+    start_requiring(dir, key, require_key.then_some("1"))
+}
+
+/// `start_with` for a start whose `ENGINESRV_REQUIRE_API_KEY` holds `require`.
+fn start_requiring(dir: &Path, key: Option<&str>, require: Option<&str>) -> Running {
     let path = write_config(dir, &config_text("127.0.0.1:0", "fake"));
+    start_config(&path, key, require)
+}
+
+/// Starts the server with the configuration file at `path` and waits for its banner.
+fn start_config(path: &Path, key: Option<&str>, require: Option<&str>) -> Running {
     let mut running = Running {
-        child: command(
-            &["--config", path.to_str().expect("utf-8")],
-            key,
-            require_key,
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn fifisrv"),
+        child: command_with_requirement(&["--config", path.to_str().expect("utf-8")], key, require)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fifisrv"),
         address: String::new(),
     };
     let stdout = running.child.stdout.take().expect("stdout");
@@ -322,14 +328,145 @@ fn an_unrecognized_key_requirement_value_stops_startup() {
 }
 
 #[test]
-fn a_start_that_requires_no_key_refuses_a_non_loopback_listen() {
+fn a_start_that_requires_no_key_ignores_a_configured_key_variable() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let text =
-        config_text("192.0.2.5:0", "fake").replace(r#""listen""#, r#""allow_lan": true, "listen""#);
+    // The key variable of the configuration is set: naming it never turns the requirement on.
+    let running = start_with(dir.path(), Some(KEY), false);
+    // A stale credential is neither needed nor checked.
+    let reply = exchange(
+        &running.address,
+        "GET /v1/models HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let (code, stderr) = stop_with(running, "-TERM");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("api key: not required"), "{stderr}");
+}
+
+#[test]
+fn every_off_word_starts_without_a_key() {
+    for word in ["0", "false", "off"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let running = start_requiring(dir.path(), None, Some(word));
+        let reply = exchange(
+            &running.address,
+            "GET /v1/models HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{word}: {reply}");
+    }
+}
+
+#[test]
+fn a_start_that_requires_no_key_refuses_every_non_loopback_listen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for listen in ["192.0.2.5:0", "0.0.0.0:0", "[::]:0"] {
+        let text =
+            config_text(listen, "fake").replace(r#""listen""#, r#""allow_lan": true, "listen""#);
+        let path = write_config(dir.path(), &text);
+        // The preflight and the start give the same answer.
+        for args in [
+            ["--check-config", path.to_str().expect("utf-8")],
+            ["--config", path.to_str().expect("utf-8")],
+        ] {
+            let (code, stderr) = fail_with(&args, None, false);
+            assert_eq!(code, Some(1), "{listen} {args:?}: {stderr}");
+            assert!(
+                stderr.contains("must stay on loopback"),
+                "{listen} {args:?}: {stderr}"
+            );
+        }
+    }
+    // A hostname is not a literal address, so the listen check refuses it first.
+    let text = config_text("localhost:8100", "fake")
+        .replace(r#""listen""#, r#""allow_lan": true, "listen""#);
     let path = write_config(dir.path(), &text);
     let (code, stderr) = fail_with(&["--config", path.to_str().expect("utf-8")], None, false);
     assert_eq!(code, Some(1), "{stderr}");
-    assert!(stderr.contains("must stay on loopback"), "{stderr}");
+    assert!(stderr.contains("is not an address"), "{stderr}");
+}
+
+#[test]
+fn a_start_that_requires_no_key_accepts_loopback_addresses() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // 127.0.0.2 belongs to the loopback /8: the server starts and serves.
+    let path = write_config(dir.path(), &config_text("127.0.0.2:0", "fake"));
+    let running = start_config(&path, None, None);
+    let reply = exchange(
+        &running.address,
+        "GET /v1/models HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    // The preflight accepts ::1 without binding it.
+    let path = write_config(dir.path(), &config_text("[::1]:0", "fake"));
+    let (code, stderr) = fail_with(
+        &["--check-config", path.to_str().expect("utf-8")],
+        None,
+        false,
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[test]
+fn a_key_requirement_value_that_is_not_utf8_stops_startup() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_config(dir.path(), &config_text("127.0.0.1:0", "fake"));
+    let raw = std::ffi::OsString::from_vec(vec![b'1', 0xff]);
+    for args in [
+        ["--check-config", path.to_str().expect("utf-8")],
+        ["--config", path.to_str().expect("utf-8")],
+    ] {
+        let mut child = command(&args, Some(KEY), false)
+            .env(REQUIRE_VARIABLE, &raw)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fifisrv");
+        let status = wait_for_exit(&mut child);
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut stderr)
+            .expect("read stderr");
+        assert_eq!(
+            status.and_then(|status| status.code()),
+            Some(1),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains(REQUIRE_VARIABLE)
+                && stderr.contains("must be 1, true, on, 0, false or off"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_configuration_that_names_tenants_needs_the_key_requirement() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let text = config_text("127.0.0.1:0", "fake").replace(
+        r#""api_key_env""#,
+        r#""tenant_keys_env": {"alpha": "ENGINESRV_CLI_TEST_ALPHA"}, "api_key_env""#,
+    );
+    let path = write_config(dir.path(), &text);
+    for args in [
+        ["--check-config", path.to_str().expect("utf-8")],
+        ["--config", path.to_str().expect("utf-8")],
+    ] {
+        let (code, stderr) = fail_with(&args, None, false);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("tenant_keys_env names tenants") && stderr.contains(REQUIRE_VARIABLE),
+            "{args:?}: {stderr}"
+        );
+    }
+    // With the requirement on, the missing tenant variable is the error, as before.
+    let (code, stderr) = fail(&["--config", path.to_str().expect("utf-8")], Some(KEY));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("ENGINESRV_CLI_TEST_ALPHA"), "{stderr}");
 }
 
 #[test]

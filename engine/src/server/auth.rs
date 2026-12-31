@@ -6,23 +6,31 @@ use super::error::ServerError;
 use axum::http::{HeaderMap, header};
 
 /// The variable that turns the API key requirement on. An unset or empty variable, `0`, `false`
-/// or `off` needs no credential. The values `1`, `true` and `on` require one. Any other value
-/// stops startup, so a typo never leaves a server open by accident.
+/// or `off` needs no credential. The values `1`, `true` and `on` require one. Any other value,
+/// including one that is not UTF-8, stops startup, so a typo never leaves a server open by
+/// accident.
 pub(crate) const REQUIRE_API_KEY_ENV: &str = "ENGINESRV_REQUIRE_API_KEY";
 
 /// Whether a request must carry a credential, read from `env`.
-pub(crate) fn api_key_required(env: &dyn Fn(&str) -> Option<String>) -> Result<bool, StartupError> {
-    match env(REQUIRE_API_KEY_ENV)
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    {
-        None => Ok(false),
-        Some(raw) => crate::env_switch::parse_bool_word(&raw, false).ok_or_else(|| {
-            StartupError(format!(
-                "{REQUIRE_API_KEY_ENV} must be 1, true, on, 0, false or off"
-            ))
-        }),
+pub(crate) fn api_key_required(
+    env: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<bool, StartupError> {
+    let raw = match env(REQUIRE_API_KEY_ENV) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => return Err(unrecognized_value()),
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(false);
     }
+    crate::env_switch::parse_bool_word(raw, false).ok_or_else(unrecognized_value)
+}
+
+fn unrecognized_value() -> StartupError {
+    StartupError(format!(
+        "{REQUIRE_API_KEY_ENV} must be 1, true, on, 0, false or off"
+    ))
 }
 
 /// Logical tenant identity attached to an authenticated request.
@@ -215,8 +223,10 @@ mod tests {
 
     #[test]
     fn the_key_requirement_is_off_unless_the_variable_enables_it() {
+        let absent = std::env::VarError::NotPresent;
         let of = |value: Option<&str>| {
-            api_key_required(&|_| value.map(str::to_string)).expect("a recognized value")
+            api_key_required(&|_| value.map(str::to_string).ok_or_else(|| absent.clone()))
+                .expect("a recognized value")
         };
         assert!(!of(None), "an absent variable needs no credential");
         assert!(!of(Some("")), "an empty variable needs no credential");
@@ -224,8 +234,17 @@ mod tests {
         assert!(of(Some("1")) && of(Some("true")) && of(Some(" On ")));
         for typo in ["yes", "enabled", "2"] {
             assert!(
-                api_key_required(&|_| Some(typo.to_string())).is_err(),
+                api_key_required(&|_| Ok(typo.to_string())).is_err(),
                 "{typo}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = std::ffi::OsString::from_vec(vec![b'1', 0xff]);
+            assert!(
+                api_key_required(&|_| Err(std::env::VarError::NotUnicode(raw.clone()))).is_err(),
+                "a value that is not UTF-8 stops startup"
             );
         }
     }

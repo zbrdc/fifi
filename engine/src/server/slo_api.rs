@@ -3,10 +3,12 @@
 //! Security & operational contract:
 //! - The router mounts the API behind its bearer/loopback-session authentication layer, outside
 //!   `proxy_to_worker`. Thus no crafted JSON body can bypass operator RBAC, exceed the 8 KiB body
-//!   cap, or hijack routing to a supervised worker.
+//!   cap, or hijack routing to a supervised worker. Operator RBAC holds while the key requirement
+//!   is on.
 //! - The API admits only requests with the primary operator API key (`TenantId::DEFAULT_NAME`).
 //!   Non-default tenant keys receive `403 Forbidden`, so no tenant can alter global scheduler
-//!   admission policies or read cross-tenant SLO state.
+//!   admission policies or read cross-tenant SLO state. With the requirement off every caller is
+//!   the default tenant.
 //! - All mutations validate the resulting [`SloConfig`] strictly before applying via
 //!   [`EngineHandle::configure_slo`] / [`EngineHandle::update_slo`]. The update is immediate for an
 //!   idle engine. For an engine with active jobs, the result is a generation-safe live snapshot

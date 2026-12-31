@@ -26,6 +26,8 @@ target/release/fifisrv serve --model ~/models/inkling2-mini \
   --context 32768 --listen 127.0.0.1:18795
 ```
 
+The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the key. The `ENGINESRV_API_KEY` line applies to that case only.
+
 `inkling2_mini` defaults to `1,024` tokens without `--context` and without the config-file key `context_limit`. On a 36 GB M4 Max, the qualification covers native Metal, on by default up to `--context 262144` (`256K` F16 KV, ~`255 tok/s` cold 4K prefill and ~`31 tok/s` decode). For multi-turn conversations, export a config file (`--print-config`) and set `"prefix_reuse": true` to enable default-on Metal KV-ring warm prefix restoration (`<= 262,144` on M4 Max).
 
 ## Start with GGUF (MLX path)

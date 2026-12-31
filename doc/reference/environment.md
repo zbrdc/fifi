@@ -1,7 +1,7 @@
 # Environment variables
 
 Set serving variables before starting `fifisrv`, unless an entry says otherwise.
-The API key variable comes from `api_key_env` in the [configuration file](configuration.md).
+The API key variable comes from `api_key_env` in the [configuration file](configuration.md). The server requires the key only for `ENGINESRV_REQUIRE_API_KEY` set to `1`, `true` or `on`.
 
 Two kinds of values appear below:
 

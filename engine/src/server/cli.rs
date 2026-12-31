@@ -411,25 +411,29 @@ fn write_doctor_bundle(
 /// `--check-config` cannot disagree about whether a file would start. It reads no device, binds
 /// no port, and never returns or prints a key value.
 pub fn validate_config(path: &std::path::Path) -> Result<PreflightSummary, String> {
-    validate_config_with(path, |name| std::env::var(name).ok())
+    validate_config_with(path, |name| std::env::var(name))
 }
 
 /// The same check with the environment passed in, so a test can name a key variable without
 /// touching the process environment.
 pub fn validate_config_with(
     path: &std::path::Path,
-    lookup: impl Fn(&str) -> Option<String>,
+    lookup: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<PreflightSummary, String> {
     super::config::preflight_config_errors(path, lookup).map_err(|errors| errors.join("; "))
 }
 
 /// The human-readable lines of a preflight summary.
 pub fn summary_lines(summary: &PreflightSummary) -> Vec<String> {
+    let key = if summary.api_key_required {
+        format!("api key required from variable {}", summary.api_key_env)
+    } else {
+        "api key not required".to_string()
+    };
     let mut lines = vec![format!(
-        "listen {}, {} engine(s), api key variable {}",
+        "listen {}, {} engine(s), {key}",
         summary.listen,
-        summary.engines.len(),
-        summary.api_key_env
+        summary.engines.len()
     )];
     if summary.tenant_count > 0 {
         lines.push(format!("{} tenant key variable(s)", summary.tenant_count));
@@ -959,7 +963,11 @@ mod tests {
             }"#,
         )
         .expect("write");
-        let lookup = |name: &str| (name == "FIFI_TEST_VALIDATE_KEY").then(|| "k".to_string());
+        let lookup = |name: &str| {
+            (name == "FIFI_TEST_VALIDATE_KEY")
+                .then(|| "k".to_string())
+                .ok_or(std::env::VarError::NotPresent)
+        };
         let error =
             validate_config_with(&path, lookup).expect_err("the missing directory is invalid");
         assert!(error.contains("does not exist"), "{error}");

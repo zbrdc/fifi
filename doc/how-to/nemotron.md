@@ -58,6 +58,8 @@ You need Linux with the CUDA 12 toolkit and about 76 GB of free disk space.
    target/release/fifisrv --config nemotron.json
    ```
 
+   The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the key. The `ENGINESRV_API_KEY` line applies to that case only.
+
    Startup checks host and GPU memory. A shortage of either refuses the load. The log names the part that does not fit. On CUDA, the optional device weight cache requests 12 GiB. With a fitted cache count, admission trims that request to what the card holds free.
 
 5. In another terminal, wait for `curl --fail http://127.0.0.1:18791/ready` to return ready, then send requests:

@@ -45,6 +45,8 @@ For Apple Silicon, see [Run Inkling 2 Mini on Apple Silicon](inkling.md).
    target/release/fifisrv --config inkling-loop.json
    ```
 
+The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the key. The `ENGINESRV_API_KEY` line applies to that case only.
+
 With no backend override set, a 64-bit Linux build with `native-cuda` runs on the first visible CUDA device (`CUDA_VISIBLE_DEVICES` selects a card). With no override, any other 64-bit build runs on the CPU.
 For `fifisrv check` on a GGUF directory, pass `--tokenizer-dir` explicitly.
 

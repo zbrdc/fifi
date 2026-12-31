@@ -532,7 +532,8 @@ pub(crate) async fn remove(
 }
 
 /// POST /v1/engines/{id}/stage — proactively warms the OS page cache for a dormant managed
-/// engine ahead of an expected model switch. Requires the primary operator API key.
+/// engine ahead of an expected model switch. Requires the primary operator API key while the key
+/// requirement is on.
 pub(crate) async fn stage(
     State(state): State<Arc<AppState>>,
     UrlPath(id): UrlPath<String>,

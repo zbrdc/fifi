@@ -95,12 +95,19 @@ pub(crate) fn listen_address_of(text: &str, allow_lan: bool) -> Result<SocketAdd
     Ok(address)
 }
 
-/// The reason a start that requires no API key may not listen on `address`. `None` says it may. A
-/// non-loopback address is reachable from the network segment, so such a start stays on loopback.
-pub(crate) fn keyless_listen_refusal(address: &SocketAddr) -> Option<String> {
-    (!address.ip().is_loopback()).then(|| {
-        format!(
+/// The reason a start that requires no API key may not proceed with `config` on `address`. `None`
+/// says it may. A non-loopback address is reachable from the network segment, and named tenants
+/// need their keys, so both always require a credential.
+pub(crate) fn keyless_refusal(config: &Config, address: &SocketAddr) -> Option<String> {
+    if !address.ip().is_loopback() {
+        return Some(format!(
             "listen {address} is not a loopback address; a start that requires no API key must stay on loopback (set {} to 1)",
+            super::auth::REQUIRE_API_KEY_ENV
+        ));
+    }
+    (!config.tenant_keys_env.is_empty()).then(|| {
+        format!(
+            "tenant_keys_env names tenants; a start that requires no API key serves the default tenant only (set {} to 1)",
             super::auth::REQUIRE_API_KEY_ENV
         )
     })
@@ -637,6 +644,7 @@ pub struct PreflightSummary {
     pub config_path: PathBuf,
     pub listen: String,
     pub api_key_env: String,
+    pub api_key_required: bool,
     pub tenant_count: usize,
     pub engines: Vec<PreflightEngineSummary>,
 }
@@ -655,13 +663,14 @@ impl PreflightSummary {
     }
 }
 
-/// The errors of the API key requirement for `config`, appended to `errors`. The switch decides
-/// alone: `api_key_env` names the variable that holds the key, it never turns the requirement on.
+/// The errors of the API key requirement for `config`, appended to `errors`, and the requirement
+/// they describe. The switch decides alone: `api_key_env` names the variable that holds the key,
+/// it never turns the requirement on.
 fn key_requirement_errors(
     config: &Config,
-    lookup: &impl Fn(&str) -> Option<String>,
+    lookup: &impl Fn(&str) -> Result<String, std::env::VarError>,
     errors: &mut Vec<String>,
-) {
+) -> bool {
     let auth_required = match super::auth::api_key_required(lookup) {
         Ok(required) => required,
         Err(error) => {
@@ -670,16 +679,15 @@ fn key_requirement_errors(
         }
     };
     if auth_required {
-        key_variable_errors(config, lookup, errors);
-        return;
+        key_variable_errors(config, &|name| lookup(name).ok(), errors);
+        return true;
     }
-    // A non-loopback listen is reachable from the network segment, so it always requires a
-    // credential, whatever the switch says.
     if let Ok(address) = config.listen_address()
-        && let Some(message) = keyless_listen_refusal(&address)
+        && let Some(message) = keyless_refusal(config, &address)
     {
         errors.push(message);
     }
+    false
 }
 
 /// The key variables a start that requires a credential must find set and non-empty. The errors
@@ -719,7 +727,7 @@ fn key_variable_errors(
 /// and `tokenizer_dir` exists on disk. It returns all accumulated validation errors on failure.
 pub fn preflight_config_errors(
     path: &Path,
-    lookup: impl Fn(&str) -> Option<String>,
+    lookup: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<PreflightSummary, Vec<String>> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| vec![format!("cannot read {}: {error}", path.display())])?;
@@ -731,7 +739,7 @@ pub fn preflight_config_errors(
     config.fold_kv_cache_collect(&mut errors);
     config.collect_check_errors(&mut errors);
 
-    key_requirement_errors(&config, &lookup, &mut errors);
+    let api_key_required = key_requirement_errors(&config, &lookup, &mut errors);
 
     if let Some(web_dir) = &config.web_dir
         && !web_dir.as_os_str().is_empty()
@@ -777,6 +785,7 @@ pub fn preflight_config_errors(
         config_path: path.to_path_buf(),
         listen,
         api_key_env: config.api_key_env.clone(),
+        api_key_required,
         tenant_count: config.tenant_keys_env.len(),
         engines: config
             .engines
@@ -796,7 +805,7 @@ pub fn preflight_config_errors(
 /// [`StartupError`] on failure.
 pub fn preflight_config(
     path: &Path,
-    lookup: impl Fn(&str) -> Option<String>,
+    lookup: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<PreflightSummary, StartupError> {
     preflight_config_errors(path, lookup).map_err(|errors| {
         if errors.len() == 1 {
@@ -1248,8 +1257,8 @@ mod tests {
         let path = write(dir.path(), &value.to_string());
 
         // The requirement is off and no key variable is set: the listen rule is the one error.
-        let errors =
-            super::preflight_config_errors(&path, |_| None).expect_err("no key on a LAN address");
+        let errors = super::preflight_config_errors(&path, |_| Err(std::env::VarError::NotPresent))
+            .expect_err("no key on a LAN address");
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
             errors[0].contains("must stay on loopback")
@@ -1260,7 +1269,9 @@ mod tests {
         // With the requirement on, a non-loopback listen is the ordinary start: the unset key
         // variable is the one error.
         let errors = super::preflight_config_errors(&path, |name| {
-            (name == crate::server::auth::REQUIRE_API_KEY_ENV).then(|| "1".to_string())
+            (name == crate::server::auth::REQUIRE_API_KEY_ENV)
+                .then(|| "1".to_string())
+                .ok_or(std::env::VarError::NotPresent)
         })
         .expect_err("the key variable is unset");
         assert_eq!(errors.len(), 1, "{errors:?}");
@@ -1269,7 +1280,39 @@ mod tests {
         // A loopback listen needs no key at all.
         value["listen"] = serde_json::json!("127.0.0.1:8100");
         let path = write(dir.path(), &value.to_string());
-        super::preflight_config_errors(&path, |_| None).expect("loopback needs no key");
+        super::preflight_config_errors(&path, |_| Err(std::env::VarError::NotPresent))
+            .expect("loopback needs no key");
+    }
+
+    #[test]
+    fn a_configuration_that_names_tenants_needs_the_key_requirement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["tenant_keys_env"] = serde_json::json!({"alpha": "ALPHA_KEY"});
+        value["engines"][0]["model_dir"] = serde_json::json!(dir.path());
+        value["engines"][0]["tokenizer_dir"] = serde_json::json!(dir.path());
+        let path = write(dir.path(), &value.to_string());
+
+        // The requirement is off: the named tenants are the one error.
+        let errors = super::preflight_config_errors(&path, |_| Err(std::env::VarError::NotPresent))
+            .expect_err("tenants without a key requirement");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("tenant_keys_env names tenants")
+                && errors[0].contains(crate::server::auth::REQUIRE_API_KEY_ENV),
+            "{errors:?}"
+        );
+
+        // With the requirement on, the tenants are the ordinary start: the unset tenant variable
+        // is the one error.
+        let errors = super::preflight_config_errors(&path, |name| match name {
+            crate::server::auth::REQUIRE_API_KEY_ENV => Ok("1".to_string()),
+            "ENGINESRV_KEY" => Ok("sk-primary".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .expect_err("the tenant variable is unset");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("ALPHA_KEY"), "{errors:?}");
     }
 
     #[test]
@@ -2060,12 +2103,14 @@ mod tests {
         .to_string();
         let path = write(dir.path(), &text);
         let summary = super::preflight_config(&path, |name| match name {
-            "PRIMARY_KEY" => Some("secret-primary".to_string()),
-            "TEAM_A_KEY" => Some("secret-team-a".to_string()),
-            _ => None,
+            crate::server::auth::REQUIRE_API_KEY_ENV => Ok("1".to_string()),
+            "PRIMARY_KEY" => Ok("secret-primary".to_string()),
+            "TEAM_A_KEY" => Ok("secret-team-a".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
         })
         .expect("preflight must succeed");
         assert_eq!(summary.status, "ok");
+        assert!(summary.api_key_required);
         assert_eq!(summary.listen, "127.0.0.1:8100");
         assert_eq!(summary.api_key_env, "PRIMARY_KEY");
         assert_eq!(summary.tenant_count, 1);
@@ -2087,7 +2132,7 @@ mod tests {
 
         // Invalid JSON
         let bad_json = write(dir.path(), "{not json");
-        let err = super::preflight_config(&bad_json, |_| Some("k".into())).expect_err("bad json");
+        let err = super::preflight_config(&bad_json, |_| Ok("k".into())).expect_err("bad json");
         assert!(err.to_string().contains("cannot parse"), "{err}");
 
         // Unknown key rejected
@@ -2095,7 +2140,7 @@ mod tests {
             dir.path(),
             &VALID.replace(r#""listen""#, r#""extra_flag": true, "listen""#),
         );
-        let err = super::preflight_config(&unknown, |_| Some("k".into())).expect_err("unknown key");
+        let err = super::preflight_config(&unknown, |_| Ok("k".into())).expect_err("unknown key");
         assert!(
             err.to_string().contains("unknown field `extra_flag`"),
             "{err}"
@@ -2118,7 +2163,9 @@ mod tests {
         .to_string();
         let multi_path = write(dir.path(), &multi);
         let errors = super::preflight_config_errors(&multi_path, |name| {
-            (name == crate::server::auth::REQUIRE_API_KEY_ENV).then(|| "1".to_string())
+            (name == crate::server::auth::REQUIRE_API_KEY_ENV)
+                .then(|| "1".to_string())
+                .ok_or(std::env::VarError::NotPresent)
         })
         .expect_err("multi fail");
         assert_eq!(errors.len(), 4, "{errors:?}");
@@ -2382,7 +2429,7 @@ mod tests {
         let cfg_path = write(dir.path(), &cfg_text);
         let parsed = Config::from_file(&cfg_path).expect("lone gguf without tokenizer_dir");
         assert_eq!(parsed.engines[0].tokenizer_dir, lone);
-        let summary = super::preflight_config(&cfg_path, |_| None)
+        let summary = super::preflight_config(&cfg_path, |_| Err(std::env::VarError::NotPresent))
             .expect("preflight accepts omitted tokenizer_dir on embedded gguf");
         assert_eq!(summary.engines[0].tokenizer_dir, lone);
 
@@ -2418,8 +2465,9 @@ mod tests {
         let dir_cfg = write(dir.path(), &dir_text);
         let parsed_dir = Config::from_file(&dir_cfg).expect("gguf dir without tokenizer_dir");
         assert_eq!(parsed_dir.engines[0].tokenizer_dir, gguf_dir);
-        let summary_dir = super::preflight_config(&dir_cfg, |_| None)
-            .expect("preflight accepts gguf dir without tokenizer_dir");
+        let summary_dir =
+            super::preflight_config(&dir_cfg, |_| Err(std::env::VarError::NotPresent))
+                .expect("preflight accepts gguf dir without tokenizer_dir");
         assert_eq!(summary_dir.engines[0].tokenizer_dir, gguf_dir);
 
         // 4. Split GGUF shard 2 resolves tokenizer_dir to shard 1 (which carries the header).

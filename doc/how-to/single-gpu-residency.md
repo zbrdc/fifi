@@ -87,6 +87,8 @@ export ENGINESRV_API_KEY=my-secret-key
 fifisrv --config engine/config/residency-3090-qwen36-inkling2-raon1.json
 ```
 
+The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the key. The `ENGINESRV_API_KEY` line applies to that case only.
+
 Send requests to any configured `model` (`fifi-q36`, `inkling2`, or `raon1`) on `http://127.0.0.1:18791/v1/chat/completions`. The coordinator swaps workers automatically for a requested model that differs from the currently loaded one.
 
 ## Inspecting switches and drain receipts

@@ -36,7 +36,7 @@ const recordPath = args.get("record");
 // What the binary is, as written by the build that made it: its commit and its digest.
 const provenancePath = args.get("provenance");
 if (key === "") {
-  console.error("a key is required: --key-file <path> or --key <value>");
+  console.error("a key is required: --key-file <path> or --key <value>; a server that requires none ignores it");
   process.exit(2);
 }
 const redact = redactWith(key);
@@ -344,9 +344,17 @@ async function main() {
   judge("GET /health answers without a key", await request("/health", { auth: false }), "/health", "get", { expect: 200 });
   judge("GET /ready answers without a key", await request("/ready", { auth: false }), "/ready", "get", { expect: [200, 503] });
 
-  // 2. A read without a key, and with the wrong key, is refused the way the contract says.
-  judge("GET /v1/models without a key is refused", await request("/v1/models", { auth: false }), "/v1/models", "get", { expect: 401 });
-  judge("GET /v1/models with a wrong key is refused", await request("/v1/models", { headers: { authorization: "Bearer not-the-key" } }), "/v1/models", "get", { expect: 401 });
+  // 2. A read without a key, and with the wrong key, is refused the way the contract says, when
+  // the server requires a key (ENGINESRV_REQUIRE_API_KEY). A server that requires none answers
+  // the read without a key.
+  const anonymous = await request("/v1/models", { auth: false });
+  const requiresKey = anonymous.status !== 200;
+  if (requiresKey) {
+    judge("GET /v1/models without a key is refused", anonymous, "/v1/models", "get", { expect: 401 });
+    judge("GET /v1/models with a wrong key is refused", await request("/v1/models", { headers: { authorization: "Bearer not-the-key" } }), "/v1/models", "get", { expect: 401 });
+  } else {
+    judge("GET /v1/models answers without a key", anonymous, "/v1/models", "get", { expect: 200 });
+  }
 
   // 3. Every read route the page uses, against the schema for the status it answers with.
   for (const path of ["/v1/models", "/v1/system", "/v1/engines", "/v1/telemetry", "/v1/recent-requests", "/v1/logs", "/v1/hf/cache", "/v1/hf/downloads"]) {
@@ -544,7 +552,10 @@ async function main() {
       const revoked = await request("/v1/web-session", { method: "DELETE", ...withCookie, headers: { ...sameOrigin, cookie: cookiePair } });
       judge(REVOKED, revoked, "/v1/web-session", "delete", { expect: 204 });
       const after = await request("/v1/models", withCookie);
-      judge(AFTER, after, "/v1/models", "get", { expect: 401 });
+      // A server that requires no key serves the read whatever the cookie is, so the revocation
+      // shows only when the key is required.
+      if (requiresKey) judge(AFTER, after, "/v1/models", "get", { expect: 401 });
+      else judge("GET /v1/models with the revoked cookie answers without a key", after, "/v1/models", "get", { expect: 200 });
     } else {
       notExercised([ALONE, REVOKED, AFTER], "no session cookie was set, so this rule was not exercised");
     }

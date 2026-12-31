@@ -106,7 +106,8 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .route_layer(middleware::from_fn(super::slo_api::ensure_no_store));
     // Runtime MoE cassette routes sit behind `require_auth` and `ensure_no_store`,
-    // intentionally OUTSIDE `proxy_to_worker` for operator RBAC and body-cap enforcement.
+    // intentionally OUTSIDE `proxy_to_worker` for operator RBAC (while the key requirement is
+    // on) and body-cap enforcement.
     let cassette_routes = Router::new()
         .route("/v1/cassettes", get(super::cassettes::list_all))
         .route(
@@ -124,8 +125,8 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .route_layer(middleware::from_fn(super::slo_api::ensure_no_store));
     // Proactive residency staging sits behind `require_auth` and `ensure_no_store`,
-    // intentionally OUTSIDE `proxy_to_worker` for operator RBAC and to keep the
-    // hint handled by the coordinator owning `ResidencyManager`.
+    // intentionally OUTSIDE `proxy_to_worker` for operator RBAC (while the key requirement is
+    // on) and to keep the hint handled by the coordinator owning `ResidencyManager`.
     let residency_routes = Router::new()
         .route("/v1/engines/{id}/stage", post(super::engines::stage))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))

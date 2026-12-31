@@ -32,6 +32,8 @@ Prerequisites on macOS:
    target/release/fifisrv serve --model ~/models/qwen3.6-gguf/Qwen3.6-35B-A3B-Q4_K_M.gguf --context 32768
    ```
 
+   The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the key. The `ENGINESRV_API_KEY` line applies to that case only.
+
    Without `context_limit` on native Metal, Qwen3.6 defaults to `32,768` tokens and supports up to `262,144` by default on M4 Max.
 
 ### Option B: MLX 4-bit with the shipped 36 GB config

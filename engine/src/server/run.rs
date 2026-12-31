@@ -128,7 +128,7 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     // timestamps and spans on its lines. It is off unless FIFI_TRACE says on.
     crate::trace::install_from_env();
     if let Some(path) = super::config::parse_check_config_args(args)? {
-        let summary = super::config::preflight_config(&path, |name| std::env::var(name).ok())?;
+        let summary = super::config::preflight_config(&path, |name| std::env::var(name))?;
         println!("{}", summary.format_summary());
         return Ok(());
     }
@@ -164,6 +164,9 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     } else {
         &without_purge
     };
+    // The switch is read before the configuration, so a bad value fails before a download or a
+    // device probe.
+    let auth_required = super::auth::api_key_required(&|name| std::env::var(name))?;
     let Some((config, simplified)) = load_cli_config(args, served)? else {
         return Ok(());
     };
@@ -172,7 +175,6 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     // only when `FIFI_CAPABILITY_RECORD` asks for it.
     crate::family::hardware_capability::record();
     crate::family::hardware_capability::print_record_if_requested();
-    let auth_required = super::auth::api_key_required(&|name| std::env::var(name).ok())?;
     let (address, key) = if auth_required {
         super::loopback_key::listen_and_key(
             &config,
@@ -189,7 +191,7 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
         )?
     } else {
         let address = config.listen_address()?;
-        if let Some(message) = super::config::keyless_listen_refusal(&address) {
+        if let Some(message) = super::config::keyless_refusal(&config, &address) {
             return Err(StartupError(message));
         }
         eprintln!(

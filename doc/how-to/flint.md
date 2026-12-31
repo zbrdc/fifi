@@ -24,6 +24,8 @@ If you have not built fifi before, follow the [tutorial](../getting-started.md) 
    target/release/fifisrv serve --model /path/to/flint-v1.1-UD-Q4_K_XL.gguf --context 65536
    ```
 
+   The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the key. The `ENGINESRV_API_KEY` line applies to that case only.
+
    Or write a JSON config file with explicit paths (optional `kv_cache` enables Honeycomb disk persistence across restarts):
 
    ```json
