@@ -9636,6 +9636,10 @@ pub(crate) struct DormantPhysicalInputs {
     pub(crate) nvme_fs_free_bytes: Option<u64>,
     /// Maximum rows per prefill piece so the bounded hot pool always covers one active chunk.
     pub(crate) prefill_chunk_rows: usize,
+    /// Device bytes the caller can still spend on the dormant GPU plan: its device budget minus
+    /// the fixed reservations it already charged. The pre-load startup reserve plan measures no
+    /// budget and passes `None`.
+    pub(crate) device_kv_budget_bytes: Option<u64>,
 }
 
 impl DormantPhysicalInputs {
@@ -9658,6 +9662,7 @@ impl DormantPhysicalInputs {
             host_avail_bytes,
             nvme_fs_free_bytes,
             prefill_chunk_rows,
+            device_kv_budget_bytes: None,
         })
     }
 }
@@ -9692,6 +9697,9 @@ pub(crate) struct DormantPhysicalPlan {
     pub(crate) effective_ram_cold_bytes: u64,
     pub(crate) nvme_required_bytes: u64,
     pub(crate) nvme_usable_bytes: u64,
+    /// Device bytes the caller could still spend on this plan. `None` means the caller measured
+    /// no budget.
+    pub(crate) device_kv_budget_bytes: Option<u64>,
 }
 
 fn align_up_u64(val: u64, align: u64) -> Option<u64> {
@@ -10104,7 +10112,19 @@ pub(crate) fn plan_dormant_physical_backing(
         effective_ram_cold_bytes,
         nvme_required_bytes,
         nvme_usable_bytes,
+        device_kv_budget_bytes: inputs.device_kv_budget_bytes,
     })
+}
+
+/// Whether a bounded hot pool holds every admitted row, so no decode step has to recall a cold
+/// block. A `false` answer is the thrash condition: every step promotes cold blocks.
+fn bounded_pool_covers_admitted_rows(plan: &DormantPhysicalPlan) -> bool {
+    match plan.backing {
+        DormantGpuBackingMode::Dense => true,
+        DormantGpuBackingMode::BoundedHotPool { hot_pool_rows, .. } => {
+            plan.logical_rows <= hot_pool_rows
+        }
+    }
 }
 
 /// Computes the startup GPU reserve plan using an explicit `DormantExecConfig` (zero env reads).
@@ -11006,6 +11026,10 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
         } else {
             floor
         };
+        let dormant_inputs = DormantPhysicalInputs {
+            device_kv_budget_bytes: Some(device_budget.saturating_sub(base_fixed)),
+            ..dormant_inputs
+        };
         if let Some(cfg) = dormant {
             spec.check_dormant_topology_support()?;
             let bt = cfg.block_tokens.max(1);
@@ -11515,8 +11539,15 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
                 "bounded_hot_pool(hot_blocks={hot_pool_blocks}, hot_rows={hot_pool_rows}, page_cells={page_cells}, wave_q_batch={wave_q_batch})"
             ),
         };
+        let budget_label = match dp.device_kv_budget_bytes {
+            Some(budget) => format!(
+                ", device_budget={:.1} MiB",
+                budget as f64 / (1024.0 * 1024.0)
+            ),
+            None => String::new(),
+        };
         eprintln!(
-            "{}: dormant physical admission -> logical={} rows ({:.1} MiB logical KV), backing={mode_label}, \
+            "{}: dormant physical admission -> logical={} rows ({:.1} MiB logical KV), backing={mode_label}{budget_label}, \
              gpu={:.1} MiB (kv={:.1} + staging={:.1} + simultaneous={:.1} + sparse={:.1}), \
              host_ram={:.1} MiB (park={:.1} + pinned={:.1}), cold_req={:.1} MiB \
              (ram_cap={:.1} + nvme_req={:.1}/usable={:.1} MiB), funded_sessions={}",
@@ -11538,6 +11569,19 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
             dp.nvme_usable_bytes as f64 / (1024.0 * 1024.0),
             plan.funded_sessions,
         );
+        if !bounded_pool_covers_admitted_rows(&dp) {
+            let hot_rows = match dp.backing {
+                DormantGpuBackingMode::BoundedHotPool { hot_pool_rows, .. } => hot_pool_rows,
+                DormantGpuBackingMode::Dense => dp.logical_rows,
+            };
+            eprintln!(
+                "{}: dormant hot pool covers {hot_rows} of {} admitted rows, so a prompt longer \
+                 than the pool recalls cold blocks on every decode step. Raise \
+                 FIFI_KV_DORMANT_HOT_BLOCKS to cover the longest prompt you serve, or lower the \
+                 admitted context so the pool covers it.",
+                spec.family, dp.logical_rows,
+            );
+        }
     }
     let backed_recurrent_sessions = (plan.funded_sessions > 1
         && plan.backed_recurrent_sessions < plan.funded_sessions)
@@ -13150,6 +13194,7 @@ mod tests {
             host_avail_bytes: Some(32u64 << 30),
             nvme_fs_free_bytes: Some(128u64 << 30),
             prefill_chunk_rows: 256,
+            device_kv_budget_bytes: None,
         };
 
         // Both 256K and 512K admit bounded within 3,050 MiB free VRAM (0 expert offload).
@@ -13209,6 +13254,7 @@ mod tests {
             host_avail_bytes: Some(32u64 << 30),
             nvme_fs_free_bytes: Some(128u64 << 30),
             prefill_chunk_rows: 256,
+            device_kv_budget_bytes: None,
         };
 
         // 1. GPU VRAM too small for hot pool + recall working set -> MemoryPlan.
@@ -13307,6 +13353,34 @@ mod tests {
     }
 
     #[test]
+    fn bounded_pool_covers_admitted_rows_reports_the_thrash_condition() {
+        let spec = qwen36_plan_spec();
+        let cfg = exact_dormant_cfg(1024, 2048, Some(8192), true);
+        let inputs = DormantPhysicalInputs {
+            host_avail_bytes: Some(32u64 << 30),
+            nvme_fs_free_bytes: Some(128u64 << 30),
+            prefill_chunk_rows: 256,
+            device_kv_budget_bytes: Some(3_050u64 << 20),
+        };
+
+        // 1,026 hot blocks at 128 tokens cover 131,328 rows; 262,144 admitted rows recall cold
+        // blocks on every decode step.
+        let thrash = plan_dormant_physical_backing(&spec, &cfg, true, 262_144, 1, inputs)
+            .expect("bounded physical plan");
+        assert!(matches!(
+            thrash.backing,
+            DormantGpuBackingMode::BoundedHotPool { .. }
+        ));
+        assert!(!bounded_pool_covers_admitted_rows(&thrash));
+        assert_eq!(thrash.device_kv_budget_bytes, Some(3_050u64 << 20));
+
+        // A context the pool covers plans dense and needs no cold block.
+        let covered = plan_dormant_physical_backing(&spec, &cfg, true, 65_536, 1, inputs)
+            .expect("dense physical plan");
+        assert!(bounded_pool_covers_admitted_rows(&covered));
+    }
+
+    #[test]
     fn dormant_physical_admission_accounts_sparse_simultaneous_and_flexible_cold_scaling() {
         let spec = qwen36_plan_spec();
         let keep_free = 256u64 << 20;
@@ -13320,6 +13394,7 @@ mod tests {
             host_avail_bytes: Some(32u64 << 30),
             nvme_fs_free_bytes: Some(128u64 << 30),
             prefill_chunk_rows: 256,
+            device_kv_budget_bytes: None,
         };
         let dp_bounded =
             plan_dormant_physical_backing(&spec, &sparse_cfg, true, 524_288, 1, inputs)
@@ -14207,6 +14282,7 @@ mod tests {
             host_avail_bytes: Some(32u64 << 30),
             nvme_fs_free_bytes: Some(128u64 << 30),
             prefill_chunk_rows: 256,
+            device_kv_budget_bytes: None,
         };
 
         // MiniCPM5 geometry: G=16 (H=32, KV=2, D=128), verifying 2,129,920 B G=16 paged scratch
@@ -14944,6 +15020,7 @@ mod tests {
                 effective_ram_cold_bytes: 0,
                 nvme_required_bytes: 0,
                 nvme_usable_bytes: 0,
+                device_kv_budget_bytes: None,
             };
             let exec_b = StepDormantExecutor::new_with_peer_pool_and_plan(
                 &ctx,
@@ -15429,6 +15506,7 @@ mod tests {
             host_avail_bytes: Some(16u64 << 30),
             nvme_fs_free_bytes: Some(64u64 << 30),
             prefill_chunk_rows: 1024,
+            device_kv_budget_bytes: None,
         };
 
         // Topologies with SWA rings or learned sinks fail closed with BadRequest in dormant
@@ -15640,6 +15718,7 @@ mod tests {
                 effective_ram_cold_bytes: 0,
                 nvme_required_bytes: 0,
                 nvme_usable_bytes: 0,
+                device_kv_budget_bytes: None,
             };
             let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
                 &ctx,
@@ -16026,6 +16105,7 @@ mod tests {
                 effective_ram_cold_bytes: 0,
                 nvme_required_bytes: 0,
                 nvme_usable_bytes: 0,
+                device_kv_budget_bytes: None,
             };
             let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
                 &ctx,
@@ -16452,6 +16532,7 @@ mod tests {
                     effective_ram_cold_bytes: 0,
                     nvme_required_bytes: 0,
                     nvme_usable_bytes: 0,
+                    device_kv_budget_bytes: None,
                 };
                 let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
                     &ctx,
@@ -17089,6 +17170,7 @@ mod tests {
                 host_avail_bytes: Some(256 * 1024 * 1024),
                 nvme_fs_free_bytes: None,
                 prefill_chunk_rows: max_chunk,
+                device_kv_budget_bytes: None,
             },
         )
         .expect("physical plan");
