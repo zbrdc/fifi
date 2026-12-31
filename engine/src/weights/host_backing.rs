@@ -1657,14 +1657,20 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("cold-probe.gguf");
         let len = 4 * 1024 * 1024usize;
-        let payload = vec![0xA5u8; len];
+        let mut payload = vec![0xA5u8; len];
         {
             use std::io::Write as _;
             let mut w = File::create(&path).expect("create");
             w.write_all(&payload).expect("write");
             w.sync_all().expect("sync");
         }
-        let f = File::open(&path).expect("open");
+        let mut f = File::open(&path).expect("open");
+        // Under page-cache pressure the kernel can evict a freshly written file's pages before the
+        // probe (#646). Read them back, so that the eviction below is what probes cold.
+        {
+            use std::io::Read as _;
+            f.read_exact(&mut payload).expect("read back");
+        }
         assert!(probe_files_warm_in_page_cache(
             std::slice::from_ref(&f),
             &[len as u64],
