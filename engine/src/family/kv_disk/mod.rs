@@ -7272,6 +7272,8 @@ fn inspect_honeycomb_park(dir: &Path) -> Result<Option<HoneycombPurge>, String> 
                 .map_err(|e| e.describe())?
             && recorded != identity
         {
+            // TODO(#661): report this skip, or judge a ledgered slab by its lock as the orphan
+            // sweep does.
             continue;
         }
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {

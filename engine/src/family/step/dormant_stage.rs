@@ -1640,11 +1640,14 @@ fn listing_keep(listing_error: Option<&std::io::Error>) -> UnlinkKeep {
 
 /// Retries recorded unlinks. Only an owned, no-follow, exclusively locked directory entry
 /// whose name matches `sweep_prefixes` can be a deletion candidate. The ledger supplies the
-/// expected identity and byte charge, never a deletion path. The function drops an entry outside
-/// `dir`, without an owned slab name, or with a different inode, without touching the path. A path
-/// held by another process stays recorded for the next attempt, and each entry this sweep retried
-/// and kept reports its reason. A present entry the listing did not name reports that. Returns
-/// the bytes reclaimed. The caller must hold the directory sweep lock.
+/// expected identity and byte charge, never a deletion path. An entry outside `dir` fails the
+/// open closed. An entry without an owned slab name is written back untouched for another
+/// store's retry. An entry whose path holds a different inode stays recorded as well, and the
+/// retry never unlinks that path. The orphan sweep judges such a path by its lock. An entry
+/// whose path is absent is dropped. A path held by another process stays recorded for the next
+/// attempt, and each entry this sweep retried and kept reports its reason. A present entry the
+/// listing did not name reports that. Returns the bytes reclaimed. The caller must hold the
+/// directory sweep lock.
 #[cfg(unix)]
 pub(crate) fn retry_unlink_obligations(
     dir: &Path,
