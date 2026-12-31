@@ -1372,8 +1372,7 @@ impl<E: PartHost> PooledSessions<E> {
     /// Nothing further is touched.
     fn repair_crossed(&mut self) -> Result<()> {
         if let Some(idx) = self.warm_idle.iter().position(|e| e.crossed) {
-            self.step
-                .swap_part_checked(&mut self.warm_idle[idx].part)?;
+            self.step.swap_part_checked(&mut self.warm_idle[idx].part)?;
             self.warm_idle[idx].crossed = false;
             return Ok(());
         }
@@ -5823,12 +5822,9 @@ impl<E: PartHost> PooledSessions<E> {
 
     fn has_expired_warm_idle(&self, now: Instant) -> bool {
         self.effective_park_mode() == SessionParkMode::Auto
-            && self
-                .warm_idle
-                .iter()
-                .any(|e| {
-                    !e.crossed && now.saturating_duration_since(e.idle_since) >= self.idle_timeout
-                })
+            && self.warm_idle.iter().any(|e| {
+                !e.crossed && now.saturating_duration_since(e.idle_since) >= self.idle_timeout
+            })
     }
 
     fn max_single_session_cells(&self) -> usize {
@@ -6589,13 +6585,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::background_step_phase(&mut self.step, phase);
         if self.effective_park_mode() == SessionParkMode::Auto {
             let now = Instant::now();
-            if let Some(idx) = self
-                .warm_idle
-                .iter()
-                .position(|e| {
-                    !e.crossed && now.saturating_duration_since(e.idle_since) >= self.idle_timeout
-                })
-            {
+            if let Some(idx) = self.warm_idle.iter().position(|e| {
+                !e.crossed && now.saturating_duration_since(e.idle_since) >= self.idle_timeout
+            }) {
                 let _ = self.evict_one_warm_idle(idx, ParkReason::IdleTurnEnd);
             }
         }
@@ -10629,8 +10621,7 @@ mod tests {
     // nothing and the eviction's own two swaps are the next two calls of the step.
     #[test]
     fn a_refused_swap_back_leaves_the_warm_entry_crossed_and_exchanges_nothing() {
-        let (mut engine, _s1) =
-            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
         let calls_before = engine.step.swap_checked_calls;
         let running_cells = engine.step.running.cells;
         let running_fed = engine.step.running.fed;
@@ -10676,8 +10667,7 @@ mod tests {
 
     #[test]
     fn a_crossed_entry_is_repaired_before_the_next_swap_and_a_refused_repair_stops_it() {
-        let (mut engine, _s1) =
-            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
         let calls_before = engine.step.swap_checked_calls;
         engine.step.refuse_swap_on = Some(calls_before + 2);
         engine
@@ -10724,8 +10714,7 @@ mod tests {
     /// A parked fixture with a second session whose slot holds a part and a key of two tokens
     /// or more, ready for `save_slot_pressure_anchor`.
     fn pressure_anchor_slot_engine() -> (Engine, PooledSession<FakePart>) {
-        let (mut engine, _s1) =
-            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
         let s2 = engine.new_session().expect("s2");
         s2.slot.inner.borrow_mut().valid_prefix = Arc::from(&[1u32, 2, 3, 4][..]);
         (engine, s2)
@@ -10835,8 +10824,7 @@ mod tests {
 
     #[test]
     fn a_crossed_entry_is_not_selected_by_the_exact_match_or_the_owner_lookup() {
-        let (mut engine, s1) =
-            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let (mut engine, s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
         let calls_before = engine.step.swap_checked_calls;
         // The parked fixture holds no resident session, so the eviction's own two swaps are the
         // next two calls of the step and the second is the swap-back.
@@ -10869,8 +10857,7 @@ mod tests {
             "the owner lookup left the entry crossed"
         );
         // The same entry, not crossed, is the exact match the lookup would take.
-        let (twin, _twin_s1) =
-            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let (twin, _twin_s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
         assert!(
             twin.find_warm_exact_match(&[1, 2, 3, 4, 5, 6, 7, 8], 8)
                 .is_some(),
@@ -10880,8 +10867,7 @@ mod tests {
 
     #[test]
     fn a_crossed_entry_is_not_swept_by_the_idle_timeout() {
-        let (mut engine, _s1) =
-            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
         let calls_before = engine.step.swap_checked_calls;
         engine.step.refuse_swap_on = Some(calls_before + 2);
         engine
@@ -10899,7 +10885,11 @@ mod tests {
             engine.step.swap_checked_calls, calls,
             "the sweep started no eviction"
         );
-        assert_eq!(engine.warm_idle.len(), 1, "the crossed entry was not evicted");
+        assert_eq!(
+            engine.warm_idle.len(),
+            1,
+            "the crossed entry was not evicted"
+        );
         assert!(
             engine.warm_idle[0].crossed,
             "the sweep left the entry crossed"
@@ -10918,8 +10908,7 @@ mod tests {
 
     #[test]
     fn a_crossed_warm_entry_keeps_its_lease_and_its_credit() {
-        let (mut engine, _s1) =
-            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
+        let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
         let calls_before = engine.step.swap_checked_calls;
         let lease_cells = engine.warm_idle[0].lease.cells();
         let credit_cells = engine.warm_idle[0].recurrent_credit_cells();

@@ -435,11 +435,13 @@ impl<'a> PartHost for SynthHost<'a> {
         self.stepper.device().step.check_dormant_latch()
     }
     fn swap_part_checked(&mut self, part: &mut Self::Part) -> Result<(), EngError> {
-        self.stepper.swap_part_cursor(&mut part.fed, &mut part.failed);
+        self.stepper
+            .swap_part_cursor(&mut part.fed, &mut part.failed);
         match self.stepper.device_mut().step.swap_part_checked(part) {
             Ok(()) => Ok(()),
             Err(err) => {
-                self.stepper.swap_part_cursor(&mut part.fed, &mut part.failed);
+                self.stepper
+                    .swap_part_cursor(&mut part.fed, &mut part.failed);
                 Err(err)
             }
         }

@@ -622,10 +622,7 @@ impl LoopStep<'_> {
         // the pool's physical rows whatever its logical cells are. The layout is built for the
         // larger of the two, so a part with fewer cells than the pool's rows keeps the pool's
         // planes over a dense prefix, and a part with more cells stays cold above them.
-        let bounded_rows = self
-            .dormant
-            .as_ref()
-            .and_then(|d| d.bounded_part_kv_rows());
+        let bounded_rows = self.dormant.as_ref().and_then(|d| d.bounded_part_kv_rows());
         let layout = self.state_layout_for(bounded_rows.map_or(cells, |rows| cells.max(rows)))?;
         let params = self.ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let vmm_f16 = (!self.q8_kv && self.dormant.is_none())
@@ -915,10 +912,7 @@ impl LoopStep<'_> {
         // `grow_cuda_bounded_kv` gets a target whose logical rows hold the pool's physical rows,
         // and its source physical rows are the pool's because every part is allocated through
         // `new_part` with them.
-        let bounded_rows = self
-            .dormant
-            .as_ref()
-            .and_then(|d| d.bounded_part_kv_rows());
+        let bounded_rows = self.dormant.as_ref().and_then(|d| d.bounded_part_kv_rows());
         let layout = self.state_layout_for(bounded_rows.map_or(cells, |rows| cells.max(rows)))?;
         let grown = match bounded_rows {
             Some(rows) => {

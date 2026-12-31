@@ -2796,7 +2796,9 @@ impl StepDormantExecutor {
             return Ok(());
         };
         stream.record(&bounded.session_switch_done)?;
-        bounded.stage_copy_stream.wait(&bounded.session_switch_done)?;
+        bounded
+            .stage_copy_stream
+            .wait(&bounded.session_switch_done)?;
         #[cfg(test)]
         bounded
             .switch_fence_waits
@@ -10819,7 +10821,14 @@ pub(crate) fn dormant_startup_gpu_reserve_plan_with_cfg(
     let q8_kv = spec.is_int8_g32_kv()?;
     // An unnamed session count still reserves one pool: the funded count is unknown here.
     let planned_sessions = if exact_sessions { sessions.max(1) } else { 1 };
-    if !bounded_hot_pool_ok(spec, cfg, q8_kv, target_kv, prefill_chunk_rows, planned_sessions) {
+    if !bounded_hot_pool_ok(
+        spec,
+        cfg,
+        q8_kv,
+        target_kv,
+        prefill_chunk_rows,
+        planned_sessions,
+    ) {
         return Ok(None);
     }
     let inputs = DormantPhysicalInputs::probe(Some(cfg), prefill_chunk_rows)?;
@@ -18025,17 +18034,25 @@ mod tests {
         let avail = inputs.host_avail_bytes;
         let charged_one = charge_cold_bytes_for_sessions(&spec, &park_cfg, park_one, 1, avail)
             .expect("one-session charge");
-        assert_eq!(charged_one.required_cold_bytes, park_one.required_cold_bytes);
+        assert_eq!(
+            charged_one.required_cold_bytes,
+            park_one.required_cold_bytes
+        );
         let charged_two = charge_cold_bytes_for_sessions(&spec, &park_cfg, park_one, 2, avail)
             .expect("two-session charge");
-        assert_eq!(charged_two.required_cold_bytes, park_one.required_cold_bytes * 2);
+        assert_eq!(
+            charged_two.required_cold_bytes,
+            park_one.required_cold_bytes * 2
+        );
         assert_eq!(
             charged_two.host_park_commitment_bytes,
             (park_one.required_cold_bytes * 2).min(park_cfg.park_budget_bytes)
         );
         assert_eq!(
             charged_two.nvme_required_bytes,
-            charged_two.required_cold_bytes.saturating_sub(park_one.effective_ram_cold_bytes)
+            charged_two
+                .required_cold_bytes
+                .saturating_sub(park_one.effective_ram_cold_bytes)
         );
         // A park budget that admits one session refuses the scaled charge for two.
         let tight_cfg = exact_dormant_cfg(1024, 8192, None, true);
@@ -18072,7 +18089,8 @@ mod tests {
         );
         assert_eq!(
             two.nvme_required_bytes,
-            two.required_cold_bytes.saturating_sub(two.effective_ram_cold_bytes)
+            two.required_cold_bytes
+                .saturating_sub(two.effective_ram_cold_bytes)
         );
         // An unnamed session count still reserves one pool, and charges every named session.
         let unnamed = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, rows, 4, false, 256)
@@ -18897,7 +18915,17 @@ mod tests {
         };
         let exec = Rc::new(
             StepDormantExecutor::new_with_peer_pool_and_plan(
-                &ctx, 1, HQ, HKV, HD, CAP, 0, cfg, ns, None, Some(dp),
+                &ctx,
+                1,
+                HQ,
+                HKV,
+                HD,
+                CAP,
+                0,
+                cfg,
+                ns,
+                None,
+                Some(dp),
             )
             .expect("bounded exec"),
         );
@@ -18908,7 +18936,8 @@ mod tests {
 
         // Install session a, then give the two sessions different tables by claiming their first
         // logical blocks in different orders, exactly as the host mapping test does.
-        exec.select_session(a_id, &stream).expect("install session a");
+        exec.select_session(a_id, &stream)
+            .expect("install session a");
         let (a0, a1) = {
             let mut active = exec.compact.borrow_mut();
             let slots = active.as_mut().expect("bounded compact table");
@@ -18932,8 +18961,13 @@ mod tests {
         let bounded = exec.bounded.as_ref().expect("bounded staging");
         bounded.stage_in_use.set([true, false]);
         let waits_before = exec.test_switch_fence_waits();
-        exec.select_session(b_id, &stream).expect("switch to session b");
-        assert_eq!(exec.active_session_id(), b_id, "the incoming session is active");
+        exec.select_session(b_id, &stream)
+            .expect("switch to session b");
+        assert_eq!(
+            exec.active_session_id(),
+            b_id,
+            "the incoming session is active"
+        );
         assert_eq!(
             exec.test_switch_fence_waits(),
             waits_before + 1,
@@ -18947,15 +18981,27 @@ mod tests {
         {
             let active = exec.compact.borrow();
             let slots = active.as_ref().expect("installed table b");
-            assert_eq!(slots[0].phys_of(1), Some(b1), "the active table is session b's");
+            assert_eq!(
+                slots[0].phys_of(1),
+                Some(b1),
+                "the active table is session b's"
+            );
             assert_eq!(slots[0].phys_of(0), None, "session b never claimed block 0");
         }
         {
             let sessions = exec.exec_sessions.borrow();
             let parked = sessions.get(&a_id).expect("parked session a");
             let slots = parked.compact.as_ref().expect("parked table a");
-            assert_eq!(slots[0].phys_of(0), Some(a0), "the outgoing table is parked unchanged");
-            assert_eq!(slots[0].phys_of(1), Some(a1), "the outgoing table is parked unchanged");
+            assert_eq!(
+                slots[0].phys_of(0),
+                Some(a0),
+                "the outgoing table is parked unchanged"
+            );
+            assert_eq!(
+                slots[0].phys_of(1),
+                Some(a1),
+                "the outgoing table is parked unchanged"
+            );
         }
 
         // Arm 2: a failed settle fails the switch, latches, and leaves session b installed.
@@ -18981,7 +19027,10 @@ mod tests {
         let later = exec
             .select_session(a_id, &stream)
             .expect_err("a latched executor refuses a later switch");
-        assert_eq!(later, first, "a later entry point reports the latched fault");
+        assert_eq!(
+            later, first,
+            "a later entry point reports the latched fault"
+        );
 
         // A second failure must not replace the first error in the latch.
         exec.test_arm_fail_next_drain("second");
