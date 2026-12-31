@@ -2852,6 +2852,22 @@ impl StepDormantExecutor {
             .map_or(0, |bounded| bounded.switch_fence_waits.get())
     }
 
+    /// Test-only: the key staging plane of one stage slot. `None` without a bounded hot pool or
+    /// for a slot the pool does not have. A staging plane holds no session content, so reading or
+    /// writing one changes no production behaviour.
+    #[cfg(test)]
+    pub(crate) fn test_stage_plane(&self, slot: usize) -> Option<&DeviceBuffer> {
+        self.bounded.as_ref()?.stage_k.get(slot)
+    }
+
+    /// Test-only: the stream every staging copy is enqueued on. `None` without a bounded hot pool.
+    #[cfg(test)]
+    pub(crate) fn test_stage_copy_stream(&self) -> Option<&DeviceStream> {
+        self.bounded
+            .as_ref()
+            .map(|bounded| &bounded.stage_copy_stream)
+    }
+
     fn invalidate_all_reuse(&self) {
         for r in self.reuse.borrow_mut().iter_mut() {
             r.valid = false;

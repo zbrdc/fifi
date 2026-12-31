@@ -1973,6 +1973,40 @@ impl<'a> LoopStep<'a> {
         )
     }
 
+    /// Opens a model with a dormant executor whose physical plan the caller names. A fixture that
+    /// has to install a bounded hot pool cannot reach it through [`Self::open_model_with_dormant`],
+    /// which passes no plan.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_model_with_dormant_plan(
+        ctx: Rc<CudaContext>,
+        weights: impl Into<WeightsBacking<'a>>,
+        model: &Model,
+        routing: Routing,
+        cache_rows: usize,
+        q8_kv: bool,
+        dormant: Option<DormantExecConfig>,
+        plan: DormantPhysicalPlan,
+    ) -> Result<Self, EngError> {
+        let mut none_store = None;
+        let desc = StepSpec::trunk(model, routing, q8_kv)?;
+        Self::open_spec_with_dormant_plan(
+            ctx,
+            weights,
+            desc,
+            cache_rows,
+            q8_kv,
+            dormant,
+            (Some(plan), None),
+            &mut none_store,
+            false,
+            cache_rows,
+            Self::test_prefill_rows(model.shape.hidden),
+            None,
+            (1, 0),
+        )
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn open_model_with_config(
