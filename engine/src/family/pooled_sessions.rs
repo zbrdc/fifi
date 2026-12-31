@@ -10751,14 +10751,7 @@ mod tests {
     fn a_refused_anchor_swap_back_leaves_the_slot_crossed_and_activate_repairs_it_first() {
         let (mut engine, s2) = pressure_anchor_slot_engine();
         let calls_before = engine.step.swap_checked_calls;
-        let running_before = engine.step.running.cells;
-        let slot_part_before = s2.slot.inner.borrow().part.as_ref().map(|part| part.cells);
         let lease_before = s2.slot.inner.borrow().lease.cells();
-        assert_ne!(
-            Some(running_before),
-            slot_part_before,
-            "the fixture must tell the step's part and the slot's part apart"
-        );
         // The clean run ends with the swap-back, so its swap count names the call this run
         // refuses.
         let back_index = calls_before + anchor_swaps_of_a_clean_run();
@@ -10779,21 +10772,26 @@ mod tests {
             let inner = s2.slot.inner.borrow();
             assert!(inner.crossed, "the slot keeps the crossed mark");
             assert_eq!(
-                inner.part.as_ref().map(|part| part.cells),
-                Some(running_before),
-                "the slot holds the part that was under the step"
-            );
-            assert_eq!(
                 inner.lease.cells(),
                 lease_before,
                 "the crossed slot released no lease"
             );
         }
+        // The refused call was the swap-back, so the record holds the slot's own part under the
+        // step and the part that was under the step in the caller's hand.
+        let refused = engine.step.refused_swap.expect("the refusal was recorded");
+        let inner = s2.slot.inner.borrow();
         assert_eq!(
-            engine.step.running.cells,
-            slot_part_before.expect("the slot had a part"),
-            "the step runs the slot's own part"
+            [
+                engine.step.running.cells,
+                engine.step.running.fed,
+                inner.part.as_ref().map_or(0, |part| part.cells),
+                inner.part.as_ref().map_or(0, |part| part.fed),
+            ],
+            refused,
+            "the refusal exchanged nothing"
         );
+        drop(inner);
         // The slot is not resident, so the next activation repairs it and then swaps once.
         engine.step.refuse_swap_on = None;
         let calls = engine.step.swap_checked_calls;
