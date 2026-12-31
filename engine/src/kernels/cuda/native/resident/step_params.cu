@@ -36,6 +36,7 @@
 
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <cmath>
 
 #include "abi.h"
 #include "device.h"
@@ -290,7 +291,7 @@ bool valid_verify(const inference_cuda_verify_greedy_args *a) {
 bool valid_verify_onehot(const inference_cuda_verify_onehot_args *a) {
     if (a == NULL || a->logits == NULL || a->result == NULL || a->m < 1 || a->m > kMaxRows ||
         a->n < 1 || a->n > kMaxN || a->ld < a->n || a->ld > (long long)1 << 40 ||
-        !isfinite(a->inv_temp) || a->inv_temp <= 0.0) {
+        !std::isfinite(a->inv_temp) || a->inv_temp <= 0.0) {
         return false;
     }
     if (a->m > 1 && a->drafts == NULL) {

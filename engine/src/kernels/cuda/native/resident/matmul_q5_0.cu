@@ -40,11 +40,28 @@ struct Raw {
 
 // b0 is the tile block index 4 * row + jb (tile_q5_0.rs: b = 4 * row + j); jb is even, so every
 // load below is aligned to its width: d at tile byte 2 b0, qh at 64 + 4 b0, qs at 192 + 16 b0.
+//
+// nvcc declares __ldcs for the vector types in sm_32_intrinsics.hpp. Clang's runtime wrapper never
+// includes that header: it sees only the cuda_fp16.hpp __half and __half2 overloads, so the uint2 call
+// does not resolve for it. The PTX below is the instruction the toolkit's header emits for that
+// overload: one streaming load of eight bytes. No engine build assembles that branch (build.rs runs
+// nvcc per unit, and clang's syntax-only check accepts any asm string); it exists for readers, and
+// nothing stands behind it but the comparison with the header.
+__device__ inline uint2 ldcs_u2(const uint2 *p) {
+#if defined(__CUDACC__) && !defined(__clang__)
+    return __ldcs(p);
+#else
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+#endif
+}
+
 __device__ inline Raw load_raw(const uint4* tile, int b0) {
   const unsigned char* bytes = reinterpret_cast<const unsigned char*>(tile);
   Raw r;
   r.d = mma884::ld_stream(reinterpret_cast<const uint32_t*>(bytes) + (b0 >> 1));
-  r.qh = __ldcs(reinterpret_cast<const uint2*>(bytes + 64) + (b0 >> 1));
+  r.qh = ldcs_u2(reinterpret_cast<const uint2*>(bytes + 64) + (b0 >> 1));
   r.qs[0] = mma884::ld_stream(tile + 12 + b0);
   r.qs[1] = mma884::ld_stream(tile + 13 + b0);
   return r;

@@ -1,5 +1,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -2593,7 +2595,7 @@ void launch_tile_tc(const Args &a, int first, int count, int input_stride, int q
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     if (failure.err == cudaSuccess) {
         // The stream, not CTA ordering, separates all snapshot reads from writes.
-        snapshot_commit<Fmt, HasHadamard><<<min(count, a.capacity), kThreads, 0, s>>>(
+        snapshot_commit<Fmt, HasHadamard><<<std::min(count, a.capacity), kThreads, 0, s>>>(
             a, first, count, input_stride);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     }
@@ -2677,9 +2679,9 @@ extern "C" int inference_cuda_relative_attention_clip_queries(
         (uintptr_t(side) | uintptr_t(scales) | uintptr_t(status)) % 4 != 0 ||
         rows < 1 || rows > 512 || heads < 1 || heads > kMaxHeads || dims < 1 || dims > kWarp ||
         gap < 0 ||
-        !isfinite(q_limit) || q_limit <= 0.f || !isfinite(rel_limit) || rel_limit <= 0.f ||
+        !std::isfinite(q_limit) || q_limit <= 0.f || !std::isfinite(rel_limit) || rel_limit <= 0.f ||
         first < 0 || first > kWordMax - rows ||
-        (log_floor > 0 && (!isfinite(log_alpha) || log_alpha < 0.f))) {
+        (log_floor > 0 && (!std::isfinite(log_alpha) || log_alpha < 0.f))) {
         return INFERENCE_CUDA_INVALID_ARGUMENT;
     }
     clip_prefill_queries<<<dim3(2 * heads, rows), kHeadDim, 0, (cudaStream_t)stream>>>(

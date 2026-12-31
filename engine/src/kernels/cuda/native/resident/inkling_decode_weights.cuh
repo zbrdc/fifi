@@ -73,7 +73,7 @@ __global__ void decode_nv_down(inference_cuda_dense_gemv_args a, DeviceSelectedW
 // and reduces the same way, so the result is bit-identical to decode_nv_down.
 __global__ void decode_nv_down_coop(inference_cuda_dense_gemv_args a, DeviceSelectedWeights idx) {
     constexpr int kRowBytes = 18 * 36, kSpan = 8 * kRowBytes;  // 5,184 bytes, one 64-weight block per 36
-    __shared__ alignas(16) uint8_t span[kSpan];
+    __shared__ __align__(16) uint8_t span[kSpan];
     const auto *base = matrix_base(a.w, idx, blockIdx.y) + size_t(blockIdx.x) * kSpan;
     if ((reinterpret_cast<uintptr_t>(base) & 7u) == 0) {
         const uint2 *src = reinterpret_cast<const uint2 *>(base);
