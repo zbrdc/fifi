@@ -134,6 +134,8 @@ fn minicpm5_q8_policy_with(
         None => KvPrecisionPolicy::from_preset(KvPrecisionPreset::Balanced),
     };
     let resolution = policy.resolve(&candidates, context_tokens as u64, None, experimental)?;
+    // The flag reports the resolved pair, which an explicit override can pin; it is not a claim
+    // that the automatic default selected q8.
     let q8_default_on = resolution.effective == q8_pair;
     if !q8_default_on && explicit_override.is_none() {
         let refusal = if !runnable {
@@ -743,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn kv_precision_policy_bounds_minicpm5_auto_q8_to_measured_sm86_128k_scope() {
+    fn kv_precision_policy_bounds_auto_q8_and_pins_explicit_overrides() {
         let spec = crate::family::minicpm::minicpm5::MINICPM5_15B_A2B5;
         let (ok, res) = minicpm5_q8_policy_with(spec, Some((8, 6)), false, 131_584, None, false)
             .expect("sm_86 128K");
@@ -777,6 +779,27 @@ mod tests {
                 .expect("explicit reference on qualified hardware");
         assert!(!enabled);
         assert_eq!(rollback.effective.k, KvFormat::F16);
+
+        // Inside the measured scope the pair is qualified, so an explicit q8 needs no opt-in.
+        let (enabled, qualified) =
+            minicpm5_q8_policy_with(spec, Some((8, 6)), false, 131_584, Some(true), false)
+                .expect("explicit q8 inside the measured scope");
+        assert!(enabled);
+        assert_eq!(qualified.effective, KvPlanePair::INT8_G32);
+
+        // Above the measured ceiling the same hardware still needs the experimental opt-in.
+        let over_ceiling = |experimental| {
+            minicpm5_q8_policy_with(spec, Some((8, 6)), false, 262_144, Some(true), experimental)
+        };
+        assert!(over_ceiling(false).is_err());
+        assert!(over_ceiling(true).is_ok());
+
+        // The opt-in alone never moves the automatic default.
+        let (opted_in_auto, res_opted_in_auto) =
+            minicpm5_q8_policy_with(spec, Some((8, 9)), false, 8_192, None, true)
+                .expect("experimental opt-in without an override");
+        assert!(!opted_in_auto);
+        assert_eq!(res_opted_in_auto.effective.k, KvFormat::F16);
 
         let (uma, res_uma) = minicpm5_q8_policy_with(spec, Some((8, 6)), true, 8_192, None, false)
             .expect("integrated gpu falls back to f16");
