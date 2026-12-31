@@ -214,6 +214,13 @@ unsafe extern "C" {
     fn prep_raw(args: *const PrepArgsRaw, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_kv8_append_multi_launch"]
     fn append_raw(args: *const AppendArgsRaw, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_kv8_append_multi_hadamard_launch"]
+    fn append_hadamard_raw(
+        args: *const AppendArgsRaw,
+        sign_seed: u64,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_attn_decode_gemma_multi_launch"]
     fn gemma_raw(args: *const GemmaArgsRaw, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_attn_decode_gemma_multi_launch_q8"]
@@ -226,6 +233,13 @@ unsafe extern "C" {
     ) -> c_int;
     #[link_name = "inference_cuda_attn_decode_q8_multi_launch"]
     fn decode_raw(args: *const DecodeArgsRaw, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_attn_decode_q8_multi_hadamard_launch"]
+    fn decode_hadamard_raw(
+        args: *const DecodeArgsRaw,
+        sign_seed: u64,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_attn_decode_multi_launch"]
     fn decode16_raw(
         args: *const DecodeArgsRaw,
@@ -529,6 +543,24 @@ pub(in crate::kernels::cuda) fn kv8_append_multi_launch(
     stream: &RawStream,
     call: AppendMultiRaw<'_>,
 ) -> Result<(), DeviceFailure> {
+    kv8_append_multi_inner(stream, call, None)
+}
+
+/// The Hadamard form of the entry above. Each row's K and V are rotated in registers before the
+/// quantization. The result is the bytes of `kv8_append_hadamard_launch` on that row alone.
+pub(in crate::kernels::cuda) fn kv8_append_multi_hadamard_launch(
+    stream: &RawStream,
+    call: AppendMultiRaw<'_>,
+    sign_seed: u64,
+) -> Result<(), DeviceFailure> {
+    kv8_append_multi_inner(stream, call, Some(sign_seed))
+}
+
+fn kv8_append_multi_inner(
+    stream: &RawStream,
+    call: AppendMultiRaw<'_>,
+    sign_seed: Option<u64>,
+) -> Result<(), DeviceFailure> {
     let need = call.n * call.n_kv_head * call.head_dim * size_of::<f32>();
     let sized =
         table_ok(&call.table, call.n, KV_ROW_BYTES) && call.k.fits(need, 4) && call.v.fits(need, 4);
@@ -551,7 +583,12 @@ pub(in crate::kernels::cuda) fn kv8_append_multi_launch(
     // 4, the table to 8); the entry repeats the shape checks; the planes and step blocks the table
     // names were proved, and proved apart, by the safe layer, which is the only writer of the
     // table. `args` and `stage` are live for the call.
-    let status = unsafe { append_raw(&args, stream.as_ptr(), &mut stage) };
+    let status = unsafe {
+        match sign_seed {
+            Some(seed) => append_hadamard_raw(&args, seed, stream.as_ptr(), &mut stage),
+            None => append_raw(&args, stream.as_ptr(), &mut stage),
+        }
+    };
     checked(status, stage)
 }
 
@@ -619,20 +656,32 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_multi_launch(
     stream: &RawStream,
     call: DecodeMultiRaw<'_>,
 ) -> Result<(), DeviceFailure> {
-    decode_multi_launch(stream, call, decode_raw)
+    decode_multi_launch(stream, call, decode_raw, None)
+}
+
+/// The Hadamard form of the entry above. Each row's query is rotated and pre-scaled in registers.
+/// The combine applies the inverse and the gate. The result is the bytes of
+/// `attn_decode_q8_hadamard_launch` on that row alone.
+pub(in crate::kernels::cuda) fn attn_decode_q8_multi_hadamard_launch(
+    stream: &RawStream,
+    call: DecodeMultiRaw<'_>,
+    sign_seed: u64,
+) -> Result<(), DeviceFailure> {
+    decode_multi_launch(stream, call, decode_raw, Some(sign_seed))
 }
 
 pub(in crate::kernels::cuda) fn attn_decode_multi_launch(
     stream: &RawStream,
     call: DecodeMultiRaw<'_>,
 ) -> Result<(), DeviceFailure> {
-    decode_multi_launch(stream, call, decode16_raw)
+    decode_multi_launch(stream, call, decode16_raw, None)
 }
 
 fn decode_multi_launch(
     stream: &RawStream,
     call: DecodeMultiRaw<'_>,
     entry: DecodeEntry,
+    sign_seed: Option<u64>,
 ) -> Result<(), DeviceFailure> {
     let f = size_of::<f32>();
     let [n_head, n_kv_head] = call.heads;
@@ -699,8 +748,14 @@ fn decode_multi_launch(
     // SAFETY: the ranges are proved live, sized and aligned above (`q` and `part` to 16, the table
     // to 8, the rest to 4) with `out` and `part` apart from each other and from every read range;
     // the entry repeats the shape checks of the single-row entry; the plane and step addresses in
-    // the table were proved by the safe layer; `args` and `stage` are live for the call.
-    let status = unsafe { entry(&args, stream.as_ptr(), &mut stage) };
+    // the table were proved by the safe layer; `args` and `stage` are live for the call. A seed is
+    // the Hadamard entry of the KV8 planes; the fp16 caller passes none.
+    let status = unsafe {
+        match sign_seed {
+            Some(seed) => decode_hadamard_raw(&args, seed, stream.as_ptr(), &mut stage),
+            None => entry(&args, stream.as_ptr(), &mut stage),
+        }
+    };
     checked(status, stage)
 }
 

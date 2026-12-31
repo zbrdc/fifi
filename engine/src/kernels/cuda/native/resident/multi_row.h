@@ -31,6 +31,7 @@
 #define INFERENCE_CUDA_RESIDENT_MULTI_ROW_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -134,6 +135,13 @@ typedef struct inference_cuda_kv8_append_multi_args {
 int inference_cuda_kv8_append_multi_launch(const inference_cuda_kv8_append_multi_args *args,
                                            void *stream, int *out_stage);
 
+/* kv8_append_hadamard for n rows of n sequences: the arguments of the entry above, and a seed other
+ * than UINT64_MAX applies the forward R = H_D D_l to K and V of each row in registers before the
+ * quantization (head_dim 128 or 256): the bytes of kv8_append_hadamard on each row alone. */
+int inference_cuda_kv8_append_multi_hadamard_launch(const inference_cuda_kv8_append_multi_args *args,
+                                                    uint64_t sign_seed, void *stream,
+                                                    int *out_stage);
+
 /* attn_decode_q8 for n rows of n sequences: row r sees the kv_len word of rows[r].step keys of its
  * own planes. The fields beyond rows are those of attn_decode_q8.h with m = n. */
 typedef struct inference_cuda_attn_decode_q8_multi_args {
@@ -156,6 +164,14 @@ typedef struct inference_cuda_attn_decode_q8_multi_args {
 } inference_cuda_attn_decode_q8_multi_args;
 int inference_cuda_attn_decode_q8_multi_launch(const inference_cuda_attn_decode_q8_multi_args *args,
                                                void *stream, int *out_stage);
+
+/* attn_decode_q8_hadamard for n rows of n sequences: the arguments of the entry above, and a seed
+ * other than UINT64_MAX rotates the query of each row in registers, pre-scales it, and has the
+ * combine apply the inverse R^T and the gate of `proj`: the bytes of attn_decode_q8_hadamard on
+ * each row alone (the per-row split plan; the shared-KV kernel of m = 2..5 has no such form). */
+int inference_cuda_attn_decode_q8_multi_hadamard_launch(
+    const inference_cuda_attn_decode_q8_multi_args *args, uint64_t sign_seed, void *stream,
+    int *out_stage);
 
 /* attn_decode (the fp16 cache) for n rows of n sequences: row r sees the kv_len word of rows[r].step
  * keys of its own planes; rows[r].k_codes and rows[r].v_codes name the fp16 K and V planes

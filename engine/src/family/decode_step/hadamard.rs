@@ -475,8 +475,10 @@ pub(crate) const fn multi_row_attend_min_keys(q8_kv: bool) -> usize {
     }
 }
 
-/// Executes batched multi-sequence F16 or Q8 append + decode attention + Hadamard transform
-/// while armed, refusing non-native/non-fused carrier transforms or F16 transforms fail-closed.
+/// Executes batched multi-sequence F16 or Q8 append + decode attention while armed. Non-native
+/// or non-fused carrier transforms and F16 transforms are refused fail-closed. A Hadamard carrier
+/// runs the fused single-row kernels per row: rotation, pre-scaled query, inverse and gate stay in
+/// the kernels. Each row is then the bytes of the single-row decode of that row.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn multi_row_attend(
     ctx: &CudaContext,
@@ -500,31 +502,35 @@ pub(crate) fn multi_row_attend(
             tx.tag()
         )));
     }
-    if q8_kv && !tx.is_none() {
-        if !tx.uses_fused_kv8() {
-            return Err(EngError::BadRequest(format!(
-                "loop step batched window does not support KV transform {}",
-                tx.tag()
-            )));
-        }
-        rotate_qkv_rows(
-            ctx, stream, tx, slot, n, heads_q, heads_kv, head_dim, q, k_rows, v_rows,
-        )?;
+    // With a Hadamard carrier the single-row decode rotates K and V inside the append and the
+    // query inside the attention, pre-scales the rotated query and applies the inverse and the gate
+    // in the combine. The rows path drives those fused kernels per row: composing them from
+    // `hadamard_rows` around the plain kernels scales the query before the rotation instead, which
+    // is not bit-identical and flipped greedy tokens in the pooled window (#504). Every admitted
+    // Q8 transform is fused, so `fused_hadamard` holds for each Q8 carrier.
+    let fused_hadamard = q8_kv && tx.uses_hadamard();
+    if q8_kv && !tx.is_none() && !tx.uses_fused_kv8() {
+        return Err(EngError::BadRequest(format!(
+            "loop step batched window does not support KV transform {}",
+            tx.tag()
+        )));
     }
     if q8_kv {
         let mut shape = Kv8Shape::linear(1, heads_kv, head_dim, 1, Kv8CodeScale::StoredHalf);
         shape.ring = ring;
         shape.window = window;
-        ctx.kv8_append_multi(
-            stream,
-            AppendMultiCall {
-                shape,
-                k: k_rows,
-                v: v_rows,
-                rows: kv_table,
-            },
-        )
-        .map_err(|error| EngError::Backend {
+        let call = AppendMultiCall {
+            shape,
+            k: k_rows,
+            v: v_rows,
+            rows: kv_table,
+        };
+        let appended = if fused_hadamard {
+            ctx.kv8_append_multi_hadamard(stream, call, tx.layer_seed(slot))
+        } else {
+            ctx.kv8_append_multi(stream, call)
+        };
+        appended.map_err(|error| EngError::Backend {
             operation: "batched window",
             message: format!("kv8_append_multi: {}", error.describe()),
         })?;
@@ -566,12 +572,19 @@ pub(crate) fn multi_row_attend(
         split,
         scale,
         q,
-        proj: (!(q8_kv && tx.uses_hadamard())).then_some(proj),
+        // The gate: in the plain kernels directly, in the Hadamard combine after the inverse.
+        proj: Some(proj),
         rows: kv_table,
         part: bytes_range(part_buf, part_bytes)?,
         out: attended,
     };
-    if q8_kv {
+    if fused_hadamard {
+        ctx.attn_decode_q8_multi_hadamard(stream, call, tx.layer_seed(slot))
+            .map_err(|error| EngError::Backend {
+                operation: "batched window",
+                message: format!("attn_decode_q8_multi_hadamard: {}", error.describe()),
+            })
+    } else if q8_kv {
         ctx.attn_decode_q8_multi(stream, call)
             .map_err(|error| EngError::Backend {
                 operation: "batched window",

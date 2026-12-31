@@ -222,7 +222,13 @@ Failure launch(const Args &a, cudaStream_t s) {
 
 Failure launch_many(const Args &a, cudaStream_t s) {
     Failure failure;
-    kv8_append_k<true><<<dim3(a.n_kv_head, a.m), a.head_dim, 0, s>>>(a);
+    if (a.sign_seed == inference::kHadamardSkipSeed) {
+        kv8_append_k<true><<<dim3(a.n_kv_head, a.m), a.head_dim, 0, s>>>(a);
+    } else if (a.head_dim == 256) {
+        kv8_append_k<true, true, 256><<<dim3(a.n_kv_head, a.m), 256, 0, s>>>(a);
+    } else {
+        kv8_append_k<true, true, 128><<<dim3(a.n_kv_head, a.m), 128, 0, s>>>(a);
+    }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     return failure;
 }
@@ -254,13 +260,18 @@ extern "C" int inference_cuda_kv8_append_launch(const inference_cuda_kv8_append_
     }
 }
 
-extern "C" int inference_cuda_kv8_append_multi_launch(const inference_cuda_kv8_append_multi_args *in,
-                                                      void *stream, int *out_stage) {
+// The body of both many-rows entries. A seed other than the skip seed rotates K and V of each row
+// in registers before quantization (head_dim 128 or 256), the bytes of the single-sequence fused
+// entry applied per row; the skip seed quantizes the rows as they are.
+static int kv8_append_multi(const inference_cuda_kv8_append_multi_args *in, uint64_t sign_seed,
+                            void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        const bool dim_ok = sign_seed == inference::kHadamardSkipSeed ||
+                            (in != NULL && (in->head_dim == 128 || in->head_dim == 256));
         if (in == NULL || stream == NULL || in->rows == NULL || !aligned_to(in->rows, 8) ||
             in->k == NULL || in->v == NULL || !aligned_to(in->k, 4) || !aligned_to(in->v, 4) ||
-            in->n < 1 || in->n > INFERENCE_CUDA_MULTI_ROW_MAX ||
+            in->n < 1 || in->n > INFERENCE_CUDA_MULTI_ROW_MAX || !dim_ok ||
             !valid_geometry(1, in->n_kv_head, in->head_dim, in->cells) ||
             !valid_code_scale(in->code_scale) || !valid_ring(in->ring, 1, in->cells)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -268,12 +279,24 @@ extern "C" int inference_cuda_kv8_append_multi_launch(const inference_cuda_kv8_a
         Args a = make_args(in->k, in->v, NULL, NULL, NULL, NULL, in->n, in->n_kv_head,
                            in->head_dim, in->cells, in->code_scale, in->ring);
         a.rows = in->rows;
+        a.sign_seed = sign_seed;
         const Failure failure = launch_many(a, (cudaStream_t)stream);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
+}
+
+extern "C" int inference_cuda_kv8_append_multi_launch(const inference_cuda_kv8_append_multi_args *in,
+                                                      void *stream, int *out_stage) {
+    return kv8_append_multi(in, inference::kHadamardSkipSeed, stream, out_stage);
+}
+
+extern "C" int inference_cuda_kv8_append_multi_hadamard_launch(
+    const inference_cuda_kv8_append_multi_args *in, uint64_t sign_seed, void *stream,
+    int *out_stage) {
+    return kv8_append_multi(in, sign_seed, stream, out_stage);
 }
 
 extern "C" int inference_cuda_kv8_chunk_launch(const inference_cuda_kv8_chunk_args *in,

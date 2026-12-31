@@ -35,8 +35,9 @@ use crate::kernels::cuda::native::resident::multi_row::{
     Append16MultiRaw, AppendMultiRaw, ConvMultiRaw, DecodeMultiRaw, DeltaMultiRaw, GemmaMultiRaw,
     KV_ROW_BYTES, KvRowRaw, MULTI_ROW_MAX, PrepMultiRaw, STATE_ENTRY_BYTES, STEP_BYTES,
     attn_decode_gemma_multi_launch, attn_decode_gemma_multi_launch_q8, attn_decode_multi_launch,
-    attn_decode_q8_multi_launch, attn_prep_multi_launch, gdn_conv_multi_launch,
-    gdn_delta_multi_launch, kv8_append_multi_launch, kv16_append_multi_launch,
+    attn_decode_q8_multi_hadamard_launch, attn_decode_q8_multi_launch, attn_prep_multi_launch,
+    gdn_conv_multi_launch, gdn_delta_multi_launch, kv8_append_multi_hadamard_launch,
+    kv8_append_multi_launch, kv16_append_multi_launch,
 };
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_gemma::{AttnDecodeGemmaSplit, admit_gemma_heads};
@@ -892,6 +893,27 @@ impl CudaContext {
         stream: &DeviceStream,
         call: AppendMultiCall<'_>,
     ) -> Result<(), EngError> {
+        self.kv8_append_multi_inner(stream, call, None)
+    }
+
+    /// The KV8 append of each row of `call.rows` with the forward Hadamard rotation of `sign_seed`
+    /// applied to K and V in registers first. Each row is the bytes of
+    /// [`CudaContext::kv8_append_hadamard`] on that row alone. `head_dim` is 128 or 256.
+    pub(crate) fn kv8_append_multi_hadamard(
+        &self,
+        stream: &DeviceStream,
+        call: AppendMultiCall<'_>,
+        sign_seed: u64,
+    ) -> Result<(), EngError> {
+        self.kv8_append_multi_inner(stream, call, Some(sign_seed))
+    }
+
+    fn kv8_append_multi_inner(
+        &self,
+        stream: &DeviceStream,
+        call: AppendMultiCall<'_>,
+        sign_seed: Option<u64>,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let n = call.rows.len();
         // The planes of each row hold its own cells; the launch's cell count is the fewest.
@@ -909,6 +931,12 @@ impl CudaContext {
             return Err(rule(
                 "shape",
                 "kv heads, head_dim or cells are outside the limits, or the planes are a ring",
+            ));
+        }
+        if sign_seed.is_some() && ![128, 256].contains(&shape.head_dim) {
+            return Err(rule(
+                "head_dim",
+                "the Hadamard rotation needs head_dim 128 or 256",
             ));
         }
         require_fit("k", &call.k, shape.row_bytes(), 4)?;
@@ -934,8 +962,9 @@ impl CudaContext {
             },
             ring: shape.ring,
         };
-        self.launch_on(stream, move |raw_stream| {
-            kv8_append_multi_launch(raw_stream, raw)
+        self.launch_on(stream, move |raw_stream| match sign_seed {
+            Some(seed) => kv8_append_multi_hadamard_launch(raw_stream, raw, seed),
+            None => kv8_append_multi_launch(raw_stream, raw),
         })
     }
 
@@ -944,6 +973,28 @@ impl CudaContext {
         &self,
         stream: &DeviceStream,
         call: DecodeMultiCall<'_>,
+    ) -> Result<(), EngError> {
+        self.attn_decode_q8_multi_inner(stream, call, None)
+    }
+
+    /// The KV8 decode attention of each row of `call.rows` with the fused Hadamard form of
+    /// `sign_seed`. The query of each row is rotated and pre-scaled in registers. The combine
+    /// applies the inverse rotation and the gate of `call.proj`. Each row is the bytes of
+    /// [`CudaContext::attn_decode_q8_hadamard`] on that row alone.
+    pub(crate) fn attn_decode_q8_multi_hadamard(
+        &self,
+        stream: &DeviceStream,
+        call: DecodeMultiCall<'_>,
+        sign_seed: u64,
+    ) -> Result<(), EngError> {
+        self.attn_decode_q8_multi_inner(stream, call, Some(sign_seed))
+    }
+
+    fn attn_decode_q8_multi_inner(
+        &self,
+        stream: &DeviceStream,
+        call: DecodeMultiCall<'_>,
+        sign_seed: Option<u64>,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let n = call.rows.len();
@@ -969,8 +1020,9 @@ impl CudaContext {
             span: [call.span.window as usize, call.span.ring as usize],
             scale: call.scale,
         };
-        self.launch_on(stream, move |raw_stream| {
-            attn_decode_q8_multi_launch(raw_stream, raw)
+        self.launch_on(stream, move |raw_stream| match sign_seed {
+            Some(seed) => attn_decode_q8_multi_hadamard_launch(raw_stream, raw, seed),
+            None => attn_decode_q8_multi_launch(raw_stream, raw),
         })
     }
 }

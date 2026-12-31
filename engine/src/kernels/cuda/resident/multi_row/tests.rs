@@ -430,6 +430,13 @@ fn assert_rows_equal(rig: &Rig, many: &[RowBuffers], single: &[RowBuffers], labe
 
 /// prep, append and decode of `positions.len()` rows, in one launch each against row by row.
 fn chain_case(rig: &Rig, positions: &[i32], seed: u64) {
+    chain_case_with(rig, positions, seed, None);
+}
+
+/// `chain_case` with a Hadamard carrier. The single rows run the fused entries of the seed
+/// (`kv8_append_hadamard`, `attn_decode_q8_hadamard`). The many rows run the Hadamard entries of
+/// the multi launches. Every compared byte is the same.
+fn chain_case_with(rig: &Rig, positions: &[i32], seed: u64, sign: Option<u64>) {
     let n = positions.len();
     let mut rng = Rng::new(seed);
     let rows: Vec<RowBytes> = positions
@@ -488,33 +495,43 @@ fn chain_case(rig: &Rig, positions: &[i32], seed: u64) {
             },
         )
         .expect("prep many");
-    rig.ctx
-        .kv8_append_multi(
-            &rig.stream,
-            AppendMultiCall {
-                shape: kv_shape(n),
-                k: k_m.range(0, n * kv_row_bytes).unwrap(),
-                v: v_m.range(0, n * kv_row_bytes).unwrap(),
-                rows: &table,
-            },
-        )
-        .expect("append many");
-    rig.ctx
-        .attn_decode_q8_multi(
-            &rig.stream,
-            DecodeMultiCall {
-                shape: decode_shape(n),
-                span: AttnSpan::FULL,
-                split,
-                scale: 1.0 / 16.0,
-                q: q_m.range(0, n * q_row).unwrap(),
-                proj: Some(proj_b.range(0, proj_bytes).unwrap()),
-                rows: &table,
-                part: part_m.range(0, part_bytes).unwrap(),
-                out: out_m.range(0, n * q_row).unwrap(),
-            },
-        )
-        .expect("decode many");
+    let append_many = AppendMultiCall {
+        shape: kv_shape(n),
+        k: k_m.range(0, n * kv_row_bytes).unwrap(),
+        v: v_m.range(0, n * kv_row_bytes).unwrap(),
+        rows: &table,
+    };
+    match sign {
+        Some(s) => rig
+            .ctx
+            .kv8_append_multi_hadamard(&rig.stream, append_many, s)
+            .expect("append many"),
+        None => rig
+            .ctx
+            .kv8_append_multi(&rig.stream, append_many)
+            .expect("append many"),
+    }
+    let decode_many = DecodeMultiCall {
+        shape: decode_shape(n),
+        span: AttnSpan::FULL,
+        split,
+        scale: 1.0 / 16.0,
+        q: q_m.range(0, n * q_row).unwrap(),
+        proj: Some(proj_b.range(0, proj_bytes).unwrap()),
+        rows: &table,
+        part: part_m.range(0, part_bytes).unwrap(),
+        out: out_m.range(0, n * q_row).unwrap(),
+    };
+    match sign {
+        Some(s) => rig
+            .ctx
+            .attn_decode_q8_multi_hadamard(&rig.stream, decode_many, s)
+            .expect("decode many"),
+        None => rig
+            .ctx
+            .attn_decode_q8_multi(&rig.stream, decode_many)
+            .expect("decode many"),
+    }
     let (q_many, k_many, v_many, out_many) = (
         rig.read(&q_m, n * q_row),
         rig.read(&k_m, n * kv_row_bytes),
@@ -565,42 +582,53 @@ fn chain_case(rig: &Rig, positions: &[i32], seed: u64) {
                 },
             )
             .expect("prep single");
-        rig.ctx
-            .kv8_append(
-                &rig.stream,
-                kv_shape(1),
-                Kv8Data {
-                    k: k.range(0, kv_row_bytes).unwrap(),
-                    v: v.range(0, kv_row_bytes).unwrap(),
-                    k_codes: row.k_codes.range(0, CODE_BYTES).unwrap(),
-                    k_scales: row.k_scales.range(0, SCALE_BYTES).unwrap(),
-                    v_codes: row.v_codes.range(0, CODE_BYTES).unwrap(),
-                    v_scales: row.v_scales.range(0, SCALE_BYTES).unwrap(),
-                },
-                row.step.range(4, 4).unwrap(),
-                row.step.range(16, 4).unwrap(),
-            )
-            .expect("append single");
-        rig.ctx
-            .attn_decode_q8(
-                &rig.stream,
-                AttnDecodeQ8Call {
-                    shape: decode_shape(1),
-                    span: AttnSpan::FULL,
-                    split,
-                    scale: 1.0 / 16.0,
-                    q: q.range(0, q_row).unwrap(),
-                    proj: Some(proj_b.range(r * ATTN_LD * 4, ATTN_LD * 4).unwrap()),
-                    k_codes: row.k_codes.range(0, CODE_BYTES).unwrap(),
-                    k_scales: row.k_scales.range(0, SCALE_BYTES).unwrap(),
-                    v_codes: row.v_codes.range(0, CODE_BYTES).unwrap(),
-                    v_scales: row.v_scales.range(0, SCALE_BYTES).unwrap(),
-                    kv_len: row.step.range(8, 4).unwrap(),
-                    part: part.range(0, part_bytes_1).unwrap(),
-                    out: out.range(0, q_row).unwrap(),
-                },
-            )
-            .expect("decode single");
+        let append_single = Kv8Data {
+            k: k.range(0, kv_row_bytes).unwrap(),
+            v: v.range(0, kv_row_bytes).unwrap(),
+            k_codes: row.k_codes.range(0, CODE_BYTES).unwrap(),
+            k_scales: row.k_scales.range(0, SCALE_BYTES).unwrap(),
+            v_codes: row.v_codes.range(0, CODE_BYTES).unwrap(),
+            v_scales: row.v_scales.range(0, SCALE_BYTES).unwrap(),
+        };
+        let (pos, status) = (
+            row.step.range(4, 4).unwrap(),
+            row.step.range(16, 4).unwrap(),
+        );
+        match sign {
+            Some(s) => rig
+                .ctx
+                .kv8_append_hadamard(&rig.stream, kv_shape(1), append_single, pos, status, s)
+                .expect("append single"),
+            None => rig
+                .ctx
+                .kv8_append(&rig.stream, kv_shape(1), append_single, pos, status)
+                .expect("append single"),
+        }
+        let decode_single = AttnDecodeQ8Call {
+            shape: decode_shape(1),
+            span: AttnSpan::FULL,
+            split,
+            scale: 1.0 / 16.0,
+            q: q.range(0, q_row).unwrap(),
+            proj: Some(proj_b.range(r * ATTN_LD * 4, ATTN_LD * 4).unwrap()),
+            k_codes: row.k_codes.range(0, CODE_BYTES).unwrap(),
+            k_scales: row.k_scales.range(0, SCALE_BYTES).unwrap(),
+            v_codes: row.v_codes.range(0, CODE_BYTES).unwrap(),
+            v_scales: row.v_scales.range(0, SCALE_BYTES).unwrap(),
+            kv_len: row.step.range(8, 4).unwrap(),
+            part: part.range(0, part_bytes_1).unwrap(),
+            out: out.range(0, q_row).unwrap(),
+        };
+        match sign {
+            Some(s) => rig
+                .ctx
+                .attn_decode_q8_hadamard(&rig.stream, decode_single, s)
+                .expect("decode single"),
+            None => rig
+                .ctx
+                .attn_decode_q8(&rig.stream, decode_single)
+                .expect("decode single"),
+        }
         assert_eq!(
             rig.read(&q, q_row),
             q_many[r * q_row..(r + 1) * q_row],
@@ -652,6 +680,27 @@ fn a_refused_row_is_refused_alone() {
     // mask 4, as a single-row launch; the rows around it carry their own bytes. The chain compares
     // every byte against the single-row runs, which refuse the same row the same way.
     chain_case(&rig, &[10, CELLS as i32, 77, -1, 191], 0x6d52_0305);
+}
+
+/// The Hadamard carrier: the multi launches with a seed carry the bytes of the fused single-row
+/// entries of the same seed (#504). Seed 0 is the identity sign pattern. The other seeds vary it.
+#[test]
+fn hadamard_rows_in_one_launch_are_the_bytes_of_single_row_fused_launches() {
+    if !testkit::device_present("Hadamard many rows against single-row fused calls") {
+        return;
+    }
+    let rig = Rig::new();
+    for (positions, seed, sign) in [
+        (vec![40], 0x6d52_0311, 0u64),
+        (vec![0, 1, 63, 64], 0x6d52_0312, 0x9e37_79b9_7f4a_7c15),
+        (
+            (0..16).map(|r| r * 11 + 1).collect::<Vec<_>>(),
+            0x6d52_0313,
+            0xdead_beef_c0ff_ee01,
+        ),
+    ] {
+        chain_case_with(&rig, &positions, seed, Some(sign));
+    }
 }
 
 /// The decode alone with a window and a ring, `kv_len` words chosen directly.

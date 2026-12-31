@@ -2515,6 +2515,34 @@ Failure enqueue_g4_hadamard(const Args &a, cudaStream_t s) {
     return failure;
 }
 
+// The Hadamard entries of the many-rows path: the kernels of the two entries above with the row
+// table of the rows path, so each row is the bytes of its own single-row fused launch (the query
+// is rotated in registers and pre-scaled, the combine applies the inverse and the gate). The
+// group=8 head_dim 256 entry keeps the plain part kernel; the peak arm stays single-sequence.
+template <int D, int G = kGroup>
+Failure enqueue_rows_hadamard(const Args &a, cudaStream_t s) {
+    Failure failure;
+    attn_q8_part_k<D, true, true, G><<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    if (failure.ok()) {
+        attn_q8_combine_k<D, true, true, G><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
+template <int D>
+Failure enqueue_rows_g4_hadamard(const Args &a, cudaStream_t s) {
+    Failure failure;
+    attn_q8_g4_part_k<D, true, true><<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    if (failure.ok()) {
+        attn_q8_g4_combine_k<D, true, true><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
 }  // namespace
 
 // Floats of `part` for the rule above (the layout of attn_decode); the Rust side pins the same
@@ -2619,8 +2647,12 @@ extern "C" int inference_cuda_attn_decode_q8_with_q8_launch(
 
 // The many-rows entry: n rows, each the single token of a sequence of its own (multi_row.h). The
 // part scratch is laid out as for m = n tokens, row t in the slot token t has in a single launch.
-extern "C" int inference_cuda_attn_decode_q8_multi_launch(
-    const inference_cuda_attn_decode_q8_multi_args *in, void *stream, int *out_stage) {
+// The body of both many-rows entries. With a seed other than the skip seed every row runs the
+// fused Hadamard kernels of the single-sequence entry (the bytes of `attn_decode_q8_hadamard`
+// on that row alone); the shared-KV m = 2..5 kernel has no Hadamard form, so the rows always
+// take the per-row split plan.
+static int attn_decode_q8_multi(const inference_cuda_attn_decode_q8_multi_args *in,
+                                uint64_t sign_seed, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (in == NULL || stream == NULL || in->q == NULL || in->rows == NULL || in->part == NULL ||
@@ -2665,18 +2697,38 @@ extern "C" int inference_cuda_attn_decode_q8_multi_launch(
         a.ring = in->ring;
         a.scale = in->scale;
         a.rows = in->rows;
+        a.sign_seed = sign_seed;
         const cudaStream_t s = (cudaStream_t)stream;
         const bool g4 = in->n_head == 4 * in->n_kv_head;
         const bool g16 = in->head_dim == 128 && in->n_head == 16 * in->n_kv_head;
-        const Failure failure = g4
-            ? (in->head_dim == 128 ? enqueue_g4<128, true>(a, s) : enqueue_g4<256, true>(a, s))
-            : (g16 ? enqueue<128, true, 16>(a, s)
-                   : (in->head_dim == 128 ? enqueue<128, true>(a, s) : enqueue<256, true>(a, s)));
+        const bool hadamard = sign_seed != inference::kHadamardSkipSeed;
+        const Failure failure = hadamard
+            ? (g4 ? (in->head_dim == 128 ? enqueue_rows_g4_hadamard<128>(a, s)
+                                        : enqueue_rows_g4_hadamard<256>(a, s))
+                  : (g16 ? enqueue_rows_hadamard<128, 16>(a, s)
+                         : (in->head_dim == 128 ? enqueue_rows_hadamard<128>(a, s)
+                                                : enqueue_rows_hadamard<256>(a, s))))
+            : (g4
+                   ? (in->head_dim == 128 ? enqueue_g4<128, true>(a, s)
+                                          : enqueue_g4<256, true>(a, s))
+                   : (g16 ? enqueue<128, true, 16>(a, s)
+                          : (in->head_dim == 128 ? enqueue<128, true>(a, s) : enqueue<256, true>(a, s))));
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
+}
+
+extern "C" int inference_cuda_attn_decode_q8_multi_launch(
+    const inference_cuda_attn_decode_q8_multi_args *in, void *stream, int *out_stage) {
+    return attn_decode_q8_multi(in, inference::kHadamardSkipSeed, stream, out_stage);
+}
+
+extern "C" int inference_cuda_attn_decode_q8_multi_hadamard_launch(
+    const inference_cuda_attn_decode_q8_multi_args *in, uint64_t sign_seed, void *stream,
+    int *out_stage) {
+    return attn_decode_q8_multi(in, sign_seed, stream, out_stage);
 }
 #ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
 // Test/harness-only arm control, on THIS thread only (see t_force_prefetch).
