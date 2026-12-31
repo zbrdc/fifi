@@ -2526,10 +2526,26 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         host_bytes: None,
     };
 
+    // The open path verifies sector latency with real I/O. On HDD scratch the check is slow enough to
+    // re-probe the live rate in place of the seed (#284), so every open here injects a fast sector check
+    // and the seed's rate for the case that still probes. The production thresholds are unchanged.
+    const SLC_RATE_BPS: f64 = 1_076.0 * 1024.0 * 1024.0;
+    fn slc_sector_check(_: &std::path::Path) -> Result<f64, String> {
+        Ok(0.5)
+    }
+    fn slc_probe(_: &std::path::Path) -> Result<f64, String> {
+        Ok(SLC_RATE_BPS)
+    }
+    let open = |label: &'static str| {
+        with_test_probe_funcs(slc_sector_check, slc_probe, || {
+            HostStoreDisk::open(label, &resolved, "test", &load("w"), 4).unwrap()
+        })
+    };
+
     // Simulate a Kingston-like SLC-cached drive: fast synthetic write probe (1,076 MiB/s),
     // slow actual verified reads (174 MB/s for 110 MB -> 632 ms).
     let (dev, ino) = {
-        let disk = HostStoreDisk::open("f3b", &resolved, "test", &load("w"), 4).unwrap();
+        let disk = open("f3b");
         drop(disk);
         dir_dev_ino(&cache_dir).unwrap()
     };
@@ -2537,7 +2553,7 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         v: PROBE_CACHE_VERSION,
         dev,
         ino,
-        rate_bps: 1_076.0 * 1024.0 * 1024.0,
+        rate_bps: SLC_RATE_BPS,
         healthy: true,
         ts: now_unix_secs(),
         read_bps: None,
@@ -2560,7 +2576,7 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
     // Worker 1 opens uncalibrated -> provisional prediction is ~73 ms; observes 110 MB in 632 ms.
     let bytes = 110_000_000u64;
     {
-        let mut disk1 = HostStoreDisk::open("f3b", &resolved, "test", &load("w"), 4).unwrap();
+        let mut disk1 = open("f3b");
         let provisional = disk1.estimate_read_ms(bytes);
         assert!(
             provisional < 100.0,
@@ -2573,7 +2589,7 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
 
     // Worker 2 opens after model switch -> loads persisted calibrated read_bps (~174 MB/s)
     // and predicts ~644 ms instead of reverting to the 73 ms SLC-probe illusion!
-    let disk2 = HostStoreDisk::open("f3b", &resolved, "test", &load("w"), 4).unwrap();
+    let disk2 = open("f3b");
     let calibrated = disk2.estimate_read_ms(bytes);
     assert!(
         (calibrated - 644.0).abs() < 25.0,
@@ -2602,7 +2618,7 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         ..slc_seed
     };
     write_probe_cache_record(&cache_dir, &gc_seed);
-    let disk3 = HostStoreDisk::open("f3b", &resolved, "test", &load("w"), 4).unwrap();
+    let disk3 = open("f3b");
     assert_eq!(
         disk3.tier.cache.max_concurrent_async_reads(),
         1,
@@ -2651,7 +2667,7 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         serde_json::to_vec(&legacy_v3).unwrap(),
     )
     .unwrap();
-    let disk4 = HostStoreDisk::open("f3d-compat", &resolved, "test", &load("w"), 4).unwrap();
+    let disk4 = open("f3d-compat");
     let p4 = disk4.device_profile();
     assert!((p4.seq_read_bps - 620_000_000.0).abs() < 1.0);
     assert_eq!(p4.seq_read_samples, 3);
