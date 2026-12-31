@@ -7704,6 +7704,11 @@ mod tests {
             return;
         }
         let stream = ctx.stream().expect("stream");
+        // The replay's warm transition uploads the shared IQ lookup tables lazily and keeps
+        // them for the context's lifetime. The teardown check below compares live device bytes
+        // with this baseline, so the tables must be resident before the baseline is sampled.
+        ctx.ensure_iq_expert_tables()
+            .expect("IQ lookup tables resident before the baseline");
         let live_start = crate::kernels::cuda::live_device_bytes();
 
         let make_layout = |rows: usize| {
