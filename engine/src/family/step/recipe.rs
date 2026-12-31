@@ -1651,11 +1651,7 @@ fn read_gated_site<M: Model>(
             fused_down_inject_span(m.family(), down, 0, 0, 0, true)?;
         }
         let fused = io.raw(down)?;
-        let cuda_dtype = match dtype {
-            HyperDtype::F16 => crate::kernels::cuda::resident::hyper::HyperDtype::F16,
-            HyperDtype::Bf16 => crate::kernels::cuda::resident::hyper::HyperDtype::Bf16,
-            HyperDtype::Q80AndF16 => crate::kernels::cuda::resident::hyper::HyperDtype::Q80AndF16,
-        };
+        let cuda_dtype = crate::kernels::cuda::resident::hyper::HyperDtype::from(dtype);
         let need = crate::kernels::cuda::resident::hyper::read_bytes(
             crate::kernels::cuda::resident::hyper::HyperShape {
                 m: 1,

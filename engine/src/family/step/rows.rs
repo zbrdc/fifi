@@ -242,6 +242,39 @@ pub(crate) enum HyperDtype {
     Q80AndF16,
 }
 
+#[cfg(feature = "native-cuda")]
+impl From<HyperDtype> for crate::kernels::cuda::resident::hyper::HyperDtype {
+    fn from(dtype: HyperDtype) -> Self {
+        match dtype {
+            HyperDtype::F16 => Self::F16,
+            HyperDtype::Bf16 => Self::Bf16,
+            HyperDtype::Q80AndF16 => Self::Q80AndF16,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod hyper_dtype_tests {
+    use super::HyperDtype;
+    use crate::kernels::cuda::resident::hyper::HyperDtype as CudaHyperDtype;
+
+    #[test]
+    fn every_variant_maps_to_its_kernel_dtype() {
+        assert!(matches!(
+            CudaHyperDtype::from(HyperDtype::F16),
+            CudaHyperDtype::F16
+        ));
+        assert!(matches!(
+            CudaHyperDtype::from(HyperDtype::Bf16),
+            CudaHyperDtype::Bf16
+        ));
+        assert!(matches!(
+            CudaHyperDtype::from(HyperDtype::Q80AndF16),
+            CudaHyperDtype::Q80AndF16
+        ));
+    }
+}
+
 /// Geometry of a gated hyper-connection residual read.
 #[cfg(any(
     feature = "native-cuda",
@@ -5673,11 +5706,7 @@ impl Device for Cuda {
         use crate::kernels::cuda::resident::hyper::{
             HyperDtype as CudaHyperDtype, HyperReadCall, HyperScratch, HyperShape, HyperWeights,
         };
-        let dtype = match call.dtype {
-            HyperDtype::F16 => CudaHyperDtype::F16,
-            HyperDtype::Bf16 => CudaHyperDtype::Bf16,
-            HyperDtype::Q80AndF16 => CudaHyperDtype::Q80AndF16,
-        };
+        let dtype = CudaHyperDtype::from(call.dtype);
         io.ctx.hyper_read(
             io.stream,
             HyperReadCall {
