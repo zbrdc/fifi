@@ -1177,9 +1177,12 @@ pub(crate) fn open_locked_slab_checked(
     crate::storage_guard::require_local(dir, what)?;
     let _dir_lock = acquire_dir_sweep_lock(dir, what)?;
     retry_unlink_obligations(dir, sweep_prefixes)?;
-    // A surviving ledger entry vetoes the orphan sweep: a reused path must survive until the
-    // recorded backing is gone, even when its current inode no longer matches the record.
-    let vetoed: std::collections::HashSet<PathBuf> =
+    // A surviving ledger entry makes its path an ordinary orphan candidate (#655). The retry
+    // above has settled the entry's own obligation, and a live replacement holds its flock. A
+    // free path is an orphan at a reused name or an obligation without identity: the sweep
+    // removes it on its current identity, and the next retry drops the entry once the path is
+    // absent.
+    let ledgered: std::collections::HashSet<PathBuf> =
         read_unlink_ledger(&dir.join(SLAB_UNLINK_LEDGER_FILE))?
             .into_iter()
             .map(|entry| entry.path)
@@ -1196,9 +1199,7 @@ pub(crate) fn open_locked_slab_checked(
                 continue;
             }
             let candidate = entry.path();
-            if vetoed.contains(&candidate) {
-                continue;
-            }
+            let ledgered_path = ledgered.contains(&candidate);
             let Ok(cand_file) = OpenOptions::new()
                 .read(true)
                 .custom_flags(
@@ -1214,11 +1215,18 @@ pub(crate) fn open_locked_slab_checked(
             if !cand_meta.is_file() || cand_meta.uid() != uid {
                 continue;
             }
-            if rustix::fs::flock(
-                &cand_file,
-                rustix::fs::FlockOperation::NonBlockingLockExclusive,
-            )
-            .is_ok()
+            // A ledgered path takes the bounded wait, as its retry does. The others take one
+            // attempt.
+            let locked = if ledgered_path {
+                matches!(try_lock_exclusive_with_retry(&cand_file), Ok(true))
+            } else {
+                rustix::fs::flock(
+                    &cand_file,
+                    rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                )
+                .is_ok()
+            };
+            if locked
                 && !remove_file_if_identity_with_handle(
                     &candidate,
                     Some(&cand_file),
@@ -1273,8 +1281,9 @@ pub(crate) fn open_locked_slab_checked(
 /// failed unlink. The inode still holds physical blocks, and an attached budget keeps its committed
 /// charge until the unlink succeeds. The ledger is a line-oriented `<bytes>\t<dev>\t<ino>\t<path>`
 /// file written with rename+fsync. The next open retries it before sweeping orphan slabs. A retry
-/// that finds a different inode at the path drops the stale obligation instead of unlinking a
-/// reused path. A corrupt ledger fails the open closed rather than silently leaking.
+/// that finds a different inode at the path keeps the obligation as a veto. It does not unlink
+/// the reused path. The orphan sweep judges that path by its lock. A retry drops the entry of an
+/// absent path. A corrupt ledger fails the open closed rather than silently leaking.
 #[cfg(unix)]
 struct UnlinkObligation {
     bytes: u64,
@@ -1668,7 +1677,7 @@ pub(crate) fn retry_unlink_obligations(
     }
 
     // The ledger is only a veto. Records outside this sweep's prefix are retained untouched:
-    // dropping them would let another store's orphan sweep delete a replacement they veto.
+    // another store's retry settles them, and this sweep is not a judge of their paths.
     let mut pending: HashMap<PathBuf, UnlinkObligation> = HashMap::new();
     let mut kept: Vec<UnlinkObligation> = Vec::new();
     for entry in entries {
@@ -8753,7 +8762,9 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn orphan_sweep_spares_a_replacement_vetoed_by_the_ledger() {
+    #[cfg(unix)]
+    #[test]
+    fn orphan_sweep_sweeps_an_unlocked_replacement_at_a_ledgered_name() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("spill");
         std::fs::create_dir_all(&root).expect("spill dir");
@@ -8768,23 +8779,95 @@ mod tests {
         let moved = root.join("original-backing");
         std::fs::rename(&path, &moved).expect("rename");
         std::fs::write(&path, vec![2u8; 64]).expect("replacement");
+        let ledger = root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE);
+
+        let _first = NvmeSpillFile::open(&root, 1, 4096).expect("first open");
+        assert!(
+            !path.exists(),
+            "an unlocked replacement at a ledgered slab name is an orphan: the sweep removes it"
+        );
+        assert!(
+            moved.exists(),
+            "the original backing is not a slab candidate of the sweep"
+        );
+        assert!(
+            ledger.exists(),
+            "the entry stays until a retry finds its path absent"
+        );
+        let _second = NvmeSpillFile::open(&root, 2, 4096).expect("second open");
+        assert!(
+            !ledger.exists(),
+            "the retry drops the entry of an absent path"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_sweep_spares_a_locked_replacement_at_a_ledgered_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        std::fs::create_dir_all(&root).expect("spill dir");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("owner-only spill dir");
+        }
+        let path = root.join("fifi-dormant-reused.slab");
+        std::fs::write(&path, vec![1u8; 32]).expect("original");
+        record_unlink_obligation(&root, &path, 32).expect("record");
+        let moved = root.join("original-backing");
+        std::fs::rename(&path, &moved).expect("rename");
+        std::fs::write(&path, vec![2u8; 64]).expect("replacement");
+        let live = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open the replacement");
+        rustix::fs::flock(&live, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .expect("the live owner holds the replacement");
+        let ledger = root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE);
 
         let _first = NvmeSpillFile::open(&root, 1, 4096).expect("first open");
         let _second = NvmeSpillFile::open(&root, 2, 4096).expect("second open");
         assert!(
             path.exists(),
-            "the replacement at a ledger-vetoed slab name must survive both sweeps"
+            "a live replacement holds its flock and survives both sweeps"
         );
         assert!(
             moved.exists(),
             "the original backing is not unlinked by the orphan sweep"
         );
         assert!(
-            root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
-                .exists(),
-            "the veto stays until the path is absent"
+            ledger.exists(),
+            "the veto holds while the replacement lives"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_sweep_sweeps_an_obligation_without_identity_once_orphaned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        std::fs::create_dir_all(&root).expect("spill dir");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("owner-only spill dir");
+        }
+        let path = root.join("fifi-dormant-no-identity.slab");
+        std::fs::write(&path, vec![0u8; 32]).expect("slab");
+        record_unlink_obligation_with_identity(&root, &path, 32, (0, 0)).expect("record");
+        let ledger = root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE);
+
+        let _first = NvmeSpillFile::open(&root, 1, 4096).expect("first open");
+        assert!(
+            !path.exists(),
+            "the retry refuses an obligation without identity; the sweep removes the free slab as an orphan"
+        );
+        let _second = NvmeSpillFile::open(&root, 2, 4096).expect("second open");
+        assert!(!ledger.exists(), "the entry drops when its path is absent");
+    }
+
     #[cfg(unix)]
     #[test]
     fn drop_does_not_unlink_a_replacement_at_the_original_name() {
