@@ -1,7 +1,7 @@
 # Connect a client
 
 `fifisrv` speaks the OpenAI Chat Completions API (`/v1/chat/completions`), the stateless OpenAI Responses API (`/v1/responses`), and the Anthropic Messages API (`/v1/messages`). Standard SDKs and coding agents connect with their base URL and API key pointed at the server.
-The examples below use `http://127.0.0.1:18791` and `fifi-q36`. Replace `my-secret-key` with the server's configured API key. `fifisrv serve` prints the path of a generated loopback key at startup. Read the key from that file.
+The examples below use `http://127.0.0.1:18791` and `fifi-q36`. The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require one. Replace `my-secret-key` with the server's configured API key. `fifisrv serve` prints the path of a generated loopback key at startup. Read the key from that file.
 
 ## Find the model name
 

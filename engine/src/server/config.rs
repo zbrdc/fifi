@@ -95,6 +95,17 @@ pub(crate) fn listen_address_of(text: &str, allow_lan: bool) -> Result<SocketAdd
     Ok(address)
 }
 
+/// The reason a start that requires no API key may not listen on `address`. `None` says it may. A
+/// non-loopback address is reachable from the network segment, so such a start stays on loopback.
+pub(crate) fn keyless_listen_refusal(address: &SocketAddr) -> Option<String> {
+    (!address.ip().is_loopback()).then(|| {
+        format!(
+            "listen {address} is not a loopback address; a start that requires no API key must stay on loopback (set {} to 1)",
+            super::auth::REQUIRE_API_KEY_ENV
+        )
+    })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
@@ -666,21 +677,42 @@ pub fn preflight_config_errors(
     config.fold_kv_cache_collect(&mut errors);
     config.collect_check_errors(&mut errors);
 
-    if !config.api_key_env.is_empty()
+    // The key variables are checked only for a start that requires a credential.
+    let auth_required = match super::auth::api_key_required(&lookup) {
+        Ok(required) => required,
+        Err(error) => {
+            errors.push(error.0);
+            true
+        }
+    };
+    // A non-loopback listen is reachable from the network segment, so it always requires a
+    // credential, whatever the switch says.
+    if !auth_required
+        && let Ok(address) = config.listen_address()
+        && let Some(message) = keyless_listen_refusal(&address)
+    {
+        errors.push(message);
+    }
+    if auth_required
+        && !config.api_key_env.is_empty()
         && let Err(error) = config.api_key(&lookup)
     {
         errors.push(error.0);
     }
-    for (tenant, env_var) in &config.tenant_keys_env {
-        if tenant.is_empty() || tenant == super::auth::TenantId::DEFAULT_NAME || env_var.is_empty()
-        {
-            continue;
-        }
-        match lookup(env_var) {
-            Some(key) if !key.is_empty() => {}
-            _ => errors.push(format!(
-                "environment variable {env_var} for tenant {tenant} is not set or is empty"
-            )),
+    if auth_required {
+        for (tenant, env_var) in &config.tenant_keys_env {
+            if tenant.is_empty()
+                || tenant == super::auth::TenantId::DEFAULT_NAME
+                || env_var.is_empty()
+            {
+                continue;
+            }
+            match lookup(env_var) {
+                Some(key) if !key.is_empty() => {}
+                _ => errors.push(format!(
+                    "environment variable {env_var} for tenant {tenant} is not set or is empty"
+                )),
+            }
         }
     }
 
@@ -1186,6 +1218,41 @@ mod tests {
             assert!(config.allow_lan, "{address}: the opt-in is read");
             assert_eq!(config.listen_address().expect("address").port(), 8100);
         }
+    }
+
+    #[test]
+    fn a_non_loopback_listen_is_refused_when_no_key_is_required() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["allow_lan"] = serde_json::json!(true);
+        value["listen"] = serde_json::json!("192.0.2.5:8100");
+        value["engines"][0]["model_dir"] = serde_json::json!(dir.path());
+        value["engines"][0]["tokenizer_dir"] = serde_json::json!(dir.path());
+        let path = write(dir.path(), &value.to_string());
+
+        // The requirement is off and no key variable is set: the listen rule is the one error.
+        let errors =
+            super::preflight_config_errors(&path, |_| None).expect_err("no key on a LAN address");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("must stay on loopback")
+                && errors[0].contains(crate::server::auth::REQUIRE_API_KEY_ENV),
+            "{errors:?}"
+        );
+
+        // With the requirement on, a non-loopback listen is the ordinary start: the unset key
+        // variable is the one error.
+        let errors = super::preflight_config_errors(&path, |name| {
+            (name == crate::server::auth::REQUIRE_API_KEY_ENV).then(|| "1".to_string())
+        })
+        .expect_err("the key variable is unset");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("ENGINESRV_KEY"), "{errors:?}");
+
+        // A loopback listen needs no key at all.
+        value["listen"] = serde_json::json!("127.0.0.1:8100");
+        let path = write(dir.path(), &value.to_string());
+        super::preflight_config_errors(&path, |_| None).expect("loopback needs no key");
     }
 
     #[test]
@@ -2033,7 +2100,10 @@ mod tests {
         })
         .to_string();
         let multi_path = write(dir.path(), &multi);
-        let errors = super::preflight_config_errors(&multi_path, |_| None).expect_err("multi fail");
+        let errors = super::preflight_config_errors(&multi_path, |name| {
+            (name == crate::server::auth::REQUIRE_API_KEY_ENV).then(|| "1".to_string())
+        })
+        .expect_err("multi fail");
         assert_eq!(errors.len(), 4, "{errors:?}");
         let joined = errors.join("\n");
         assert!(joined.contains("MISSING_PRIMARY"), "{joined}");
@@ -2295,7 +2365,7 @@ mod tests {
         let cfg_path = write(dir.path(), &cfg_text);
         let parsed = Config::from_file(&cfg_path).expect("lone gguf without tokenizer_dir");
         assert_eq!(parsed.engines[0].tokenizer_dir, lone);
-        let summary = super::preflight_config(&cfg_path, |_| Some("secret".into()))
+        let summary = super::preflight_config(&cfg_path, |_| None)
             .expect("preflight accepts omitted tokenizer_dir on embedded gguf");
         assert_eq!(summary.engines[0].tokenizer_dir, lone);
 
@@ -2331,7 +2401,7 @@ mod tests {
         let dir_cfg = write(dir.path(), &dir_text);
         let parsed_dir = Config::from_file(&dir_cfg).expect("gguf dir without tokenizer_dir");
         assert_eq!(parsed_dir.engines[0].tokenizer_dir, gguf_dir);
-        let summary_dir = super::preflight_config(&dir_cfg, |_| Some("secret".into()))
+        let summary_dir = super::preflight_config(&dir_cfg, |_| None)
             .expect("preflight accepts gguf dir without tokenizer_dir");
         assert_eq!(summary_dir.engines[0].tokenizer_dir, gguf_dir);
 

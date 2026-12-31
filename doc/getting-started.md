@@ -77,12 +77,12 @@ Create `fifi.json` in the `engine` directory:
 ```
 
 - `listen` is the address of the server. It must be on this machine (`127.0.0.1` or `::1`).
-- `api_key_env` names the environment variable that holds the API key clients must send.
+- `api_key_env` names the environment variable that holds the API key for clients.
 - `engines` lists the models to serve. `fake` needs only a tokenizer. The repository ships a small one for tests.
 
 ## 4. Start the server
 
-Choose an API key, set the variable you named, and start the server:
+The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` and the variable you named to require one, then start the server:
 
 ```sh
 export FIFI_API_KEY=my-secret-key
@@ -111,7 +111,7 @@ curl http://127.0.0.1:18791/ready
 {"status":"ready"}
 ```
 
-`/ready` answers once at least one engine loads. Without `--web`, `/ready` and `/health` are the two routes that need no API key. With `--web` or `web_dir` set, static `/` and `/assets/*` are also public. `/health` also reports whether the loaded models can serve. After a failed load under residency the server stays up. That engine answers 503 with the cause. `inference.not_serviceable` lists its id until a later request loads it again.
+`/ready` answers once at least one engine loads. `/ready` and `/health` are public in every mode. With the key requirement on, they are the only routes that need no key, plus static `/` and `/assets/*` for `--web` or `web_dir`. `/health` also reports whether the loaded models can serve. After a failed load under residency the server stays up. That engine answers 503 with the cause. `inference.not_serviceable` lists its id until a later request loads it again.
 A failure of every engine makes the server exit with a non-zero code and print the cause on standard error. The server does not wait.
 
 ## 6. Send a chat request
@@ -138,7 +138,7 @@ The reply follows the OpenAI chat completions format:
 ```
 
 `model` is the name clients use to pick an engine. It defaults to the family name.
-Without the `Authorization` header, the server answers `401`.
+With the key requirement on, a request without the `Authorization` header gets `401`.
 
 ## 7. Stream the reply
 
@@ -185,7 +185,7 @@ Press `Ctrl+C` in the terminal where the server runs.
 
 ## What you did
 
-You built `fifisrv` and configured an engine. You protected the server with an API key. You sent requests through the OpenAI-style and Anthropic-style APIs.
+You built `fifisrv` and configured an engine. You started the server with an API key configured. You sent requests through the OpenAI-style and Anthropic-style APIs.
 Every real model works the same way. Only the engine entry and the build change.
 
 ## Next steps

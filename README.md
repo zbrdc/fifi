@@ -76,7 +76,7 @@ Or let `fifisrv serve` detect a local path, model name, or Hugging Face reposito
 target/release/fifisrv serve --model /path/to/model.gguf
 ```
 
-Without `ENGINESRV_API_KEY` or `FIFI_API_KEY`, `fifisrv serve` creates or reuses `$XDG_CONFIG_HOME/fifi/loopback-key` (`~/.config/fifi/loopback-key` by default, mode `0600`). Pass `--print-config` to print the generated JSON without starting the server or downloading weights. See [Serve a model without a config file](doc/how-to/serve-a-model.md) and [Connect a client](doc/how-to/clients.md). Families that require multi-field configuration use `--config`.
+The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require one. A start that requires a key and finds no `ENGINESRV_API_KEY` or `FIFI_API_KEY` creates or reuses `$XDG_CONFIG_HOME/fifi/loopback-key` (`~/.config/fifi/loopback-key` by default, mode `0600`). Pass `--print-config` to print the generated JSON without starting the server or downloading weights. See [Serve a model without a config file](doc/how-to/serve-a-model.md) and [Connect a client](doc/how-to/clients.md). Families that require multi-field configuration use `--config`.
 
 ## Supported hardware
 

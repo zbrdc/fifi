@@ -41,7 +41,9 @@ You can also enable the web UI in a `--config` JSON file by setting `"web_dir": 
 
 ## 3. Authentication on loopback
 
-The HTML shell at `/` and its hashed `/assets/*` files are static and unauthenticated. All `/v1/*` API routes remain protected.
+No API key is needed by default: the browser and API clients on the loopback listener are served without a credential. Set `ENGINESRV_REQUIRE_API_KEY=1` before starting the server to require one. The rest of this section describes that mode.
+
+The HTML shell at `/` and its hashed `/assets/*` files are static and unauthenticated. With the requirement on, all `/v1/*` API routes are protected.
 
 Set `ENGINESRV_API_KEY` before starting the server and enter that value in the top auth bar at `http://127.0.0.1:18791/`. If `serve` generated a loopback key instead, use the key in the file whose path it printed at startup.
 

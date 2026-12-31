@@ -172,19 +172,32 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     // only when `FIFI_CAPABILITY_RECORD` asks for it.
     crate::family::hardware_capability::record();
     crate::family::hardware_capability::print_record_if_requested();
-    let (address, key) = super::loopback_key::listen_and_key(
-        &config,
-        simplified,
-        &super::loopback_key::Host {
-            env: &|name| std::env::var(name).ok(),
-            key_file: super::loopback_key::key_path(
-                std::env::var_os("XDG_CONFIG_HOME"),
-                std::env::var_os("HOME"),
-            ),
-            terminal: std::io::IsTerminal::is_terminal(&std::io::stderr()),
-        },
-        &mut |line| eprintln!("{line}"),
-    )?;
+    let auth_required = super::auth::api_key_required(&|name| std::env::var(name).ok())?;
+    let (address, key) = if auth_required {
+        super::loopback_key::listen_and_key(
+            &config,
+            simplified,
+            &super::loopback_key::Host {
+                env: &|name| std::env::var(name).ok(),
+                key_file: super::loopback_key::key_path(
+                    std::env::var_os("XDG_CONFIG_HOME"),
+                    std::env::var_os("HOME"),
+                ),
+                terminal: std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            },
+            &mut |line| eprintln!("{line}"),
+        )?
+    } else {
+        let address = config.listen_address()?;
+        if let Some(message) = super::config::keyless_listen_refusal(&address) {
+            return Err(StartupError(message));
+        }
+        eprintln!(
+            "api key: not required (set {}=1 to require one)",
+            super::auth::REQUIRE_API_KEY_ENV
+        );
+        (address, String::new())
+    };
     if purge_kv_cache {
         purge_kv_caches(&config)?;
     }
@@ -201,7 +214,7 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     // Install signal handlers only after engine loading completes so SIGTERM/SIGINT
     // terminates a slow or stalled startup immediately instead of buffering until serve().
     let (engines, entries, residency) = start_residency_or_engines(&runtime, &config)?;
-    let state = build_app_state(&config, &key, bound, entries, residency)?;
+    let state = build_app_state(&config, &key, bound, entries, residency, auth_required)?;
     attach_nvml_telemetry(&state)?;
     // The handlers exist before the banner, so a signal after the banner always drains the server.
     let shutdown = {
@@ -293,9 +306,15 @@ fn build_app_state(
     bound: std::net::SocketAddr,
     entries: Vec<EngineEntry>,
     residency: Option<Arc<super::residency::ResidencyManager>>,
+    auth_required: bool,
 ) -> Result<Arc<AppState>, StartupError> {
-    let tenant_keys = config.tenant_keys(|name| std::env::var(name).ok())?;
+    let tenant_keys = if auth_required {
+        config.tenant_keys(|name| std::env::var(name).ok())?
+    } else {
+        Vec::new()
+    };
     let mut state = AppState::new(key, entries)
+        .with_auth_required(auth_required)
         .with_tenant_keys(tenant_keys)
         .with_tenant_namespaces(config.tenant_namespaces.clone());
     if let Some(manager) = residency {

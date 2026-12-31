@@ -42,6 +42,8 @@ The full schema contract is in [`api/openapi.yaml`](../../api/openapi.yaml).
 
 ## Authentication and multi-tenancy
 
+No credential is required by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the API key described below. Any other value of that variable stops startup.
+
 Send the API key as `Authorization: Bearer <key>`.
 - **Primary operator key (`api_key_env`)**: Grants access to all authenticated routes, including `/v1/slo*`, `/v1/engines/{id}/stage`, and `/v1/web-session`. On `fifisrv serve` with `ENGINESRV_API_KEY` unset, the server auto-provisions `~/.config/fifi/loopback-key`. When `ENGINESRV_API_KEY` is unset it first accepts `FIFI_API_KEY`, the variable the getting-started configuration names.
 - **Per-tenant keys (`tenant_keys_env`)**: Optional distinct bearer tokens per tenant. Tenant keys authenticate generation and read routes, isolate `/v1/sampler-trace` entries by tenant so one tenant cannot read another's traces, and receive `403 forbidden` on operator-only `/v1/slo*` and `/v1/engines/{id}/stage` routes.

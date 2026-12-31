@@ -1,8 +1,29 @@
 //! Contract: `api/openapi.yaml` (`securitySchemes.apiKey`). A route with an empty `security`
 //! array skips this check. The router applies it to the other routes.
 
+use super::config::StartupError;
 use super::error::ServerError;
 use axum::http::{HeaderMap, header};
+
+/// The variable that turns the API key requirement on. An unset or empty variable, `0`, `false`
+/// or `off` needs no credential. The values `1`, `true` and `on` require one. Any other value
+/// stops startup, so a typo never leaves a server open by accident.
+pub(crate) const REQUIRE_API_KEY_ENV: &str = "ENGINESRV_REQUIRE_API_KEY";
+
+/// Whether a request must carry a credential, read from `env`.
+pub(crate) fn api_key_required(env: &dyn Fn(&str) -> Option<String>) -> Result<bool, StartupError> {
+    match env(REQUIRE_API_KEY_ENV)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        None => Ok(false),
+        Some(raw) => crate::env_switch::parse_bool_word(&raw, false).ok_or_else(|| {
+            StartupError(format!(
+                "{REQUIRE_API_KEY_ENV} must be 1, true, on, 0, false or off"
+            ))
+        }),
+    }
+}
 
 /// Logical tenant identity attached to an authenticated request.
 ///
@@ -188,9 +209,26 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_bearer, check_messages, constant_time_eq};
+    use super::{api_key_required, check_bearer, check_messages, constant_time_eq};
     use crate::server::error::ServerError;
     use axum::http::{HeaderMap, HeaderValue, header};
+
+    #[test]
+    fn the_key_requirement_is_off_unless_the_variable_enables_it() {
+        let of = |value: Option<&str>| {
+            api_key_required(&|_| value.map(str::to_string)).expect("a recognized value")
+        };
+        assert!(!of(None), "an absent variable needs no credential");
+        assert!(!of(Some("")), "an empty variable needs no credential");
+        assert!(!of(Some("0")) && !of(Some("off")) && !of(Some("FALSE")));
+        assert!(of(Some("1")) && of(Some("true")) && of(Some(" On ")));
+        for typo in ["yes", "enabled", "2"] {
+            assert!(
+                api_key_required(&|_| Some(typo.to_string())).is_err(),
+                "{typo}"
+            );
+        }
+    }
 
     #[test]
     fn an_empty_configured_key_rejects_every_x_api_key_value() {

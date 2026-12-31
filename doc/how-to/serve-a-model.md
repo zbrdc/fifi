@@ -3,11 +3,10 @@
 `fifisrv serve` starts a single model from a local path, a model name, or a Hugging Face repository. It runs the same startup validation and memory admission checks as `--config`.
 
 ```sh
-export ENGINESRV_API_KEY=my-secret-key
 fifisrv serve --model ~/models/qwen3.6/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
 
-The server listens on `127.0.0.1:18791` by default and reads the API key from `ENGINESRV_API_KEY`. `fifisrv serve` also starts without `ENGINESRV_API_KEY` or with an empty value. The server then creates (or reuses) a `0600` 64-hex-character loopback key at `$XDG_CONFIG_HOME/fifi/loopback-key` (`~/.config/fifi/loopback-key`) and prints its path on standard error. A `--config` start still requires the configured environment variable to be set. A simplified start without `ENGINESRV_API_KEY` also accepts `FIFI_API_KEY`, the variable the getting-started configuration names.
+The server listens on `127.0.0.1:18791` by default and needs no API key. Set `ENGINESRV_REQUIRE_API_KEY=1` to require one. The server then reads it from `ENGINESRV_API_KEY`. `fifisrv serve` also starts without `ENGINESRV_API_KEY` or with an empty value. The server then creates (or reuses) a `0600` 64-hex-character loopback key at `$XDG_CONFIG_HOME/fifi/loopback-key` (`~/.config/fifi/loopback-key`) and prints its path on standard error. A `--config` start still requires the configured environment variable to be set. A simplified start without `ENGINESRV_API_KEY` also accepts `FIFI_API_KEY`, the variable the getting-started configuration names.
 
 Wait for `curl --fail http://127.0.0.1:18791/ready` to return ready before you send requests. See [Connect a client](clients.md).
 

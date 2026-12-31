@@ -160,6 +160,9 @@ pub(crate) struct AppState {
     web_dir: Option<std::path::PathBuf>,
     /// True for a listening socket that is bound to a loopback address.
     loopback_listener: bool,
+    /// Whether a request must carry a credential. True for a start that requires one. `run.rs`
+    /// sets it from `ENGINESRV_REQUIRE_API_KEY`.
+    auth_required: bool,
     /// In-memory loopback web sessions (revoked automatically on restart).
     web_sessions: super::web_session::WebSessionStore,
     /// Named-session bindings: session id → engine id and last use
@@ -242,7 +245,7 @@ pub(crate) enum AddRefused {
 pub(crate) const MAX_RUNTIME_ENGINES: usize = 8;
 
 impl AppState {
-    /// The caller has checked that the key is not empty.
+    /// The key is empty only for a start that requires no credential.
     pub(crate) fn new(api_key: &str, engines: Vec<EngineEntry>) -> Self {
         let pinned = engines
             .iter()
@@ -270,6 +273,7 @@ impl AppState {
             prompt_memory: Arc::new(Mutex::new(HashMap::new())),
             web_dir: None,
             loopback_listener: false,
+            auth_required: true,
             web_sessions: super::web_session::WebSessionStore::new(),
             sessions: Mutex::new(HashMap::new()),
             workers: Arc::new(super::supervisor::WorkerSupervisor::new()),
@@ -384,6 +388,16 @@ impl AppState {
     pub(crate) fn with_loopback_listener(mut self, loopback: bool) -> Self {
         self.loopback_listener = loopback;
         self
+    }
+
+    /// Builder: run.rs applies the `ENGINESRV_REQUIRE_API_KEY` switch.
+    pub(crate) fn with_auth_required(mut self, required: bool) -> Self {
+        self.auth_required = required;
+        self
+    }
+
+    pub(crate) fn auth_required(&self) -> bool {
+        self.auth_required
     }
 
     pub(crate) fn web_dir(&self) -> Option<&std::path::Path> {

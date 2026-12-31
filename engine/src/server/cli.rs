@@ -426,7 +426,7 @@ pub fn validate_config_with(
 /// The human-readable lines of a preflight summary.
 pub fn summary_lines(summary: &PreflightSummary) -> Vec<String> {
     let mut lines = vec![format!(
-        "listen {}, {} engine(s), api key variable {} is set",
+        "listen {}, {} engine(s), api key variable {}",
         summary.listen,
         summary.engines.len(),
         summary.api_key_env

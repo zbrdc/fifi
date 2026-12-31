@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const KEY: &str = "sk-cli-test-key-4711";
 const KEY_VARIABLE: &str = "ENGINESRV_CLI_TEST_KEY";
+const REQUIRE_VARIABLE: &str = "ENGINESRV_REQUIRE_API_KEY";
 
 /// A model directory under the temp dir, so the local-storage check passes whatever the working
 /// directory is (a checkout on a network share). The fake family reads nothing from it.
@@ -50,9 +51,16 @@ fn write_config(dir: &Path, text: &str) -> PathBuf {
     path
 }
 
-fn command(args: &[&str], key: Option<&str>) -> Command {
+/// `require_key` false leaves the default in place: the server starts and serves with no
+/// credential.
+fn command(args: &[&str], key: Option<&str>, require_key: bool) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fifisrv"));
     command.args(args).env_remove(KEY_VARIABLE);
+    if require_key {
+        command.env(REQUIRE_VARIABLE, "1");
+    } else {
+        command.env_remove(REQUIRE_VARIABLE);
+    }
     if let Some(key) = key {
         command.env(KEY_VARIABLE, key);
     }
@@ -77,7 +85,11 @@ fn wait_for_exit(child: &mut Child) -> Option<ExitStatus> {
 /// Runs the binary to its end and returns the exit code and the standard error text.
 /// The exit code is `None` when the process did not exit in time or died by a signal.
 fn fail(args: &[&str], key: Option<&str>) -> (Option<i32>, String) {
-    let mut child = command(args, key)
+    fail_with(args, key, true)
+}
+
+fn fail_with(args: &[&str], key: Option<&str>, require_key: bool) -> (Option<i32>, String) {
+    let mut child = command(args, key, require_key)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -157,14 +169,22 @@ impl Drop for Running {
 /// Starts the server and waits up to ten seconds for its banner. The guard owns the child from
 /// the spawn on, so a wrong banner or a silent child never leaves a process behind.
 fn start(dir: &Path) -> Running {
+    start_with(dir, Some(KEY), true)
+}
+
+fn start_with(dir: &Path, key: Option<&str>, require_key: bool) -> Running {
     let path = write_config(dir, &config_text("127.0.0.1:0", "fake"));
     let mut running = Running {
-        child: command(&["--config", path.to_str().expect("utf-8")], Some(KEY))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn fifisrv"),
+        child: command(
+            &["--config", path.to_str().expect("utf-8")],
+            key,
+            require_key,
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fifisrv"),
         address: String::new(),
     };
     let stdout = running.child.stdout.take().expect("stdout");
@@ -242,6 +262,28 @@ fn the_server_serves_a_chat_request_and_exits_with_code_zero_on_sigterm() {
     let (code, stderr) = stop_with(running, "-TERM");
     assert_eq!(code, Some(0), "SIGTERM must end with code 0: {stderr}");
     assert!(!stderr.contains(KEY), "the key reached the log");
+}
+
+#[test]
+fn a_start_that_requires_no_key_serves_a_request_without_a_credential() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let running = start_with(dir.path(), None, false);
+    let reply = exchange(
+        &running.address,
+        "GET /v1/models HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
+#[test]
+fn a_start_that_requires_no_key_refuses_a_non_loopback_listen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let text =
+        config_text("192.0.2.5:0", "fake").replace(r#""listen""#, r#""allow_lan": true, "listen""#);
+    let path = write_config(dir.path(), &text);
+    let (code, stderr) = fail_with(&["--config", path.to_str().expect("utf-8")], None, false);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("must stay on loopback"), "{stderr}");
 }
 
 #[test]

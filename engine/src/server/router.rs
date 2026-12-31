@@ -12,7 +12,7 @@
 //! defines no 405. `HEAD` on a `GET` route stays as axum serves it.
 
 use super::anthropic::{count_tokens, messages};
-use super::auth::{authenticate_bearer, authenticate_messages};
+use super::auth::{TenantId, authenticate_bearer, authenticate_messages};
 use super::chat::chat;
 use super::completions::completions;
 use super::error::ServerError;
@@ -285,9 +285,13 @@ async fn create_web_session(State(state): State<Arc<AppState>>, request: Request
     {
         return ServerError::Unauthorized.into_response();
     }
-    let tenant = match authenticate_bearer(request.headers(), state.keys()) {
-        Ok(tenant) => tenant,
-        Err(error) => return error.into_response(),
+    let tenant = if state.auth_required() {
+        match authenticate_bearer(request.headers(), state.keys()) {
+            Ok(tenant) => tenant,
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        TenantId::default_tenant()
     };
     let token = match state
         .web_sessions()
@@ -362,6 +366,11 @@ async fn require_auth(
     mut request: Request,
     next: Next,
 ) -> Response {
+    if !state.auth_required() {
+        // A start that requires no credential serves every request as the default tenant.
+        request.extensions_mut().insert(TenantId::default_tenant());
+        return next.run(request).await;
+    }
     let auth_count = request
         .headers()
         .get_all(axum::http::header::AUTHORIZATION)
@@ -406,6 +415,10 @@ async fn require_messages_auth(
     mut request: Request,
     next: Next,
 ) -> Response {
+    if !state.auth_required() {
+        request.extensions_mut().insert(TenantId::default_tenant());
+        return next.run(request).await;
+    }
     if request
         .headers()
         .get_all(axum::http::header::AUTHORIZATION)
@@ -814,6 +827,17 @@ mod tests {
         let body = testkit::json_of(&body);
         assert_schema("Error", &body);
         assert_eq!(body["error"]["code"], "unauthorized");
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_credential_passes_when_no_key_is_required() {
+        let engine = testkit::engine(Vec::new());
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let state = Arc::new(AppState::new("", vec![entry]).with_auth_required(false));
+        let (status, _headers, _body) =
+            testkit::send(&router(state), testkit::get("/v1/models", None)).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
