@@ -1767,6 +1767,9 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
         return;
     }
     const CACHE_ROWS: usize = 1024;
+    // The rows of the second part: fewer than the pool's own part, so the two parts' cell counts
+    // differ from the start and no part grows past the ceiling.
+    const FRESH_ROWS: usize = CACHE_ROWS - BLOCK_TOKENS;
     const BLOCK_TOKENS: usize = 64;
     const HOT_BLOCKS: usize = 8;
     const HOT_ROWS: usize = HOT_BLOCKS * BLOCK_TOKENS;
@@ -1866,7 +1869,7 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
         }
         (exec.test_switch_fence_waits(), exec.active_session_id())
     };
-    let mut part = PartHost::new_part(pooled.step_mut(), CACHE_ROWS).expect("a second part");
+    let mut part = PartHost::new_part(pooled.step_mut(), FRESH_ROWS).expect("a second part");
     PartHost::swap_part_checked(pooled.step_mut(), &mut part).expect("the first swap runs");
     let mut out = vec![0u8; READ_BYTES];
     {
@@ -1905,13 +1908,12 @@ fn cuda_part_swap_orders_staging_behind_the_fence_and_refuses_a_failed_settle() 
     // installed. `active_before` is the id before arm 1, so it cannot be the id a refusal keeps:
     // the id captured immediately before the refused swap is the one the refusal preserves.
     //
-    // The fixture builds both parts with the same rows, so the part is grown to rows the
-    // installed part does not have. `exchange_part_state` swaps `cache_rows`, which `cells()`
-    // reports, so a successful exchange would replace the part's rows with the installed part's
-    // and the assertions below would fail. The fed count is not exchanged and cannot tell a
-    // successful swap from a refused one.
-    const REFUSED_ROWS: usize = CACHE_ROWS + BLOCK_TOKENS;
-    PartHost::grow_part(pooled.step_mut(), &mut part, REFUSED_ROWS).expect("grow the part");
+    // The second part was built with fewer rows than the pool's own part, and arm 1's successful
+    // exchange gave each part the other's rows: the step runs the smaller part and `part` carries
+    // the pool's larger one. `exchange_part_state` swaps `cache_rows`, which `cells()` reports, so
+    // a successful exchange here would replace the part's rows with the installed part's and the
+    // assertions below would fail. The fed count is not exchanged and cannot tell a successful
+    // swap from a refused one.
     let installed_rows = pooled.step_ref().stepper.device().step.cache_rows();
     assert_ne!(
         part.cells(),
