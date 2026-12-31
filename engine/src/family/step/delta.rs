@@ -42,6 +42,15 @@ pub(crate) enum GdnHeadsForm {
     AddEpsSigmoid,
 }
 
+impl GdnHeadsForm {
+    /// Whether a captured graph may run this form. The add-epsilon sigmoid scan takes a host
+    /// position that a captured graph would bake (#345, #565). The graph gates and the verify
+    /// guard ask here, so the four of them cannot drift apart again (#624).
+    pub(crate) fn allows_graph_capture(self) -> bool {
+        self == GdnHeadsForm::GgmlSilu
+    }
+}
+
 /// Geometry of a per-head gated DeltaNet recurrence launch across backends.
 #[derive(Clone, Copy)]
 pub(crate) struct HeadsShape {
@@ -1230,6 +1239,15 @@ pub(crate) fn householder_proj_width(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_plain_head_form_allows_graph_capture() {
+        assert!(GdnHeadsForm::GgmlSilu.allows_graph_capture());
+        assert!(
+            !GdnHeadsForm::AddEpsSigmoid.allows_graph_capture(),
+            "the add-epsilon sigmoid scan takes a host position a captured graph would bake"
+        );
+    }
 
     #[test]
     fn householder_dims_match_delta_product_contract() {

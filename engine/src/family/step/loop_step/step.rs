@@ -2702,8 +2702,7 @@ impl<'a> LoopStep<'a> {
             && !self.ungated.has_static_hyper()
             && self.ngram.is_none()
             && self.dsa_dims.is_none()
-            // The add-epsilon sigmoid scan takes a host position a captured graph would bake.
-            && self.gdn_form == delta::GdnHeadsForm::GgmlSilu
+            && self.gdn_form.allows_graph_capture()
             && self.latent_graph_ok()
             && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos)
     }
@@ -2997,9 +2996,9 @@ impl<'a> LoopStep<'a> {
                 self.family
             )));
         }
-        if self.dsa_dims.is_some() || self.gdn_form != delta::GdnHeadsForm::GgmlSilu {
+        if !self.gdn_form.allows_graph_capture() {
             return Err(EngError::BadRequest(format!(
-                "{}: speculative verify is unsupported on DSA steps and on the add-epsilon sigmoid head form",
+                "{}: speculative verify is unsupported on the add-epsilon sigmoid head form",
                 self.family
             )));
         }
