@@ -43,7 +43,7 @@ test("fit variants leave out every companion file the server leaves out", () => 
   const variants = ggufVariants([
     { path: "model-Q4_K_M.gguf", size: 1 },
     { path: "mmproj-F16.gguf", size: 2 },
-    { path: "MTP-Q8_0.gguf", size: 1 },
+    { path: "MTP.gguf", size: 1 },
     { path: "dflash/model-Q4_K_M.gguf", size: 3 },
     { path: "engram/model-Q8_0.gguf", size: 5 },
     { path: "Engram/model-Q8_0.gguf", size: 5 },
