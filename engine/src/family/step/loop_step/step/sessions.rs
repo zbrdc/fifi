@@ -756,8 +756,26 @@ impl LoopStep<'_> {
         })
     }
 
-    /// Exchanges the step's active sequence state and recorded graphs with `part` (zero device work).
+    /// Exchanges the step's active sequence state and recorded graphs with `part`.
+    ///
+    /// The swaps themselves are zero device work. A dormant executor's staging is settled first.
+    /// That staging is executor-wide, and the outgoing session's transfers and kernels still read
+    /// the outgoing state.
     pub(crate) fn swap_part(&mut self, part: &mut LoopPart) {
+        if let Some(d) = &self.dormant {
+            // This function swaps the buffers first and selects the incoming session last, so the
+            // settle has to happen here, while the outgoing state is still installed.
+            let res = d.settle_for_session_switch(&self.stream);
+            debug_assert!(
+                res.is_ok(),
+                "swap_part settle_for_session_switch failed: {res:?}"
+            );
+            if res.is_err() {
+                // A failed settle latches the device backend, so the switch is abandoned with the
+                // previous part and session still installed rather than swapped onto unsettled work.
+                return;
+            }
+        }
         if let Some(fs) = self.forward_steer.as_mut() {
             use crate::family::step::recipe::ForwardSteerConfig;
             let part_scale = part.forward_steer_scale.get_or_insert(fs.default_scale);

@@ -989,7 +989,9 @@ impl DormantSessionGuard {
 
 impl Drop for DormantSessionGuard {
     fn drop(&mut self) {
-        self.exec.release_session(self.session_id);
+        // A drop cannot report, so the release still runs and its drain error is discarded here;
+        // the release path itself returns it for the callers that can surface it.
+        let _ = self.exec.release_session(self.session_id);
     }
 }
 
@@ -2668,6 +2670,47 @@ impl StepDormantExecutor {
         Ok(exec)
     }
 
+    /// Quiesces the executor-wide bounded staging.
+    ///
+    /// It drains the cold ping-pong transfers and the host cold-attention buffers. It waits for
+    /// the stage copy stream. It then marks both stage slots free. The staging buffers and paged
+    /// scratches hold no session content, so nothing is reset here. A session switch only has to
+    /// prove one thing. No transfer or kernel of the outgoing session may still use the staging.
+    fn settle_bounded_staging(&self) -> Result<(), EngError> {
+        let Some(bounded) = &self.bounded else {
+            return Ok(());
+        };
+        bounded.cold_ping_pong.borrow_mut().drain_pending()?;
+        bounded.stage_copy_stream.synchronize()?;
+        if let Some(ha) = &bounded.host_attn {
+            ha.borrow_mut().drain_pending()?;
+        }
+        bounded.stage_in_use.set([false, false]);
+        Ok(())
+    }
+
+    /// Settles the executor-wide staging for a session switch and re-records every stage event on
+    /// `stream`. A later wait then orders behind the outgoing session's queued work. An event
+    /// whose last record was never made, or was made inside a capture, stops being an error to
+    /// wait on.
+    ///
+    /// The caller runs this while the outgoing session's state is still installed. A swapped-in
+    /// state may not be the one those kernels read.
+    pub(crate) fn settle_for_session_switch(&self, stream: &DeviceStream) -> Result<(), EngError> {
+        self.settle_bounded_staging()?;
+        let Some(bounded) = &self.bounded else {
+            return Ok(());
+        };
+        for ev in &bounded.stage_copy_done {
+            stream.record(ev)?;
+        }
+        for ev in &bounded.stage_compute_done {
+            stream.record(ev)?;
+        }
+        stream.record(&bounded.stage_append_done)?;
+        Ok(())
+    }
+
     fn invalidate_all_reuse(&self) {
         for r in self.reuse.borrow_mut().iter_mut() {
             r.valid = false;
@@ -3042,6 +3085,13 @@ impl StepDormantExecutor {
         if session_id == prev_sid {
             return Ok(());
         }
+        // The staging is executor-wide, so the outgoing session's transfers and kernels have to be
+        // settled before any stage switches. This runs ahead of every mutation of this function,
+        // so a failed settle leaves the previous session installed. The stage events are
+        // re-recorded by `settle_for_session_switch` when the caller has a stream to fence on;
+        // every wait left after this point either follows a record of its own flow or is guarded
+        // by `stage_in_use`, which the settle clears.
+        self.settle_bounded_staging()?;
         #[cfg(unix)]
         self.drain_layer_ahead_prefetch()?;
         let next_exec = self
@@ -3082,12 +3132,19 @@ impl StepDormantExecutor {
         self.exec_sessions.borrow_mut().insert(prev_sid, prev_exec);
         self.active_session_id.set(session_id);
         self.invalidate_all_reuse();
+        self.force_adaptive_next.set(true);
         Ok(())
     }
 
-    pub(crate) fn release_session(&self, session_id: u64) {
+    /// Releases `session_id`'s per-session executor and stage state.
+    ///
+    /// The release always runs. The drain error is returned afterwards, so a caller that can
+    /// report a fault never loses it. The session's state is never left behind.
+    pub(crate) fn release_session(&self, session_id: u64) -> Result<(), EngError> {
         #[cfg(unix)]
-        let _ = self.drain_layer_ahead_prefetch();
+        let drain_res = self.drain_layer_ahead_prefetch();
+        #[cfg(not(unix))]
+        let drain_res: Result<(), EngError> = Ok(());
         if session_id == self.active_session_id.get() {
             self.prefix_chain.borrow_mut().reset();
             *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
@@ -3099,6 +3156,7 @@ impl StepDormantExecutor {
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.release_session(session_id);
         }
+        drain_res
     }
 
     /// Replaces the namespace for this executor, clearing staged caches so old-namespace blocks
