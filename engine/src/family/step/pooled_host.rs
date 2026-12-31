@@ -467,7 +467,8 @@ fn expert_budget_refusal(
     use crate::family::mem::moe_evict::ReclaimDisposition;
 
     // A plan that reads feasible can still leave the target unmet when the applied reclaim freed
-    // less than its estimate. The assessment repeats that plan, so the refusal names the case.
+    // less than its estimate. The assessment re-plans from the post-reclaim state and can read
+    // feasible again, so the refusal names that case.
     let planner = match disposition {
         ReclaimDisposition::Feasible(_) => {
             "planner feasible after reclaim: the applied plan freed less than its estimate"
@@ -3355,7 +3356,9 @@ mod tests {
 
     #[test]
     fn expert_budget_refusal_names_the_planner_disposition() {
-        use crate::family::mem::moe_evict::{EvictPlanReason, ReclaimDisposition};
+        use crate::family::mem::moe_evict::{
+            EvictPlanReason, MigrationInfeasibility, PlanFeasibilityReport, ReclaimDisposition,
+        };
 
         let refusal = expert_budget_refusal(
             1 << 30,
@@ -3387,6 +3390,46 @@ mod tests {
         assert_eq!(
             message,
             "progressive KV expert budget 1073741824 B cannot be met: 2147483648 B routed-expert VRAM remains after reclaiming 1048576 B (planner resource_constrained, reason no_expert_store)"
+        );
+
+        let refusal = expert_budget_refusal(
+            1 << 30,
+            2 << 30,
+            0,
+            ReclaimDisposition::Feasible(PlanFeasibilityReport {
+                executable_layers: 1,
+                expected_net_vram_delta_bytes: 0,
+                estimated_migration_bytes: 0,
+                additional_staging_vram_bytes: 0,
+                released_staging_vram_bytes: 0,
+                graph_invalidation_required: false,
+            }),
+        );
+        let EngError::MemoryPlan(message) = refusal else {
+            panic!("expected a memory-plan refusal, got {refusal:?}");
+        };
+        assert_eq!(
+            message,
+            "progressive KV expert budget 1073741824 B cannot be met: 2147483648 B routed-expert VRAM remains after reclaiming 0 B (planner feasible after reclaim: the applied plan freed less than its estimate)"
+        );
+
+        let refusal = expert_budget_refusal(
+            1 << 30,
+            2 << 30,
+            0,
+            ReclaimDisposition::InfeasibleReclaim(
+                MigrationInfeasibility::MigrationCostExceedsBenefit {
+                    expected_net_bytes: 1,
+                    min_useful_bytes: 2,
+                },
+            ),
+        );
+        let EngError::MemoryPlan(message) = refusal else {
+            panic!("expected a memory-plan refusal, got {refusal:?}");
+        };
+        assert_eq!(
+            message,
+            "progressive KV expert budget 1073741824 B cannot be met: 2147483648 B routed-expert VRAM remains after reclaiming 0 B (planner infeasible_reclaim, reason migration_cost_exceeds_benefit)"
         );
     }
 }

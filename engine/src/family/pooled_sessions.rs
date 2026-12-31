@@ -1670,8 +1670,8 @@ impl<E: PartHost> PooledSessions<E> {
         // Protect every unrelated outstanding device commitment while planning the migration.
         let started = Instant::now();
         // Each stage writes its own refusal with the error's text: the three stages answer one error,
-        // so the caller cannot tell them apart (#252), and the expert-budget line carries the
-        // planner's disposition (#253).
+        // so the caller cannot tell them apart (#252). The expert-budget line carries the planner's
+        // disposition (#253).
         let refused = |stage: &'static str, error: impl std::fmt::Display| {
             tracing::info!(
                 operation = "progressive_kv_growth_step",
