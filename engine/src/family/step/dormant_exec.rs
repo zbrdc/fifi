@@ -11563,18 +11563,18 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
             dp.nvme_usable_bytes as f64 / (1024.0 * 1024.0),
             plan.funded_sessions,
         );
-        if !bounded_pool_covers_admitted_rows(&dp) {
-            if let DormantGpuBackingMode::BoundedHotPool { hot_pool_rows, .. } = dp.backing {
-                eprintln!(
-                    "{}: dormant hot pool covers {hot_pool_rows} of {} admitted rows, so a prompt \
-                     longer than the pool recalls cold blocks on every decode step. Raise \
-                     FIFI_KV_DORMANT_HOT_BLOCKS to cover the longest prompt you serve (the pool is \
-                     the larger of that switch and the prefill-chunk floor, so raising it helps \
-                     only above the floor), or lower the admitted context until the plan is dense \
-                     and the dense KV still fits.",
-                    spec.family, dp.logical_rows,
-                );
-            }
+        if !bounded_pool_covers_admitted_rows(&dp)
+            && let DormantGpuBackingMode::BoundedHotPool { hot_pool_rows, .. } = dp.backing
+        {
+            eprintln!(
+                "{}: dormant hot pool covers {hot_pool_rows} of {} admitted rows, so a prompt \
+                 longer than the pool recalls cold blocks on every decode step. Raise \
+                 FIFI_KV_DORMANT_HOT_BLOCKS to cover the longest prompt you serve (the pool is \
+                 the larger of that switch and the prefill-chunk floor, so raising it helps \
+                 only above the floor), or lower the admitted context until the plan is dense \
+                 and the dense KV still fits.",
+                spec.family, dp.logical_rows,
+            );
         }
     }
     let backed_recurrent_sessions = (plan.funded_sessions > 1
