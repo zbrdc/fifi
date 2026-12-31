@@ -10658,7 +10658,76 @@ fn bounded_pool_covers_admitted_rows(plan: &DormantPhysicalPlan) -> bool {
     matches!(plan.backing, DormantGpuBackingMode::Dense)
 }
 
+/// Charges every planned session for the cold blocks its own part parks.
+///
+/// [`plan_dormant_physical_backing`] prices the cold tiers for the session count it plans and
+/// keeps its own GPU pool charge. A start can name more sessions than the pools it reserves.
+/// Each session parks its own cold working set, so the required cold bytes scale by
+/// `cold_sessions`. The host park commitment stays capped by the park budget. The NVMe
+/// requirement derives from the scaled cold bytes. The planner compares the scaled numbers with
+/// the measured host and NVMe capacities. A start that admits one session can then be refused.
+fn charge_cold_bytes_for_sessions(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    plan: DormantPhysicalPlan,
+    cold_sessions: usize,
+    host_avail_bytes: Option<u64>,
+) -> Result<DormantPhysicalPlan, EngError> {
+    let cold_sessions = cold_sessions.max(1) as u64;
+    if cold_sessions == 1 {
+        return Ok(plan);
+    }
+    let required_cold_bytes = plan
+        .required_cold_bytes
+        .checked_mul(cold_sessions)
+        .ok_or_else(|| EngError::MemoryPlan("dormant required cold bytes overflow".into()))?;
+    let host_park_commitment_bytes = required_cold_bytes.min(cfg.park_budget_bytes);
+    let nvme_required_bytes = required_cold_bytes.saturating_sub(plan.effective_ram_cold_bytes);
+    let host_total_required = host_park_commitment_bytes
+        .checked_add(plan.host_pinned_staging_bytes)
+        .ok_or_else(|| EngError::MemoryPlan("dormant host commitment overflow".into()))?;
+    if let Some(host_avail) = host_avail_bytes
+        && host_total_required > host_avail
+    {
+        return Err(EngError::MemoryPlan(format!(
+            "{}: dormant physical admission refused: host RAM commitment {:.1} MiB \
+             (park {:.1} MiB + pinned staging {:.1} MiB) exceeds available host spare {:.1} MiB",
+            spec.family,
+            host_total_required as f64 / (1024.0 * 1024.0),
+            host_park_commitment_bytes as f64 / (1024.0 * 1024.0),
+            plan.host_pinned_staging_bytes as f64 / (1024.0 * 1024.0),
+            host_avail as f64 / (1024.0 * 1024.0),
+        )));
+    }
+    if nvme_required_bytes > plan.nvme_usable_bytes {
+        let hint = if cfg.nvme_dir.is_none() {
+            "FIFI_KV_DORMANT_NVME_DIR is unset"
+        } else {
+            "FIFI_KV_DORMANT_NVME_MAX_MIB or local filesystem free space is insufficient"
+        };
+        return Err(EngError::MemoryPlan(format!(
+            "{}: dormant physical admission refused for {} logical rows: \
+             cold KV requires {:.1} MiB (RAM park holds {:.1} MiB, NVMe needs {:.1} MiB, \
+             NVMe usable {:.1} MiB; {hint})",
+            spec.family,
+            plan.logical_rows,
+            required_cold_bytes as f64 / (1024.0 * 1024.0),
+            plan.effective_ram_cold_bytes as f64 / (1024.0 * 1024.0),
+            nvme_required_bytes as f64 / (1024.0 * 1024.0),
+            plan.nvme_usable_bytes as f64 / (1024.0 * 1024.0),
+        )));
+    }
+    Ok(DormantPhysicalPlan {
+        required_cold_bytes,
+        host_park_commitment_bytes,
+        nvme_required_bytes,
+        ..plan
+    })
+}
+
 /// Computes the startup GPU reserve plan using an explicit `DormantExecConfig` (zero env reads).
+/// The GPU pool charge follows the planned session count. The cold tiers are charged for every
+/// session the start names.
 pub(crate) fn dormant_startup_gpu_reserve_plan_with_cfg(
     spec: &StepPlanSpec,
     cfg: &DormantExecConfig,
@@ -10688,6 +10757,9 @@ pub(crate) fn dormant_startup_gpu_reserve_plan_with_cfg(
         inputs,
         false,
     )?;
+    // The pool charge stays with the physical plan; the cold tiers follow every named session.
+    let host_avail = inputs.host_avail_bytes;
+    let plan = charge_cold_bytes_for_sessions(spec, cfg, plan, sessions, host_avail)?;
     match plan.backing {
         DormantGpuBackingMode::BoundedHotPool { .. } => Ok(Some(plan)),
         DormantGpuBackingMode::Dense => Ok(None),
@@ -17865,27 +17937,72 @@ mod tests {
         assert!(matches!(sparse_two.backing, DormantGpuBackingMode::Dense));
         assert_eq!(sparse_two.sessions, 2);
         assert_eq!(sparse_two.gpu_kv_bytes, sparse_two.logical_kv_bytes);
+
+        // Every planned session is charged for the cold blocks its own part parks. A park budget
+        // that holds the cold working set keeps the NVMe tier out of the comparison, so the
+        // charge is pinned by the formula and not by the host's free tiers.
+        let park_cfg = exact_dormant_cfg(1024, 65_536, None, true);
+        let park_one = plan_dormant_physical_backing(&spec, &park_cfg, true, 524_288, 1, inputs)
+            .expect("park one-session plan");
+        assert!(park_one.required_cold_bytes > 0);
+        let avail = inputs.host_avail_bytes;
+        let charged_one = charge_cold_bytes_for_sessions(&spec, &park_cfg, park_one, 1, avail)
+            .expect("one-session charge");
+        assert_eq!(charged_one.required_cold_bytes, park_one.required_cold_bytes);
+        let charged_two = charge_cold_bytes_for_sessions(&spec, &park_cfg, park_one, 2, avail)
+            .expect("two-session charge");
+        assert_eq!(charged_two.required_cold_bytes, park_one.required_cold_bytes * 2);
+        assert_eq!(
+            charged_two.host_park_commitment_bytes,
+            (park_one.required_cold_bytes * 2).min(park_cfg.park_budget_bytes)
+        );
+        assert_eq!(
+            charged_two.nvme_required_bytes,
+            charged_two.required_cold_bytes.saturating_sub(park_one.effective_ram_cold_bytes)
+        );
+        // A park budget that admits one session refuses the scaled charge for two.
+        let tight_cfg = exact_dormant_cfg(1024, 8192, None, true);
+        let tight_one = plan_dormant_physical_backing(&spec, &tight_cfg, true, 524_288, 1, inputs)
+            .expect("tight one-session plan");
+        let refused = charge_cold_bytes_for_sessions(&spec, &tight_cfg, tight_one, 2, avail)
+            .expect_err("scaled cold charge refusal");
+        assert!(matches!(refused, EngError::MemoryPlan(_)));
     }
 
     #[test]
     fn dormant_startup_reserve_plans_a_pool_for_named_sessions() {
         let spec = qwen36_plan_spec();
-        let cfg = exact_dormant_cfg(1024, 2048, Some(8192), true);
-        let one = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, 524_288, 1, true, 256)
+        // A small cold working set that the RAM park holds keeps the measured NVMe tier out of
+        // the comparison, so the pinned numbers are the charge and not the host's free tiers.
+        let cfg = exact_dormant_cfg(256, 4096, None, true);
+        let rows = 40_960;
+        let one = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, rows, 1, true, 256)
             .expect("one-session reserve plan")
             .expect("bounded reserve plan");
-        let two = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, 524_288, 2, true, 256)
+        let two = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, rows, 2, true, 256)
             .expect("two-session reserve plan")
             .expect("bounded reserve plan");
         assert_eq!(one.sessions, 1);
         assert_eq!(two.sessions, 2);
         // Two funded pools plus the one transient pool pooled construction allocates.
         assert_eq!(two.gpu_kv_bytes, one.gpu_kv_bytes * 3);
-        // An unnamed session count still reserves one pool.
-        let unnamed = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, 524_288, 4, false, 256)
+        // Cold bytes, the host park commitment and the NVMe requirement follow the session count.
+        assert!(one.required_cold_bytes > 0);
+        assert_eq!(two.required_cold_bytes, one.required_cold_bytes * 2);
+        assert_eq!(
+            two.host_park_commitment_bytes,
+            (one.required_cold_bytes * 2).min(cfg.park_budget_bytes)
+        );
+        assert_eq!(
+            two.nvme_required_bytes,
+            two.required_cold_bytes.saturating_sub(two.effective_ram_cold_bytes)
+        );
+        // An unnamed session count still reserves one pool, and charges every named session.
+        let unnamed = dormant_startup_gpu_reserve_plan_with_cfg(&spec, &cfg, rows, 4, false, 256)
             .expect("unnamed reserve plan")
             .expect("bounded reserve plan");
         assert_eq!(unnamed.sessions, 1);
+        assert_eq!(unnamed.required_cold_bytes, one.required_cold_bytes * 4);
     }
 
     fn plan_sub64_bounded(
