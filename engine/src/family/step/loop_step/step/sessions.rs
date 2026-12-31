@@ -544,6 +544,12 @@ impl LoopStep<'_> {
                 ));
             }
         }
+        // The window routes a DeltaNet layer to the multi-row rule, which takes neither the head
+        // form nor p0, so an eager window on the add-epsilon sigmoid form would run a rule that
+        // cannot be the form's scan. No production site reaches this today (the one site with the
+        // form has a gated site and an indexer, and both refuse the window); the refusal names the
+        // form so a future site cannot reach it silently (#624).
+        self.gdn_form.refuse_window()?;
         for layer in &self.layers {
             match layer.site {
                 Site::Plain | Site::PostNorm { .. } | Site::Routed { .. } => {}

@@ -49,6 +49,19 @@ impl GdnHeadsForm {
     pub(crate) fn allows_graph_capture(self) -> bool {
         self == GdnHeadsForm::GgmlSilu
     }
+
+    /// The pooled window's `check_sessions` refuses this form by name. The window routes a DeltaNet
+    /// layer to the multi-row delta rule. That rule takes neither the head form nor p0. An eager window
+    /// on this form runs a rule that is not the form's scan (#624).
+    pub(crate) fn refuse_window(self) -> Result<(), EngError> {
+        if self.allows_graph_capture() {
+            return Ok(());
+        }
+        Err(EngError::BadRequest(
+            "engine config: max_seqs above 1 is unsupported on the add-epsilon sigmoid head form: the window runs the multi-row delta rule, which is not the form's scan"
+                .into(),
+        ))
+    }
 }
 
 /// Geometry of a per-head gated DeltaNet recurrence launch across backends.

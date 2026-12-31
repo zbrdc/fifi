@@ -484,6 +484,29 @@ fn add_eps_sigmoid_heads_refuse_window_graph_capture() {
     assert_eq!(window_graphs_recorded(&ctx, GdnHeadsForm::AddEpsSigmoid), 0);
 }
 
+/// The window's session check refuses the add-epsilon sigmoid form by name, so a site with the
+/// form cannot reach the window's multi-row rule, which is not the form's scan (#624). The plain
+/// form passes the same check on the same fixture.
+#[test]
+fn add_eps_sigmoid_heads_are_refused_as_a_pooled_window() {
+    if !device_present("add_eps_sigmoid_heads_are_refused_as_a_pooled_window") {
+        return;
+    }
+    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+    open_form(&ctx, GdnHeadsForm::GgmlSilu, true)
+        .check_sessions()
+        .expect("the plain head form hosts the window");
+    let refused = open_form(&ctx, GdnHeadsForm::AddEpsSigmoid, true)
+        .check_sessions()
+        .expect_err("the window refuses the add-epsilon sigmoid head form");
+    assert!(
+        refused
+            .describe()
+            .contains("max_seqs above 1 is unsupported on the add-epsilon sigmoid head form"),
+        "{refused:?}"
+    );
+}
+
 #[test]
 fn loop_step_sparse_window_matches_sequential_across_grow_and_snapshot() {
     if !device_present("loop_step_sparse_window_matches_sequential_across_grow_and_snapshot") {
