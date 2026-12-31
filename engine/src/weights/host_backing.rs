@@ -1683,7 +1683,7 @@ mod tests {
         // of 4096 bytes or more shows block storage and an eviction that took effect. On tmpfs,
         // POSIX_FADV_DONTNEED is a no-op and the read stays in memory, so the cold assertion has
         // no subject there (#650). A partial eviction is an anomaly: the pages are clean before
-        // the eviction, so the production answer must be cold (#650, review row 2).
+        // the eviction, so the production answer must be cold (#650, fix-650 review, round 1 row 2).
         if storage_read_at_first_page(&f) {
             assert!(
                 !probe_files_warm_in_page_cache(std::slice::from_ref(&f), &[len as u64], 0),
@@ -1692,22 +1692,30 @@ mod tests {
         }
     }
 
-    /// Reads the first page of `file` and returns `true` for a read that reached storage, 4096
-    /// bytes or more of `read_bytes`.
+    /// Reads the first byte of `file` at offset 0 and returns `true` when the read reached storage:
+    /// 4096 bytes or more of `read_bytes`. Returns `false` when `/proc/thread-self/io` is not
+    /// available, which skips the cold assertion. A failed read fails the test. The function prints
+    /// the `read_bytes` delta of the read, so that a test log shows the path that the test took.
     #[cfg(target_os = "linux")]
     fn storage_read_at_first_page(file: &File) -> bool {
         use std::os::unix::fs::FileExt;
         let Some(before) = proc_thread_io_read_bytes() else {
+            eprintln!(
+                "cold probe gate: /proc/thread-self/io is not available; the cold assertion is skipped"
+            );
             return false;
         };
         let mut byte = [0u8; 1];
-        if file.read_exact_at(&mut byte, 0).is_err() {
-            return false;
-        }
+        file.read_exact_at(&mut byte, 0)
+            .expect("read the first byte of the evicted file");
         let Some(after) = proc_thread_io_read_bytes() else {
             return false;
         };
-        after.saturating_sub(before) >= 4096
+        let delta = after.saturating_sub(before);
+        eprintln!(
+            "cold probe gate: the first-byte read added {delta} read_bytes; 4096 or more shows storage"
+        );
+        delta >= 4096
     }
 
     #[test]
