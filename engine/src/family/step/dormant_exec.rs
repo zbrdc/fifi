@@ -9840,6 +9840,77 @@ fn bounded_hot_pool_blocks(cfg: &DormantExecConfig, prefill_chunk_rows: usize) -
         .max(chunk_blocks.saturating_add(1))
 }
 
+/// Qualified default for automatic hot-pool sizing. Every target keeps the fixed pool until a
+/// device receipt covers the budget-sized pool.
+fn hot_pool_auto_qualified_default() -> bool {
+    false
+}
+
+/// Resolves `FIFI_KV_DORMANT_HOT_POOL_AUTO`: an explicit value wins and an unset variable takes
+/// the qualified default. `0` or `false` keeps the fixed pool for rollback.
+fn hot_pool_auto_from(raw: Option<&str>) -> Result<bool, EngError> {
+    match raw {
+        None => Ok(hot_pool_auto_qualified_default()),
+        Some(v) => crate::env_switch::parse_bool_word(v, false).ok_or_else(|| {
+            bad_request(format!(
+                "FIFI_KV_DORMANT_HOT_POOL_AUTO accepts 1, true, on, 0, false or off; got {v:?}"
+            ))
+        }),
+    }
+}
+
+fn hot_pool_auto_wanted() -> Result<bool, EngError> {
+    let raw = crate::env_switch::read_env_opt(
+        "FIFI_KV_DORMANT_HOT_POOL_AUTO",
+        std::env::var("FIFI_KV_DORMANT_HOT_POOL_AUTO"),
+    )
+    .map_err(bad_request)?;
+    hot_pool_auto_from(raw.as_deref())
+}
+
+/// Sizes the bounded hot pool against the device budget the caller measured. `floor_blocks` is
+/// the fixed pool the watermarks and the prefill chunk require. The pool grows to cover the
+/// admitted rows while the whole GPU plan stays inside the budget. A budget that cannot hold the
+/// floor leaves the floor, and the caller refuses the plan as it does today.
+fn bounded_hot_pool_blocks_for_budget(
+    floor_blocks: usize,
+    logical_blocks: usize,
+    block_bytes_all_layers: u64,
+    fixed_plan_bytes: u64,
+    device_kv_budget_bytes: Option<u64>,
+) -> usize {
+    let Some(budget) = device_kv_budget_bytes else {
+        return floor_blocks;
+    };
+    let pool_budget = budget.saturating_sub(fixed_plan_bytes);
+    let budget_blocks =
+        usize::try_from(pool_budget / block_bytes_all_layers.max(1)).unwrap_or(usize::MAX);
+    logical_blocks.min(budget_blocks).max(floor_blocks)
+}
+
+/// Bytes a dense plan spends on its simultaneous compact pool. Sparse mode with VRAM compaction
+/// charges these bytes. Every other plan charges zero.
+fn dense_simultaneous_bytes(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    logical_blocks: usize,
+    bt: usize,
+) -> Result<u64, EngError> {
+    if cfg.mode != DormantMode::Sparse
+        || !cfg.compact_vram
+        || cfg.high_watermark_blocks.saturating_add(2) >= logical_blocks
+    {
+        return Ok(0);
+    }
+    let compact_rows = cfg.high_watermark_blocks.saturating_add(2) * bt;
+    (spec.global_attend_slots() as u64)
+        .checked_mul(2)
+        .and_then(|v| {
+            v.checked_mul(plane_bytes(compact_rows, spec.heads_kv, spec.head_dim, true) as u64)
+        })
+        .ok_or_else(|| EngError::MemoryPlan("dormant simultaneous compact overflow".into()))
+}
+
 fn bounded_page_cells_for(
     logical_rows: usize,
     hot_pool_blocks: usize,
@@ -9978,6 +10049,29 @@ pub(crate) fn plan_dormant_physical_backing(
     sessions: usize,
     inputs: DormantPhysicalInputs,
 ) -> Result<DormantPhysicalPlan, EngError> {
+    plan_dormant_physical_backing_with_auto(
+        spec,
+        cfg,
+        q8_kv,
+        logical_rows,
+        sessions,
+        inputs,
+        hot_pool_auto_wanted()?,
+    )
+}
+
+/// [`plan_dormant_physical_backing`] with the automatic hot-pool sizing switch resolved by the
+/// caller, so tests and the pre-load reserve plan do not read the environment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_dormant_physical_backing_with_auto(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    q8_kv: bool,
+    logical_rows: usize,
+    sessions: usize,
+    inputs: DormantPhysicalInputs,
+    hot_pool_auto: bool,
+) -> Result<DormantPhysicalPlan, EngError> {
     if !q8_kv {
         return Err(EngError::BadRequest(
             "FIFI_KV_DORMANT_RECALL=1 requires q8 KV format".into(),
@@ -9999,7 +10093,36 @@ pub(crate) fn plan_dormant_physical_backing(
         .and_then(|v| v.checked_mul(plane_bytes(logical_rows, hkv, hd, true) as u64))
         .ok_or_else(|| EngError::MemoryPlan("dormant logical KV bytes overflow".into()))?;
 
-    let hot_pool_blocks = bounded_hot_pool_blocks(cfg, inputs.prefill_chunk_rows);
+    let floor_blocks = bounded_hot_pool_blocks(cfg, inputs.prefill_chunk_rows);
+    let auto_blocks = if hot_pool_auto && inputs.device_kv_budget_bytes.is_some() {
+        // Price the bytes the plan spends beside the pool's own KV at the largest page cells this
+        // context can use, so the sized plan stays inside the budget for every pool size.
+        match bounded_page_cells_for(logical_rows, logical_blocks, bt) {
+            Ok(page_cells) => {
+                let fixed_plan_bytes =
+                    bounded_working_set_bytes(page_cells, spec.heads_q, hkv, hd)?
+                        .saturating_add(dormant_sparse_gpu_bytes(
+                            spec,
+                            cfg,
+                            logical_rows,
+                            logical_blocks,
+                        )?)
+                        .saturating_add(dense_simultaneous_bytes(spec, cfg, logical_blocks, bt)?);
+                Some(bounded_hot_pool_blocks_for_budget(
+                    floor_blocks,
+                    logical_blocks,
+                    block_bytes_all_layers,
+                    fixed_plan_bytes,
+                    inputs.device_kv_budget_bytes,
+                ))
+            }
+            // Above the paged ceiling only the fixed pool is plannable.
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let hot_pool_blocks = auto_blocks.unwrap_or(floor_blocks);
     let gpu_cow_on =
         crate::family::session_park::gpu_cow_wanted_with_default(false).unwrap_or(false);
     let use_bounded = cfg.compact_vram
@@ -10044,20 +10167,7 @@ pub(crate) fn plan_dormant_physical_backing(
         )
     } else {
         let sparse_bytes = dormant_sparse_gpu_bytes(spec, cfg, logical_rows, logical_blocks)?;
-        let simultaneous = if cfg.mode == DormantMode::Sparse
-            && cfg.compact_vram
-            && cfg.high_watermark_blocks.saturating_add(2) < logical_blocks
-        {
-            let compact_rows = cfg.high_watermark_blocks.saturating_add(2) * bt;
-            layers
-                .checked_mul(2)
-                .and_then(|v| v.checked_mul(plane_bytes(compact_rows, hkv, hd, true) as u64))
-                .ok_or_else(|| {
-                    EngError::MemoryPlan("dormant simultaneous compact overflow".into())
-                })?
-        } else {
-            0
-        };
+        let simultaneous = dense_simultaneous_bytes(spec, cfg, logical_blocks, bt)?;
         (
             DormantGpuBackingMode::Dense,
             logical_kv_bytes,
@@ -10209,7 +10319,10 @@ pub(crate) fn dormant_startup_gpu_reserve_plan_with_cfg(
         return Ok(None);
     }
     let inputs = DormantPhysicalInputs::probe(Some(cfg), prefill_chunk_rows)?;
-    let plan = plan_dormant_physical_backing(spec, cfg, q8_kv, target_kv, 1, inputs)?;
+    // The reserve is taken before weights load and measures no device budget, so it plans the
+    // fixed pool; the session planner sizes against its measured budget.
+    let plan =
+        plan_dormant_physical_backing_with_auto(spec, cfg, q8_kv, target_kv, 1, inputs, false)?;
     match plan.backing {
         DormantGpuBackingMode::BoundedHotPool { .. } => Ok(Some(plan)),
         DormantGpuBackingMode::Dense => Ok(None),
@@ -13452,6 +13565,80 @@ mod tests {
             .expect("dense physical plan");
         assert!(matches!(covered.backing, DormantGpuBackingMode::Dense));
         assert!(bounded_pool_covers_admitted_rows(&covered));
+    }
+
+    #[test]
+    fn hot_pool_auto_switch_is_tri_state() {
+        assert!(!hot_pool_auto_qualified_default());
+        assert!(!hot_pool_auto_from(None).expect("unset"));
+        assert!(hot_pool_auto_from(Some("1")).expect("on"));
+        assert!(hot_pool_auto_from(Some("on")).expect("on"));
+        assert!(!hot_pool_auto_from(Some("0")).expect("off"));
+        assert!(!hot_pool_auto_from(Some("false")).expect("off"));
+        assert!(hot_pool_auto_from(Some("maybe")).is_err());
+    }
+
+    #[test]
+    fn automatic_hot_pool_follows_the_device_budget() {
+        let spec = qwen36_plan_spec();
+        let cfg = exact_dormant_cfg(1024, 2048, Some(8192), true);
+        let inputs = |budget_mib: u64| DormantPhysicalInputs {
+            host_avail_bytes: Some(32u64 << 30),
+            nvme_fs_free_bytes: Some(128u64 << 30),
+            prefill_chunk_rows: 256,
+            device_kv_budget_bytes: Some(budget_mib << 20),
+        };
+        let logical_blocks = 262_144 / cfg.block_tokens;
+        let floor = bounded_hot_pool_blocks(&cfg, 256);
+        assert_eq!(floor, 1026);
+        let plan = |budget_mib: u64, auto: bool| {
+            plan_dormant_physical_backing_with_auto(
+                &spec,
+                &cfg,
+                true,
+                262_144,
+                1,
+                inputs(budget_mib),
+                auto,
+            )
+            .expect("physical plan")
+        };
+        let pool_blocks = |plan: &DormantPhysicalPlan| match plan.backing {
+            DormantGpuBackingMode::BoundedHotPool {
+                hot_pool_blocks, ..
+            } => hot_pool_blocks,
+            DormantGpuBackingMode::Dense => usize::MAX,
+        };
+
+        // Off: the fixed pool, whatever the budget.
+        assert_eq!(pool_blocks(&plan(3_050, false)), floor);
+
+        // On, and the budget cannot cover the rows: the pool grows past the floor and the whole
+        // plan stays inside the budget.
+        let sized = plan(2_000, true);
+        assert!(pool_blocks(&sized) > floor);
+        assert!(pool_blocks(&sized) < logical_blocks);
+        assert!(sized.gpu_total_bytes <= 2_000 << 20);
+
+        // On, and the budget covers the rows: the plan goes dense and needs no cold block.
+        let dense = plan(3_050, true);
+        assert!(matches!(dense.backing, DormantGpuBackingMode::Dense));
+        assert!(bounded_pool_covers_admitted_rows(&dense));
+        assert!(dense.gpu_total_bytes <= 3_050 << 20);
+
+        // On, and the budget cannot hold the floor: the floor stays for the caller to refuse.
+        let tiny = plan(64, true);
+        assert_eq!(pool_blocks(&tiny), floor);
+        assert!(tiny.gpu_total_bytes > 64 << 20);
+
+        // Without a measured budget the switch changes nothing.
+        let mut unmeasured = inputs(3_050);
+        unmeasured.device_kv_budget_bytes = None;
+        let unmeasured = plan_dormant_physical_backing_with_auto(
+            &spec, &cfg, true, 262_144, 1, unmeasured, true,
+        )
+        .expect("unmeasured plan");
+        assert_eq!(pool_blocks(&unmeasured), floor);
     }
 
     #[test]
