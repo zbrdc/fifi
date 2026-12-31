@@ -46,7 +46,7 @@ const MINICPM5_FAMILY: &str = "minicpm5";
 /// Measured discrete RTX 3090 (`sm_86`) `Int8G32` context ceiling: `128K` + `512` headroom =
 /// `131,584` tokens. At this ceiling all three needle depths passed parity. `256K` recovered 2/3,
 /// while `F16` recovered 3/3. `Int8G32` at that context therefore requires
-/// explicit opt-in via `FIFI_STEP_KV_FORMAT=q8`.
+/// explicit opt-in via `FIFI_STEP_KV_FORMAT=q8` and `FIFI_STEP_KV_EXPERIMENTAL=1`.
 const MINICPM5_Q8_QUALIFIED_MAX_CONTEXT: usize = 131_584;
 
 fn minicpm5_q8_policy_with(
@@ -55,6 +55,7 @@ fn minicpm5_q8_policy_with(
     integrated: bool,
     context_tokens: usize,
     explicit_override: Option<bool>,
+    experimental: bool,
 ) -> Result<(bool, KvPrecisionResolution), EngError> {
     let heads_q = spec.heads as usize;
     let heads_kv = spec.kv_heads as usize;
@@ -73,7 +74,7 @@ fn minicpm5_q8_policy_with(
     let (q8_scope, q8_reason) = if !runnable || !structural_match {
         (
             if runnable {
-                KvQualificationScope::QualifiedOptIn
+                KvQualificationScope::Experimental
             } else {
                 KvQualificationScope::Unsupported
             },
@@ -90,7 +91,7 @@ fn minicpm5_q8_policy_with(
         )
     } else {
         (
-            KvQualificationScope::QualifiedOptIn,
+            KvQualificationScope::Experimental,
             KvFallbackReason::MissingQualification,
         )
     };
@@ -127,12 +128,12 @@ fn minicpm5_q8_policy_with(
             unavailable_reason: q8_reason,
         },
     ];
-    let resolution = KvPrecisionPolicy::from_preset(KvPrecisionPreset::Balanced).resolve(
-        &candidates,
-        context_tokens as u64,
-        None,
-        false,
-    )?;
+    let policy = match explicit_override {
+        Some(true) => KvPrecisionPolicy::explicit_pinned(q8_pair),
+        Some(false) => KvPrecisionPolicy::explicit_pinned(f16_pair),
+        None => KvPrecisionPolicy::from_preset(KvPrecisionPreset::Balanced),
+    };
+    let resolution = policy.resolve(&candidates, context_tokens as u64, None, experimental)?;
     let q8_default_on = resolution.effective == q8_pair;
     if !q8_default_on && explicit_override.is_none() {
         let refusal = if !runnable {
@@ -149,11 +150,11 @@ fn minicpm5_q8_policy_with(
                 |(maj, min)| format!("sm_{maj}{min}"),
             );
             format!(
-                "{MINICPM5_ARCH}: Int8G32 auto-enablement requires measured discrete sm_86 hardware (got {cc_label}, integrated={integrated}); set FIFI_STEP_KV_FORMAT=q8 to opt in"
+                "{MINICPM5_ARCH}: Int8G32 auto-enablement requires measured discrete sm_86 hardware (got {cc_label}, integrated={integrated}); set FIFI_STEP_KV_FORMAT=q8 and FIFI_STEP_KV_EXPERIMENTAL=1 to opt in"
             )
         } else {
             format!(
-                "{MINICPM5_ARCH}: context {context_tokens} exceeds measured sm_86 Int8G32 qualification ceiling {MINICPM5_Q8_QUALIFIED_MAX_CONTEXT}; using F16 Reference (set FIFI_STEP_KV_FORMAT=q8 to opt in)"
+                "{MINICPM5_ARCH}: context {context_tokens} exceeds measured sm_86 Int8G32 qualification ceiling {MINICPM5_Q8_QUALIFIED_MAX_CONTEXT}; using F16 Reference (set FIFI_STEP_KV_FORMAT=q8 and FIFI_STEP_KV_EXPERIMENTAL=1 to opt in)"
             )
         };
         record_refusal("kv.int8_g32", &refusal);
@@ -203,7 +204,14 @@ fn minicpm5_q8_policy(
     let explicit_override = minicpm5_step_kv_override(
         crate::family::step::parse_step_kv_plane_pair(raw.as_deref())?,
     )?;
-    minicpm5_q8_policy_with(spec, cc, integrated, context_tokens, explicit_override)
+    minicpm5_q8_policy_with(
+        spec,
+        cc,
+        integrated,
+        context_tokens,
+        explicit_override,
+        crate::family::step::step_kv_experimental_opt_in(),
+    )
 }
 
 fn minicpm5_q8_default_on(
@@ -737,25 +745,40 @@ mod tests {
     #[test]
     fn kv_precision_policy_bounds_minicpm5_auto_q8_to_measured_sm86_128k_scope() {
         let spec = crate::family::minicpm::minicpm5::MINICPM5_15B_A2B5;
-        let (ok, res) =
-            minicpm5_q8_policy_with(spec, Some((8, 6)), false, 131_584, None).expect("sm_86 128K");
+        let (ok, res) = minicpm5_q8_policy_with(spec, Some((8, 6)), false, 131_584, None, false)
+            .expect("sm_86 128K");
         assert!(ok);
         assert_eq!(res.effective.k, KvFormat::INT8_G32);
         assert_eq!(res.qualification, KvQualificationScope::QualifiedAutomatic);
 
         let (over_ctx, res_256k) =
-            minicpm5_q8_policy_with(spec, Some((8, 6)), false, 262_400, None)
+            minicpm5_q8_policy_with(spec, Some((8, 6)), false, 262_400, None, false)
                 .expect("sm_86 256K falls back to f16");
         assert!(!over_ctx);
         assert_eq!(res_256k.effective.k, KvFormat::F16);
         assert_eq!(res_256k.qualification, KvQualificationScope::Reference);
 
-        let (other_sm, res_sm89) = minicpm5_q8_policy_with(spec, Some((8, 9)), false, 8_192, None)
-            .expect("non-sm86 falls back to f16");
+        let (other_sm, res_sm89) =
+            minicpm5_q8_policy_with(spec, Some((8, 9)), false, 8_192, None, false)
+                .expect("non-sm86 falls back to f16");
         assert!(!other_sm);
         assert_eq!(res_sm89.effective.k, KvFormat::F16);
 
-        let (uma, res_uma) = minicpm5_q8_policy_with(spec, Some((8, 6)), true, 8_192, None)
+        let opt_in = |experimental| {
+            minicpm5_q8_policy_with(spec, Some((8, 9)), false, 262_144, Some(true), experimental)
+        };
+        assert!(opt_in(false).is_err());
+        let (enabled, pinned) = opt_in(true).expect("4050 explicit experimental q8");
+        assert!(enabled);
+        assert_eq!(pinned.effective, KvPlanePair::INT8_G32);
+        assert_eq!(pinned.qualification, KvQualificationScope::Experimental);
+        let (enabled, rollback) =
+            minicpm5_q8_policy_with(spec, Some((8, 6)), false, 8192, Some(false), false)
+                .expect("explicit reference on qualified hardware");
+        assert!(!enabled);
+        assert_eq!(rollback.effective.k, KvFormat::F16);
+
+        let (uma, res_uma) = minicpm5_q8_policy_with(spec, Some((8, 6)), true, 8_192, None, false)
             .expect("integrated gpu falls back to f16");
         assert!(!uma);
         assert_eq!(res_uma.effective.k, KvFormat::F16);
