@@ -23166,15 +23166,128 @@ mod tests {
         assert!(slab_path.exists());
         let ledger = dir.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE);
         assert!(ledger.is_file(), "a failed Drop unlink is recorded");
-        let _spill2 = FreelistSpillStore::open(&dir, stride, Some(stride as u64)).unwrap();
+        // A retry that cannot clear the obligation keeps it for a later open, so host load that
+        // fails one syscall of the retry moves the unlink to the next open. The test tolerates
+        // only that keep, with its error reported. A silent keep fails, and any other reason
+        // fails: no second holder of this slab exists, so a live owner is a descriptor regression.
+        let mut keeps = Vec::new();
+        let mut reclaimed = false;
+        for _ in 0..OPENS_THAT_TOLERATE_A_PRESSURE_KEEP {
+            let (_store, reported) = open_spill_and_collect_keeps(&dir, stride);
+            if !slab_path.exists() {
+                reclaimed = true;
+                break;
+            }
+            assert!(
+                !reported.is_empty(),
+                "the slab survived the retry without a reported reason"
+            );
+            assert!(
+                reported.iter().all(host_load_caused),
+                "the slab survived the retry for a reason other than host load: {reported:?}"
+            );
+            keeps.extend(reported);
+        }
         assert!(
-            !slab_path.exists(),
-            "the next open retries the unlink obligation"
+            reclaimed,
+            "the slab is still present after {OPENS_THAT_TOLERATE_A_PRESSURE_KEEP} opens; kept for {keeps:?}"
         );
         assert!(
             !ledger.exists(),
             "the ledger clears when the obligation is gone"
         );
+    }
+
+    /// Opens that may each keep the slab once for host load before the test calls it a defect.
+    const OPENS_THAT_TOLERATE_A_PRESSURE_KEEP: usize = 4;
+
+    /// Whether a reported keep came from host load: the retry calls it expected and names the OS
+    /// error of the syscall that failed.
+    fn host_load_caused(keep: &ReportedKeep) -> bool {
+        keep.state == "expected" && keep.error_code.is_some()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn freelist_spill_live_owner_defers_the_unlink_to_the_next_open() {
+        let cid = |b: u8| -> ChunkId { [b; 32] };
+        let stride = 1024usize;
+        let dir = temp_nvme_dir("unlink_live_owner");
+        let slab_path = {
+            let mut spill = FreelistSpillStore::open(&dir, stride, Some(stride as u64)).unwrap();
+            spill.enqueue_spill(cid(1), vec![0x11; 512]).unwrap();
+            spill.flush();
+            spill.set_inject_unlink_failure(true);
+            spill.path().to_path_buf()
+        };
+        let ledger = dir.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE);
+        assert!(ledger.is_file(), "a failed Drop unlink is recorded");
+        // A second handle that still holds the slab's lock stands in for a store that is closing.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slab_path)
+            .unwrap();
+        rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let (_store2, keeps) = open_spill_and_collect_keeps(&dir, stride);
+        assert!(
+            slab_path.exists(),
+            "a slab with a live owner survives the retry"
+        );
+        assert!(ledger.exists(), "the obligation stays recorded");
+        assert_eq!(keeps.len(), 1, "one keep is reported for the slab");
+        assert_eq!(keeps[0].reason, "live_owner");
+        assert_eq!(keeps[0].state, "expected");
+        assert_eq!(
+            keeps[0].path,
+            slab_path.to_str().unwrap(),
+            "the report names the slab"
+        );
+        drop(holder);
+        let (_store3, keeps) = open_spill_and_collect_keeps(&dir, stride);
+        assert!(
+            keeps.is_empty(),
+            "a cleared obligation reports nothing: {keeps:?}"
+        );
+        assert!(
+            !slab_path.exists(),
+            "the next open unlinks the released slab"
+        );
+        assert!(
+            !ledger.exists(),
+            "the ledger clears when the obligation is gone"
+        );
+    }
+
+    /// One keep the unlink retry reported during an open.
+    #[derive(Debug)]
+    struct ReportedKeep {
+        path: String,
+        reason: String,
+        state: String,
+        error_code: Option<String>,
+    }
+
+    /// Opens one spill store and returns it with every keep the retry reported. The events are
+    /// scoped to the calling thread, so they all belong to this open and its directory.
+    fn open_spill_and_collect_keeps(
+        dir: &Path,
+        stride: usize,
+    ) -> (FreelistSpillStore, Vec<ReportedKeep>) {
+        let (store, events) = crate::trace::capture_thread_events(|| {
+            FreelistSpillStore::open(dir, stride, Some(stride as u64)).unwrap()
+        });
+        let keeps = events
+            .iter()
+            .filter(|event| event.field("operation") == Some("slab_unlink_retry"))
+            .map(|event| ReportedKeep {
+                path: event.field("path").unwrap_or("").to_string(),
+                reason: event.field("reason").unwrap_or("<no reason>").to_string(),
+                state: event.field("state").unwrap_or("<no state>").to_string(),
+                error_code: event.field("error_code").map(str::to_string),
+            })
+            .collect();
+        (store, keeps)
     }
 
     #[test]
