@@ -1796,16 +1796,11 @@ fn run_serial_job<E: ExecutorOps>(
     send_data(&events, JobEvent::Started);
     tracing::info!("job started");
     let events = current.insert(events);
+    // A turn that carries an effort isolates its cache entries by the effort's scale. The effort
+    // itself is applied by `start`, to the part the turn's sizing leaves.
     let apply_effort = decision.is_none() && score.is_none();
     let effort_err = if apply_effort {
-        prepare_single_slot_effort(
-            executor,
-            session,
-            tenant_scope.as_deref(),
-            reasoning_effort,
-            true,
-        )
-        .err()
+        set_effort_cache_scope(executor, tenant_scope.as_deref(), reasoning_effort).err()
     } else {
         executor.set_tenant_scope(tenant_scope.as_deref());
         None
@@ -1835,6 +1830,7 @@ fn run_serial_job<E: ExecutorOps>(
             &plan,
             generation,
             score,
+            reasoning_effort,
             events,
             state,
             prefill_chunk,
@@ -2441,18 +2437,15 @@ pub(super) fn effective_cache_scope<'a, E: ExecutorOps>(
     ))))
 }
 
-fn prepare_single_slot_effort<E: ExecutorOps>(
+/// Sets the cache isolation scope of a turn that carries `effort`. The effort itself is applied
+/// by `start` once the turn is sized.
+fn set_effort_cache_scope<E: ExecutorOps>(
     executor: &mut E,
-    session: &mut E::Session,
     tenant_scope: Option<&str>,
     effort: Option<crate::tokenizer::ReasoningEffort>,
-    apply_effort: bool,
 ) -> Result<(), EngError> {
     let eff_scope = effective_cache_scope(executor, tenant_scope, effort)?;
     executor.set_tenant_scope(eff_scope.as_deref());
-    if apply_effort {
-        executor.set_reasoning_effort(session, effort)?;
-    }
     Ok(())
 }
 
@@ -2467,6 +2460,8 @@ fn run_job<E: ExecutorOps>(
     plan: &PromptPlan<'_>,
     mut generation: GenerationState,
     score: Option<ScoreJob>,
+    // The effort the turn asked for; `start` applies it to the part the turn's sizing leaves.
+    reasoning_effort: Option<crate::tokenizer::ReasoningEffort>,
     events: &mpsc::Sender<JobEvent>,
     state: oneshot::Sender<JobState>,
     prefill_chunk: usize,
@@ -2521,6 +2516,7 @@ fn run_job<E: ExecutorOps>(
         shared,
         reserve,
         &mut prefill_elapsed,
+        reasoning_effort,
     ) {
         Ok(reused) => reused,
         Err(EngError::MemoryPlan(message)) => {
@@ -2535,6 +2531,7 @@ fn run_job<E: ExecutorOps>(
                     prefill_elapsed: &mut prefill_elapsed,
                     prompt_tokens,
                     events,
+                    reasoning_effort,
                 },
                 executor,
                 session,
@@ -2631,6 +2628,7 @@ struct RetryPrefillCtx<'a> {
     prefill_elapsed: &'a mut Duration,
     prompt_tokens: u32,
     events: &'a mpsc::Sender<JobEvent>,
+    reasoning_effort: Option<crate::tokenizer::ReasoningEffort>,
 }
 
 fn retry_prefill_with_eviction<E: ExecutorOps>(
@@ -2714,6 +2712,7 @@ fn retry_prefill_with_eviction<E: ExecutorOps>(
         ctx.shared,
         ctx.reserve,
         ctx.prefill_elapsed,
+        ctx.reasoning_effort,
     );
     while let Err(EngError::MemoryPlan(_)) = retried {
         if !evict_for_retry(
@@ -2741,6 +2740,7 @@ fn retry_prefill_with_eviction<E: ExecutorOps>(
             ctx.shared,
             ctx.reserve,
             ctx.prefill_elapsed,
+            ctx.reasoning_effort,
         );
     }
     match retried {
@@ -3189,6 +3189,7 @@ fn start<E: ExecutorOps>(
     shared: &Shared,
     reserve: &mut crate::sched::slo::PrefillReserve,
     prefill_elapsed: &mut Duration,
+    reasoning_effort: Option<crate::tokenizer::ReasoningEffort>,
 ) -> Result<ControlFlow<(), usize>, EngError> {
     // A restart re-feeds from the cursor, so the log keeps only the run that served the
     // prompt, never the aborted attempt's pieces.
@@ -3199,6 +3200,9 @@ fn start<E: ExecutorOps>(
         generation.remaining_tokens(),
         plan.boundary.is_some(),
     )?;
+    // The turn's effort goes on the part the sizing leaves. An effort applied before the reset is
+    // lost when the reset replaces the part.
+    executor.set_reasoning_effort(session, reasoning_effort)?;
     let prefill_chunk = request_prefill_chunk(executor, session, prefill_chunk);
     let cancel = &generation.cancel;
     let restore_started = std::time::Instant::now();
@@ -3595,6 +3599,9 @@ mod tests {
         request_piece: Option<std::num::NonZeroUsize>,
         prefill_pair: bool,
         log_final_prefill: bool,
+        /// Logs `set_reasoning_effort` calls, for the tests that assert when a turn's effort is
+        /// applied.
+        log_effort: bool,
         cancel_prefill_pair: bool,
         /// The context limit that `check_prompt` applies, or `None` to accept every prompt.
         context_limit: Option<usize>,
@@ -3639,6 +3646,7 @@ mod tests {
                 prefill_pair: false,
                 cancel_prefill_pair: false,
                 log_final_prefill: false,
+                log_effort: false,
                 context_limit: None,
                 bank_reports: None,
                 background_steps: Arc::new(AtomicUsize::new(0)),
@@ -3849,6 +3857,9 @@ mod tests {
             st: &mut Self::Session,
             effort: Option<crate::tokenizer::ReasoningEffort>,
         ) -> Result<(), EngError> {
+            if self.log_effort {
+                self.note(format!("set_reasoning_effort:{effort:?}"));
+            }
             self.inner.set_reasoning_effort(st, effort)
         }
 
@@ -4703,6 +4714,7 @@ mod tests {
                     &shared,
                     &mut reserve,
                     &mut prefill_elapsed,
+                    None,
                 )
                 .unwrap()
                 .is_continue()
@@ -4715,6 +4727,32 @@ mod tests {
                 .collect();
             assert_eq!(prefill_calls, expected);
         }
+    }
+
+    #[test]
+    fn a_job_applies_its_effort_once_after_the_reset_that_sizes_it() {
+        let log = new_log();
+        let mut spy = Spy::new(vec![vec![EOS]; 5], &log);
+        spy.log_effort = true;
+        let engine = start_spy(8, spy);
+        let handle = engine.handle();
+        let (turn, turn_events) = job(&[2]);
+        handle
+            .try_submit(turn.with_reasoning_effort(Some(crate::tokenizer::ReasoningEffort::Low)))
+            .expect("submit");
+        let _events = collect(turn_events);
+        let calls = calls(&log);
+        let sizing_and_effort: Vec<&str> = calls
+            .iter()
+            .map(String::as_str)
+            .filter(|call| *call == "reset" || call.starts_with("set_reasoning_effort"))
+            .collect();
+        assert_eq!(
+            sizing_and_effort,
+            ["reset", "set_reasoning_effort:Some(Low)"]
+        );
+        drop(handle);
+        engine.shutdown();
     }
 
     #[test]

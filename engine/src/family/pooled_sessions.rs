@@ -315,10 +315,11 @@ struct SlotInner<P> {
     // a refill without `reset_for_request` or `activate` inherits it.
     /// The last time admission pressure found the host tier unwilling to anchor this slot's KV.
     pressure_refused_at: Option<Instant>,
-    /// The reasoning effort a request asked for on a slot with no part. A warm session's slot
-    /// has no part before adoption. `activate` applies the effort to the part it makes resident.
-    /// `Some(None)` asks for the model's default effort.
-    pending_forward_steer: Option<Option<crate::tokenizer::ReasoningEffort>>,
+    /// The reasoning effort the current turn asked for. Every part the turn swaps in for this
+    /// slot (an adoption, a resize) carries it. `reset_for_request`, a score call and parking
+    /// clear it. A bare `reset` does not, so a turn that ends without parking leaves it until
+    /// the next turn's start. `Some(None)` asks for the model's default effort.
+    turn_forward_steer: Option<Option<crate::tokenizer::ReasoningEffort>>,
 }
 
 struct WarmIdleEntry<P> {
@@ -1157,7 +1158,7 @@ impl<E: PartHost> PooledSessions<E> {
                     pending_target_cells: None,
                     valid_prefix: Arc::from([]),
                     pressure_refused_at: None,
-                    pending_forward_steer: None,
+                    turn_forward_steer: None,
                 }),
             });
             eprintln!(
@@ -1270,7 +1271,7 @@ impl<E: PartHost> PooledSessions<E> {
                 pending_target_cells: None,
                 valid_prefix: Arc::from([]),
                 pressure_refused_at: None,
-                pending_forward_steer: None,
+                turn_forward_steer: None,
             }),
         });
         eprintln!(
@@ -1327,7 +1328,8 @@ impl<E: PartHost> PooledSessions<E> {
         Ok((this, seed))
     }
 
-    /// Makes `slot`'s part the one the step runs, then applies an effort that waited for it.
+    /// Makes `slot`'s part the one the step runs. A part that takes the step's place carries the
+    /// turn's effort of `slot`.
     fn activate(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<()> {
         {
             let mut inner = slot.inner.borrow_mut();
@@ -1340,7 +1342,7 @@ impl<E: PartHost> PooledSessions<E> {
             .as_ref()
             .is_some_and(|resident| Rc::ptr_eq(resident, slot))
         {
-            return self.apply_waiting_effort(slot);
+            return Ok(());
         }
         // A save staged for the part that leaves finishes before the parts change places.
         self.step.finish_save()?;
@@ -1355,13 +1357,14 @@ impl<E: PartHost> PooledSessions<E> {
             Some(left) => left.inner.borrow_mut().part = Some(part),
             None => self.idle = Some(part),
         }
-        self.apply_waiting_effort(slot)
+        self.apply_turn_effort(slot)
     }
 
-    /// Applies an effort that waited for the part of `slot`. This function takes the effort
-    /// here. An error before the swap leaves the effort on the slot.
-    fn apply_waiting_effort(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<()> {
-        let effort = slot.inner.borrow_mut().pending_forward_steer.take();
+    /// Applies the turn's effort of `slot` to the part the step holds. The effort stays on the
+    /// slot: the next part the turn swaps in must carry it as well. `reset_for_request`, a score
+    /// call and parking clear it. A bare `reset` does not.
+    fn apply_turn_effort(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<()> {
+        let effort = slot.inner.borrow().turn_forward_steer;
         match effort {
             Some(effort) => TokenStepper::set_forward_steer_effort(&mut self.step, effort),
             None => Ok(()),
@@ -4736,6 +4739,8 @@ impl<E: PartHost> PooledSessions<E> {
         reason: ParkReason,
         cancel: &AtomicBool,
     ) -> Result<bool> {
+        // A parked session's turn is over: it carries no effort into the next one.
+        st.slot.inner.borrow_mut().turn_forward_steer = None;
         let mode = self.effective_park_mode();
         let parking = mode.is_armed();
         let anchoring = PartHost::semantic_anchors_armed(&self.step);
@@ -5403,7 +5408,7 @@ impl<E: PartHost> PooledSessions<E> {
                     pending_target_cells: None,
                     valid_prefix: Arc::from([]),
                     pressure_refused_at: None,
-                    pending_forward_steer: None,
+                    turn_forward_steer: None,
                 }),
             });
             self.track_live_slot(&slot);
@@ -5490,7 +5495,7 @@ impl<E: PartHost> PooledSessions<E> {
                     pending_target_cells: None,
                     valid_prefix: Arc::from([]),
                     pressure_refused_at: None,
-                    pending_forward_steer: None,
+                    turn_forward_steer: None,
                 }),
             }),
         };
@@ -5581,7 +5586,7 @@ impl<E: PartHost> PooledSessions<E> {
             || slot.inner.borrow().lease.cells() > 0
     }
 
-    #[cfg(test)]
+    /// Whether the step holds `session`'s part or its slot keeps one.
     fn session_has_part(&self, session: &PooledSession<E::Part>) -> bool {
         self.resident
             .as_ref()
@@ -5755,6 +5760,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     crate::family::executor::impl_serial_score!(PooledSession<E::Part>, |this, st, req, cancel| {
         let total = req.prompt.len().saturating_add(req.continuation.len());
         this.make_room(st, total)?;
+        // A score call is its own turn and asks for no effort: nothing an earlier turn left on
+        // the slot applies to it.
+        st.slot.inner.borrow_mut().turn_forward_steer = None;
         this.activate(&st.slot)?;
         let vocab = this.sampler_vocab;
         let out = crate::family::executor::score_serial_rows(
@@ -5816,24 +5824,30 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         TokenStepper::resolve_forward_steer_effort(&self.step, effort)
     }
 
-    /// Applies the request's reasoning effort to the part of `st`. A warm session's slot has
-    /// no part before adoption or a resize. The effort then waits on the slot. `activate`
-    /// applies it to the part it makes resident.
+    /// Records the request's reasoning effort for the turn of `st` and applies it to the part the
+    /// slot runs. A warm session's slot has no part until the turn's adoption: the effort waits on
+    /// the slot, and the adoption applies it. A turn that starts later drops what it finds.
     fn set_reasoning_effort(
         &mut self,
         st: &mut PooledSession<E::Part>,
         effort: Option<crate::tokenizer::ReasoningEffort>,
     ) -> Result<()> {
-        let has_part = self
+        let has_part = self.session_has_part(st);
+        st.slot.inner.borrow_mut().turn_forward_steer = Some(effort);
+        if !has_part {
+            return Ok(());
+        }
+        if self
             .resident
             .as_ref()
             .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
-            || st.slot.inner.borrow().part.is_some();
-        st.slot.inner.borrow_mut().pending_forward_steer = Some(effort);
-        if has_part {
-            self.activate(&st.slot)?;
+        {
+            // The part the step already holds gets the effort here; `activate` applies it to a
+            // part it swaps in.
+            self.apply_turn_effort(&st.slot)
+        } else {
+            self.activate(&st.slot)
         }
-        Ok(())
     }
 
     fn apply_cassette(
@@ -5990,6 +6004,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         has_prefix_boundary: bool,
     ) -> Result<()> {
         self.last_restore_semantic = PartHost::session_parking_armed(&self.step);
+        // A new turn starts with no effort of its own until it sets one.
+        st.slot.inner.borrow_mut().turn_forward_steer = None;
         self.reclaim();
         st.slot.inner.borrow_mut().idle = false;
         if self.effective_park_mode() == SessionParkMode::Eager {
@@ -9620,25 +9636,26 @@ mod tests {
         assert!(s1.slot.inner.borrow().part.is_none());
         assert!(engine.step.forward_steer_efforts.is_empty());
 
-        // The worker applies the request's effort before it sizes the turn. A slot without a part
-        // has nothing to apply it to: the effort waits, and the adoption applies it once.
         let effort = Some(crate::tokenizer::ReasoningEffort::Low);
-        engine
-            .set_reasoning_effort(&mut s1, effort)
-            .expect("effort on a warm session");
-        assert!(engine.step.forward_steer_efforts.is_empty());
-
         let mut continuation = first_turn_history.clone();
         continuation.extend_from_slice(&[3, 4]);
         engine
             .reset_for_request(&mut s1, continuation.len() + 8, Some(4), true)
             .expect("second turn sizing");
+        // The worker applies the request's effort once the turn is sized. A slot without a part
+        // has nothing to apply it to: the effort waits, and the adoption applies it once.
+        engine
+            .set_reasoning_effort(&mut s1, effort)
+            .expect("effort on a warm session");
+        assert!(engine.step.forward_steer_efforts.is_empty());
         let restored = engine
             .restore_prefix_under(&mut s1, &continuation, continuation.len() - 1)
             .expect("adopt the warm entry");
         assert_eq!(restored, first_turn_history.len());
         assert_eq!(engine.warm_idle.len(), 0);
         assert_eq!(engine.step.forward_steer_efforts, [effort]);
+        // The tail prefill swaps no part in, so nothing applies again: the adopted part is the
+        // one the step holds.
         engine
             .prefill(&mut s1, &continuation[restored..])
             .expect("prefill the tail");
