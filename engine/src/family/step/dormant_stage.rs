@@ -1422,51 +1422,210 @@ fn is_owned_slab_name(name: &str, sweep_prefixes: &[&str]) -> bool {
     name.ends_with(".slab") && sweep_prefixes.iter().any(|prefix| name.starts_with(prefix))
 }
 
-/// Retries one listed obligation. It opens without following links, requires an owned regular file,
-/// holds the exclusive lock through the unlink, and unlinks only the recorded identity. Returns the
-/// bytes reclaimed, or `None` to keep the obligation for the next attempt.
+/// Why [`retry_unlink_obligations`] left one recorded unlink in place.
 #[cfg(unix)]
-fn retry_listed_obligation(path: &Path, obligation: &UnlinkObligation, uid: u32) -> Option<u64> {
+enum UnlinkKeep {
+    /// The directory listing did not name a path that is still present.
+    NotListed,
+    /// The path is not a regular file of this user.
+    NotOwnedRegularFile,
+    /// Another holder keeps the slab's exclusive lock.
+    LiveOwner,
+    /// `flock` failed for a reason other than a live owner.
+    LockFailed(std::io::Error),
+    /// The ledger recorded no identity, so the path may be in reuse.
+    IdentityUnavailable,
+    /// A different backing is at the path now.
+    PathReused,
+    /// The directory entry changed between the open and the unlink.
+    PathReplacedDuringRetry,
+    /// The syscall of `step` failed.
+    Syscall {
+        step: &'static str,
+        error: std::io::Error,
+    },
+}
+
+#[cfg(unix)]
+impl UnlinkKeep {
+    fn syscall(step: &'static str, error: std::io::Error) -> Self {
+        Self::Syscall { step, error }
+    }
+
+    /// The stable token a trace consumer filters on.
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::NotListed => "not_listed",
+            Self::NotOwnedRegularFile => "not_owned_regular_file",
+            Self::LiveOwner => "live_owner",
+            Self::LockFailed(_) => "lock_failed",
+            Self::IdentityUnavailable => "identity_unavailable",
+            Self::PathReused => "path_reused",
+            Self::PathReplacedDuringRetry => "path_replaced_during_retry",
+            Self::Syscall { step, .. } => step,
+        }
+    }
+
+    fn error(&self) -> Option<&std::io::Error> {
+        match self {
+            Self::LockFailed(error) | Self::Syscall { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
+    /// An expected keep needs no operator action. The design produces it: a live owner, a veto on
+    /// a reused path, a path that changed under the retry. Host load causes the other expected
+    /// keeps. Any other keep is an anomaly, and an obligation without identity is one: nothing
+    /// removes that slab without an operator.
+    fn expected(&self) -> bool {
+        match self {
+            Self::LiveOwner | Self::PathReplacedDuringRetry | Self::PathReused => true,
+            Self::Syscall { error, .. } | Self::LockFailed(error) => pressure(error),
+            Self::NotListed | Self::NotOwnedRegularFile | Self::IdentityUnavailable => false,
+        }
+    }
+}
+
+/// Whether host load caused `error`: memory pressure, a signal, a retry hint, or a timed-out
+/// network filesystem. A later retry outlives such an error.
+#[cfg(unix)]
+fn pressure(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    const PRESSURE: &[ErrorKind] = &[
+        ErrorKind::OutOfMemory,
+        ErrorKind::Interrupted,
+        ErrorKind::WouldBlock,
+        ErrorKind::ResourceBusy,
+        ErrorKind::TimedOut,
+    ];
+    PRESSURE.contains(&error.kind())
+}
+
+/// Reports one obligation that stays recorded. `reason` is a stable token. `state` is `expected`
+/// at debug level or `anomaly` at warn level.
+#[cfg(unix)]
+fn note_unlink_obligation_kept(path: &Path, bytes: u64, keep: &UnlinkKeep) {
+    let reason = keep.reason();
+    match (keep.expected(), keep.error()) {
+        (true, Some(error)) => tracing::debug!(
+            operation = "slab_unlink_retry",
+            path = %path.display(),
+            bytes,
+            reason,
+            state = "expected",
+            error_code = %error,
+            "slab unlink obligation kept for the next open"
+        ),
+        (true, None) => tracing::debug!(
+            operation = "slab_unlink_retry",
+            path = %path.display(),
+            bytes,
+            reason,
+            state = "expected",
+            "slab unlink obligation kept for the next open"
+        ),
+        (false, Some(error)) => tracing::warn!(
+            operation = "slab_unlink_retry",
+            path = %path.display(),
+            bytes,
+            reason,
+            state = "anomaly",
+            error_code = %error,
+            "slab unlink obligation kept for the next open"
+        ),
+        (false, None) => tracing::warn!(
+            operation = "slab_unlink_retry",
+            path = %path.display(),
+            bytes,
+            reason,
+            state = "anomaly",
+            "slab unlink obligation kept for the next open"
+        ),
+    }
+}
+
+/// What the retry of one listed obligation did.
+#[cfg(unix)]
+enum ObligationRetry {
+    Reclaimed(u64),
+    Kept(UnlinkKeep),
+}
+
+/// Retries one listed obligation. It opens without following links, requires an owned regular file,
+/// holds the exclusive lock through the unlink, and unlinks only the recorded identity. Each
+/// refusal returns the reason the obligation stays.
+#[cfg(unix)]
+fn retry_listed_obligation(
+    path: &Path,
+    obligation: &UnlinkObligation,
+    uid: u32,
+) -> ObligationRetry {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    let Ok(file) = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)
-    else {
-        return None;
+    {
+        Ok(file) => file,
+        Err(error) => return ObligationRetry::Kept(UnlinkKeep::syscall("open_failed", error)),
     };
-    let Ok(meta) = file.metadata() else {
-        return None;
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => return ObligationRetry::Kept(UnlinkKeep::syscall("metadata_failed", error)),
     };
     if !meta.is_file() || meta.uid() != uid {
-        return None;
+        return ObligationRetry::Kept(UnlinkKeep::NotOwnedRegularFile);
     }
     // A live owner holds this slab. The obligation stays; the next retry rechecks it.
-    if !try_lock_exclusive_with_retry(&file) {
-        return None;
+    let locked = match try_lock_exclusive_with_retry(&file) {
+        Ok(locked) => locked,
+        Err(error) => return ObligationRetry::Kept(UnlinkKeep::LockFailed(error)),
+    };
+    if !locked {
+        return ObligationRetry::Kept(UnlinkKeep::LiveOwner);
     }
     if obligation.dev == 0 && obligation.ino == 0 {
         // The original identity was unavailable; refuse to unlink a path that may be reused.
-        return None;
+        return ObligationRetry::Kept(UnlinkKeep::IdentityUnavailable);
     }
     if (meta.dev(), meta.ino()) != (obligation.dev, obligation.ino) {
         // The path was reused by a different backing. Keep the original identity as a veto
         // until the path is absent; the live replacement is not a deletion candidate.
-        return None;
+        return ObligationRetry::Kept(UnlinkKeep::PathReused);
     }
     // Recheck the path immediately before unlink: the directory entry may have been replaced
     // after the locked handle was opened.
-    let Ok(current) = std::fs::symlink_metadata(path) else {
-        return None;
+    let current = match std::fs::symlink_metadata(path) {
+        Ok(current) => current,
+        Err(error) => return ObligationRetry::Kept(UnlinkKeep::syscall("recheck_failed", error)),
     };
     if (current.dev(), current.ino()) != (obligation.dev, obligation.ino) {
-        return None;
+        return ObligationRetry::Kept(UnlinkKeep::PathReplacedDuringRetry);
     }
     match std::fs::remove_file(path) {
-        Ok(()) => Some(obligation.bytes),
-        Err(_) => None,
+        Ok(()) => ObligationRetry::Reclaimed(obligation.bytes),
+        Err(error) => ObligationRetry::Kept(UnlinkKeep::syscall("unlink_failed", error)),
+    }
+}
+
+/// A copy of `error` that keeps its OS code, for each entry a failed listing left out.
+#[cfg(unix)]
+fn same_os_error(error: &std::io::Error) -> std::io::Error {
+    match error.raw_os_error() {
+        Some(code) => std::io::Error::from_raw_os_error(code),
+        None => std::io::Error::new(error.kind(), error.to_string()),
+    }
+}
+
+/// The reason for a present path that the listing did not name: the listing's own error, or
+/// nothing.
+#[cfg(unix)]
+fn listing_keep(listing_error: Option<&std::io::Error>) -> UnlinkKeep {
+    match listing_error {
+        Some(error) => UnlinkKeep::syscall("listing_failed", same_os_error(error)),
+        None => UnlinkKeep::NotListed,
     }
 }
 
@@ -1474,8 +1633,9 @@ fn retry_listed_obligation(path: &Path, obligation: &UnlinkObligation, uid: u32)
 /// whose name matches `sweep_prefixes` can be a deletion candidate. The ledger supplies the
 /// expected identity and byte charge, never a deletion path. The function drops an entry outside
 /// `dir`, without an owned slab name, or with a different inode, without touching the path. A path
-/// held by another process stays recorded for the next attempt. Returns the bytes reclaimed. The
-/// caller must hold the directory sweep lock.
+/// held by another process stays recorded for the next attempt, and each entry this sweep retried
+/// and kept reports its reason. A present entry the listing did not name reports that. Returns
+/// the bytes reclaimed. The caller must hold the directory sweep lock.
 #[cfg(unix)]
 pub(crate) fn retry_unlink_obligations(
     dir: &Path,
@@ -1488,8 +1648,18 @@ pub(crate) fn retry_unlink_obligations(
     // cleanup rather than letting the orphan sweep compare new paths against stale records.
     validate_unlink_ledger(dir)?;
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
-    if !ledger.exists() {
-        return Ok(0);
+    match std::fs::metadata(&ledger) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            // The obligations in an unreadable ledger stay as they are.
+            note_unlink_obligation_kept(
+                &ledger,
+                0,
+                &UnlinkKeep::syscall("ledger_unreadable", error),
+            );
+            return Ok(0);
+        }
     }
     let entries = read_unlink_ledger(&ledger)?;
     if entries.is_empty() {
@@ -1515,6 +1685,7 @@ pub(crate) fn retry_unlink_obligations(
     }
 
     let mut reclaimed = 0u64;
+    let mut kept_why: HashMap<PathBuf, UnlinkKeep> = HashMap::new();
     let uid = rustix::process::geteuid().as_raw();
     let directory = match std::fs::read_dir(dir) {
         Ok(directory) => directory,
@@ -1525,7 +1696,16 @@ pub(crate) fn retry_unlink_obligations(
             )));
         }
     };
-    for entry in directory.flatten() {
+    // One listing error leaves the entries after it unnamed. Each of them reports that error.
+    let mut listing_error: Option<std::io::Error> = None;
+    for entry in directory {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                listing_error.get_or_insert(error);
+                continue;
+            }
+        };
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
@@ -1541,8 +1721,9 @@ pub(crate) fn retry_unlink_obligations(
             continue;
         };
         match retry_listed_obligation(&path, &obligation, uid) {
-            Some(bytes) => reclaimed = reclaimed.saturating_add(bytes),
-            None => {
+            ObligationRetry::Reclaimed(bytes) => reclaimed = reclaimed.saturating_add(bytes),
+            ObligationRetry::Kept(keep) => {
+                kept_why.insert(path.clone(), keep);
                 pending.insert(path, obligation);
             }
         }
@@ -1553,7 +1734,13 @@ pub(crate) fn retry_unlink_obligations(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 reclaimed = reclaimed.saturating_add(obligation.bytes);
             }
-            _ => kept.push(obligation),
+            _ => {
+                let keep = kept_why
+                    .remove(&path)
+                    .unwrap_or_else(|| listing_keep(listing_error.as_ref()));
+                note_unlink_obligation_kept(&path, obligation.bytes, &keep);
+                kept.push(obligation);
+            }
         }
     }
     if kept.is_empty() {
@@ -1634,20 +1821,22 @@ pub(crate) fn ensure_no_unresolved_staging(dir: &Path) -> Result<(), EngError> {
 }
 
 /// Takes the exclusive flock with a short bounded wait. A store that just closed may still be
-/// releasing its descriptor. An owner that stays live makes the bounded wait expire and leaves the
-/// obligation recorded.
+/// releasing its descriptor. `Ok(false)` means a live owner made the bounded wait expire. `Err`
+/// is a failure of `flock` that no wait can clear.
 #[cfg(unix)]
-fn try_lock_exclusive_with_retry(file: &File) -> bool {
+fn try_lock_exclusive_with_retry(file: &File) -> Result<bool, std::io::Error> {
+    use rustix::fs::FlockOperation::NonBlockingLockExclusive;
+
     for _ in 0..8 {
-        match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return true,
+        match rustix::fs::flock(file, NonBlockingLockExclusive) {
+            Ok(()) => return Ok(true),
             Err(rustix::io::Errno::WOULDBLOCK) => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(_) => return false,
+            Err(error) => return Err(error.into()),
         }
     }
-    false
+    Ok(false)
 }
 
 /// Removes `path` only for a matching open-time `identity`. For a supplied `held_file`, its
@@ -8426,22 +8615,102 @@ mod tests {
             .expect("holder");
         rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("holder lock");
         let _lock = acquire_dir_sweep_lock(root, "test").expect("lock");
-        assert_eq!(
-            retry_unlink_obligations(root, &["fifi-dormant-"]).expect("retry"),
-            0
-        );
+        let (reclaimed, events) = crate::trace::capture_thread_events(|| {
+            retry_unlink_obligations(root, &["fifi-dormant-"]).expect("retry")
+        });
+        assert_eq!(reclaimed, 0);
         assert!(path.exists(), "a slab held by a live owner must survive");
         assert!(
             root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
                 .exists(),
             "the obligation stays recorded for the next attempt"
         );
-        drop(holder);
+        let reported: Vec<_> = events
+            .iter()
+            .filter(|event| event.field("operation") == Some("slab_unlink_retry"))
+            .collect();
+        assert_eq!(reported.len(), 1, "a kept obligation reports itself once");
+        assert_eq!(reported[0].field("reason"), Some("live_owner"));
+        assert_eq!(reported[0].field("state"), Some("expected"));
         assert_eq!(
-            retry_unlink_obligations(root, &["fifi-dormant-"]).expect("retry"),
-            32
+            reported[0].field("path"),
+            path.to_str(),
+            "the report names the slab"
         );
+        drop(holder);
+        let (reclaimed, events) = crate::trace::capture_thread_events(|| {
+            retry_unlink_obligations(root, &["fifi-dormant-"]).expect("retry")
+        });
+        assert_eq!(reclaimed, 32);
         assert!(!path.exists(), "the unlocked slab is reclaimed");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.field("operation") != Some("slab_unlink_retry")),
+            "a reclaimed obligation reports nothing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_retry_keeps_an_obligation_without_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let path = root.join("fifi-dormant-no-identity.slab");
+        std::fs::write(&path, vec![0u8; 32]).expect("slab");
+        // An open that could not read its identity records (0, 0); the retry then refuses a path
+        // that may have been reused.
+        record_unlink_obligation_with_identity(root, &path, 32, (0, 0)).expect("record");
+        let _lock = acquire_dir_sweep_lock(root, "test").expect("lock");
+        let (reclaimed, events) = crate::trace::capture_thread_events(|| {
+            retry_unlink_obligations(root, &["fifi-dormant-"]).expect("retry")
+        });
+        assert_eq!(reclaimed, 0);
+        assert!(
+            path.exists(),
+            "an obligation without identity never unlinks"
+        );
+        let reported: Vec<_> = events
+            .iter()
+            .filter(|event| event.field("operation") == Some("slab_unlink_retry"))
+            .collect();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].field("reason"), Some("identity_unavailable"));
+        assert_eq!(reported[0].field("state"), Some("anomaly"));
+        assert_eq!(reported[0].field("bytes"), Some("32"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_retry_reports_a_symlink_at_a_slab_path_as_an_anomaly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let target = root.join("target");
+        std::fs::write(&target, vec![0u8; 32]).expect("target");
+        let path = root.join("fifi-dormant-link.slab");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+        record_unlink_obligation_with_identity(root, &path, 32, (0, 0)).expect("record");
+        let _lock = acquire_dir_sweep_lock(root, "test").expect("lock");
+        let (reclaimed, events) = crate::trace::capture_thread_events(|| {
+            retry_unlink_obligations(root, &["fifi-dormant-"]).expect("retry")
+        });
+        // The no-follow open refuses the link and the obligation stays with the OS error.
+        assert_eq!(reclaimed, 0);
+        assert!(target.exists(), "the link target is never touched");
+        let reported: Vec<_> = events
+            .iter()
+            .filter(|event| event.field("operation") == Some("slab_unlink_retry"))
+            .collect();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].field("reason"), Some("open_failed"));
+        assert_eq!(reported[0].field("state"), Some("anomaly"));
+        assert!(
+            reported[0]
+                .field("error_code")
+                .is_some_and(|code| code.contains("os error")),
+            "the report carries the OS error: {:?}",
+            reported[0].field("error_code")
+        );
     }
 
     #[cfg(unix)]

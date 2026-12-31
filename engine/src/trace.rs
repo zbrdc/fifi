@@ -835,12 +835,101 @@ pub(crate) fn install_for_test(path: &std::path::Path, target: &str) -> bool {
     })
 }
 
+/// One event that [`capture_thread_events`] recorded: its fields as text.
+#[cfg(test)]
+pub(crate) struct CapturedEvent {
+    fields: Vec<(String, String)>,
+}
+
+#[cfg(test)]
+impl CapturedEvent {
+    /// The recorded text of the field `name`, without the quotes of a string value.
+    pub fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// Runs `f` with a subscriber that records every event the calling thread emits at any level.
+/// The subscriber serves one thread only, so parallel tests keep their own, and a process
+/// subscriber another test installed does not receive these events.
+#[cfg(test)]
+pub(crate) fn capture_thread_events<T>(f: impl FnOnce() -> T) -> (T, Vec<CapturedEvent>) {
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::with_default;
+    use tracing::{Metadata, Subscriber};
+
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<CapturedEvent>>>);
+
+    struct Fields(Vec<(String, String)>);
+    impl Visit for Fields {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.push((field.name().to_string(), value.to_string()));
+        }
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            self.0
+                .push((field.name().to_string(), format!("{value:?}")));
+        }
+    }
+
+    impl Subscriber for Recorder {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = Fields(Vec::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(CapturedEvent { fields: fields.0 });
+        }
+        fn enter(&self, _span: &Id) {}
+        fn exit(&self, _span: &Id) {}
+    }
+
+    let recorder = Recorder::default();
+    let value = with_default(recorder.clone(), f);
+    let mut events = recorder.0.lock().unwrap_or_else(|e| e.into_inner());
+    (value, std::mem::take(&mut *events))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
     use tracing::field::{Empty, display};
     use tracing::{info, info_span};
+
+    #[test]
+    fn capture_thread_events_records_fields_and_message() {
+        let (value, events) = capture_thread_events(|| {
+            tracing::debug!(
+                operation = "probe",
+                state = "expected",
+                bytes = 7u64,
+                error_code = ?std::io::ErrorKind::OutOfMemory,
+                "kept"
+            );
+            42
+        });
+        assert_eq!(value, 42);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.field("operation"), Some("probe"));
+        assert_eq!(event.field("state"), Some("expected"));
+        assert_eq!(event.field("bytes"), Some("7"));
+        assert_eq!(event.field("error_code"), Some("OutOfMemory"));
+        assert!(event.field("message").is_some_and(|m| m.contains("kept")));
+    }
 
     /// Keeps every byte a formatter writes, so a test reads the lines themselves.
     #[derive(Clone, Default)]
