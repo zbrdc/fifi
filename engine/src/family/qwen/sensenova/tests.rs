@@ -485,3 +485,16 @@ fn generates_from_the_real_prompt() {
     assert!(bundle.eos_token_ids().contains(&stop.tokens[0]));
     assert_eq!(answer.text + &stop.text, "Paris");
 }
+
+#[test]
+fn the_host_reference_refusal_names_the_step_and_the_remedy() {
+    let remedy = if cfg!(feature = "native-cuda") {
+        "set FIFI_SENSENOVA_CUDA=1 for the card step, which plans the context with the shared planner"
+    } else {
+        "the card step needs a build with the native-cuda feature"
+    };
+    let expected = format!(
+        "sensenova: the host reference step serves at most 4096 positions, got 262144; {remedy}"
+    );
+    assert_eq!(super::serve::host_context_refusal(262_144), expected);
+}

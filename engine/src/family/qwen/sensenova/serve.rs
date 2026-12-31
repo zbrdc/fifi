@@ -58,6 +58,18 @@ fn trained_context(file: &Path) -> Result<u32, EngError> {
     }
 }
 
+/// The refusal for a context above the host reference step's cap.
+pub(super) fn host_context_refusal(wanted: u32) -> String {
+    let remedy = if cfg!(feature = "native-cuda") {
+        "set FIFI_SENSENOVA_CUDA=1 for the card step, which plans the context with the shared planner"
+    } else {
+        "the card step needs a build with the native-cuda feature"
+    };
+    format!(
+        "sensenova: the host reference step serves at most {CONTEXT_LIMIT} positions, got {wanted}; {remedy}"
+    )
+}
+
 pub fn start_engine(
     model: &Path,
     requested_context: Option<u32>,
@@ -115,6 +127,12 @@ pub fn start_engine(
             ));
         }
     } else {
+        // The step's own cap binds only when the checkpoint was trained for more than the cap.
+        if let Some(wanted) =
+            requested_context.filter(|wanted| *wanted > CONTEXT_LIMIT && *wanted <= trained)
+        {
+            return Err(EngError::BadRequest(host_context_refusal(wanted)));
+        }
         let limit = bounded_context("sensenova", requested_context, trained.min(CONTEXT_LIMIT))?;
         let (engine, limit) = spawn_planned_engine::<SerialDecode<HostLoopStep>, _>(
             PREFILL_PIECE,
