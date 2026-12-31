@@ -871,7 +871,7 @@ pub(crate) fn admit_step_kv_transform(
 /// Resolves and admits an explicit or capability-default KV transform string on a step executor.
 /// Uses `env_override.unwrap_or(qualified_default)` for unset or `auto` values. Preserves explicit
 /// `0`/`off`/`false`/`none` rollback. Fails closed for an invalid explicit request or one
-/// unsupported on the resolved `(q8_kv, heads, kv_heads, head_dim, has_indexer, dormant_on)` path.
+/// unsupported on the resolved `(q8_kv, heads, kv_heads, head_dim, has_indexer, dormant_on, has_gate)` path.
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit capability, geometry, and feature-interaction resolution"
