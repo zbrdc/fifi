@@ -1403,6 +1403,14 @@ impl<E: PartHost> PooledSessions<E> {
             if !slot.inner.borrow().crossed {
                 continue;
             }
+            // A slot that fell idle is in both registries. The same container seen twice is
+            // one crossing, not two.
+            if crossed_slot
+                .as_ref()
+                .is_some_and(|found| Rc::ptr_eq(found, &slot))
+            {
+                continue;
+            }
             if crossed_warm.is_some() || crossed_slot.is_some() {
                 return Err(Self::crossed_invariant());
             }
@@ -1940,6 +1948,23 @@ impl<E: PartHost> PooledSessions<E> {
                         E::LABEL
                     );
                 }
+            }
+            if self.crossed_any {
+                // A crossed container's part and the part under the step keep their cells until
+                // the repair. The logical contraction stands, the physical one is deferred, and
+                // the backoff makes the next sweep retry it.
+                let backoff = self.moe_restore_cooldown.max(Duration::from_secs(5));
+                self.kv_contraction_backoff_until
+                    .set(Some(Instant::now() + backoff));
+                tracing::warn!(
+                    operation = "progressive_kv_contract",
+                    family = E::LABEL,
+                    resource = "kv_cache",
+                    cells = step.new_physical_tokens,
+                    outcome = "physical_contract_deferred",
+                    "progressive KV physical contraction deferred while a container is crossed"
+                );
+                return;
             }
             self.kv_contraction_backoff_until.set(None);
             let target_pool = step.new_physical_tokens.max(self.base_pool_total);
@@ -2525,13 +2550,18 @@ impl<E: PartHost> PooledSessions<E> {
         let warm_cells: usize = self
             .warm_idle
             .iter()
+            .filter(|e| !e.crossed)
             .map(|e| e.lease.cells().saturating_add(e.recurrent_credit_cells()))
             .sum();
         let idle_cells: usize = self
             .idle_slots
             .iter()
             .filter_map(Weak::upgrade)
-            .filter(|slot| slot.inner.borrow().idle)
+            .filter(|slot| {
+                let inner = slot.inner.borrow();
+                // A crossed container's lease describes the part the step runs, which is active.
+                inner.idle && !inner.crossed
+            })
             .map(|slot| {
                 let inner = slot.inner.borrow();
                 inner
@@ -3836,10 +3866,14 @@ impl<E: PartHost> PooledSessions<E> {
 
         for entry in &self.warm_idle {
             total_parts += 1;
-            reclaimable_parts += 1;
             let kv = kv_for_part(E::part_cells(&entry.part));
             backed_kv = backed_kv.saturating_add(kv);
-            warm_idle_kv = warm_idle_kv.saturating_add(kv);
+            // A crossed entry's part is the part that was under the step. No selector offers it,
+            // so it is neither reclaimable nor warm-idle until the repair runs.
+            if !entry.crossed {
+                reclaimable_parts += 1;
+                warm_idle_kv = warm_idle_kv.saturating_add(kv);
+            }
         }
 
         let mut seen_ptrs: Vec<*const SeqSlot<E::Part>> = Vec::new();
@@ -3870,6 +3904,13 @@ impl<E: PartHost> PooledSessions<E> {
                 total_parts += 1;
                 let kv = kv_for_part(part_cells);
                 backed_kv = backed_kv.saturating_add(kv);
+                if inner.crossed {
+                    // A crossed slot holds the part that was under the step, and its lease
+                    // describes the part the step runs, which the step's owner already accounts
+                    // for. The held part is neither reclaimable nor active until the repair
+                    // runs, and the lease books no pending credits here.
+                    continue;
+                }
                 if !is_res && inner.idle {
                     reclaimable_parts += 1;
                     warm_idle_kv = warm_idle_kv.saturating_add(kv);
@@ -4511,8 +4552,8 @@ impl<E: PartHost> PooledSessions<E> {
         };
         slot.inner.borrow_mut().part = Some(part);
         if back.is_err() {
-            // The crossed slot holds its part again, so the snapshot counts the part and the
-            // lease that describes it.
+            // The crossed slot holds the part that was under the step, so the snapshot counts
+            // that part instead of booking the whole lease as pending credits.
             self.sync_allocated_cells();
         }
         if let Some(Err(fence_err)) = fence {
@@ -7017,13 +7058,16 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     }
 
     fn abort_async_h2d_restore(&mut self, st: &mut PooledSession<E::Part>) {
-        // A crossed slot holds the part that was under the step, which carries no restore of
-        // this session. The repair puts the slot's own part back. While it is refused, no part
-        // is touched.
-        let repaired = self.repair_crossed().is_ok();
+        if self.repair_crossed().is_err() {
+            // A crossed slot holds the part that was under the step, which carries no restore of
+            // this session. The repair puts the slot's own part back. Its prefix and its credit
+            // describe that part, whose restore is still in flight, so they stay until the
+            // repair runs.
+            return;
+        }
         let credit_id = {
             let mut inner = st.slot.inner.borrow_mut();
-            if repaired && let Some(part) = inner.part.as_mut() {
+            if let Some(part) = inner.part.as_mut() {
                 PartHost::abort_part_h2d_restore(&mut self.step, part, &mut st.core);
             }
             inner.valid_prefix = Arc::from([]);
@@ -10956,6 +11000,7 @@ mod tests {
                 .grow_part(part, 4096)
                 .expect("the crossed part grows");
         }
+        let running_before = engine.step.running.cells;
         engine
             .contract_linear_parts(1)
             .expect("the contraction runs");
@@ -10968,9 +11013,50 @@ mod tests {
         );
         drop(inner);
         assert_eq!(
+            engine.step.running.cells, running_before,
+            "the part under the step kept its cells"
+        );
+        assert_eq!(
             engine.step.swap_checked_calls, back_index,
             "the contraction attempted no swap"
         );
+    }
+
+    /// A slot that fell idle is in both registries, `live_slots` and `idle_slots`. One crossed
+    /// slot seen twice is one crossing, so the repair swaps once and clears the mark.
+    #[test]
+    fn a_crossed_slot_registered_in_both_lists_is_one_crossing_and_is_repaired() {
+        let (mut engine, s2) = pressure_anchor_slot_engine();
+        let calls_before = engine.step.swap_checked_calls;
+        let back_index = calls_before + anchor_swaps_of_a_clean_run();
+        engine.step.refuse_swap_on = Some(back_index);
+        engine
+            .save_slot_pressure_anchor(&s2.slot)
+            .expect_err("the refused swap-back surfaces");
+        assert!(s2.slot.inner.borrow().crossed, "the slot is crossed");
+        engine.track_idle_slot(&s2.slot);
+        let in_live = engine
+            .live_slots
+            .iter()
+            .filter_map(|weak| weak.upgrade())
+            .any(|slot| Rc::ptr_eq(&slot, &s2.slot));
+        let in_idle = engine
+            .idle_slots
+            .iter()
+            .filter_map(|weak| weak.upgrade())
+            .any(|slot| Rc::ptr_eq(&slot, &s2.slot));
+        assert!(in_live && in_idle, "the slot is in both registries");
+        let calls = engine.step.swap_checked_calls;
+        engine
+            .repair_crossed()
+            .expect("one crossing, registered twice, is repaired");
+        assert_eq!(
+            engine.step.swap_checked_calls,
+            calls + 1,
+            "the repair is one swap"
+        );
+        assert!(!s2.slot.inner.borrow().crossed, "the mark is cleared");
+        assert!(!engine.crossed_any, "the crossing is cleared");
     }
 
     /// `make_room` grows a session's part and resizes its lease. A crossed slot holds the part
@@ -11051,17 +11137,20 @@ mod tests {
     /// `repair_crossed` reports a state that no refused swap can produce, and swaps nothing.
     fn assert_crossed_invariant_reported(engine: &mut Engine, what: &str) {
         let calls = engine.step.swap_checked_calls;
-        let err = engine.repair_crossed().expect_err(what);
-        assert!(
-            matches!(err, EngError::Backend { .. }),
-            "{}",
-            err.describe()
-        );
-        assert_eq!(
-            engine.step.swap_checked_calls, calls,
-            "nothing was swapped: {what}"
-        );
-        assert!(engine.crossed_any, "the crossing stays recorded: {what}");
+        // The report repeats: every later call reports the same state and swaps nothing.
+        for _ in 0..2 {
+            let err = engine.repair_crossed().expect_err(what);
+            assert!(
+                matches!(err, EngError::Backend { .. }),
+                "{}",
+                err.describe()
+            );
+            assert_eq!(
+                engine.step.swap_checked_calls, calls,
+                "nothing was swapped: {what}"
+            );
+            assert!(engine.crossed_any, "the crossing stays recorded: {what}");
+        }
     }
 
     /// No refused swap can produce two crossed containers, or a crossed slot without a part. The
