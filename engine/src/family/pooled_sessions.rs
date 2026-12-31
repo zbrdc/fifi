@@ -9958,6 +9958,148 @@ mod tests {
         assert!(coord.outstanding_credits() <= s2.slot.inner.borrow().lease.cells());
     }
 
+    /// Runs `run` under a subscriber that keeps every `progressive_kv_*` event as its operation,
+    /// outcome and stage (#252).
+    fn capture_progressive_kv_events(run: impl FnOnce()) -> Vec<(String, String, String)> {
+        use std::sync::Mutex;
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        #[derive(Default)]
+        struct StageLayer {
+            events: Arc<Mutex<Vec<(String, String, String)>>>,
+        }
+
+        struct StageVisitor {
+            op: String,
+            outcome: String,
+            stage: String,
+        }
+
+        impl StageVisitor {
+            fn record(&mut self, name: &str, value: &str) {
+                match name {
+                    "operation" => self.op = value.to_string(),
+                    "outcome" => self.outcome = value.to_string(),
+                    "stage" => self.stage = value.to_string(),
+                    _ => {}
+                }
+            }
+        }
+
+        impl Visit for StageVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                let text = format!("{value:?}").trim_matches('"').to_string();
+                self.record(field.name(), &text);
+            }
+
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.record(field.name(), value);
+            }
+        }
+
+        impl<S: tracing::Subscriber> Layer<S> for StageLayer {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+                let mut v = StageVisitor {
+                    op: String::new(),
+                    outcome: String::new(),
+                    stage: String::new(),
+                };
+                event.record(&mut v);
+                if v.op.starts_with("progressive_kv_") {
+                    self.events.lock().unwrap().push((v.op, v.outcome, v.stage));
+                }
+            }
+        }
+
+        let layer = StageLayer::default();
+        let captured = Arc::clone(&layer.events);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        // A second live `Dispatch` keeps `has_just_one` false, so a parallel test thread cannot
+        // cache `Interest::never()` for a callsite while this subscriber is active.
+        let _keep_multi_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::callsite::rebuild_interest_cache();
+            run();
+        });
+        let events = captured.lock().unwrap();
+        events.clone()
+    }
+
+    /// The stages of #252: a growth step the expert budget refuses names its stage, the reclaim
+    /// loop names the reclaim that follows, and the turn's ask is granted after them.
+    #[test]
+    fn the_refused_growth_step_the_reclaim_and_the_fallback_ask_are_traced() {
+        let events = capture_progressive_kv_events(|| {
+            let tel = Arc::new(SessionParkTelemetry::default());
+            tel.set_policy(crate::family::session_park::SessionParkPolicy {
+                mode: Some(SessionParkMode::Auto),
+                low_watermark_pct: 70,
+                high_watermark_pct: 85,
+                idle_timeout_ms: 20,
+            });
+            let mut step = fake_with_progressive_kv(262_144, false);
+            step.parking_armed = true;
+            step.anchoring_armed = true;
+            step.telemetry = Some(Arc::clone(&tel));
+            step.fail_expert_enforce_at = Some(1);
+            let (mut engine, mut s1) =
+                PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+            let cancel = AtomicBool::new(false);
+
+            let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+            engine
+                .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+                .expect("first turn");
+            engine.prefill(&mut s1, &prompt).expect("prefill");
+            let mut g1 = generation(2);
+            engine.decode(&mut s1, &mut g1).expect("decode");
+            let first_turn_history = engine.history(&s1).to_vec();
+            engine
+                .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+                .expect("park warm");
+
+            // The growth step of the second turn cannot be enforced; the warm session gives its
+            // KV back and the turn runs on its own cells.
+            let mut continuation = first_turn_history;
+            continuation.extend_from_slice(&[3, 4]);
+            let mut s2 = engine.new_session().expect("s2");
+            engine
+                .reset_for_request(&mut s2, continuation.len() + 8, Some(4), true)
+                .expect("second turn sizing");
+            engine
+                .prefill(&mut s2, &continuation)
+                .expect("prefill after the warm session is evicted");
+            assert!(engine.warm_idle.is_empty());
+        });
+
+        // The first turn's growth and asks come first; each stage is read after the one before it,
+        // and the turn's ask is granted after them.
+        let after = |from: usize, op: &str, outcome: &str| {
+            events[from..]
+                .iter()
+                .position(|(o, oc, _)| o == op && oc == outcome)
+                .map(|i| from + i)
+        };
+        let refused = after(0, "progressive_kv_growth_step", "refused")
+            .unwrap_or_else(|| panic!("no refusal in {events:?}"));
+        assert_eq!(events[refused].2, "expert_budget", "{events:?}");
+        let reclaimed = after(refused, "progressive_kv_reclaim_loop", "reclaimed_one")
+            .unwrap_or_else(|| panic!("no reclaim after the refusal in {events:?}"));
+        let applied = after(reclaimed, "progressive_kv_reclaim_loop", "applied")
+            .unwrap_or_else(|| panic!("no applied ask after the reclaim in {events:?}"));
+        let granted = after(applied, "progressive_kv_lease_target_ask", "granted")
+            .unwrap_or_else(|| panic!("no granted ask after the applied ask in {events:?}"));
+        // One ask of the turn's lease target traces the four events and nothing between them:
+        // the growth-step refusal with its stage, the reclaim, the applied ask, the grant.
+        assert!(
+            reclaimed == refused + 1 && applied == reclaimed + 1 && granted == applied + 1,
+            "the refusal, the reclaim, the applied ask and the grant are not consecutive: {events:?}"
+        );
+    }
+
     /// A lease target the coordinator grants but the card cannot fund must not end the turn
     /// while the turn's own cells fit after an idle or warm session gives its KV back.
     #[test]
