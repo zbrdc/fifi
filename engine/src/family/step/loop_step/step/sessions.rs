@@ -623,7 +623,7 @@ impl LoopStep<'_> {
         let bounded_rows = self
             .dormant
             .as_ref()
-            .and_then(StepDormantExecutor::bounded_part_kv_rows);
+            .and_then(|d| d.bounded_part_kv_rows());
         if let Some(rows) = bounded_rows
             && cells < rows
         {
@@ -891,7 +891,7 @@ impl LoopStep<'_> {
         let bounded_rows = self
             .dormant
             .as_ref()
-            .and_then(StepDormantExecutor::bounded_part_kv_rows);
+            .and_then(|d| d.bounded_part_kv_rows());
         let grown = match bounded_rows {
             Some(rows) => {
                 part.state
@@ -929,7 +929,7 @@ impl LoopStep<'_> {
         if self
             .dormant
             .as_ref()
-            .and_then(StepDormantExecutor::bounded_part_kv_rows)
+            .and_then(|d| d.bounded_part_kv_rows())
             .is_some()
         {
             return Ok(0);
