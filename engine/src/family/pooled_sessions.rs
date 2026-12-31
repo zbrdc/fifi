@@ -7619,6 +7619,9 @@ mod tests {
         refuse_swap_on: Option<usize>,
         /// The `swap_part_checked` calls the step has been asked for.
         swap_checked_calls: usize,
+        /// The step's part and the offered part at the last refused swap, as their cells and fed
+        /// positions: a refusal exchanges nothing.
+        refused_swap: Option<[usize; 4]>,
         async_h2d_report: Option<crate::sched::job::PrefixReport>,
         progressive_kv: Option<StepProgressiveKvCoordinator>,
         growth_log: Vec<(usize, u64, usize)>,
@@ -7720,6 +7723,7 @@ mod tests {
                 new_parts: 0,
                 refuse_swap_on: None,
                 swap_checked_calls: 0,
+                refused_swap: None,
                 forward_steer_efforts: Vec::new(),
                 async_h2d_report: None,
                 progressive_kv: None,
@@ -8213,6 +8217,8 @@ mod tests {
         fn swap_part_checked(&mut self, part: &mut FakePart) -> Result<()> {
             self.swap_checked_calls += 1;
             if self.refuse_swap_on == Some(self.swap_checked_calls) {
+                self.refused_swap =
+                    Some([self.running.cells, self.running.fed, part.cells, part.fed]);
                 return Err(EngError::Backend {
                     operation: "fake swap",
                     message: "injected refused swap".into(),
@@ -10624,7 +10630,7 @@ mod tests {
         let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
         let calls_before = engine.step.swap_checked_calls;
         let running_cells = engine.step.running.cells;
-        let running_fed = engine.step.running.fed;
+        let entry_cells = engine.warm_idle[0].part.cells;
         let idle_cells = engine.idle.as_ref().map(|part| part.cells);
         // The entry's own swap runs; the swap-back that follows it is refused.
         engine.step.refuse_swap_on = Some(calls_before + 2);
@@ -10647,12 +10653,22 @@ mod tests {
             "no swap was attempted after the refusal"
         );
         assert_eq!(
-            engine.step.running.cells, running_cells,
-            "the step kept the part it ran"
+            engine.step.running.cells, entry_cells,
+            "the step runs the entry's own part"
         );
         assert_eq!(
-            engine.step.running.fed, running_fed,
-            "the step's part kept its fed positions"
+            engine.warm_idle[0].part.cells, running_cells,
+            "the entry holds the part that was under the step"
+        );
+        assert_eq!(
+            [
+                engine.step.running.cells,
+                engine.step.running.fed,
+                engine.warm_idle[0].part.cells,
+                engine.warm_idle[0].part.fed,
+            ],
+            engine.step.refused_swap.expect("the refusal was recorded"),
+            "the refusal exchanged nothing"
         );
         assert_eq!(
             engine.idle.as_ref().map(|part| part.cells),
