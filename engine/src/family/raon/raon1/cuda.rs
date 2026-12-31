@@ -22,7 +22,7 @@ use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
 };
 use crate::family::step::attend::latent;
-use crate::family::step::card_device::CardDevice;
+use crate::family::step::card_device::{CardDevice, embed_table_keep_free};
 use crate::family::step::dormant_exec::{StepPlanSpec, plan_device_kv_tier_for_store};
 use crate::family::step::expert_store::CompactedExpertStore;
 use crate::family::step::layout::PositionEncoding;
@@ -212,6 +212,15 @@ fn carried_state_bytes(spec: &Raon1Spec, layers: &[Layer], hy: &Hyper) -> Result
     Ok(plan.total() + taps as u64)
 }
 
+/// The fixed demand of a card load beside its weights. It holds the work bytes, the headroom and
+/// the bytes of the device embedding table. `CardDevice::new_for_shape` uploads that table after
+/// the weight load.
+fn step_fixed_demand(work_base: u64, embed_table_bytes: u64) -> u64 {
+    work_base
+        .saturating_add(DEVICE.raon_headroom)
+        .saturating_add(embed_table_bytes)
+}
+
 /// Computes `(passes, layers, mla_of_slot, [kv_per_position, work_base, scratch_bytes])` for
 /// startup and server admission using the shared `LoopStep` scratch and state layout formulas.
 #[allow(clippy::type_complexity)]
@@ -317,7 +326,10 @@ fn load_raon1_parts(
     let fixup = ctx.gemm_q_fixup_bytes()?;
     let (passes, layers, mla_of_slot, [kv_per_position, work_base, scratch_bytes]) =
         plan_demand_summary(spec, &hy, fixup)?;
-    let state_and_margin = work_base + DEVICE.raon_headroom;
+    // The headroom already covers `DEVICE.embedding_table_reserve`, so only the table's own bytes
+    // are added: the fixed demand, the context ceiling and the loader reserve all carry them.
+    let table_bytes = embed_table_keep_free(model.weights(), true).1;
+    let state_and_margin = step_fixed_demand(work_base, table_bytes);
     let recurrence = RecurrenceDescriptor {
         passes,
         core: LOOP_CORE,
@@ -424,7 +436,7 @@ fn load_raon1_parts(
         // the routed experts are the store's, and it plans its own slots.
         let step_reserve = Reserve {
             kv_cache: ceiling as u64 * kv_per_position,
-            work: work_base,
+            work: work_base + table_bytes,
             headroom: DEVICE.raon_headroom,
         };
         let step_floor_bytes = step_reserve
@@ -474,7 +486,7 @@ fn load_raon1_parts(
     } else {
         let reserve = Reserve {
             kv_cache: ceiling as u64 * kv_per_position,
-            work: work_base + routed_bytes,
+            work: work_base + routed_bytes + table_bytes,
             headroom: DEVICE.raon_headroom,
         };
         let loader = BorrowedLoader::new(&ctx)?;
@@ -1445,6 +1457,16 @@ mod tests {
         let tight_free = fixed_q4_km + (6_000 * kv_bytes_per_position(&spec, &visit_layers(1)));
         let scaled = plan_context("raon1", budget(tight_free, None)).unwrap();
         assert_eq!(scaled, 5_888);
+    }
+
+    #[test]
+    fn step_fixed_demand_carries_the_embedding_table() {
+        let work = 1 << 20;
+        let without = super::step_fixed_demand(work, 0);
+        assert_eq!(without, work + crate::family::mem::DEVICE.raon_headroom);
+        let table = 1 << 30;
+        assert_eq!(super::step_fixed_demand(work, table), without + table);
+        assert_eq!(super::step_fixed_demand(u64::MAX, 1), u64::MAX);
     }
 
     #[test]
