@@ -320,6 +320,12 @@ struct SlotInner<P> {
     /// clear it. A bare `reset` does not, so a turn that ends without parking leaves it until
     /// the next turn's start. `Some(None)` asks for the model's default effort.
     turn_forward_steer: Option<Option<crate::tokenizer::ReasoningEffort>>,
+    /// Whether a refused swap-back left this slot crossed. The step then runs the part this
+    /// slot's metadata describes. The slot holds the part that was under the step.
+    /// Every operation that swaps a part, adopts, materializes or evicts puts the crossed
+    /// container's own part back first. While that keeps failing, the operation touches
+    /// nothing further.
+    crossed: bool,
 }
 
 struct WarmIdleEntry<P> {
@@ -336,6 +342,11 @@ struct WarmIdleEntry<P> {
     // a refill without `reset_for_request` or `activate` inherits it.
     /// The last time admission pressure found the host tier unwilling to anchor this entry's KV.
     pressure_refused_at: Option<Instant>,
+    /// Whether a refused swap-back left this entry crossed. The step then runs the entry's
+    /// part. The entry holds the part that was under the step. Every operation that swaps a
+    /// part, adopts, materializes or evicts puts the crossed container's own part back first.
+    /// While that keeps failing, the operation touches nothing further.
+    crossed: bool,
 }
 
 impl<P> SlotInner<P> {
@@ -1177,6 +1188,7 @@ impl<E: PartHost> PooledSessions<E> {
                     valid_prefix: Arc::from([]),
                     pressure_refused_at: None,
                     turn_forward_steer: None,
+                    crossed: false,
                 }),
             });
             eprintln!(
@@ -1291,6 +1303,7 @@ impl<E: PartHost> PooledSessions<E> {
                 valid_prefix: Arc::from([]),
                 pressure_refused_at: None,
                 turn_forward_steer: None,
+                crossed: false,
             }),
         });
         eprintln!(
@@ -1347,9 +1360,49 @@ impl<E: PartHost> PooledSessions<E> {
         Ok((this, seed))
     }
 
+    /// Puts a crossed container's own part back under the step.
+    ///
+    /// A refused swap-back exchanges nothing. The step keeps the temporary part, and the
+    /// container keeps the part that was under the step. The container's id, lease, credit,
+    /// prefix and history still describe the part the step runs.
+    ///
+    /// At most one container is crossed at a time. Every operation that would swap a part, or
+    /// consume a warm entry or a slot's part, calls this first. On success the container holds
+    /// its own part again and the flag clears. On a refusal the error returns unchanged.
+    /// Nothing further is touched.
+    fn repair_crossed(&mut self) -> Result<()> {
+        if let Some(idx) = self.warm_idle.iter().position(|e| e.crossed) {
+            self.step
+                .swap_part_checked(&mut self.warm_idle[idx].part)?;
+            self.warm_idle[idx].crossed = false;
+            return Ok(());
+        }
+        let slots: Vec<Rc<SeqSlot<E::Part>>> = self
+            .live_slots
+            .iter()
+            .chain(&self.idle_slots)
+            .filter_map(Weak::upgrade)
+            .collect();
+        for slot in slots {
+            let mut inner = slot.inner.borrow_mut();
+            if !inner.crossed {
+                continue;
+            }
+            if let Some(part) = inner.part.as_mut() {
+                self.step.swap_part_checked(part)?;
+            }
+            inner.crossed = false;
+            return Ok(());
+        }
+        Ok(())
+    }
+
     /// Makes `slot`'s part the one the step runs. A part that takes the step's place carries the
     /// turn's effort of `slot`.
     fn activate(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<()> {
+        // A crossed container gets its own part back before anything else happens. While that
+        // is refused this returns the refusal and swaps nothing.
+        self.repair_crossed()?;
         // A latched executor refuses the swap, and the swap cannot say so. Asked first, before
         // the slot is marked as running and before the part leaves it, so a slot that is already
         // resident is refused as well and keeps everything it holds. That is fail-closed on
@@ -1882,6 +1935,9 @@ impl<E: PartHost> PooledSessions<E> {
         }
         let mut reclaimed = 0u64;
         for entry in &mut self.warm_idle {
+            if entry.crossed {
+                continue;
+            }
             let target = target_tokens.max(E::part_fed(&entry.part).max(1));
             if E::part_cells(&entry.part) > target {
                 reclaimed =
@@ -2338,6 +2394,9 @@ impl<E: PartHost> PooledSessions<E> {
             live_parts.push(idle);
         }
         for entry in &mut self.warm_idle {
+            if entry.crossed {
+                continue;
+            }
             live_parts.push(&mut entry.part);
         }
         for guard in &mut slot_guards {
@@ -2462,7 +2521,7 @@ impl<E: PartHost> PooledSessions<E> {
                 return false;
             };
             let inner = slot.inner.borrow();
-            if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
+            if inner.idle && !inner.crossed && (inner.part.is_some() || inner.lease.cells() > 0) {
                 live_idle.push(Rc::clone(&slot));
             }
             true
@@ -2610,6 +2669,7 @@ impl<E: PartHost> PooledSessions<E> {
     /// save staged for the leaving part finishes first, just as during a session taking the step.
     /// The staged copy names the part's lineage, which must still be in the step to finish.
     fn deactivate(&mut self) -> Result<()> {
+        self.repair_crossed()?;
         if self.resident.is_none() {
             return Ok(());
         }
@@ -2622,6 +2682,7 @@ impl<E: PartHost> PooledSessions<E> {
     /// A latched executor refuses the swap. Asked before anything is taken, so the resident
     /// session and the idle part stay where they are and the caller sees the fault.
     fn force_deactivate(&mut self) -> Result<()> {
+        self.repair_crossed()?;
         self.step.check_dormant_latch()?;
         let Some(left) = self.resident.take() else {
             return Ok(());
@@ -2695,6 +2756,7 @@ impl<E: PartHost> PooledSessions<E> {
         held_lease: usize,
         needs_recurrent_credit: bool,
     ) -> Result<usize> {
+        self.repair_crossed()?;
         while self.pool.free().saturating_add(held_lease) < cells
             && self.reclaim_one_idle_or_warm_for_pressure()?
         {}
@@ -3873,6 +3935,7 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn materialize_warm_entry_in_place(&mut self, warm_idx: usize) -> Result<()> {
+        self.repair_crossed()?;
         if warm_idx >= self.warm_idle.len() {
             return Ok(());
         }
@@ -3902,8 +3965,11 @@ impl<E: PartHost> PooledSessions<E> {
                 // `self.idle`, which is `Some` only while a session's part runs in the step.
                 // The refusal came from a failed settle, so queued device work is the expected
                 // case: the fence the evicting path takes runs first, and a failed fence keeps
-                // the entry exactly as it is and reports its own fault. The crossed entry is
-                // repaired by the next successful swap, which puts the step's part back in it.
+                // the entry exactly as it is and reports its own fault. The entry is marked
+                // crossed and keeps the part that was under the step. The next operation that
+                // would swap a part calls `repair_crossed` first and returns the refusal
+                // while that fails.
+                self.warm_idle[warm_idx].crossed = true;
                 let fence = self.step.sync_for_reclaim();
                 self.sync_allocated_cells();
                 fence.and(res).and(Err(err))
@@ -3915,7 +3981,7 @@ impl<E: PartHost> PooledSessions<E> {
         if let Some(widx) = self
             .warm_idle
             .iter()
-            .position(|e| e.part_id == owner_part_id)
+            .position(|e| !e.crossed && e.part_id == owner_part_id)
         {
             return self.materialize_warm_entry_in_place(widx);
         }
@@ -4027,6 +4093,7 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn evict_one_warm_idle(&mut self, idx: usize, reason: ParkReason) -> Result<bool> {
+        self.repair_crossed()?;
         if idx >= self.warm_idle.len() {
             return Ok(false);
         }
@@ -4088,9 +4155,11 @@ impl<E: PartHost> PooledSessions<E> {
             // cells, and the entry's part cannot become `self.idle`, which is `Some` only while
             // a session's part runs in the step. The refusal came from a failed settle, so
             // queued device work is the expected case: the fence the success path takes runs
-            // first, and a failed fence keeps the entry and reports its own fault. The crossed
-            // entry is repaired by the next successful swap, which puts the step's part back in
-            // it.
+            // first, and a failed fence keeps the entry and reports its own fault. The entry is
+            // marked crossed and goes back with the part that was under the step. The next
+            // operation that would swap a part calls `repair_crossed` first and returns the
+            // refusal while that fails.
+            entry.crossed = true;
             let fence = self.step.sync_for_reclaim();
             let insert_at = idx.min(self.warm_idle.len());
             self.warm_idle.insert(insert_at, entry);
@@ -4162,6 +4231,7 @@ impl<E: PartHost> PooledSessions<E> {
         slot: &Rc<SeqSlot<E::Part>>,
         reason: ParkReason,
     ) -> Result<bool> {
+        self.repair_crossed()?;
         if self.single || !PartHost::session_parking_armed(&self.step) {
             return Ok(false);
         }
@@ -4217,6 +4287,7 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn reclaim_unparked_idle_slot(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<bool> {
+        self.repair_crossed()?;
         if self.single {
             return Ok(false);
         }
@@ -4277,7 +4348,7 @@ impl<E: PartHost> PooledSessions<E> {
                 return false;
             };
             let inner = slot.inner.borrow();
-            if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
+            if inner.idle && !inner.crossed && (inner.part.is_some() || inner.lease.cells() > 0) {
                 candidates.push(Rc::clone(&slot));
             }
             true
@@ -4301,8 +4372,9 @@ impl<E: PartHost> PooledSessions<E> {
             // The oldest warm entry first, then the next. An entry the pressure rule refuses
             // without a fault stays in place and returns `false`, so the next index is a
             // different entry. A refused swap, a refused swap-back and a failed fence each keep
-            // the entry and return the fault, which stops the loop. With the switch off the
-            // first entry is evicted, as before.
+            // the entry and return the fault, which stops the loop, and so does the pressure
+            // rule's `Backend` fault arm, which keeps the entry and reports the device fault.
+            // With the switch off the first entry is evicted, as before.
             let mut idx = 0;
             while idx < self.warm_idle.len() {
                 if self.evict_warm_entry_for_pressure(idx)? {
@@ -4322,6 +4394,7 @@ impl<E: PartHost> PooledSessions<E> {
     fn save_slot_pressure_anchor(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<bool> {
         // TODO(park-anchor-rollback): a per-anchor drop API, if a reclaim can fail after a
         // saved anchor.
+        self.repair_crossed()?;
         self.deactivate()?;
         let (key, part) = {
             let mut inner = slot.inner.borrow_mut();
@@ -4356,7 +4429,22 @@ impl<E: PartHost> PooledSessions<E> {
         );
         let _ = self.park_telemetry.take_save_hint();
         let back = self.step.swap_part_checked(&mut part);
+        // A refused swap-back exchanges nothing: the step keeps the slot's part and the slot
+        // keeps the part that was under the step, while its metadata still describes the part
+        // the step runs. The slot is marked crossed and keeps that part. Every operation that
+        // would swap a part or take this slot's part calls `repair_crossed` first. The fence
+        // the reclaiming path takes runs here as well, and a failed fence is the fault the
+        // caller sees.
+        let fence = if back.is_err() {
+            slot.inner.borrow_mut().crossed = true;
+            Some(self.step.sync_for_reclaim())
+        } else {
+            None
+        };
         slot.inner.borrow_mut().part = Some(part);
+        if let Some(Err(fence_err)) = fence {
+            return Err(fence_err);
+        }
         match (res, back) {
             (Err(err), _) => Err(err),
             (Ok(_), Err(err)) => Err(err),
@@ -4590,7 +4678,7 @@ impl<E: PartHost> PooledSessions<E> {
                 return false;
             };
             let inner = slot.inner.borrow();
-            if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
+            if inner.idle && !inner.crossed && (inner.part.is_some() || inner.lease.cells() > 0) {
                 live_idle.push(Rc::clone(&slot));
             }
             true
@@ -5098,6 +5186,7 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn stash_slot_warm_idle(&mut self, st: &mut PooledSession<E::Part>) -> Result<bool> {
+        self.repair_crossed()?;
         self.deactivate_if_resident(st)?;
         let old_cid = st.slot.inner.borrow().credit_id;
         let _ = self.finish_progressive_turn(old_cid, st.core.history().len());
@@ -5147,6 +5236,7 @@ impl<E: PartHost> PooledSessions<E> {
             tenant_scope: self.current_tenant_scope,
             idle_since: Instant::now(),
             pressure_refused_at: None,
+            crossed: false,
         });
         self.sync_allocated_cells();
         Ok(true)
@@ -5158,6 +5248,7 @@ impl<E: PartHost> PooledSessions<E> {
         entry: WarmIdleEntry<E::Part>,
         pending_target: Option<usize>,
     ) -> Result<()> {
+        self.repair_crossed()?;
         self.materialize_slot_if_needed(&st.slot, 0)?;
         self.deactivate_if_resident(st)?;
         if st.slot.inner.borrow().part.is_some() {
@@ -5253,7 +5344,7 @@ impl<E: PartHost> PooledSessions<E> {
             .iter()
             .enumerate()
             .filter_map(|(i, e)| {
-                if e.tenant_scope != self.current_tenant_scope {
+                if e.crossed || e.tenant_scope != self.current_tenant_scope {
                     return None;
                 }
                 let h = e.exact_history.as_deref()?;
@@ -5270,13 +5361,15 @@ impl<E: PartHost> PooledSessions<E> {
         self.warm_idle
             .iter()
             .position(|e| {
-                e.tenant_scope == self.current_tenant_scope
+                !e.crossed
+                    && e.tenant_scope == self.current_tenant_scope
                     && Some(e.part_id) == anchor.vram_owner_slot
             })
             .or_else(|| {
                 (blk_prefix_len > 0).then(|| {
                     self.warm_idle.iter().position(|e| {
-                        e.tenant_scope == self.current_tenant_scope
+                        !e.crossed
+                            && e.tenant_scope == self.current_tenant_scope
                             && E::part_fed(&e.part) >= blk_prefix_len
                             && e.valid_prefix.len() >= blk_prefix_len
                             && e.valid_prefix[..blk_prefix_len] == anchor.key[..blk_prefix_len]
@@ -5305,6 +5398,7 @@ impl<E: PartHost> PooledSessions<E> {
         adopt_target: Option<usize>,
         limit_ceiling: usize,
     ) -> Result<usize> {
+        self.repair_crossed()?;
         let entry = self.warm_idle.remove(exact_idx);
         let hist = entry.exact_history.clone().expect("checked");
         let target = Self::adopt_warm_target(adopt_target, exact_len, limit_ceiling);
@@ -5327,6 +5421,7 @@ impl<E: PartHost> PooledSessions<E> {
         adopt_target: Option<usize>,
         query: &RestoreQuery<'_>,
     ) -> Result<usize> {
+        self.repair_crossed()?;
         let entry = self.warm_idle.remove(widx);
         let entry_part_id = entry.part_id;
         let entry_valid_prefix = Arc::clone(&entry.valid_prefix);
@@ -5620,6 +5715,7 @@ impl<E: PartHost> PooledSessions<E> {
                     valid_prefix: Arc::from([]),
                     pressure_refused_at: None,
                     turn_forward_steer: None,
+                    crossed: false,
                 }),
             });
             self.track_live_slot(&slot);
@@ -5707,6 +5803,7 @@ impl<E: PartHost> PooledSessions<E> {
                     valid_prefix: Arc::from([]),
                     pressure_refused_at: None,
                     turn_forward_steer: None,
+                    crossed: false,
                 }),
             }),
         };
@@ -5729,7 +5826,9 @@ impl<E: PartHost> PooledSessions<E> {
             && self
                 .warm_idle
                 .iter()
-                .any(|e| now.saturating_duration_since(e.idle_since) >= self.idle_timeout)
+                .any(|e| {
+                    !e.crossed && now.saturating_duration_since(e.idle_since) >= self.idle_timeout
+                })
     }
 
     fn max_single_session_cells(&self) -> usize {
@@ -6465,6 +6564,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         let warm_wait = if self.effective_park_mode() == SessionParkMode::Auto {
             self.warm_idle
                 .iter()
+                .filter(|e| !e.crossed)
                 .map(|e| {
                     self.idle_timeout
                         .saturating_sub(now.saturating_duration_since(e.idle_since))
@@ -6492,7 +6592,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             if let Some(idx) = self
                 .warm_idle
                 .iter()
-                .position(|e| now.saturating_duration_since(e.idle_since) >= self.idle_timeout)
+                .position(|e| {
+                    !e.crossed && now.saturating_duration_since(e.idle_since) >= self.idle_timeout
+                })
             {
                 let _ = self.evict_one_warm_idle(idx, ParkReason::IdleTurnEnd);
             }
@@ -6934,7 +7036,9 @@ impl<E: PartHost> Drop for PooledSessions<E> {
         let _ = self.force_deactivate();
         let _ = self.step.sync_for_reclaim();
         self.invalidate_all_graphs();
-        self.warm_idle.clear();
+        // A crossed entry is not cleared here: it leaves with the executor's own drop, after
+        // the step synchronizes.
+        self.warm_idle.retain(|e| e.crossed);
     }
 }
 
