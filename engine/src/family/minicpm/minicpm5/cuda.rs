@@ -331,6 +331,19 @@ fn minicpm5_kv_plan(
     Ok((bytes, plan))
 }
 
+/// The MiniCPM5 plan spec with the KV precision resolution attached, and the q8 default its step
+/// spec builder takes. The step planner and the startup measurement both read the plan from here,
+/// so a `FIFI_STEP_KV_FORMAT` override cannot make their probe footprints differ.
+fn minicpm5_resolved_plan(
+    ctx: &CudaContext,
+    spec: MiniCPM5Spec,
+    context_tokens: usize,
+) -> Result<(bool, StepPlanSpec), EngError> {
+    let (q8_default_on, resolution) = minicpm5_q8_policy(ctx, spec, context_tokens)?;
+    let init = minicpm5_step_spec(spec, false, q8_default_on)?;
+    Ok((q8_default_on, init.plan_spec.with_precision_resolution(&resolution)))
+}
+
 #[cfg(test)]
 pub(crate) fn minicpm5_kv_bytes_per_cell_for(
     ctx: &CudaContext,
@@ -353,11 +366,10 @@ fn open_minicpm5_planned_with_experts<'a>(
     expert_store: &mut Option<CompactedExpertStore>,
     prefill_rows: usize,
 ) -> Result<LoopStep<'a>, EngError> {
-    let (q8_default_on, resolution) = minicpm5_q8_policy(&ctx, spec, requested.unwrap_or(trained))?;
-    let init = minicpm5_step_spec(spec, false, q8_default_on)?;
     // TODO(minicpm-resolved-pair-attach): the indexer rule for a resolved pair is Qwen-scoped.
     // MiniCPM5 plans carry no indexer, so the rule has no effect here.
-    let plan_spec = init.plan_spec.with_precision_resolution(&resolution);
+    let (q8_default_on, plan_spec) =
+        minicpm5_resolved_plan(&ctx, spec, requested.unwrap_or(trained))?;
     LoopStep::open_spec_planned(
         ctx,
         weights,
@@ -524,8 +536,9 @@ fn load_minicpm5_step(
                     // floor. Measure it with the planner's own probe builder.
                     let trained = spec.context as usize;
                     let max_ceiling = requested.map_or(trained, |req| req.min(trained));
-                    let (q8_default_on, _) = minicpm5_q8_policy(&ctx, spec, full_target_kv)?;
-                    let q8 = plan_spec.q8_kv()?;
+                    let (q8_default_on, resolved) =
+                        minicpm5_resolved_plan(&ctx, spec, full_target_kv)?;
+                    let q8 = resolved.q8_kv()?;
                     LoopStep::planning_probe_device_footprint(&ctx, || {
                         let (probe, _) = LoopStep::open_planning_probe(
                             Rc::clone(&ctx),

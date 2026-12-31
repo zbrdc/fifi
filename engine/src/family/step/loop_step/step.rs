@@ -1598,6 +1598,11 @@ impl<'a> LoopStep<'a> {
     }
 
     /// Device bytes the planning probe holds while alive, measured by opening and dropping it.
+    ///
+    /// Free VRAM that grows while the probe is open means something else changed on the device.
+    /// The footprint then cannot be measured, and this function returns an error.
+    /// A caller that budgets on the result would otherwise accept a plan that leaves too little free.
+    /// The failure would surface later as a planner refusal that does not name this measurement.
     pub(crate) fn planning_probe_device_footprint(
         ctx: &CudaContext,
         open: impl FnOnce() -> Result<Self, EngError>,
@@ -1606,7 +1611,12 @@ impl<'a> LoopStep<'a> {
         let probe = open()?;
         let during = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
         drop(probe);
-        Ok(before.saturating_sub(during))
+        if during > before {
+            return Err(EngError::MemoryPlan(format!(
+                "step: the planning probe's device footprint could not be measured: free VRAM grew from {before} B to {during} B while the probe was open"
+            )));
+        }
+        Ok(before - during)
     }
 
     #[allow(clippy::too_many_arguments)]
