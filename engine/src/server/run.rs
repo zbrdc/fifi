@@ -2760,6 +2760,7 @@ mod tests {
         Config {
             listen: "127.0.0.1:0".to_string(),
             api_key_env: "UNUSED".to_string(),
+            allow_lan: false,
             tenant_keys_env: Default::default(),
             tenant_namespaces: Default::default(),
             prefix_reuse,

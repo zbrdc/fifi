@@ -72,16 +72,19 @@ pub(crate) fn known_gguf_architectures() -> String {
 /// The port of another service on the same Mac. The server never binds it.
 const REFUSED_PORT: u16 = 8788;
 
-/// The one listen rule: a parseable loopback address on a port this host does not owe to another
-/// service. The configuration path and the early `serve --model` argument check both call it, so
-/// a `--listen` value is refused for the same reason a configuration file's `listen` is.
-pub(crate) fn listen_address_of(text: &str) -> Result<SocketAddr, StartupError> {
+/// The one listen rule: a parseable address on a port this host does not owe to another service.
+/// A loopback address always passes. A non-loopback address passes only with the `allow_lan`
+/// opt-in. A start that opts in still needs `api_key_env` to name a set variable. No key is ever
+/// generated for it. The configuration path and the early `serve --model` argument check both
+/// call it. A `--listen` value is refused for the same reason a configuration file's `listen` is.
+/// The simplified start passes `false` and stays loopback-only.
+pub(crate) fn listen_address_of(text: &str, allow_lan: bool) -> Result<SocketAddr, StartupError> {
     let address: SocketAddr = text
         .parse()
         .map_err(|error| StartupError(format!("listen {text} is not an address: {error}")))?;
-    if !address.ip().is_loopback() {
+    if !address.ip().is_loopback() && !allow_lan {
         return Err(StartupError(format!(
-            "listen {text} must be a loopback address (127.0.0.1 or ::1)"
+            "listen {text} must be a loopback address (127.0.0.1 or ::1) unless allow_lan is true"
         )));
     }
     if address.port() == REFUSED_PORT {
@@ -96,6 +99,11 @@ pub(crate) fn listen_address_of(text: &str) -> Result<SocketAddr, StartupError> 
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub(crate) listen: String,
+    /// An explicit opt-in for a non-loopback `listen`. Absent or false keeps the loopback-only
+    /// rule. A non-loopback start still requires `api_key_env` to name a set, non-empty variable,
+    /// every route keeps its bearer check, and the web-session routes stay loopback-only.
+    #[serde(default)]
+    pub(crate) allow_lan: bool,
     pub(crate) api_key_env: String,
     /// Optional per-tenant API key environment variables (`tenant_id -> ENV_VAR`). For an omitted
     /// field, the server operates with the single primary `api_key_env` key under the default
@@ -562,7 +570,7 @@ impl Config {
     }
 
     pub(crate) fn listen_address(&self) -> Result<SocketAddr, StartupError> {
-        listen_address_of(&self.listen)
+        listen_address_of(&self.listen, self.allow_lan)
     }
 
     /// The error never shows the value.
@@ -818,7 +826,9 @@ pub(crate) fn config_path(args: &[String]) -> Result<PathBuf, StartupError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, StartupError, config_path, resolve_co_resident_admission_allowed};
+    use super::{
+        Config, StartupError, config_path, listen_address_of, resolve_co_resident_admission_allowed,
+    };
     use crate::family::serve_config::FakeOptions;
 
     /// A wrong invocation names what was wrong and points at `--help`.
@@ -1155,6 +1165,55 @@ mod tests {
             let error = message(load(&text));
             assert!(
                 error.contains(&format!("listen {address}")) && error.contains("loopback"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_loopback_listen_is_accepted_with_the_allow_lan_opt_in() {
+        for address in [
+            "0.0.0.0:8100",
+            "192.0.2.5:8100",
+            "[::]:8100",
+            "[2001:db8::1]:8100",
+        ] {
+            let text = VALID
+                .replace("127.0.0.1:8100", address)
+                .replace(r#""listen""#, r#""allow_lan": true, "listen""#);
+            let config = load(&text).expect(address);
+            assert!(config.allow_lan, "{address}: the opt-in is read");
+            assert_eq!(config.listen_address().expect("address").port(), 8100);
+        }
+    }
+
+    #[test]
+    fn allow_lan_is_absent_by_default_and_must_be_a_boolean() {
+        assert!(!load(VALID).expect("valid").allow_lan, "absent means false");
+        let text = VALID.replace(r#""listen""#, r#""allow_lan": "yes", "listen""#);
+        assert!(
+            message(load(&text)).contains("expected a boolean"),
+            "a string is a startup error: {}",
+            message(load(&text))
+        );
+    }
+
+    #[test]
+    fn the_listen_rule_refuses_a_non_loopback_address_without_the_opt_in() {
+        assert!(listen_address_of("0.0.0.0:8100", false).is_err());
+        assert!(listen_address_of("0.0.0.0:8100", true).is_ok());
+        assert!(listen_address_of("127.0.0.1:8100", false).is_ok());
+    }
+
+    #[test]
+    fn port_8788_is_refused_even_with_the_allow_lan_opt_in() {
+        for address in ["127.0.0.1:8788", "0.0.0.0:8788", "[::]:8788"] {
+            let text = VALID
+                .replace("127.0.0.1:8100", address)
+                .replace(r#""listen""#, r#""allow_lan": true, "listen""#);
+            let error = message(load(&text));
+            assert!(
+                error.contains(&format!("listen {address}")) && error.contains("8788"),
                 "{error}"
             );
         }

@@ -261,7 +261,8 @@ fn validate_flag_values(args: &ModelServeArgs) -> Result<(), StartupError> {
         )));
     }
     if let Some(listen) = args.listen.as_deref() {
-        super::config::listen_address_of(listen)?;
+        // A simplified start never opts in to a non-loopback listen.
+        super::config::listen_address_of(listen, false)?;
     }
     if let Some(context) = args.context_limit
         && context == 0
@@ -852,6 +853,8 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
             .clone()
             .unwrap_or_else(|| DEFAULT_LISTEN.to_string()),
         api_key_env: super::DEFAULT_API_KEY_ENV.to_string(),
+        // A simplified start stays loopback-only.
+        allow_lan: false,
         tenant_keys_env: Default::default(),
         tenant_namespaces: Default::default(),
         // Unset, so the family default decides (`serve_config::default_prefix_reuse`): the qualified

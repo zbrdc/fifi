@@ -10,7 +10,8 @@ Example files live in [`engine/config`](../../engine/config/README.md).
 
 | Key | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `listen` | yes | | Loopback address and port, for example `127.0.0.1:18791` (`127.0.0.1` or `::1` only). Startup refuses port `8788`. |
+| `listen` | yes | | Address and port, for example `127.0.0.1:18791`. Loopback (`127.0.0.1` or `::1`) always works. Any other address needs `allow_lan`. Startup refuses port `8788`. |
+| `allow_lan` | no | `false` | Permits a non-loopback `listen`. Every request still needs a bearer key, `api_key_env` must name a set, non-empty variable, and the web-session routes stay loopback-only. `fifisrv serve --model --listen` never accepts a non-loopback address. |
 | `api_key_env` | yes | | Name of the environment variable holding the primary operator API key. Startup fails if unset or empty. |
 | `tenant_keys_env` | no | `{}` | Map of `tenant_id` (`[A-Za-z0-9_-]{1,64}`, `"default"` reserved) to environment variable names holding per-tenant bearer keys. Isolates `/v1/sampler-trace` rings per tenant and restricts `/v1/slo*` to the primary operator key. |
 | `prefix_reuse` | no | unset | Reuses finished conversation prefixes. Unset uses each family's qualified default: on for Qwen3.6 CUDA (unless `tiered` or `Q36_P2P_PREFIX=1`), Flash-Next CUDA, Bolt (`gemma4`) CUDA, Inkling 2 Loop CUDA, Raon-1 CUDA, Muse Glimmer CUDA, Flint GGUF on CUDA and Apple Silicon Metal, and Qwen3.6 on Apple Silicon MLX when host memory fits; off elsewhere. `true` or `false` sets every engine that omits its own `prefix_reuse`; Flint still honors `FIFI_FLINT_PREFIX_REUSE`, and Inkling 2 Mini native Metal still requires its qualified envelope. |
