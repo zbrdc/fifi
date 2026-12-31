@@ -733,7 +733,11 @@ fn loop_step_dsa_open_validation_fails_closed() {
     let e7 = step
         .enable_verify_spec(1)
         .expect_err("verify_spec must fail on DSA");
-    assert!(e7.describe().contains("unsupported on DSA steps"), "{e7:?}");
+    assert!(
+        e7.describe()
+            .contains("unsupported on DSA, static-hyper, or ungated-store steps"),
+        "{e7:?}"
+    );
 
     // 8. Per-slot visit_kv_pairs overriding F32 with F16 must fail closed (Consider #1).
     let mut s8 = build_spec(dsa_dims(CACHE_ROWS), Some(f32_kv), true);
