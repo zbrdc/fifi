@@ -1801,6 +1801,10 @@ impl<E: PartHost> PooledSessions<E> {
         let Some(step) = growth else {
             return Ok(());
         };
+        // Growth resizes the part under the step, which is a crossed container's own part while
+        // a container is crossed. The repair puts that part's container back first, and a
+        // refused repair stops the growth.
+        self.repair_crossed()?;
         // The arbitrator contracts the routed-expert budget when KV grows. Enforce that target
         // on the physical expert owner before resizing any KV backing; failure leaves KV intact.
         // Protect every unrelated outstanding device commitment while planning the migration.
@@ -1951,8 +1955,9 @@ impl<E: PartHost> PooledSessions<E> {
             }
             if self.crossed_any {
                 // A crossed container's part and the part under the step keep their cells until
-                // the repair. The logical contraction stands, the physical one is deferred, and
-                // the backoff makes the next sweep retry it.
+                // the repair. The logical contraction has already been applied, so the pool
+                // shrink and the ceiling update of this step are not retried. The backoff keeps
+                // the next sweep from starting before the repair.
                 let backoff = self.moe_restore_cooldown.max(Duration::from_secs(5));
                 self.kv_contraction_backoff_until
                     .set(Some(Instant::now() + backoff));
@@ -1961,6 +1966,7 @@ impl<E: PartHost> PooledSessions<E> {
                     family = E::LABEL,
                     resource = "kv_cache",
                     cells = step.new_physical_tokens,
+                    bytes = reclaimed_bytes,
                     outcome = "physical_contract_deferred",
                     "progressive KV physical contraction deferred while a container is crossed"
                 );
@@ -3906,9 +3912,15 @@ impl<E: PartHost> PooledSessions<E> {
                 backed_kv = backed_kv.saturating_add(kv);
                 if inner.crossed {
                     // A crossed slot holds the part that was under the step, and its lease
-                    // describes the part the step runs, which the step's owner already accounts
-                    // for. The held part is neither reclaimable nor active until the repair
-                    // runs, and the lease books no pending credits here.
+                    // describes the part the step runs. The held part is neither reclaimable
+                    // nor active until the repair runs. The lease's unbacked cells are booked
+                    // against the part under the step, so no committed cell goes unreported.
+                    let pending_target = inner
+                        .pending_target_cells
+                        .unwrap_or(inner.lease.cells())
+                        .max(inner.lease.cells());
+                    pending_credits = pending_credits
+                        .saturating_add(pending_target.saturating_sub(self.step.context_cells()));
                     continue;
                 }
                 if !is_res && inner.idle {
@@ -11034,6 +11046,7 @@ mod tests {
             .save_slot_pressure_anchor(&s2.slot)
             .expect_err("the refused swap-back surfaces");
         assert!(s2.slot.inner.borrow().crossed, "the slot is crossed");
+        s2.slot.inner.borrow_mut().idle = true;
         engine.track_idle_slot(&s2.slot);
         let in_live = engine
             .live_slots
@@ -11057,6 +11070,60 @@ mod tests {
         );
         assert!(!s2.slot.inner.borrow().crossed, "the mark is cleared");
         assert!(!engine.crossed_any, "the crossing is cleared");
+    }
+
+    /// Growth resizes the part under the step. While a container is crossed that part is the
+    /// crossed slot's own part, so the repair runs first and a refused repair stops the growth.
+    #[test]
+    fn progressive_growth_repairs_a_crossed_slot_before_it_resizes_the_step() {
+        let (mut engine, s2) = pressure_anchor_slot_engine();
+        let calls_before = engine.step.swap_checked_calls;
+        let back_index = calls_before + anchor_swaps_of_a_clean_run();
+        engine.step.refuse_swap_on = Some(back_index);
+        engine
+            .save_slot_pressure_anchor(&s2.slot)
+            .expect_err("the refused swap-back surfaces");
+        assert!(s2.slot.inner.borrow().crossed, "the slot is crossed");
+        let ceiling_before = engine.ceiling;
+        let pool_before = engine.pool.total();
+        let growth = move || KvGrowthStep {
+            old_physical_tokens: ceiling_before,
+            new_physical_tokens: ceiling_before.saturating_add(1),
+            new_kv_bytes: 0,
+            added_kv_bytes: 0,
+            new_expert_budget_bytes: u64::MAX,
+            saved_vs_fixed_bytes: 0,
+            cache_slots_reclaimed: 0,
+            whole_layers_demoted: 0,
+        };
+        // The repair is refused too: the growth never starts.
+        engine.step.refuse_swap_on = Some(back_index + 1);
+        let err = engine
+            .apply_progressive_growth_step(Some(growth()))
+            .expect_err("the refused repair stops the growth");
+        assert!(
+            matches!(err, EngError::Backend { .. }),
+            "{}",
+            err.describe()
+        );
+        assert_eq!(
+            engine.step.swap_checked_calls,
+            back_index + 1,
+            "the repair was the only swap attempted"
+        );
+        assert!(s2.slot.inner.borrow().crossed, "the slot stays crossed");
+        assert_eq!(engine.ceiling, ceiling_before, "the ceiling did not move");
+        assert_eq!(engine.pool.total(), pool_before, "the pool did not grow");
+        // The step stops refusing: the repair runs first, and the growth follows it.
+        engine.step.refuse_swap_on = None;
+        let calls = engine.step.swap_checked_calls;
+        let _ = engine.apply_progressive_growth_step(Some(growth()));
+        assert_eq!(
+            engine.step.swap_checked_calls,
+            calls + 1,
+            "the repair is the only swap"
+        );
+        assert!(!s2.slot.inner.borrow().crossed, "the mark is cleared");
     }
 
     /// `make_room` grows a session's part and resizes its lease. A crossed slot holds the part
@@ -11137,7 +11204,7 @@ mod tests {
     /// `repair_crossed` reports a state that no refused swap can produce, and swaps nothing.
     fn assert_crossed_invariant_reported(engine: &mut Engine, what: &str) {
         let calls = engine.step.swap_checked_calls;
-        // The report repeats: every later call reports the same state and swaps nothing.
+        // The report repeats: a second call reports the same state and swaps nothing.
         for _ in 0..2 {
             let err = engine.repair_crossed().expect_err(what);
             assert!(
