@@ -15,7 +15,6 @@ use crate::family::kv_format::{
 #[cfg(test)]
 use crate::family::recipe::Recipe;
 use crate::family::session::Kept;
-#[cfg(test)]
 use crate::family::spec::{AttentionKind, FamilySpec};
 
 /// Default byte alignment for slab regions (matches CUDA device allocation alignment).
@@ -849,6 +848,204 @@ impl QsaIndexerSpec {
         )?;
         checked_mul(floats, F32_BYTES, "qsa raw ring bytes")
     }
+}
+
+/// Standalone K/V bytes of a donor/consumer KV topology at one capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged donor topology accounting; the planners adopt it with the two-region executor"
+    )
+)]
+pub(crate) struct KvDonorBytes {
+    /// Physical rows every consumer keeps: `sink + window + slack`.
+    pub(crate) consumer_rows: usize,
+    /// Standalone bytes of all consumer layers at `consumer_rows`.
+    pub(crate) consumer_bytes: u64,
+    /// Number of consumer layers.
+    pub(crate) consumers: usize,
+    /// Standalone bytes of the donor and every other layer that is not a consumer. Each layer is
+    /// priced at `rows`, or at its sliding ring.
+    pub(crate) other_bytes: u64,
+    /// `other_bytes + consumer_bytes`.
+    pub(crate) total_bytes: u64,
+}
+
+/// Prices a donor/consumer KV topology at `rows` positions. Every consumer is priced at its
+/// bounded rows. The donor and every other K/V layer are priced at `rows`, or at their sliding
+/// ring. `slack` is the in-flight write slack a bounded region needs, as for a sliding ring. The
+/// result is `None` for a family that declares no topology.
+///
+/// A shared-K/V layer stores no K/V of its own and is not priced. Validation failures surface as
+/// `EngError::Checkpoint` and planning failures as `EngError::MemoryPlan`.
+///
+/// This prices bytes only. The cell mapping of a consumer's own region (pinned sinks plus a ring)
+/// is not modelled by [`SlidingWindow`], so this builds no [`StepStateLayout`].
+/// shortcut: one symmetric `format` prices both planes. Latent and asymmetric visits misprice.
+/// Widen the signature to a K format and an optional V format at adoption.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged donor topology accounting; the planners adopt it with the two-region executor"
+    )
+)]
+pub(crate) fn kv_donor_bytes(
+    spec: &FamilySpec,
+    format: KvFormat,
+    index_format: QsaIndexFormat,
+    rows: usize,
+    slack: usize,
+) -> Result<Option<KvDonorBytes>, EngError> {
+    let Some(topology) = spec.kv_donor.as_ref() else {
+        return Ok(None);
+    };
+    spec.validate_kv_donor()?;
+    if spec.layers_attention.len() < spec.layers as usize {
+        return Err(EngError::Checkpoint(format!(
+            "family {} declares {} layers and {} attention kinds",
+            spec.name,
+            spec.layers,
+            spec.layers_attention.len()
+        )));
+    }
+    let bounded = checked_add(
+        topology.sink as usize,
+        topology.window as usize,
+        "donor consumer rows",
+    )?;
+    let consumer_rows = checked_add(bounded, slack, "donor consumer rows")?;
+    let indexer = match spec.indexer {
+        Some(geometry) => Some(QsaIndexerSpec::with_format(
+            geometry.ratio,
+            geometry.head_dim,
+            index_format,
+        )?),
+        None => None,
+    };
+    let mut plan = KvDonorBytes {
+        consumer_rows,
+        consumer_bytes: 0,
+        consumers: 0,
+        other_bytes: 0,
+        total_bytes: 0,
+    };
+    let first_shared = spec.first_shared_layer();
+    for (layer, kind) in spec
+        .layers_attention
+        .iter()
+        .enumerate()
+        .take(spec.layers as usize)
+    {
+        if layer as u32 >= first_shared {
+            continue;
+        }
+        let is_consumer = spec.kv_donor_source(layer as u32).is_some();
+        let Some(physical_rows) =
+            kv_donor_layer_rows(spec, *kind, rows, slack, is_consumer, consumer_rows)?
+        else {
+            continue;
+        };
+        let bytes = kv_donor_layer_bytes(spec, *kind, format, indexer, physical_rows)?;
+        if is_consumer {
+            plan.consumers += 1;
+            plan.consumer_bytes = plan
+                .consumer_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| mem_overflow("donor consumer bytes"))?;
+        } else {
+            plan.other_bytes = plan
+                .other_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| mem_overflow("donor other bytes"))?;
+        }
+    }
+    plan.total_bytes = plan
+        .other_bytes
+        .checked_add(plan.consumer_bytes)
+        .ok_or_else(|| mem_overflow("donor total bytes"))?;
+    Ok(Some(plan))
+}
+
+/// Physical rows one donor-topology layer stores, or `None` for a layer with no K/V planes.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged donor topology accounting; the planners adopt it with the two-region executor"
+    )
+)]
+fn kv_donor_layer_rows(
+    spec: &FamilySpec,
+    kind: AttentionKind,
+    rows: usize,
+    slack: usize,
+    is_consumer: bool,
+    consumer_rows: usize,
+) -> Result<Option<usize>, EngError> {
+    match kind {
+        AttentionKind::DeltaNet => Ok(None),
+        _ if is_consumer => Ok(Some(consumer_rows)),
+        AttentionKind::Sliding => Ok(Some(checked_add(
+            spec.sliding_window as usize,
+            slack,
+            "sliding ring capacity",
+        )?)),
+        _ => Ok(Some(rows)),
+    }
+}
+
+/// Standalone K, V and indexer bytes of one donor-topology layer at `rows` physical rows.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged donor topology accounting; the planners adopt it with the two-region executor"
+    )
+)]
+fn kv_donor_layer_bytes(
+    spec: &FamilySpec,
+    kind: AttentionKind,
+    format: KvFormat,
+    indexer: Option<QsaIndexerSpec>,
+    rows: usize,
+) -> Result<u64, EngError> {
+    let (heads_kv, head_dim) = match kind {
+        AttentionKind::Full => (spec.full_heads_kv(), spec.full_head_dim()),
+        _ => (spec.heads_kv, spec.head_dim),
+    };
+    let row_shape = KvRowShape {
+        heads_kv: u64::from(heads_kv),
+        head_dim: u64::from(head_dim),
+    };
+    let k = PlaneMetrics::compute(
+        format,
+        KvTransformMeta::NONE,
+        row_shape,
+        rows,
+        1,
+        STATE_ALIGN,
+        "donor k plane bytes",
+    )?;
+    let v = PlaneMetrics::compute(
+        format,
+        KvTransformMeta::NONE,
+        row_shape,
+        rows,
+        1,
+        STATE_ALIGN,
+        "donor v plane bytes",
+    )?;
+    let mut total = checked_add(k.plane_bytes, v.plane_bytes, "donor plane bytes")?;
+    if kind == AttentionKind::Qsa
+        && let Some(indexer) = indexer
+    {
+        total = checked_add(total, indexer.index_key_bytes(rows)?, "donor index keys")?;
+        total = checked_add(total, indexer.raw_ring_bytes()?, "donor raw ring")?;
+    }
+    u64::try_from(total).map_err(|_| mem_overflow("donor kv bytes"))
 }
 
 /// Geometry of one attention visit's KV planes.
@@ -2783,6 +2980,7 @@ fn verify_visit_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family::spec::KvDonorTopology;
 
     fn hybrid_row() -> KvRowShape {
         KvRowShape {
@@ -4044,5 +4242,153 @@ mod tests {
                 StepStateLayout::from_step_layers_shared(128, &non_shared_qk, None, spec).is_err()
             );
         }
+    }
+
+    /// Int8 KV planes of the relative-attention path: 1-byte codes and 2-byte scales per 32
+    /// elements, so 2 heads x 256 cost 1,088 B per position across K and V.
+    const Q8_KV: KvFormat = KvFormat::Int8 {
+        group: 32,
+        scale_bytes: 2,
+    };
+
+    static LASTKV_CONSUMERS: [(u32, u32); 9] = [
+        (3, 27),
+        (7, 27),
+        (11, 27),
+        (15, 27),
+        (19, 27),
+        (23, 27),
+        (31, 27),
+        (35, 27),
+        (39, 27),
+    ];
+
+    static SELF_DONOR: [(u32, u32); 1] = [(3, 3)];
+
+    static SLIDING_TOPOLOGY_LAYERS: [AttentionKind; 4] = [
+        AttentionKind::Sliding,
+        AttentionKind::Full,
+        AttentionKind::Full,
+        AttentionKind::DeltaNet,
+    ];
+
+    static SLIDING_TOPOLOGY_CONSUMERS: [(u32, u32); 1] = [(2, 1)];
+
+    /// The Qwen4 geometry carrying the released LastKV topology: nine QSA consumers reading the
+    /// QSA donor at layer 27, a 2,048-position window and 1,024 sinks.
+    fn lastkv_spec() -> FamilySpec {
+        let mut spec = crate::family::spec::QWEN4_35B_A3B;
+        spec.kv_donor = Some(KvDonorTopology {
+            consumers: &LASTKV_CONSUMERS,
+            window: 2_048,
+            sink: 1_024,
+        });
+        spec
+    }
+
+    #[test]
+    fn a_donor_topology_prices_bounded_consumers_and_a_growing_donor() {
+        let plan = kv_donor_bytes(&lastkv_spec(), Q8_KV, QsaIndexFormat::F32, 1_048_576, 2_048)
+            .expect("a valid topology")
+            .expect("the family declares a topology");
+        assert_eq!(plan.consumers, 9);
+        assert_eq!(plan.consumer_rows, 5_120);
+        // One consumer: 5,120 rows x 1,088 B for K and V, 1,280 pooled F32 index keys of 512 B,
+        // and a 4 x 128 f32 raw ring. Nine consumers carry 56,051,712 B.
+        assert_eq!(plan.consumer_bytes, 56_051_712);
+        // The donor alone grows: 1,048,576 rows x 1,088 B, 262,144 pooled keys, and the raw ring.
+        assert_eq!(plan.other_bytes, 1_275_070_464);
+        assert_eq!(plan.total_bytes, 1_331_122_176);
+    }
+
+    #[test]
+    fn only_the_donor_grows_with_positions() {
+        let at = |rows| {
+            kv_donor_bytes(&lastkv_spec(), Q8_KV, QsaIndexFormat::F32, rows, 2_048)
+                .expect("a valid topology")
+                .expect("the family declares a topology")
+        };
+        let short = at(65_536);
+        let long = at(1_048_576);
+        assert_eq!(short.consumer_bytes, long.consumer_bytes);
+        // 983,040 more rows at 1,088 B and 245,760 more pooled keys at 512 B.
+        assert_eq!(long.other_bytes - short.other_bytes, 1_195_376_640);
+    }
+
+    #[test]
+    fn a_family_without_a_donor_topology_prices_nothing() {
+        let spec = crate::family::spec::QWEN4_35B_A3B;
+        assert!(
+            kv_donor_bytes(&spec, Q8_KV, QsaIndexFormat::F32, 1_048_576, 2_048)
+                .expect("no topology")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_broken_donor_topology_is_refused_before_pricing() {
+        let mut spec = lastkv_spec();
+        spec.kv_donor = Some(KvDonorTopology {
+            consumers: &SELF_DONOR,
+            window: 2_048,
+            sink: 1_024,
+        });
+        assert!(kv_donor_bytes(&spec, Q8_KV, QsaIndexFormat::F32, 1_048_576, 2_048).is_err());
+    }
+
+    #[test]
+    fn a_sliding_layer_outside_the_topology_keeps_its_own_ring() {
+        let mut spec = crate::family::spec::QWEN4_35B_A3B;
+        spec.layers_attention = &SLIDING_TOPOLOGY_LAYERS;
+        spec.layers = 4;
+        spec.sliding_window = 128;
+        spec.indexer = None;
+        spec.kv_donor = Some(KvDonorTopology {
+            consumers: &SLIDING_TOPOLOGY_CONSUMERS,
+            window: 64,
+            sink: 8,
+        });
+        let plan = kv_donor_bytes(&spec, Q8_KV, QsaIndexFormat::F32, 4_096, 16)
+            .expect("a valid topology")
+            .expect("the family declares a topology");
+        assert_eq!((plan.consumers, plan.consumer_rows), (1, 88));
+        // The consumer holds 88 rows. The sliding layer holds its 128-row window plus 16 slack
+        // rows, and the full-attention donor holds all 4,096 rows.
+        assert_eq!(plan.consumer_bytes, 95_744);
+        assert_eq!(plan.other_bytes, 4_613_120);
+        assert_eq!(plan.total_bytes, 4_708_864);
+    }
+
+    static SHARED_TOPOLOGY_LAYERS: [AttentionKind; 4] = [AttentionKind::Full; 4];
+    static SHARED_TOPOLOGY_CONSUMERS: [(u32, u32); 1] = [(0, 1)];
+
+    #[test]
+    fn a_shared_k_v_layer_is_not_priced() {
+        let mut spec = crate::family::spec::QWEN4_35B_A3B;
+        spec.layers_attention = &SHARED_TOPOLOGY_LAYERS;
+        spec.layers = 4;
+        spec.kv_shared_layers = 2;
+        spec.indexer = None;
+        spec.kv_donor = Some(KvDonorTopology {
+            consumers: &SHARED_TOPOLOGY_CONSUMERS,
+            window: 64,
+            sink: 8,
+        });
+        let plan = kv_donor_bytes(&spec, Q8_KV, QsaIndexFormat::F32, 4_096, 0)
+            .expect("a valid topology")
+            .expect("the family declares a topology");
+        // Layers 2 and 3 share the K/V of an earlier layer, so only the consumer and the donor
+        // are priced: 72 rows and 4,096 rows at 1,088 B.
+        assert_eq!((plan.consumers, plan.consumer_rows), (1, 72));
+        assert_eq!(plan.consumer_bytes, 78_336);
+        assert_eq!(plan.other_bytes, 4_456_448);
+        assert_eq!(plan.total_bytes, 4_534_784);
+    }
+
+    #[test]
+    fn a_layer_count_beyond_the_attention_table_is_refused() {
+        let mut spec = lastkv_spec();
+        spec.layers = 41;
+        assert!(kv_donor_bytes(&spec, Q8_KV, QsaIndexFormat::F32, 1_048_576, 2_048).is_err());
     }
 }
