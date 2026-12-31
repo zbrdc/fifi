@@ -10062,6 +10062,50 @@ pub(crate) fn plan_dormant_physical_backing(
     plan_dormant_physical_backing_with_auto(spec, cfg, q8_kv, logical_rows, sessions, inputs, false)
 }
 
+/// The pool size the automatic sizing switch asks for.
+/// `None` means the switch cannot size the pool, so the fixed pool stands.
+/// A bad block size from the page-cell probe is the caller's error, so it is returned here.
+#[allow(clippy::too_many_arguments)]
+fn auto_hot_pool_blocks(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    logical_rows: usize,
+    logical_blocks: usize,
+    bt: usize,
+    floor_blocks: usize,
+    block_bytes_all_layers: u64,
+    device_kv_budget_bytes: Option<u64>,
+) -> Result<Option<usize>, EngError> {
+    if device_kv_budget_bytes.is_none() {
+        return Ok(None);
+    }
+    let hkv = spec.heads_kv;
+    let hd = spec.head_dim;
+    // Price the bytes the plan spends beside the pool's own KV at the largest page cells this
+    // context can use, so the sized plan stays inside the budget for every pool size.
+    let page_cells = match bounded_page_cells_for(logical_rows, logical_blocks, bt) {
+        Ok(page_cells) => page_cells,
+        // Above the paged ceiling the fixed path reports the error.
+        Err(err @ EngError::BadRequest(_)) => return Err(err),
+        Err(_) => return Ok(None),
+    };
+    let fixed_plan_bytes = bounded_working_set_bytes(page_cells, spec.heads_q, hkv, hd)?
+        .saturating_add(dormant_sparse_gpu_bytes(
+            spec,
+            cfg,
+            logical_rows,
+            logical_blocks,
+        )?)
+        .saturating_add(dense_simultaneous_bytes(spec, cfg, logical_blocks, bt)?);
+    Ok(Some(bounded_hot_pool_blocks_for_budget(
+        floor_blocks,
+        logical_blocks,
+        block_bytes_all_layers,
+        fixed_plan_bytes,
+        device_kv_budget_bytes,
+    )))
+}
+
 /// Plans the physical backing with the automatic hot-pool sizing switch resolved by the caller.
 /// Tests and the pre-load reserve plan do not read the environment.
 #[allow(clippy::too_many_arguments)]
@@ -10096,33 +10140,17 @@ pub(crate) fn plan_dormant_physical_backing_with_auto(
         .ok_or_else(|| EngError::MemoryPlan("dormant logical KV bytes overflow".into()))?;
 
     let floor_blocks = bounded_hot_pool_blocks(cfg, inputs.prefill_chunk_rows);
-    let auto_blocks = if hot_pool_auto && inputs.device_kv_budget_bytes.is_some() {
-        // Price the bytes the plan spends beside the pool's own KV at the largest page cells this
-        // context can use, so the sized plan stays inside the budget for every pool size.
-        match bounded_page_cells_for(logical_rows, logical_blocks, bt) {
-            Ok(page_cells) => {
-                let fixed_plan_bytes =
-                    bounded_working_set_bytes(page_cells, spec.heads_q, hkv, hd)?
-                        .saturating_add(dormant_sparse_gpu_bytes(
-                            spec,
-                            cfg,
-                            logical_rows,
-                            logical_blocks,
-                        )?)
-                        .saturating_add(dense_simultaneous_bytes(spec, cfg, logical_blocks, bt)?);
-                Some(bounded_hot_pool_blocks_for_budget(
-                    floor_blocks,
-                    logical_blocks,
-                    block_bytes_all_layers,
-                    fixed_plan_bytes,
-                    inputs.device_kv_budget_bytes,
-                ))
-            }
-            // Above the paged ceiling the fixed path reports the error. A bad block size is the
-            // caller's error, so it is returned here.
-            Err(err @ EngError::BadRequest(_)) => return Err(err),
-            Err(_) => None,
-        }
+    let auto_blocks = if hot_pool_auto {
+        auto_hot_pool_blocks(
+            spec,
+            cfg,
+            logical_rows,
+            logical_blocks,
+            bt,
+            floor_blocks,
+            block_bytes_all_layers,
+            inputs.device_kv_budget_bytes,
+        )?
     } else {
         None
     };
