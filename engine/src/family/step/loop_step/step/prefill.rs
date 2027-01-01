@@ -1254,11 +1254,11 @@ impl Model for LoopStep<'_> {
             .get(slot)
             .copied()
             .unwrap_or(self.attn_dims);
-        if self.at_step_position(n) {
-            dims.row_splits = self.decode_row_splits(dims.row_splits, slot);
-        }
         let spec_opt = self.state.visit_spec(slot).ok();
-        let visit_quantized = spec_opt.map_or(self.q8_kv, |s| s.is_quantized());
+        if self.at_step_position(n) {
+            dims.row_splits = self.decode_row_splits(dims.row_splits, slot, spec_opt);
+        }
+        let visit_quantized = self.slot_rows_quantized(spec_opt);
         let fallback_scales = if visit_quantized {
             attend::plane_scales_offset(self.cache_rows, dims.kv_heads, dims.head_dim)
         } else {

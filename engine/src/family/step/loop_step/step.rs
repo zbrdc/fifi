@@ -42,7 +42,7 @@ use crate::family::step::recipe::Forward;
 use crate::family::step::recipe::{Layer, Mixer};
 use crate::family::step::rows::Map;
 use crate::family::step::spec_host::VerifySpecState;
-use crate::family::step::state::{AsyncStageOwner, State};
+use crate::family::step::state::{AsyncStageOwner, State, VisitStateSpec};
 use crate::family::step::stepper::{
     WholeStackExpertResidency, ensure_whole_stack_experts_exclusive,
     validate_whole_stack_host_mapped_bytes, whole_stack_routed_expert_residency,
@@ -2703,20 +2703,70 @@ impl<'a> LoopStep<'a> {
         }
     }
 
-    pub(super) fn decode_row_splits(&self, base_splits: usize, slot: usize) -> usize {
+    /// The row splits of one slot's single-row decode. A slot whose row path is the Int8 Q8 row
+    /// takes the short kernel's plan below 256 keys. Every other slot keeps `base_splits`: fp16
+    /// rows (no short kernel), a packed KV pair and a CoW part. The fp16 plan of one split is a
+    /// different reduction from the base plan: 49 visible keys give one partial, not two. An
+    /// override there only moved the single-row decode away from the window. The graph bucket is
+    /// per position.
+    pub(super) fn decode_row_splits(
+        &self,
+        base_splits: usize,
+        slot: usize,
+        spec_opt: Option<VisitStateSpec>,
+    ) -> usize {
         if !self.short_direct_q8_eligible() || base_splits <= 16 {
             return base_splits;
         }
         let Some(pos) = self.decode_pos_override.get() else {
             return base_splits;
         };
-        let effective_pos = self
-            .attn_slot_window
+        let slot_window = self.attn_slot_window.get(slot).copied().flatten();
+        let ring = self.state.cache(slot).map_or(0, |cache| cache.ring);
+        let dims = self
+            .attn_slot_dims
             .get(slot)
             .copied()
-            .flatten()
-            .map_or(pos, |w| pos.min(w));
-        short_direct_q8_split_limit(effective_pos, base_splits)
+            .unwrap_or(self.attn_dims);
+        if !short_direct_q8_slot(
+            self.short_direct_q8_slot_rows(spec_opt),
+            slot_window,
+            ring,
+            dims.heads * dims.head_dim,
+        ) {
+            return base_splits;
+        }
+        short_direct_q8_split_limit(pos, base_splits)
+    }
+
+    /// Whether the slot's rows carry quantized planes (`attend_slot`'s `rows.q8`).
+    fn slot_rows_quantized(&self, spec_opt: Option<VisitStateSpec>) -> bool {
+        self.rows.kv_q8.is_some() && spec_opt.map_or(self.q8_kv, |spec| spec.is_quantized())
+    }
+
+    /// Whether the slot's single-row decode runs the Int8 Q8 row (`short_direct_q8_row_path`).
+    /// A slot without a visit spec takes the step's transform on Int8G32 planes, as
+    /// `Q8Attend::from_visit_spec` does.
+    fn short_direct_q8_slot_rows(&self, spec_opt: Option<VisitStateSpec>) -> bool {
+        let pair = spec_opt.map_or(
+            crate::family::kv_format::KvPlanePair::asymmetric(
+                crate::family::step::layout::KV_INT8_G32,
+                crate::family::step::layout::KV_INT8_G32,
+                self.kv_transform,
+            ),
+            |spec| {
+                crate::family::kv_format::KvPlanePair::asymmetric(
+                    spec.k_format,
+                    spec.v_format.unwrap_or(spec.k_format),
+                    spec.transform,
+                )
+            },
+        );
+        short_direct_q8_row_path(
+            self.slot_rows_quantized(spec_opt),
+            self.active_cow.is_some(),
+            pair,
+        )
     }
 
     pub(super) fn reset_section_marks(&self) {
@@ -4167,6 +4217,79 @@ pub(crate) fn short_direct_q8_split_limit(effective_pos: usize, base_splits: usi
         32.min(base_splits)
     } else {
         base_splits
+    }
+}
+
+/// Whether a slot's single-row decode runs the Int8 Q8 row, the only row path that takes the
+/// short kernel. `rotary_row_q8` sends a CoW-backed step or a packed KV pair to its other rows
+/// first, and each of those plans with `dims.row_splits`. `short_direct_q8_eligible` turns the
+/// rule off for a dormant executor.
+pub(crate) fn short_direct_q8_row_path(
+    quantized: bool,
+    cow: bool,
+    pair: crate::family::kv_format::KvPlanePair,
+) -> bool {
+    quantized && !cow && !crate::family::step::is_packed_kv_pair(pair)
+}
+
+/// Whether a slot's single-row decode runs the short Q8 kernel. The slot's rows take the Int8
+/// Q8 row (`quantized`, see `short_direct_q8_row_path`). The slot is plain and linear (no
+/// window, no ring). The width takes the packed q8 output. A slot that fails one condition keeps
+/// its base plan. The other conditions of that path are the same for every slot. The output
+/// projection reads q8, and no family passes attention sinks.
+pub(crate) fn short_direct_q8_slot(
+    quantized: bool,
+    window: Option<usize>,
+    ring: usize,
+    width: usize,
+) -> bool {
+    quantized && window.is_none() && ring == 0 && width.is_multiple_of(512)
+}
+
+#[cfg(test)]
+mod short_direct_q8_slot_tests {
+    use super::{short_direct_q8_row_path, short_direct_q8_slot};
+    use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
+    use crate::family::step::layout::KV_INT8_G32;
+
+    #[test]
+    fn only_a_quantized_linear_slot_of_a_packed_width_takes_the_short_plan() {
+        // Muse Glimmer: 32 heads x 128 = 4096 wide. The 13 full NoPE layers keep quantized
+        // planes; the 39 sliding layers run the fp16 kernels on a window and a ring.
+        assert!(short_direct_q8_slot(true, None, 0, 4096));
+        assert!(!short_direct_q8_slot(false, Some(2063), 2063, 4096));
+        assert!(!short_direct_q8_slot(true, Some(2063), 2063, 4096));
+        assert!(!short_direct_q8_slot(false, None, 0, 4096));
+        assert!(!short_direct_q8_slot(true, None, 0, 2 * 128));
+        assert!(short_direct_q8_slot(true, None, 0, 4 * 128));
+    }
+
+    #[test]
+    fn a_packed_pair_or_a_cow_part_keeps_the_base_plan() {
+        let plain = KvPlanePair::asymmetric(KV_INT8_G32, KV_INT8_G32, KvTransformMeta::NONE);
+        assert!(short_direct_q8_row_path(true, false, plain));
+        assert!(!short_direct_q8_row_path(false, false, plain));
+        assert!(!short_direct_q8_row_path(true, true, plain));
+        // An FIFI_STEP_KV_FORMAT pair with a low-bit plane: the row function takes
+        // rotary_row_packed, which plans with dims.row_splits.
+        let int4_v = KvPlanePair::asymmetric(
+            KV_INT8_G32,
+            KvFormat::Int4 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            KvTransformMeta::NONE,
+        );
+        assert!(!short_direct_q8_row_path(true, false, int4_v));
+        let int4_k = KvPlanePair::asymmetric(
+            KvFormat::Int4Asym {
+                group: 32,
+                param_bytes: 4,
+            },
+            KV_INT8_G32,
+            KvTransformMeta::NONE,
+        );
+        assert!(!short_direct_q8_row_path(true, false, int4_k));
     }
 }
 

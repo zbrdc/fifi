@@ -431,7 +431,8 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             .get(slot)
             .copied()
             .unwrap_or(step.attn_dims);
-        dims.row_splits = step.decode_row_splits(dims.row_splits, slot);
+        dims.row_splits =
+            step.decode_row_splits(dims.row_splits, slot, step.state.visit_spec(slot).ok());
         let resolved = attend::resolve(
             &io.map(),
             stem,

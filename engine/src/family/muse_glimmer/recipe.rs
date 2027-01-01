@@ -1663,6 +1663,11 @@ mod cuda_tests {
         }
     }
 
+    /// The batched window of a Muse-geometry step (16 heads on one KV head, head_dim 128, one
+    /// sliding layer and one full layer) is the bytes of the single-row decodes. The runner's
+    /// request picks the row kind. With Q8 rows the full layer runs the short Q8 rule at these
+    /// positions (48 to 55 keys) and the sliding layer keeps fp16 rows: both single-row plans
+    /// have to match the window's (`LoopStep::decode_row_splits`).
     #[test]
     fn synthetic_muse_step_pooled_window_matches_single_row() {
         use crate::family::project::cuda::CudaWeight;
@@ -1822,15 +1827,20 @@ mod cuda_tests {
             Ok(rows)
         };
 
+        // The row kind comes from the runner's request. The step resolves its KV format from the
+        // request, not from the spec flag, so one process runs one arm. `FIFI_STEP_KV_FORMAT=q8`
+        // opens Q8 rows; without it the step opens F16 rows. The chain runs this test once per
+        // request, and the arm asserts the format it got.
+        let q8_kv = std::env::var("FIFI_STEP_KV_FORMAT").as_deref() == Ok("q8");
         let slack = 16usize;
-        let desc = spec.step_spec(slack, false).expect("step_spec");
+        let desc = spec.step_spec(slack, q8_kv).expect("step_spec");
         let mut no_experts = None;
         let mut step = LoopStep::open_spec_with_dormant_plan(
             Rc::clone(&ctx),
             &loaded,
             desc,
             spec.context,
-            false,
+            q8_kv,
             None,
             (None, None),
             &mut no_experts,
@@ -1841,6 +1851,16 @@ mod cuda_tests {
             (4, 0),
         )
         .expect("open synthetic LoopStep");
+        let format = step.kv_format_label();
+        eprintln!("synthetic_muse_window kv={q8_kv} format={format}");
+        let expected =
+            crate::family::step::dormant_exec::StepPlanSpec::from_muse_glimmer(&spec, slack, q8_kv)
+                .expect("plan spec")
+                .kv_format_label(q8_kv);
+        assert_eq!(
+            format, expected,
+            "the step must open on the requested KV rows"
+        );
         step.set_batched_window(true);
         assert!(
             step.can_batch_window(),
@@ -1917,7 +1937,7 @@ mod cuda_tests {
                             max_v = max_v.max(v);
                         }
                         eprintln!(
-                            "synthetic_muse_window width={width} s=0 win=0 logit range=[{min_v:.4}, {max_v:.4}] top1={exp_tok}"
+                            "synthetic_muse_window kv={q8_kv} width={width} s=0 win=0 logit range=[{min_v:.4}, {max_v:.4}] top1={exp_tok}"
                         );
                     }
                     if drawn[s] != exp_tok {
@@ -1930,7 +1950,7 @@ mod cuda_tests {
                 }
             }
             eprintln!(
-                "synthetic_muse_window width={width}: prefix={prefix} windows={windows} greedy_flips={greedy_flips} max_abs_diff={max_abs_diff}"
+                "synthetic_muse_window kv={q8_kv} width={width}: prefix={prefix} windows={windows} greedy_flips={greedy_flips} max_abs_diff={max_abs_diff}"
             );
         }
     }
