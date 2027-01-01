@@ -192,6 +192,38 @@ fn the_derived_inventory_matches_the_architecture_at_any_affine_bit_width() {
 }
 
 #[test]
+fn the_derived_inventory_reads_routed_experts_of_another_width_than_the_rest() {
+    // The gate admits a pack whose routed experts carry another supported width than the rest.
+    let wide = Profile::header_entries(8);
+    let narrow = Profile::header_entries(4);
+    let mut entries = wide;
+    for (name, entry) in &narrow {
+        if name.contains(".mlp.switch_mlp.") {
+            entries.insert(name.clone(), entry.clone());
+        }
+    }
+    let profile = Profile::derive(entries.len(), |name| entries.get(name).cloned()).unwrap();
+    assert_eq!(profile.tensors.len(), 1751);
+    assert_eq!(profile.tensors, entries);
+    let mut experts = 0;
+    for (stem, (_, found)) in &profile.packed {
+        let expected = if stem.contains(".mlp.switch_mlp.") {
+            experts += 1;
+            4
+        } else {
+            8
+        };
+        assert_eq!(*found, expected, "{stem}");
+    }
+    let named = narrow
+        .keys()
+        .filter(|name| name.contains(".mlp.switch_mlp.") && name.ends_with(".weight"))
+        .count();
+    assert!(named > 0, "the architecture has routed experts");
+    assert_eq!(experts, named);
+}
+
+#[test]
 fn the_four_bit_inventory_matches_the_publisher_manifest() {
     use sha2::{Digest, Sha256};
     let entries = Profile::header_entries(4);

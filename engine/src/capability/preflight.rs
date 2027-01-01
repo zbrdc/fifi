@@ -3476,9 +3476,11 @@ mod tests {
     #[test]
     fn gguf_admission_check_mirrors_the_loader_branches() {
         use super::gguf_admission_check;
+        use crate::tokenizer::gguf::tests::tiny_gguf;
         let dir = tempfile::tempdir().expect("temp dir");
         let foreign = dir.path().join("Qwen3.6-35B-A3B-Q5_K_M.gguf");
-        std::fs::write(&foreign, b"small").expect("write");
+        let small = tiny_gguf("qwen35moe", "gpt2", "raon");
+        std::fs::write(&foreign, &small).expect("write");
         // An empty directory: Fail naming the loader's own refusal.
         let empty = tempfile::tempdir().expect("temp dir");
         let (off, bytes) = gguf_admission_check(empty.path());
@@ -3490,33 +3492,57 @@ mod tests {
             "{}",
             off.detail
         );
-        // One file of any name: Pass with the selected-checkpoint note.
+        // One file of the architecture, of any name: Pass with the selected-checkpoint note.
         let (on, bytes) = gguf_admission_check(dir.path());
-        assert_eq!(bytes, Some(5));
+        assert_eq!(bytes, Some(small.len() as u64));
         assert_eq!(on.status, super::CheckStatus::Pass);
         assert!(on.detail.contains("Q5_K_M"), "{}", on.detail);
         // Two candidates: the larger file is the one the loader serves.
-        std::fs::write(dir.path().join("Qwen3.6-35B-A3B-Q8_0.gguf"), b"larger").expect("write");
+        let mut larger = small.clone();
+        larger.push(0);
+        std::fs::write(dir.path().join("Qwen3.6-35B-A3B-Q8_0.gguf"), &larger).expect("write");
         let (many, bytes) = gguf_admission_check(dir.path());
         assert_eq!(many.status, super::CheckStatus::Pass);
-        assert_eq!(bytes, Some(6));
+        assert_eq!(bytes, Some(larger.len() as u64));
         assert!(many.detail.contains("Q8_0"), "{}", many.detail);
         // A path to one file selects that file.
-        assert_eq!(gguf_admission_check(&foreign).1, Some(5));
+        assert_eq!(gguf_admission_check(&foreign).1, Some(small.len() as u64));
+        // A larger file of another architecture beside them is skipped, as the loader skips it.
+        let mut draft = tiny_gguf("llama", "gpt2", "raon");
+        draft.resize(larger.len() + 64, 0);
+        std::fs::write(dir.path().join("draft.gguf"), &draft).expect("write");
+        let (kept, bytes) = gguf_admission_check(dir.path());
+        assert_eq!(kept.status, super::CheckStatus::Pass);
+        assert_eq!(bytes, Some(larger.len() as u64));
+        // A directory with no file of the architecture fails as the loader fails.
+        let other = tempfile::tempdir().expect("temp dir");
+        std::fs::write(other.path().join("draft.gguf"), &draft).expect("write");
+        let (refused, bytes) = gguf_admission_check(other.path());
+        assert_eq!(bytes, None);
+        assert_eq!(refused.status, super::CheckStatus::Fail);
+        assert!(refused.detail.contains("qwen35moe"), "{}", refused.detail);
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     #[test]
     fn a_selected_split_gguf_counts_only_its_shards() {
+        use crate::tokenizer::gguf::tests::tiny_gguf;
         let dir = tempfile::tempdir().expect("temp dir");
         let first = dir.path().join("model-00001-of-00002.gguf");
-        std::fs::write(&first, b"abc").expect("first shard");
-        std::fs::write(dir.path().join("model-00002-of-00002.gguf"), b"defg")
+        let first_bytes = tiny_gguf("qwen35moe", "gpt2", "raon");
+        let mut second_bytes = first_bytes.clone();
+        second_bytes.push(0);
+        std::fs::write(&first, &first_bytes).expect("first shard");
+        std::fs::write(dir.path().join("model-00002-of-00002.gguf"), &second_bytes)
             .expect("second shard");
-        std::fs::write(dir.path().join("other.gguf"), b"unrelated").expect("unrelated checkpoint");
+        std::fs::write(
+            dir.path().join("other.gguf"),
+            tiny_gguf("llama", "gpt2", "raon"),
+        )
+        .expect("unrelated checkpoint");
         let (check, bytes) = super::gguf_admission_check(&first);
         assert_eq!(check.status, CheckStatus::Pass);
-        assert_eq!(bytes, Some(7));
+        assert_eq!(bytes, Some((first_bytes.len() + second_bytes.len()) as u64));
     }
 
     #[test]

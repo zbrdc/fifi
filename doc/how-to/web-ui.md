@@ -21,13 +21,13 @@ This emits the static bundle into `web/dist/` (`index.html` and hashed `/assets/
 From the repository root in a terminal with `fifisrv` on `PATH`, pass `--web` to auto-locate `web/dist` relative to the current directory or binary, or `--web-dir <path>` to name it explicitly:
 
 ```sh
-fifisrv serve --model ~/models/qwen3.6/<checkpoint>.gguf --web
+fifisrv serve --model "~/models/qwen3.6/<checkpoint>.gguf" --web
 ```
 
 Or with an explicit path:
 
 ```sh
-fifisrv serve --model ~/models/qwen3.6/<checkpoint>.gguf --web-dir web/dist
+fifisrv serve --model "~/models/qwen3.6/<checkpoint>.gguf" --web-dir web/dist
 ```
 
 When enabled, the server prints the loopback URL at startup:

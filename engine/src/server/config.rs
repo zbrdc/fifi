@@ -2858,7 +2858,11 @@ mod tests {
                         continue;
                     };
                     let lower = value.to_lowercase();
-                    for needle in ["q4", "iq4", "iq3", "int4", "4bit", "4-bit", "4.0bpw", "w4"] {
+                    for needle in [
+                        "q4", "iq4", "iq3", "int4", "4bit", "4-bit", "4.0bpw", "w4", "4_0", "q3",
+                        "q2", "iq2", "int3", "int2", "3bit", "2bit", "3-bit", "2-bit", "3.0bpw",
+                        "2.0bpw",
+                    ] {
                         assert!(
                             !lower.contains(needle),
                             "{} names a weight file of four bits or fewer in {key}: {value}",

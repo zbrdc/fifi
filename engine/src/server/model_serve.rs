@@ -1807,6 +1807,16 @@ mod tests {
     #[test]
     fn build_config_refusals_quote_preflight_verbatim() {
         let dir = model_dir(Some("qwen3_5_moe"), true, false);
+        if cfg!(all(feature = "native-cuda", target_os = "linux")) {
+            // The CUDA loader serves the GGUF whose architecture is Qwen3.6's, and the
+            // preflight runs the same selection, so the fixture's architecture-less file is
+            // replaced by one of that architecture.
+            std::fs::write(
+                dir.path().join("model.gguf"),
+                crate::tokenizer::gguf::tests::tiny_gguf("qwen35moe", "gpt2", "raon"),
+            )
+            .expect("gguf");
+        }
         let built = super::build_config(&args_for(dir.path()));
         if cfg!(feature = "native-mlx") {
             // A native-mlx build reaches the settings validators before the backend

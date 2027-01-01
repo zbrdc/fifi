@@ -16,8 +16,9 @@ JSON configuration so you can enable `"prefix_reuse": true` and launch with `--c
 | `qwen36-cuda-3090-kv8-prefix-262k.json` | RTX 3090, 24 GB, headless (under 744 MiB of VRAM in use) | Qwen3.6-35B-A3B GGUF | 262,144 | 8-bit | 18791 |
 | `residency-3090-qwen36-inkling2-raon1.json` | RTX 3090, 24 GB (opt-in dynamic single-GPU rotation: Qwen3.6, Inkling 2 Mini, Raon-1) | three GGUF models | 32,768 / planned at load / 16,384 | shared NVMe disk cache | 18791 |
 
-The Qwen3.6 profiles name a model directory, not a conversion: the loader serves any valid
-Qwen3.6 GGUF in it and picks the largest file. A 24 GB card holds this 35B model only at about
+The Qwen3.6 profiles name a model directory, not a conversion. The loader serves any valid
+Qwen3.6 GGUF in it. It picks the largest file of the Qwen3.6 architecture. A 24 GB card holds this
+35B model only at about
 4 bits per weight. A higher-precision file needs a larger card. The Bolt and Mellum examples name
 `Q8_0` files. `tokenizer_dir` is omitted in both: the GGUF's embedded tokenizer is used.
 

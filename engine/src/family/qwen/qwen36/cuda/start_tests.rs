@@ -180,6 +180,22 @@ fn the_selection_serves_the_largest_qwen36_file_and_leaves_the_open_as_the_gate(
         refused.contains("qwen35moe") && refused.contains("draft.gguf is llama"),
         "{refused}"
     );
+    // A path to a file of another architecture is refused the same way.
+    let named = text(select_gguf(&other.path().join("draft.gguf")));
+    assert!(
+        named.contains("qwen35moe") && named.contains("draft.gguf is llama"),
+        "{named}"
+    );
+    // A file whose header does not parse is refused with a message that names it. Four bytes
+    // reach the magic check; a shorter file is refused as truncated, which is a different
+    // header error.
+    let broken = tempfile::tempdir().expect("temp dir");
+    std::fs::write(broken.path().join("partial.gguf"), b"NOPE").expect("write");
+    let unreadable = text(select_gguf(broken.path()));
+    assert!(
+        unreadable.contains("partial.gguf") && unreadable.contains("bad magic"),
+        "{unreadable}"
+    );
     // The admission ends at the GGUF open (prefix `gguf`), not at a name or size refusal.
     let text = match open_gguf(dir.path(), None) {
         Err(EngError::Checkpoint(message)) => message,
@@ -190,23 +206,29 @@ fn the_selection_serves_the_largest_qwen36_file_and_leaves_the_open_as_the_gate(
 
 #[test]
 fn an_explicit_content_pin_checks_the_selected_file_before_model_open() {
+    use crate::tokenizer::gguf::tests::tiny_gguf;
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("alternate.gguf");
-    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    std::fs::write(&path, b"abc").unwrap();
+    // A file the selection keeps: a GGUF header of the Qwen3.6 architecture.
+    let content = tiny_gguf("qwen35moe", "gpt2", "raon");
+    std::fs::write(&path, &content).unwrap();
+    let digest = file_sha256(&path).expect("digest");
     let checkpoint = |result: Result<_, EngError>| match result {
         Err(EngError::Checkpoint(message)) => message,
         other => panic!("expected Checkpoint, got {other:?}"),
     };
-    let matched = checkpoint(open_gguf(dir.path(), Some(digest)));
+    let matched = checkpoint(open_gguf(dir.path(), Some(digest.as_str())));
     assert!(
         matched.starts_with("gguf"),
         "a matching pin reaches the parser: {matched}"
     );
-    std::fs::write(&path, b"abd").unwrap();
-    let changed = checkpoint(open_gguf(dir.path(), Some(digest)));
+    // The same header with one byte more: selected again, and the pin now refuses it.
+    let mut longer = content.clone();
+    longer.push(0);
+    std::fs::write(&path, &longer).unwrap();
+    let changed = checkpoint(open_gguf(dir.path(), Some(digest.as_str())));
     assert!(
-        changed.contains("sha256") && changed.contains(digest),
+        changed.contains("sha256") && changed.contains(&digest),
         "{changed}"
     );
     assert!(changed.contains("does not match"), "{changed}");

@@ -448,13 +448,14 @@ fn kv8_prefill_start_line(verdict: &ChunkVerdict) -> String {
     )
 }
 
-/// The GGUF to serve. A path to one `.gguf` file serves that file. A directory serves the largest
-/// file whose `general.architecture` is Qwen3.6's. The ranking is `gguf_select::of_architecture`,
-/// which the Qwen3.6 admission path and the other CUDA families use. A larger file of another
-/// model beside it is skipped. An empty directory is a typed refusal. The strict model open —
-/// architecture metadata, full tensor set, types, and dims — is the gate, so only a
-/// Qwen3.6-35B-A3B conversion loads. A file that fails that open is reported in full. No smaller
-/// file is tried in its place.
+/// The GGUF to serve. A path to one `.gguf` file of the Qwen3.6 architecture serves that file. A
+/// directory serves the largest file whose `general.architecture` is Qwen3.6's. The ranking is
+/// `gguf_select::of_architecture`, which the Qwen3.6 admission path and the other CUDA families
+/// use. A larger file of another model beside it is skipped. A file of another model named
+/// directly, and a file whose header does not parse, are refused with a message that names the
+/// file. An empty directory is a typed refusal. The strict model open — architecture metadata,
+/// full tensor set, types, and dims — is the gate, so only a Qwen3.6-35B-A3B conversion loads. A
+/// file that fails that open is reported in full. No smaller file is tried in its place.
 pub(crate) fn select_gguf(artifact: &Path) -> Result<PathBuf, EngError> {
     select_file(artifact).map(|file| file.path)
 }
@@ -466,12 +467,12 @@ fn select_file(artifact: &Path) -> Result<crate::family::gguf_select::GgufFile, 
         crate::family::gguf_model::ARCHITECTURE,
     )
     .map_err(|error| EngError::Checkpoint(format!("cuda checkpoint: {}", error.describe())))?;
-    files.first().cloned().ok_or_else(|| {
-        EngError::Checkpoint(format!(
-            "cuda checkpoint: no Qwen3.6 GGUF file in {}",
-            artifact.display()
-        ))
-    })
+    // `of_architecture` returns `Ok` only with at least one file of the architecture; the other
+    // families index its result the same way.
+    Ok(files
+        .into_iter()
+        .next()
+        .expect("of_architecture keeps at least one file"))
 }
 
 pub(super) fn file_sha256(path: &Path) -> Result<String, EngError> {
@@ -3197,10 +3198,10 @@ mod check_choice_tests {
         assert!(shared_step_selected(Some("1"), &pinned_sha).is_err());
 
         assert!(
-            !shared_step_selected_with_env(None, false, &disk_off(), &base)
+            !shared_step_selected_with_env(None, true, &disk_off(), &base)
                 .expect("device_first fallback")
         );
-        let err = shared_step_selected_with_env(Some("1"), false, &disk_off(), &base)
+        let err = shared_step_selected_with_env(Some("1"), true, &disk_off(), &base)
             .expect_err("device_first refused when forced");
         assert!(format!("{err:?}").contains("device-first paged KV"));
     }

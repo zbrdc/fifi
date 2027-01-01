@@ -200,13 +200,17 @@ fn architecture_of(path: &Path) -> Result<Option<String>, EngError> {
 /// The weights files of `model` (a `.gguf` file or a directory) whose `general.architecture` is
 /// `architecture`, ranked like [`candidates`]. A directory can hold files of other roles beside the
 /// model (a draft model, say). Those files are skipped. With no match, an error names every
-/// architecture found.
+/// architecture found. A candidate whose header does not parse is a refusal that names the file,
+/// because the header error itself carries no path.
 pub(crate) fn of_architecture(model: &Path, architecture: &str) -> Result<Vec<GgufFile>, EngError> {
     let (_, files) = candidates(model)?;
     let mut found = Vec::new();
     let mut kept = Vec::new();
     for file in files {
-        match architecture_of(&file.path)? {
+        let name = architecture_of(&file.path).map_err(|error| {
+            EngError::Checkpoint(format!("{}: {}", file.name(), error.describe()))
+        })?;
+        match name {
             Some(name) if name == architecture => kept.push(file),
             Some(name) => found.push(format!("{} is {name}", file.name())),
             None => found.push(format!("{} has no architecture", file.name())),
