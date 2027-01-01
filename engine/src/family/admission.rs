@@ -67,9 +67,9 @@ use crate::family::{
     raon::raon1,
 };
 use crate::weights::{
-    GgufHeader, GgufLimits, IndexedSafetensorsPlan, ResolvedFileSet, gguf_q8_0_encoded_bytes,
-    gguf_tensor_native_bytes, resolve_indexed_safetensors, resolve_referenced_files,
-    resolve_single_or_split_gguf, resolve_single_or_split_gguf_any_type,
+    GgufHeader, GgufLimits, GgufType, IndexedSafetensorsPlan, ResolvedFileSet,
+    gguf_q8_0_encoded_bytes, gguf_tensor_native_bytes, resolve_indexed_safetensors,
+    resolve_referenced_files, resolve_single_or_split_gguf, resolve_single_or_split_gguf_any_type,
 };
 
 use crate::family::serve_config::{EngineConfig, FAKE_FAMILY};
@@ -129,7 +129,8 @@ pub struct RuntimeMemoryDemand {
     pub referenced_files: Vec<PathBuf>,
     pub unique_file_bytes: u64,
     pub deduplicated_links: usize,
-    /// Model trunk, attention, norm, output, and device-resident routed experts.
+    /// Model trunk, attention, norm, output, and device-resident routed experts. Raon-1 counts the
+    /// device embedding table here.
     pub weights_device_bytes: u64,
     /// Upload repack/widening (Q8_0, small half->F32 vectors, MLA factors, conv taps, alignment).
     pub expansion_and_repack_bytes: u64,
@@ -530,29 +531,13 @@ fn plan_bolt_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String
     })
 }
 
-fn plan_raon1_demand(
+/// The tensor walk of a Raon-1 file: the upload expansion and the routed-weight summary. The walk
+/// skips the tensors in its exclusion list. `token_embd.weight` is one of them: the demand adds
+/// its bytes on its own.
+fn raon1_weight_walk(
     engine: &EngineConfig,
-    budget: PhysicalAdmissionBudget,
-) -> Result<RuntimeMemoryDemand, String> {
-    let files = gguf_select::of_architecture(&engine.model_dir, RAON1_ARCHITECTURE)
-        .map_err(|e| map_eng_err(engine, e))?;
-    let selected = files
-        .first()
-        .ok_or_else(|| refuse_plan(engine, "no valid Raon-1 GGUF checkpoint resolved"))?;
-    let model = raon1::open_raon1(&selected.path, None).map_err(|e| map_eng_err(engine, e))?;
-    let resolved = resolve_referenced_files(&[model.path().to_path_buf()])
-        .map_err(|e| map_eng_err(engine, e))?;
-    require_nonempty_files(engine, &resolved)?;
-
-    let spec = model.spec();
-    let hy = raon1::reference::hyper(&model, spec).map_err(|e| map_eng_err(engine, e))?;
-    if !hy.weights_norm {
-        return Err(refuse_plan(
-            engine,
-            "raon1: normalized top-k router weights are required",
-        ));
-    }
-    let header = model.header();
+    header: &GgufHeader,
+) -> Result<(u64, RoutedWeightSummary), String> {
     let excluded = [
         "token_embd.weight",
         "attn_k_b.weight",
@@ -562,7 +547,6 @@ fn plan_raon1_demand(
         "ssm_conv1d_v.weight",
     ];
     let mut split_entries = Vec::new();
-    let mut non_routed_bytes = 0u64;
     let mut expansion_bytes = 0u64;
     for tensor in header.tensors() {
         let name = tensor.name();
@@ -594,13 +578,40 @@ fn plan_raon1_demand(
                 RoutedWeightRole::RoutedNonSpillable
             }
         } else {
-            non_routed_bytes = non_routed_bytes.saturating_add(dev);
             RoutedWeightRole::NonRouted
         };
         split_entries.push((role, dev));
     }
     let summary =
         RoutedWeightSummary::from_entries(split_entries).map_err(|e| map_eng_err(engine, e))?;
+    Ok((expansion_bytes, summary))
+}
+
+fn plan_raon1_demand(
+    engine: &EngineConfig,
+    budget: PhysicalAdmissionBudget,
+) -> Result<RuntimeMemoryDemand, String> {
+    let files = gguf_select::of_architecture(&engine.model_dir, RAON1_ARCHITECTURE)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let selected = files
+        .first()
+        .ok_or_else(|| refuse_plan(engine, "no valid Raon-1 GGUF checkpoint resolved"))?;
+    let model = raon1::open_raon1(&selected.path, None).map_err(|e| map_eng_err(engine, e))?;
+    let resolved = resolve_referenced_files(&[model.path().to_path_buf()])
+        .map_err(|e| map_eng_err(engine, e))?;
+    require_nonempty_files(engine, &resolved)?;
+
+    let spec = model.spec();
+    let hy = raon1::reference::hyper(&model, spec).map_err(|e| map_eng_err(engine, e))?;
+    if !hy.weights_norm {
+        return Err(refuse_plan(
+            engine,
+            "raon1: normalized top-k router weights are required",
+        ));
+    }
+    let header = model.header();
+    let embed_table_bytes = embedding_table_bytes(&header);
+    let (expansion_bytes, summary) = raon1_weight_walk(engine, header)?;
 
     let context_cells = u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32));
     #[cfg(feature = "native-cuda")]
@@ -664,11 +675,14 @@ fn plan_raon1_demand(
     let expansion_and_repack_bytes = expansion_bytes.saturating_add(extra_expansion);
     let persistent_and_staging_bytes =
         RAON_ASYNC_STAGE_BYTES.saturating_add(RAON_STEP_PARAMS_BYTES);
+    // The card load keeps the device embedding table beside the weights (`raon1::cuda::step_fixed_demand`),
+    // so the admission carries its bytes in the same two places: the KV reserve basis and the resident weights.
     let non_kv_base = expansion_and_repack_bytes
         .saturating_add(fixed_state)
         .saturating_add(scratch_bytes)
         .saturating_add(persistent_and_staging_bytes)
-        .saturating_add(headroom_base);
+        .saturating_add(headroom_base)
+        .saturating_add(embed_table_bytes);
     let kv_per_cell = kv_bytes.checked_div(context_cells.max(1)).unwrap_or(0);
     let device_reserve_bytes = kv_device_reserve("raon1", non_kv_base, kv_per_cell, context_cells)
         .map_err(|e| map_eng_err(engine, e))?;
@@ -680,14 +694,13 @@ fn plan_raon1_demand(
         budget,
     )
     .map_err(|e| map_eng_err(engine, e))?;
-    let _ = non_routed_bytes;
 
     Ok(RuntimeMemoryDemand {
         family: engine.family.clone(),
         referenced_files: resolved.unique_files,
         unique_file_bytes: resolved.unique_bytes,
         deduplicated_links: resolved.deduplicated_links,
-        weights_device_bytes: resident_weights,
+        weights_device_bytes: resident_weights.saturating_add(embed_table_bytes),
         expansion_and_repack_bytes,
         inference_state_bytes: fixed_state.saturating_add(kv_bytes),
         workspace_and_peak_bytes: scratch_bytes,
@@ -1895,11 +1908,23 @@ fn embed_table_keep_free_bytes(header: &GgufHeader) -> u64 {
     let base = DEVICE
         .runtime_overhead_floor
         .max(DEVICE.embedding_table_reserve);
-    let table_bytes = header
+    base.saturating_add(embedding_table_bytes(header))
+}
+
+/// Whether a device gather reads a table of `kind` as stored: a plain float or a type with a native
+/// kernel. [`embedding_table_bytes`] counts only such a table, and a test pins `EmbedTable::gathers`,
+/// the card path's rule, to it on every GGUF type.
+fn table_gathers_on_device(kind: GgufType) -> bool {
+    kind.is_plain_float() || kind.has_native_kernel()
+}
+
+/// The bytes of `token_embd.weight` for a type that gathers on the device. Any other type counts
+/// as `0`.
+fn embedding_table_bytes(header: &GgufHeader) -> u64 {
+    header
         .tensor("token_embd.weight")
-        .filter(|t| t.ggml_type().is_plain_float() || t.ggml_type().has_native_kernel())
-        .map_or(0, |t| t.byte_len());
-    base.saturating_add(table_bytes)
+        .filter(|t| table_gathers_on_device(t.ggml_type()))
+        .map_or(0, |t| t.byte_len())
 }
 
 #[cfg(any(
@@ -4149,6 +4174,58 @@ mod tests {
         )
         .expect_err("Raon-1 unified memory cannot spill to host");
         assert!(unified_err.starts_with("memory_plan: "), "{unified_err}");
+    }
+
+    /// The card load keeps the device embedding table beside the weights, so the demand's weights are
+    /// the walk's device bytes plus the table's bytes. The headroom stays the Raon-1 reserve alone.
+    #[test]
+    fn raon1_demand_carries_the_device_embedding_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("raon1.gguf");
+        write_sparse_raon1_gguf(&gguf);
+        let engine = test_engine("raon1", "raon1", dir.path().to_path_buf());
+        let weights =
+            crate::weights::GgufWeights::open_any_type(&gguf, default_gguf_limits(), None).unwrap();
+        let table = embedding_table_bytes(weights.header());
+        assert!(table > 0, "the sparse file's table gathers on the device");
+        let (_, summary) =
+            raon1_weight_walk(&engine, weights.header()).expect("the sparse file's walk resolves");
+
+        let demand = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(u64::MAX),
+                host_available_bytes: Some(32 * 1024 * MIB),
+                ..Default::default()
+            },
+        )
+        .expect("the sparse Raon-1 GGUF resolves under an unlimited budget");
+        assert_eq!(
+            demand.weights_device_bytes,
+            summary.total_device_bytes().unwrap().saturating_add(table)
+        );
+        assert_eq!(demand.headroom_bytes, DEVICE.raon_headroom);
+    }
+
+    /// The admission counts a table that gathers on the device. `EmbedTable::gathers` is the card
+    /// path's own rule for that; the two must agree on every GGUF type.
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn the_admission_table_filter_equals_the_card_path_gather_rule() {
+        use crate::kernels::cuda::resident::embed::EmbedTable;
+        let mut seen = 0;
+        for id in 0..=1024u32 {
+            let Ok(kind) = GgufType::from_id(id) else {
+                continue;
+            };
+            seen += 1;
+            assert_eq!(
+                EmbedTable::gathers(kind),
+                table_gathers_on_device(kind),
+                "{kind:?}"
+            );
+        }
+        assert!(seen > 20, "{seen} types");
     }
 
     #[cfg(feature = "native-cuda")]

@@ -140,6 +140,21 @@ mod tests {
         assert_eq!(DEVICE.decision_metal_work_margin, 67_108_864);
     }
 
+    /// The Raon-1 card load adds only the embedding table's own bytes to its fixed demand. That is
+    /// exact while the Raon-1 headroom covers the keep-free base of the shared card path.
+    #[test]
+    fn raon_headroom_covers_the_embedding_table_keep_free_base() {
+        let keep_free_base = DEVICE
+            .runtime_overhead_floor
+            .max(DEVICE.embedding_table_reserve);
+        assert!(
+            DEVICE.raon_headroom >= keep_free_base,
+            "raon_headroom {} is below the keep-free base {}",
+            DEVICE.raon_headroom,
+            keep_free_base
+        );
+    }
+
     #[test]
     fn expert_tier_headroom_scales_for_small_cards_and_holds_3gib_at_24gib() {
         assert_eq!(expert_tier_headroom_for_total(0), 3 * GIB);
