@@ -39,8 +39,8 @@
 //! disturbs a sibling load or an unrelated thread.
 //!
 //! `FIFI_HOST_LEDGER` is the tri-state switch, `env_override.unwrap_or(qualified_default)`, with
-//! `qualified_default = false` until the two-load race is qualified on a device host. Values are
-//! `1` for on, `0` for off, and unset or any other value for the default. The effect is Linux-only,
+//! `qualified_default = true`. Values are `1` for on, `0` for off, and unset or any other value
+//! for the default. The effect is Linux-only,
 //! where the host facts are read. The Mac reader keeps the unified-memory pool. The ledger does not
 //! see the host load of processes that are not fifisrv. The OS floor stays the guard against them.
 
@@ -1270,9 +1270,9 @@ impl HostLedger {
         crate::env_switch::parse_bool_word_yes_no(&std::env::var(HOST_LEDGER_VAR).ok()?)
     }
 
-    /// Off until the two-load race is qualified on a device host.
+    /// On by default. `FIFI_HOST_LEDGER=0` rolls back the cross-process promise coordinator.
     pub(crate) fn qualified_default() -> bool {
-        false
+        true
     }
 
     /// Whether the ledger is on for this process.
@@ -2157,7 +2157,7 @@ mod tests {
         assert_eq!(switch_word(""), None);
         assert_eq!(switch_word("2"), None);
         assert_eq!(switch_word("yes please"), None);
-        assert!(!HostLedger::qualified_default());
+        assert!(HostLedger::qualified_default());
     }
 
     #[test]

@@ -1088,11 +1088,11 @@ mod cuda_vmm_tests {
         assert!(caps.min_granularity.is_power_of_two());
         assert!(caps.recommended_granularity >= caps.min_granularity);
 
-        // Default-off switch falls back cleanly to conventional DeviceBuffer.
+        // Explicit rollback falls back cleanly to conventional DeviceBuffer.
         let (ledger, hooks) = test_vmm_hooks(&ctx);
         let (conv_buf, conv_dec) = ctx
             .allocate_vmm_or_conventional(
-                VmmSwitchConfig::resolve(None).unwrap(),
+                VmmSwitchConfig::resolve(Some("0")).unwrap(),
                 hooks.clone(),
                 caps.recommended_granularity,
                 None,

@@ -2,7 +2,8 @@
 //!
 //! Owns the backend-neutral substrate state machine and conservative seven-quantity accounting
 //! contract. Also owns aggregate credit subdivision, generation-based graph invalidation, and the
-//! default-off `FIFI_CUDA_VMM` tri-state switch parser. Also owns authoritative backing lifetime
+//! default-on (supported CUDA devices) `FIFI_CUDA_VMM` tri-state switch parser. Also owns
+//! authoritative backing lifetime
 //! leases with exclude-before-drain mutation protection.
 //!
 //! Concrete CUDA driver calls and `DeviceBuffer` integration live in `kernels::cuda::vmm` and
@@ -12,7 +13,7 @@
 
 #![allow(
     dead_code,
-    reason = "experimental default-off VMM substrate staged ahead of downstream KV and expert callers"
+    reason = "default-on VMM substrate; downstream KV and dense callers tracked in #141/#142"
 )]
 
 use std::ops::Range;
@@ -51,9 +52,10 @@ pub(crate) fn unknown_device_ref() -> DeviceRef {
     }
 }
 
-/// Experimental default-off environment switch opting into stock-driver CUDA VMM physical
-/// backing (`0`/`false`/`off`/`no` explicit rollback, `auto`/unset defaults off, `1`/`true`/`on`
-/// opts in subject to hardware capability and memory admission).
+/// Environment switch for stock-driver CUDA VMM physical backing.
+/// `0`/`false`/`off`/`no` is explicit rollback. `auto` or unset defaults on for VMM-capable
+/// CUDA devices subject to the runtime capability probe and memory admission. `1`/`true`/
+/// `on` is explicit enable.
 pub(crate) const CUDA_VMM_ENV: &str = "FIFI_CUDA_VMM";
 
 /// Resolved configuration for [`CUDA_VMM_ENV`].
@@ -67,7 +69,7 @@ pub(crate) struct VmmSwitchConfig {
 }
 
 impl VmmSwitchConfig {
-    /// Default-off configuration (unset / `auto` with `qualified_default == false`).
+    /// Explicitly disabled configuration (tests and callers that pin conventional backing).
     pub(crate) const fn disabled() -> Self {
         Self {
             enabled: false,
@@ -93,10 +95,11 @@ impl VmmSwitchConfig {
         }
     }
 
-    /// Qualified automatic default for the VMM substrate: remains `false` until independent
-    /// combined-stack production qualification promotes a specific operating envelope.
+    /// Qualified automatic default for the VMM substrate: on for CUDA devices that pass the
+    /// runtime VMM capability probe. Integrated, unsupported and driverless devices fall
+    /// back conventionally. `FIFI_CUDA_VMM=0` rolls back.
     pub(crate) const fn qualified_default() -> bool {
-        false
+        true
     }
 
     /// Parses [`CUDA_VMM_ENV`] from the current process environment (fail-closed on invalid UTF-8
@@ -122,7 +125,7 @@ impl VmmSwitchConfig {
 /// Structured, machine-readable refusal reason for stock-driver CUDA VMM that cannot be activated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VmmRefusalReason {
-    /// Default-off experimental switch is unset/`auto` or explicitly rolled back (`=0`).
+    /// Explicit rollback (`=0`/false/off/no).
     SwitchDisabled,
     /// Scoped discrete-GPU boundary: integrated/unified memory devices use conventional or
     /// dedicated unified-memory elastic backing rather than discrete CUDA VMM handles.
@@ -2696,18 +2699,18 @@ mod tests {
     }
 
     #[test]
-    fn tri_state_vmm_switch_is_default_off_and_fails_closed() {
+    fn tri_state_vmm_switch_defaults_on_and_rolls_back() {
         assert_eq!(
             VmmSwitchConfig::resolve(None).unwrap(),
             VmmSwitchConfig {
-                enabled: false,
+                enabled: true,
                 explicit_override: None,
             }
         );
         assert_eq!(
             VmmSwitchConfig::resolve(Some("auto")).unwrap(),
             VmmSwitchConfig {
-                enabled: false,
+                enabled: true,
                 explicit_override: None,
             }
         );
