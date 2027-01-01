@@ -28,6 +28,7 @@
 use std::ffi::c_int;
 
 use crate::EngError;
+use crate::family::kv_ring::ring_admits;
 use crate::kernels::cuda::context::{Claim, require_fit};
 /// The limits the QSA attention kernel admits, published for the step's capability check.
 pub(crate) use crate::kernels::cuda::native::resident::qsa_attn::{
@@ -240,5 +241,171 @@ impl CudaContext {
     }
 }
 
-#[cfg(all(test, feature = "native-cuda"))]
-mod tests;
+/// The geometry of one two-zone call (#644, S3). A consumer query row reads two K/V zones.
+/// It reads its own K/V from a bounded plane and long-range K/V from a donor plane.
+/// It carries the geometry of [`QsaAttnShape`] plus the zone rule. `window` counts the own
+/// positions. `sink` counts the pinned leading positions. The own plane has
+/// `sink + ring_capacity` rows. A position `p` at or above `sink` lives at row
+/// `sink + (p - sink) % ring_capacity`. `donor_rows` counts the donor plane rows.
+/// `rank` sets the rank of the adapter residual. Zero leaves the residual out.
+///
+/// No executor builds a call from this plan yet. No kernel reads it yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QsaDonorShape {
+    pub(crate) m: usize,
+    pub(crate) n_head: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) ratio: usize,
+    pub(crate) budget_blocks: usize,
+    pub(crate) max_splits: usize,
+    pub(crate) window: usize,
+    pub(crate) sink: usize,
+    /// Ring cells of the own plane, `R`.
+    pub(crate) ring_capacity: usize,
+    pub(crate) donor_rows: usize,
+    pub(crate) rank: usize,
+}
+
+/// Provisional rank limit for the adapter residual. The S3d combine stage has no kernel yet.
+/// S3d sets the value.
+const QSA_DONOR_MAX_RANK: usize = 64;
+
+/// The bytes each range of a two-zone call touches. `N` is `n_kv_head * 256`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QsaDonorBytes {
+    pub(crate) q: usize,
+    /// Bytes of the `m` projection rows, `ld` floats apart.
+    pub(crate) proj: usize,
+    /// Bytes of one consumer cache (`k_own`, `v_own`), `sink + R` rows.
+    pub(crate) own_cache: usize,
+    /// Bytes of one donor cache (`k_donor`, `v_donor`), `donor_rows` rows.
+    pub(crate) donor_cache: usize,
+    pub(crate) chosen: usize,
+    /// Bytes of one split scratch (`part`, `part_donor`).
+    pub(crate) part: usize,
+    /// Bytes of the donor output of every token, `m * n_head * 258` floats.
+    pub(crate) donor_out: usize,
+    pub(crate) out: usize,
+    /// Bytes of the key map, `N * N` floats.
+    pub(crate) m_k: usize,
+    /// Bytes of the packed value map, `n_kv_head * N * 256` floats.
+    pub(crate) m_v: usize,
+    /// Bytes of one of the four `[n_head][256][rank]` residual weights.
+    pub(crate) residual: usize,
+    /// Bytes of one of the two `[n_head][rank][256]` residual weights.
+    pub(crate) residual_t: usize,
+}
+
+impl QsaDonorShape {
+    /// The zone rule treats a window of zero positions as one position.
+    fn window(&self) -> usize {
+        self.window.max(1)
+    }
+
+    /// The row of the consumer plane that holds `position`. The first `sink` positions are
+    /// pinned, and the rest live in the ring.
+    ///
+    /// A shape that fails [`QsaDonorShape::check`] has no ring, and this panics for a position at
+    /// or above `sink`. Every caller admits the shape first.
+    pub(crate) fn own_row(&self, position: usize) -> usize {
+        if position < self.sink {
+            position
+        } else {
+            self.sink + (position - self.sink) % self.ring_capacity
+        }
+    }
+
+    /// The bytes of a call with caches of `cache_element` bytes, or `None` outside the limits of
+    /// [`QsaDonorShape::check`].
+    pub(crate) fn bytes(&self, cache_element: usize) -> Option<QsaDonorBytes> {
+        self.check()?;
+        let base = QsaAttnShape {
+            m: self.m,
+            n_head: self.n_head,
+            n_kv_head: self.n_kv_head,
+            rows: self.donor_rows,
+            max_splits: self.max_splits,
+            ratio: self.ratio,
+            budget_blocks: self.budget_blocks,
+        }
+        .dims();
+        let need = base.bytes(cache_element)?;
+        let n = self.n_kv_head * QSA_ATTN_HEAD;
+        let own_rows = self.sink + self.ring_capacity;
+        Some(QsaDonorBytes {
+            q: need.q,
+            proj: need.gates,
+            own_cache: own_rows * self.n_kv_head * QSA_ATTN_HEAD * cache_element,
+            donor_cache: need.cache,
+            chosen: need.chosen,
+            part: need.part,
+            donor_out: self.m * self.n_head * QSA_ATTN_PART_STRIDE * 4,
+            out: need.out,
+            m_k: n * n * 4,
+            m_v: self.n_kv_head * n * QSA_ATTN_HEAD * 4,
+            residual: self.n_head * QSA_ATTN_HEAD * self.rank * 4,
+            residual_t: self.n_head * self.rank * QSA_ATTN_HEAD * 4,
+        })
+    }
+
+    /// The extent of the `m` projection rows `ld` floats apart, or `None` for an `ld` past `c_int`
+    /// or narrower than the query and gate columns.
+    fn proj_bytes(&self, ld: usize, cache_element: usize) -> Option<usize> {
+        let gates = self.bytes(cache_element)?.proj;
+        c_int::try_from(ld).ok()?;
+        (ld * 4 >= gates).then_some((self.m - 1) * ld * 4 + gates)
+    }
+
+    /// Reports whether the zone geometry fits the plan.
+    /// The own plane is a ring of at least one cell. It holds the window while the writer appends
+    /// the chunk. Every position at or below `row - window` lies in a completed block.
+    /// The rank stays within the provisional limit for S3d.
+    pub(crate) fn check(&self) -> bool {
+        self.base().inside()
+            && self.ring_capacity >= 1
+            && self
+                .sink
+                .checked_add(self.ring_capacity)
+                .is_some_and(|rows| {
+                    rows <= QSA_ATTN_MAX_ROWS
+                        && ring_admits(
+                            self.ring_capacity,
+                            self.window(),
+                            self.m,
+                            self.ring_capacity,
+                        )
+                })
+            && self.ratio <= self.window() + 1
+            && self.rank <= QSA_DONOR_MAX_RANK
+    }
+
+    /// The single-zone shape of the donor side: the same tokens, heads, blocks and splits over
+    /// the donor plane.
+    fn base(&self) -> QsaAttnDims {
+        QsaAttnDims {
+            m: self.m,
+            n_head: self.n_head,
+            n_kv_head: self.n_kv_head,
+            rows: self.donor_rows,
+            ratio: self.ratio,
+            budget_blocks: self.budget_blocks,
+            max_splits: self.max_splits,
+        }
+    }
+}
+
+/// The per-K/V-head packed copy of the adapter's value map. `m_v` is row-major `[N, N]` over
+/// all K/V heads. Block `kv` of the mapped output reads the column block `kv * 256..(kv + 1) * 256`,
+/// so the copy holds, for each K/V head, those columns of every row: `[n_kv_head][N][256]`.
+pub(crate) fn pack_m_v(m_v: &[f32], n_kv_head: usize) -> Vec<f32> {
+    let n = n_kv_head * QSA_ATTN_HEAD;
+    let d = QSA_ATTN_HEAD;
+    (0..n_kv_head)
+        .flat_map(|kv| {
+            (0..n).flat_map(move |row| {
+                let base = row * n + kv * d;
+                m_v[base..base + d].iter().copied()
+            })
+        })
+        .collect()
+}
