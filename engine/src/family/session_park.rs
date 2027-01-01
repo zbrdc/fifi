@@ -7496,7 +7496,29 @@ enum RunInsertOutcome {
     Failed(EngError),
 }
 
+/// The convenience constructors of [`SessionParkStore`] insist on one pairing of slot count and
+/// kind. `park_recurrent_kind_from_step` yields the same pairing for a step spec. No recurrent
+/// slots means no recurrent kind. Recurrent slots need a kind. The constructors do not read the
+/// kind from the slot count.
+fn check_slot_kind_pairing(
+    delta_slots: usize,
+    recurrent_kind: RecurrentKind,
+) -> Result<(), EngError> {
+    let has_kind = recurrent_kind != RecurrentKind::None;
+    if has_kind == (delta_slots > 0) {
+        return Ok(());
+    }
+    Err(bad_request(if has_kind {
+        "session_park: a recurrent kind needs delta_slots > 0"
+    } else {
+        "session_park: RecurrentKind::None needs delta_slots == 0; pass the step's recurrent kind"
+    }))
+}
+
 impl SessionParkStore {
+    /// A host store with one Global attention visit and the given recurrent slots. The caller
+    /// passes the recurrent kind. The constructor does not read it from the slot count. See
+    /// [`Self::new_host_with_planes`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_host(
         config: SessionParkConfig,
@@ -7504,6 +7526,7 @@ impl SessionParkStore {
         park_identity: ParkIdentity,
         attend_slots: usize,
         delta_slots: usize,
+        recurrent_kind: RecurrentKind,
         heads_kv: usize,
         head_dim: usize,
         q8_kv: bool,
@@ -7514,6 +7537,7 @@ impl SessionParkStore {
             park_identity,
             attend_slots,
             delta_slots,
+            recurrent_kind,
             heads_kv,
             head_dim,
             q8_kv,
@@ -7521,6 +7545,11 @@ impl SessionParkStore {
         )
     }
 
+    /// A host store with one attention visit and the given recurrent slots. `single_plane`
+    /// selects the MlaLatent visit. Otherwise the visit is Global. `recurrent_kind` names the
+    /// state in those slots. The constructor checks the kind against the slot count and does not
+    /// infer it. A model with recurrent state that is not DeltaNet states its kind here or through
+    /// [`Self::new_host_mixed`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_host_with_planes(
         config: SessionParkConfig,
@@ -7528,12 +7557,14 @@ impl SessionParkStore {
         park_identity: ParkIdentity,
         attend_slots: usize,
         delta_slots: usize,
+        recurrent_kind: RecurrentKind,
         heads_kv: usize,
         head_dim: usize,
         q8_kv: bool,
         single_plane: bool,
     ) -> Result<Self, EngError> {
         config.validate()?;
+        check_slot_kind_pairing(delta_slots, recurrent_kind)?;
         let full_block_bytes = Self::compute_block_bytes(
             config.block_tokens,
             heads_kv,
@@ -7558,11 +7589,6 @@ impl SessionParkStore {
             };
             attend_slots
         ];
-        let recurrent_kind = if delta_slots > 0 {
-            RecurrentKind::DeltaNet
-        } else {
-            RecurrentKind::None
-        };
         Self::new_host_mixed(
             config,
             namespace,
@@ -7744,6 +7770,7 @@ impl SessionParkStore {
         park_identity: ParkIdentity,
         attend_slots: usize,
         delta_slots: usize,
+        recurrent_kind: RecurrentKind,
         heads_kv: usize,
         head_dim: usize,
         q8_kv: bool,
@@ -7755,6 +7782,7 @@ impl SessionParkStore {
             park_identity,
             attend_slots,
             delta_slots,
+            recurrent_kind,
             heads_kv,
             head_dim,
             q8_kv,
@@ -7771,6 +7799,7 @@ impl SessionParkStore {
         park_identity: ParkIdentity,
         attend_slots: usize,
         delta_slots: usize,
+        recurrent_kind: RecurrentKind,
         heads_kv: usize,
         head_dim: usize,
         q8_kv: bool,
@@ -7783,6 +7812,7 @@ impl SessionParkStore {
                 park_identity,
                 attend_slots,
                 delta_slots,
+                recurrent_kind,
                 heads_kv,
                 head_dim,
                 q8_kv,
@@ -7795,6 +7825,7 @@ impl SessionParkStore {
                 park_identity,
                 attend_slots,
                 delta_slots,
+                recurrent_kind,
                 heads_kv,
                 head_dim,
                 q8_kv,
@@ -10972,12 +11003,12 @@ impl SessionParkStore {
             ident,
             spec.attend_slots,
             spec.delta_slots,
+            recurrent_kind,
             spec.heads_kv,
             spec.head_dim,
             q8_kv,
         )?
         .with_namespace_spec(ns_spec);
-        store.recurrent_kind = recurrent_kind;
         store.kv_transform = spec.kv_transform;
         Ok(store)
     }
@@ -11242,15 +11273,13 @@ impl SessionParkStore {
             ident,
             attend_slots,
             delta_slots,
+            recurrent_kind,
             heads_kv,
             head_dim,
             q8_kv,
             single_plane,
         )?
         .with_namespace_spec(ns_spec);
-        // `new_cuda_with_planes` defaults `recurrent_kind` to `DeltaNet`/`None` and does not
-        // validate by kind; override with the explicit state mixer kind hashed above.
-        store.recurrent_kind = recurrent_kind;
         store.kv_transform = kv_transform;
         store.instance_id = instance_id;
         Ok(store)
@@ -11310,6 +11339,7 @@ impl SessionParkStore {
             ident,
             layout.kv.layers,
             layout.delta.layers,
+            RecurrentKind::DeltaNet,
             layout.kv.kv_heads,
             layout.kv.head_dim,
             q8_kv,
@@ -15826,8 +15856,18 @@ mod tests {
             nvme_direct_io: DirectIoRequest::OptIn,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident.clone(), 1, 0, 2, 4, false).unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident.clone(),
+            1,
+            0,
+            RecurrentKind::None,
+            2,
+            4,
+            false,
+        )
+        .unwrap();
         let make_key = |uniq: u32| -> Vec<u32> {
             // 384 tokens -> fed = 383 -> full_blocks = 383 / 128 = 2.
             let mut k: Vec<u32> = (1..=128).collect();
@@ -16200,6 +16240,92 @@ mod tests {
     }
 
     #[test]
+    fn a_convenience_store_keeps_the_recurrent_kind_it_is_given() {
+        // Before the kind became an argument, any slot count above zero meant DeltaNet, whatever the
+        // model held: an Inkling2 (conv ring only) or Mamba store was tagged as DeltaNet.
+        for kind in [
+            RecurrentKind::ConvOnly,
+            RecurrentKind::Mamba,
+            RecurrentKind::DeltaNet,
+        ] {
+            let (ns, ident) = test_ns_and_ident();
+            let store = SessionParkStore::new_host(
+                SessionParkConfig::default(),
+                ns,
+                ident,
+                1,
+                1,
+                kind,
+                2,
+                256,
+                true,
+            )
+            .unwrap();
+            assert_eq!(store.recurrent_kind(), kind);
+        }
+        let (ns, ident) = test_ns_and_ident();
+        let store = SessionParkStore::new_host(
+            SessionParkConfig::default(),
+            ns,
+            ident,
+            1,
+            0,
+            RecurrentKind::None,
+            2,
+            256,
+            true,
+        )
+        .unwrap();
+        assert_eq!(store.recurrent_kind(), RecurrentKind::None);
+    }
+
+    #[test]
+    fn a_convenience_store_refuses_a_kind_and_a_slot_count_that_disagree() {
+        let (ns, ident) = test_ns_and_ident();
+        let none_with_slots = SessionParkStore::new_host(
+            SessionParkConfig::default(),
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::None,
+            2,
+            256,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                none_with_slots,
+                EngError::BadRequest(ref message)
+                    if message.contains("RecurrentKind::None needs delta_slots == 0")
+            ),
+            "{none_with_slots:?}"
+        );
+        let (ns, ident) = test_ns_and_ident();
+        let kind_without_slots = SessionParkStore::new_host(
+            SessionParkConfig::default(),
+            ns,
+            ident,
+            1,
+            0,
+            RecurrentKind::DeltaNet,
+            2,
+            256,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                kind_without_slots,
+                EngError::BadRequest(ref message)
+                    if message.contains("a recurrent kind needs delta_slots > 0")
+            ),
+            "{kind_without_slots:?}"
+        );
+    }
+
+    #[test]
     fn dedup_writes_unique_blocks_only_across_turns_and_sessions() {
         let (ns, ident) = test_ns_and_ident();
         let cfg = SessionParkConfig {
@@ -16210,7 +16336,9 @@ mod tests {
             park_budget_bytes: 512 * 1024 * 1024,
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
+                .unwrap();
         let cancel = AtomicBool::new(false);
         let blk_bytes = 2 * 128 * (256 + 16) * 2;
         let d2h_reads = Cell::new(0usize);
@@ -16288,7 +16416,9 @@ mod tests {
             park_budget_bytes: 64 * 1024 * 1024,
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
+                .unwrap();
         let cancel = AtomicBool::new(false);
         let blk_bytes = 2 * 128 * (256 + 16) * 2;
         let save = |store: &mut SessionParkStore, key: &[u32], kind: AnchorKind| {
@@ -16384,7 +16514,9 @@ mod tests {
             nvme_max_bytes: Some((blk_bytes * 4) as u64),
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
+                .unwrap();
         let cancel = AtomicBool::new(false);
 
         let k1: Vec<u32> = (0..129).collect();
@@ -16467,7 +16599,9 @@ mod tests {
             nvme_max_bytes: Some((blk_bytes * 2) as u64),
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
+                .unwrap();
         let cancel = AtomicBool::new(false);
 
         let k1: Vec<u32> = (0..129).collect();
@@ -16524,7 +16658,9 @@ mod tests {
             semantic_anchors: true,
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
+                .unwrap();
         let cancel = AtomicBool::new(false);
         let blk_bytes = 2 * 128 * (256 + 16) * 2;
         let key: Vec<u32> = (0..257).collect();
@@ -16574,7 +16710,9 @@ mod tests {
             nvme_max_bytes: Some(1024 * 1024),
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
+                .unwrap();
         let cancel = AtomicBool::new(false);
         let d2h_reads = std::cell::Cell::new(0u64);
 
@@ -16739,7 +16877,8 @@ mod tests {
             ..SessionParkConfig::default()
         };
         let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).expect("store");
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
+                .expect("store");
         let cancel = AtomicBool::new(false);
         let k1: Vec<u32> = (1..=129).collect();
         assert!(
@@ -16829,7 +16968,8 @@ mod tests {
             ..SessionParkConfig::default()
         };
         let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).expect("store");
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
+                .expect("store");
         let cancel = AtomicBool::new(false);
 
         let k1: Vec<u32> = (1..=129).collect();
@@ -16916,7 +17056,9 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
+                .unwrap();
         let key: Vec<u32> = (0..257).collect();
         let ids = compute_block_chunks(ns, 128, 1, 1, &key[..256]).unwrap();
         // Only the second block survives as a clean shadow. There is room for one block.
@@ -16978,7 +17120,8 @@ mod tests {
             ..SessionParkConfig::default()
         };
         let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).expect("store");
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
+                .expect("store");
         let cancel = AtomicBool::new(false);
 
         let miss_prompt: Vec<u32> = (1..=16).collect();
@@ -17296,9 +17439,18 @@ mod tests {
             tenant_scope: [0u8; 32],
         });
         let (_, ident) = test_ns_and_ident();
-        let mut park =
-            SessionParkStore::new_host(cfg.clone(), ns_a, ident.clone(), 1, 0, 2, 64, false)
-                .unwrap();
+        let mut park = SessionParkStore::new_host(
+            cfg.clone(),
+            ns_a,
+            ident.clone(),
+            1,
+            0,
+            RecurrentKind::None,
+            2,
+            64,
+            false,
+        )
+        .unwrap();
         {
             let nv = park.nvme.as_mut().expect("armed park opens nvme");
             nv.enqueue_spill([0xA1u8; 32], vec![0x44u8; 4_096]).unwrap();
@@ -17330,7 +17482,8 @@ mod tests {
             ..cfg
         };
         let mut park_b =
-            SessionParkStore::new_host(cfg_b, ns_a, ident, 1, 0, 2, 64, false).unwrap();
+            SessionParkStore::new_host(cfg_b, ns_a, ident, 1, 0, RecurrentKind::None, 2, 64, false)
+                .unwrap();
         let mut tx = park_b.begin_tx();
         park_b
             .insert_ram_block_in_tx(&mut tx, [0xC1u8; 32], vec![0x22u8; 128])
@@ -17588,7 +17741,9 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
+                .unwrap();
         let cancel = AtomicBool::new(false);
         let shared_sys: Vec<u32> = (1..=128).collect();
 
@@ -17663,7 +17818,9 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
+                .unwrap();
         let tel = Arc::clone(store.telemetry_arc());
         let cancel = AtomicBool::new(false);
 
@@ -17843,9 +18000,19 @@ mod tests {
             nvme_max_bytes: Some(16 * 1024 * 1024),
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host_with_planes(cfg, ns, ident, 7, 18, 1, 576, false, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host_with_planes(
+            cfg,
+            ns,
+            ident,
+            7,
+            18,
+            RecurrentKind::DeltaNet,
+            1,
+            576,
+            false,
+            true,
+        )
+        .unwrap();
         assert!(store.is_single_plane());
         assert_eq!(store.full_block_bytes(), blk_bytes);
 
@@ -18483,6 +18650,7 @@ mod tests {
                 ident.clone(),
                 mla_slots,
                 delta_slots,
+                RecurrentKind::DeltaNet,
                 1,
                 mla_dim,
                 q8,
@@ -18497,6 +18665,7 @@ mod tests {
                 ident,
                 mla_slots,
                 delta_slots,
+                RecurrentKind::DeltaNet,
                 1,
                 mla_dim,
                 q8,
@@ -18986,6 +19155,7 @@ mod tests {
             ident,
             mla_slots,
             delta_slots,
+            RecurrentKind::DeltaNet,
             1,
             mla_dim,
             false,
@@ -19158,6 +19328,7 @@ mod tests {
             ident,
             mla_slots,
             delta_slots,
+            RecurrentKind::DeltaNet,
             1,
             mla_dim,
             false,
@@ -19379,9 +19550,19 @@ mod tests {
             profile: ParkProfile::F16,
             images: Vec::new(),
         };
-        let mut store =
-            SessionParkStore::new_host_with_planes(cfg, ns, ident, 7, 18, 1, 576, false, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host_with_planes(
+            cfg,
+            ns,
+            ident,
+            7,
+            18,
+            RecurrentKind::DeltaNet,
+            1,
+            576,
+            false,
+            true,
+        )
+        .unwrap();
         let tel = Arc::clone(store.telemetry_arc());
         let cancel = AtomicBool::new(false);
 
@@ -20195,9 +20376,19 @@ mod tests {
             park_budget_bytes: 64 * 1024 * 1024,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host_with_planes(cfg, ns, ident, 1, 1, 1, 576, false, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host_with_planes(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            1,
+            576,
+            false,
+            true,
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
         let save = |store: &mut SessionParkStore, key: &[u32], kind: AnchorKind| {
             store
@@ -20296,9 +20487,19 @@ mod tests {
             park_budget_bytes: 64 * 1024 * 1024,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host_with_planes(cfg, ns, ident, 1, 1, 1, 576, false, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host_with_planes(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            1,
+            576,
+            false,
+            true,
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
         let save = |store: &mut SessionParkStore, key: &[u32], kind: AnchorKind| {
             store
@@ -20466,6 +20667,7 @@ mod tests {
                 ident,
                 mla_slots,
                 delta_slots,
+                RecurrentKind::DeltaNet,
                 1,
                 mla_dim,
                 q8_kv,
@@ -20753,9 +20955,19 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns_alpha, ident, 1, 1, 2, 32, true)
-            .expect("store")
-            .with_namespace_spec(base_spec);
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns_alpha,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            true,
+        )
+        .expect("store")
+        .with_namespace_spec(base_spec);
         let cancel = AtomicBool::new(false);
         let k1: Vec<u32> = (1..=129).collect();
         let followup: Vec<u32> = (1..=135).collect();
@@ -20861,9 +21073,19 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns_alpha, ident, 1, 1, 2, 32, true)
-            .expect("store")
-            .with_namespace_spec(base_spec);
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns_alpha,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            true,
+        )
+        .expect("store")
+        .with_namespace_spec(base_spec);
         let cancel = AtomicBool::new(false);
         let short_key: Vec<u32> = (1..=129).collect();
         let medium_key: Vec<u32> = (1..=257).collect();
@@ -21070,7 +21292,18 @@ mod tests {
             (0..n).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
         };
         let make_store = |cfg: SessionParkConfig| {
-            SessionParkStore::new_host(cfg, ns, ident.clone(), 1, 1, 2, 8, false).unwrap()
+            SessionParkStore::new_host(
+                cfg,
+                ns,
+                ident.clone(),
+                1,
+                1,
+                RecurrentKind::DeltaNet,
+                2,
+                8,
+                false,
+            )
+            .unwrap()
         };
         let cancel = AtomicBool::new(false);
 
@@ -21528,7 +21761,9 @@ mod tests {
             .apply_kv_cache_nvme_default(None, Some(&kv_resolved), true)
             .unwrap()
             .unwrap();
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 8, false).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 8, false)
+                .unwrap();
         store.attach_shared_disk_budget(Arc::clone(&budget));
 
         #[cfg(unix)]
@@ -22397,7 +22632,9 @@ mod tests {
             nvme_max_bytes: Some(budget.honeycomb_quota_bytes()),
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
+                .unwrap();
         store.attach_shared_disk_budget(Arc::clone(&budget));
         let cancel = AtomicBool::new(false);
 
@@ -22469,6 +22706,7 @@ mod tests {
             ident,
             2,
             0,
+            RecurrentKind::None,
             1,
             576,
             false,
@@ -23311,6 +23549,7 @@ mod tests {
                 ident.clone(),
                 2,
                 0,
+                RecurrentKind::None,
                 heads_kv,
                 head_dim,
                 q8_kv,
@@ -23925,8 +24164,18 @@ mod tests {
         .expect("late cfg");
         late_cfg.nvme_direct_io = DirectIoRequest::ForceBuffered;
         let (ns, ident) = test_ns_and_ident();
-        let mut late_store = SessionParkStore::new_host(late_cfg, ns, ident, 1, 0, 2, 128, true)
-            .expect("late store");
+        let mut late_store = SessionParkStore::new_host(
+            late_cfg,
+            ns,
+            ident,
+            1,
+            0,
+            RecurrentKind::None,
+            2,
+            128,
+            true,
+        )
+        .expect("late store");
         let attached = late_store
             .attach_kv_cache_nvme_default(&kv_resolved)
             .expect("attach late kv_cache");
@@ -24060,8 +24309,18 @@ mod tests {
         let (ns, ident) = test_ns_and_ident();
         let block_tokens = 128usize;
         let attend_slots = 2usize;
-        let mut store = SessionParkStore::new_host(cfg, ns, ident, attend_slots, 0, 1, 64, false)
-            .expect("store");
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            attend_slots,
+            0,
+            RecurrentKind::None,
+            1,
+            64,
+            false,
+        )
+        .expect("store");
         let block_bytes = store.full_block_bytes;
         let cancel = AtomicBool::new(false);
 
@@ -25118,7 +25377,8 @@ mod tests {
             ..SessionParkConfig::default()
         };
         let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).expect("store");
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
+                .expect("store");
         let mk_anchor = |namespace, key: Vec<u32>, kind| SemanticGdnAnchor {
             namespace,
             key: Arc::from(key),
@@ -25245,8 +25505,18 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident.clone(), 1, 1, 2, 32, true).expect("store");
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident.clone(),
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            true,
+        )
+        .expect("store");
         let cid = [0xABu8; 32];
         store.fill_lookup_key(&cid);
         assert_eq!(store.lookup_key, store.park_key_for(&cid));
@@ -25410,9 +25680,18 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg.clone(), ns, ident.clone(), 1, 1, 2, 32, true)
-                .expect("store");
+        let mut store = SessionParkStore::new_host(
+            cfg.clone(),
+            ns,
+            ident.clone(),
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            true,
+        )
+        .expect("store");
         let mk_anchor = |key: Vec<u32>, kind, seq| SemanticGdnAnchor {
             namespace: ns,
             key: Arc::from(key),
@@ -25471,7 +25750,8 @@ mod tests {
         // Incoming speculative Block extending a sole PostDecode must evict a tier-4 Block,
         // never its own chain's sole surviving leaf, and must not downgrade PostDecode on exact key.
         let mut chain_store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).expect("store");
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
+                .expect("store");
         chain_store.push_anchor(mk_anchor(vec![400, 1, 2], AnchorKind::PostDecode, 1));
         for i in 0u32..7 {
             chain_store.push_anchor(mk_anchor(

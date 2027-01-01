@@ -7441,7 +7441,7 @@ mod tests {
         };
         use crate::family::parking::{PARK_FORMAT_VERSION, ParkIdentity, ParkProfile};
         use crate::family::session_park::{
-            AnchorKind, SessionParkConfig, SessionParkMode, SessionParkStore,
+            AnchorKind, RecurrentKind, SessionParkConfig, SessionParkMode, SessionParkStore,
         };
         use crate::family::step::chunk_identity::{
             CausalChunkNamespace, CausalNamespaceSpec, RopeAndLayoutSpec,
@@ -7692,6 +7692,7 @@ mod tests {
                     },
                     attend_slots,
                     2,
+                    RecurrentKind::DeltaNet,
                     heads_kv,
                     head_dim,
                     true,
