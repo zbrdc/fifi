@@ -868,9 +868,6 @@ fn mix_multi_state_channels<D: Device>(
     )
 }
 
-/// Batches all Householder DeltaProduct input/output projections across `n` chunk rows, then
-/// steps `BlockOp::gdp_step` on-device per token with zero host round-trips or mid-layer syncs.
-#[cfg_attr(not(feature = "native-cuda"), allow(unused_variables))]
 /// Per-row recurrent checkpoints for a multi-row Householder walk: the walk's
 /// [`super::state::RunningCheckpoints`] and its layer slot under `native-cuda`, nothing elsewhere.
 #[cfg(feature = "native-cuda")]
@@ -878,6 +875,11 @@ type RowCheckpoints<'a> = (&'a super::state::RunningCheckpoints, usize);
 #[cfg(not(feature = "native-cuda"))]
 type RowCheckpoints<'a> = ();
 
+/// Batches all Householder DeltaProduct input/output projections across `n` chunk rows, then
+/// steps `BlockOp::gdp_step` on-device per token with zero host round-trips or mid-layer syncs.
+/// A walk that keeps per-row checkpoints passes them. The walk snapshots `state` after rows
+/// `0..n - 1`, so a partial acceptance rolls back on-device.
+#[cfg_attr(not(feature = "native-cuda"), allow(unused_variables))]
 fn mix_householder<D: Device>(
     io: &StepIo<'_, D>,
     layer: &Delta<'_, D>,
@@ -890,7 +892,6 @@ fn mix_householder<D: Device>(
 ) -> Result<(), EngError> {
     #[cfg(not(feature = "native-cuda"))]
     {
-        let _ = checkpoints;
         Err(EngError::BadRequest(format!(
             "{}: the Householder DeltaProduct mixer requires native-cuda",
             io.family
@@ -1114,6 +1115,7 @@ pub(crate) fn mix_checkpointed_with_form(
         // The channel-decay rule steps all `n` rows in one call and has no per-row writer. Allocated
         // checkpoints would stay zeroed while `handles_window_rollback()` reports true, and a partial
         // acceptance would restore zeros: refuse rather than corrupt.
+        // TODO(#755): the per-row writer for the channel-decay rule; this refusal goes with it.
         Rule::Channels(_) if checkpoints.is_some() => {
             return Err(EngError::BadRequest(format!(
                 "{}: per-row recurrent checkpoints are allocated, but the channel-decay rule has no checkpoint writer",

@@ -1235,7 +1235,7 @@ mod cuda_compact_decode_tests {
         use crate::family::nemochonk::{
             FAMILY,
             recipe::{MAX_PIECE, build_layers_and_names},
-            weights::CONV_KERNEL,
+            weights::{CONV_KERNEL, Geometry},
         };
         use crate::family::project::cuda::BorrowedLoader;
         use crate::family::step::{
@@ -1375,57 +1375,66 @@ mod cuda_compact_decode_tests {
                 .map(|&token| steps.logits(token).expect("one-row step"))
                 .collect::<Vec<_>>()
         };
-        let mut step = open_householder_step(&ctx, &gguf, &g, LIMIT, DRAFTS);
-        let mut windows = model(step);
-        assert!(
-            windows.backend().handles_window_rollback(),
-            "the Householder step keeps no per-row checkpoints"
-        );
-        let _ = take_verify_graph_counts();
-        let mut rows = Vec::with_capacity(IDS.len());
-        let (mut committed, mut turn) = (0, 0);
-        while committed + 1 < IDS.len() {
-            let tokens = &IDS[committed..(committed + DRAFTS + 1).min(IDS.len())];
-            windows.run_window(tokens).expect("the window");
-            turn += 1;
-            // Every other window drops its last row, as a rejected draft does.
-            let dropped = usize::from(turn % 2 == 1 && tokens.len() > 1);
-            let kept = tokens.len() - dropped;
-            for row in 0..kept {
-                let logits = WindowModel::row_logits(&mut windows, row, g.vocab)
-                    .expect("window row")
-                    .expect("a logits row");
-                rows.push(logits);
+        for graphs in [false, true] {
+            let mut step = open_householder_step(&ctx, &gguf, &g, LIMIT, DRAFTS);
+            step.host_set_verify_graphs_enabled(graphs);
+            let mut windows = model(step);
+            assert!(
+                windows.backend().handles_window_rollback(),
+                "the Householder step keeps no per-row checkpoints"
+            );
+            let _ = take_verify_graph_counts();
+            let mut rows = Vec::with_capacity(IDS.len());
+            let (mut committed, mut turn) = (0, 0);
+            while committed + 1 < IDS.len() {
+                let tokens = &IDS[committed..(committed + DRAFTS + 1).min(IDS.len())];
+                windows.run_window(tokens).expect("the window");
+                turn += 1;
+                // Every other window drops its last row, as a rejected draft does.
+                let dropped = usize::from(turn % 2 == 1 && tokens.len() > 1);
+                let kept = tokens.len() - dropped;
+                for row in 0..kept {
+                    let logits = WindowModel::row_logits(&mut windows, row, g.vocab)
+                        .expect("window row")
+                        .expect("a logits row");
+                    rows.push(logits);
+                }
+                windows
+                    .commit_window(&Commit {
+                        committed_rows: committed + kept,
+                        kept_rows: kept,
+                        discarded_rows: dropped,
+                        state_slot: kept - 1,
+                    })
+                    .expect("the commit");
+                committed += kept;
             }
-            windows
-                .commit_window(&Commit {
-                    committed_rows: committed + kept,
-                    kept_rows: kept,
-                    discarded_rows: dropped,
-                    state_slot: kept - 1,
-                })
-                .expect("the commit");
-            committed += kept;
+            let (captures, replays) = take_verify_graph_counts();
+            let last = IDS[IDS.len() - 1];
+            let after = windows.logits(last).expect("the row after the rollback");
+            rows.push(after);
+            assert_eq!(rows.len(), steps.len(), "a window lost a row");
+            let difference = window_parity::differing(&rows, &steps);
+            eprintln!(
+                "nemochonk householder windows (graphs {graphs}): captures={captures} replays={replays} {difference:?}"
+            );
+            assert!(
+                rows.iter().flatten().all(|v| v.is_finite()),
+                "a logit is not finite"
+            );
+            assert!(
+                difference.is_none(),
+                "a partial window left the step elsewhere (graphs {graphs}): {difference:?}"
+            );
+            let counted = if graphs {
+                captures >= 1 && replays >= 1
+            } else {
+                captures == 0 && replays == 0
+            };
+            assert!(
+                counted,
+                "graphs {graphs}: captures={captures} replays={replays} do not match the arm"
+            );
         }
-        let (captures, replays) = take_verify_graph_counts();
-        let last = IDS[IDS.len() - 1];
-        let after = windows.logits(last).expect("the row after the rollback");
-        rows.push(after);
-        let difference = window_parity::differing(&rows, &steps);
-        eprintln!(
-            "nemochonk householder windows: captures={captures} replays={replays} {difference:?}"
-        );
-        assert!(
-            rows.iter().flatten().all(|v| v.is_finite()),
-            "a logit is not finite"
-        );
-        assert!(
-            difference.is_none(),
-            "a partial window left the step elsewhere: {difference:?}"
-        );
-        assert!(
-            captures >= 1 && replays >= 1,
-            "no window captured ({captures}) or none replayed ({replays}) a graph: the rollback did not run through the graph path"
-        );
     }
 }

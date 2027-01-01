@@ -4614,7 +4614,8 @@ pub(crate) fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
 ///
 /// Stores `max_drafts` full copies of `State`'s recurrent `ring` and `record` buffers in VRAM.
 /// During an `m`-row verification walk (`m <= max_drafts + 1`), slot `r` (`0 <= r < m - 1`)
-/// snapshots the recurrent state right after row `r` for DeltaNet and Mamba-2 layers. On partial
+/// snapshots the recurrent state right after row `r` for DeltaNet, DeltaProduct (the Householder
+/// rule) and Mamba-2 layers. On partial
 /// acceptance of `kept_rows < m`, restoring `kept_rows - 1` is two async device-to-device copies
 /// with zero host roundtrip and zero trunk replay. States carrying QSA `raw_rings` or recurrent
 /// kinds without per-row checkpointing decline allocation so callers keep host snapshot replay.
@@ -7450,7 +7451,7 @@ mod tests {
                 .is_none(),
             "states carrying QSA raw_rings must decline RunningCheckpoints fail-closed"
         );
-        // Zero slots, Mamba + QSA raw_rings, pure attention and Conv decline; DeltaProduct allocates. also decline.
+        // Zero slots, Mamba + QSA raw_rings, pure attention and Conv decline; DeltaProduct allocates.
         let mamba_plain = State::from_layout(
             &zeroed,
             &StepStateLayout::builder(16)
@@ -7518,8 +7519,44 @@ mod tests {
                 .expect("pure attn")
                 .is_none()
         );
-        // DeltaProduct's Householder walk snapshots `ring` and `record` after each row
-        // (`delta::mix_householder`), so it allocates like DeltaNet; Conv still has no writer.
+        // Conv has no per-row writer: it declines like the cases above.
+        let conv = State::from_layout(
+            &zeroed,
+            &StepStateLayout::builder(16)
+                .recurrent_with_kind(RecurrentKind::Conv, 1, 16, 32)
+                .attention_uniform(
+                    1,
+                    KvFormat::F16,
+                    KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 64,
+                    },
+                    None,
+                )
+                .finalize()
+                .expect("Conv"),
+        )
+        .expect("Conv state");
+        assert!(
+            RunningCheckpoints::allocate(&ctx, &conv, 4)
+                .expect("Conv alloc")
+                .is_none(),
+            "Conv must decline RunningCheckpoints fail-closed"
+        );
+    }
+
+    /// DeltaProduct's Householder walk snapshots `ring` and `record` after each row
+    /// (`delta::mix_householder`). The kind allocates like DeltaNet.
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn running_checkpoints_allocates_for_delta_product() {
+        if !crate::kernels::cuda::device_present("running_checkpoints_allocates_for_delta_product")
+        {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let zeroed =
+            crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx));
         let gdp = State::from_layout(
             &zeroed,
             &StepStateLayout::builder(16)
@@ -7537,37 +7574,11 @@ mod tests {
                 .expect("DeltaProduct"),
         )
         .expect("DeltaProduct state");
+        let checkpoints = RunningCheckpoints::allocate(&ctx, &gdp, 4).expect("DeltaProduct alloc");
         assert!(
-            RunningCheckpoints::allocate(&ctx, &gdp, 4)
-                .expect("DeltaProduct alloc")
-                .is_some(),
+            checkpoints.is_some(),
             "DeltaProduct allocates per-row checkpoints for its Householder writer"
         );
-        for unsupported in [RecurrentKind::Conv] {
-            let st = State::from_layout(
-                &zeroed,
-                &StepStateLayout::builder(16)
-                    .recurrent_with_kind(unsupported, 1, 16, 32)
-                    .attention_uniform(
-                        1,
-                        KvFormat::F16,
-                        KvRowShape {
-                            heads_kv: 2,
-                            head_dim: 64,
-                        },
-                        None,
-                    )
-                    .finalize()
-                    .expect("unsupported kind"),
-            )
-            .expect("unsupported state");
-            assert!(
-                RunningCheckpoints::allocate(&ctx, &st, 4)
-                    .expect("unsupported alloc")
-                    .is_none(),
-                "{unsupported:?} must decline RunningCheckpoints fail-closed"
-            );
-        }
     }
 
     #[cfg(feature = "native-cuda")]
