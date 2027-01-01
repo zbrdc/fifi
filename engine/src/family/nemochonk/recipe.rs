@@ -825,10 +825,13 @@ mod tests {
         assert!(validate_cuda_geometry(&smallest, 4096).is_ok());
     }
 
+    /// One case of the grid rule: its label and the edit applied to the preview shape.
+    type GeometryCase = (&'static str, fn(&mut Geometry));
+
     #[test]
     fn cuda_geometry_refuses_each_gemm_q_width_off_the_k_grid() {
         // Every case passes the earlier rule (a multiple of 32) and fails the kernel's rule.
-        let cases: [(&str, fn(&mut Geometry)); 6] = [
+        let cases: [GeometryCase; 6] = [
             ("dim=96", |g| g.dim = 96),
             ("dense_ff=96", |g| g.dense_ff = 96),
             ("expert_ff=96", |g| g.expert_ff = 96),
