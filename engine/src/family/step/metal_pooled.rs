@@ -708,6 +708,8 @@ impl TokenStepper for MetalPartHost {
     }
 }
 
+// TODO(#708): override forward_failed from the stepper latch; the Metal grouped prefill sets
+// the same failed marker, so the warm-turn hazard of #662 is possible here too.
 impl PartHost for MetalPartHost {
     type Part = MetalPart;
     const LABEL: &'static str = "metal step";
@@ -1548,6 +1550,7 @@ impl<S: SerialPartStepper> TokenStepper for SerialPartHost<S> {
     }
 }
 
+// TODO(#708): override forward_failed from the stepper latch, as for `MetalPartHost` above.
 impl<S: SerialPartStepper> PartHost for SerialPartHost<S> {
     type Part = S::Part;
     const LABEL: &'static str = S::LABEL;
