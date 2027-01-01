@@ -93,14 +93,14 @@ This table summarizes current family scope. See the [model reference](doc/refere
 
 | Family (`config` id) | Model | Backends and formats | Current scope |
 | --- | --- | --- | --- |
-| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | CUDA GGUF, Apple Metal GGUF, Apple MLX 4-bit | Long-context MoE model. Qualified and default-on on single-card CUDA GGUF, M4 Max Metal, and MLX elsewhere. Honeycomb reuse, NVMe cache, and scoring are qualified on single-session CUDA. |
+| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | CUDA GGUF, Apple Metal GGUF, Apple MLX safetensors | Long-context MoE model. Qualified and default-on on single-card CUDA GGUF, M4 Max Metal, and MLX elsewhere. Honeycomb reuse, NVMe cache, and scoring are qualified on single-session CUDA. |
 | `inkling2_mini` | Inkling 2 Mini | Apple Metal safetensors, Apple MLX safetensors and GGUF | Native Metal qualified and default-on on M4 Max. MLX fallback measured. |
 | `inkling2_loop` | Inkling 2 Mini | CUDA GGUF and safetensors, CPU | CUDA qualified on one GPU and default-on when configured. Progressive KV and Honeycomb parking on qualified cards. Requires `--config`. |
 | `raon1` | Raon-1-mini | CUDA GGUF | Qualified on Ampere+ and default-on on qualified large discrete GPUs. Reads tokenizer and chat template from GGUF. |
 | `gemma4` | Nemotron Bolt E4B | CUDA GGUF | Qualified and default-on for Bolt E4B `Q8_0` and K-quant conversions. Auto GPU CoW and decode graph on qualified SM86/SM89. Other Gemma 4 checkpoints are not served. |
 | `mellum2_1` | Mellum 2.1 | Apple Metal GGUF | Qualified and default-on on M4 Max. Requires `--features native-metal` and `--config`. |
-| `flint` | Flint | CUDA GGUF, Apple Metal GGUF, Apple MLX `int4` | Qualified on CUDA and Apple Silicon paths. Configured GGUF and Metal paths default-on within limits. Uses shared `LoopStep` with automatic expert spillover on CUDA. |
-| `muse_glimmer` | Muse Glimmer 1.5 30B (text core) | CUDA INT4 GGUF, opt-in Apple Metal GGUF | Qualified text core on CUDA with optional DFlash-2 sidecar. Vision `mmproj` is not consumed. Metal is opt-in (`FIFI_MUSE_METAL=1`) and unqualified. |
+| `flint` | Flint | CUDA GGUF, Apple Metal GGUF, Apple MLX safetensors | Qualified on CUDA and Apple Silicon paths. Configured GGUF and Metal paths default-on within limits. Uses shared `LoopStep` with automatic expert spillover on CUDA. |
+| `muse_glimmer` | Muse Glimmer 1.5 30B (text core) | CUDA GGUF, opt-in Apple Metal GGUF | Qualified text core on CUDA with optional DFlash-2 sidecar. Vision `mmproj` is not consumed. Metal is opt-in (`FIFI_MUSE_METAL=1`) and unqualified. |
 | `nemotron35` | Nemotron 3.5 Super | CUDA and CPU NVFP4 safetensors | Measured on CUDA for greedy decoding. Non-greedy and constrained paths are fixture-tested only. No prefix reuse. Refuses GGUF. |
 | `qwen3_8_flash_next` | Qwen3.8 Flash-Next | Apple MLX, CUDA GGUF opt-in | Experimental. EXL3 is not supported. Uses shared fused SwiGLU routed experts and publishes physical accounting rows on the CUDA step. |
 | `sensenova` | SenseNova-Loop-9B | CPU, opt-in CUDA GGUF | Experimental. CPU serves within its configured limit. CUDA requires `FIFI_SENSENOVA_CUDA=1` and `--family sensenova`. |

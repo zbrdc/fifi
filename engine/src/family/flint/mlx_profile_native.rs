@@ -58,7 +58,7 @@ fn one_token_sync_profile() -> io::Result<()> {
         crate::family::flint::mlx_forward::coalesce_residual_flagged(),
     );
     let mut info = json!({"source_commit":git("HEAD")?,"source_tree":git("HEAD^{tree}")?,
-        "model_revision":"3b93f9053b530488405ae9fca51d4900d6ce21f0",
+        "model":root.file_name().map(|name| name.to_string_lossy().into_owned()),
         "token_ids_sha256":digest,"warm_tokens":98,"measured_tokens":1,
         "position":98,"input_token":ids[98],"target_token":ids[99],"completed":false,
         "async_chain":async_chain,"coalesce_residual":coalesce_residual});

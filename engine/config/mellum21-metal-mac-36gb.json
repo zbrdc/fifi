@@ -1,0 +1,13 @@
+{
+  "listen": "127.0.0.1:18791",
+  "api_key_env": "ENGINESRV_API_KEY",
+  "engines": [
+    {
+      "id": "mellum",
+      "family": "mellum2_1",
+      "model": "mellum-2.1",
+      "model_dir": "/path/to/Mellum-2.1-12B-A2.5B-Thinking-Q8_0.gguf",
+      "context_limit": 32768
+    }
+  ]
+}

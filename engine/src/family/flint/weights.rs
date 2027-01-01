@@ -116,19 +116,7 @@ impl FlintCheckpoint {
         let index = serde_json::to_vec(&serde_json::json!({"weight_map": routes}))
             .map_err(|error| invalid(&format!("derived index: {error}")))?;
         let weights = StreamedCheckpoint::open_files(&index, shards, HEADER_LIMIT)?;
-        let profile = Profile::pinned();
-        if routes.len() != profile.tensors.len() {
-            return Err(invalid(
-                "tensor inventory differs from the published profile",
-            ));
-        }
-        for (name, expected) in &profile.tensors {
-            if weights.stored(name).as_ref() != Some(expected) {
-                return Err(invalid(&format!(
-                    "tensor {name} is missing or has an incorrect shape/dtype"
-                )));
-            }
-        }
+        let profile = Profile::derive(routes.len(), |name| weights.stored(name))?;
         #[cfg(all(
             feature = "native-fault-qualification",
             target_os = "macos",
@@ -371,7 +359,7 @@ impl FlintCheckpoint {
             .get(EMBEDDING)
             .ok_or_else(|| invalid("missing embedding profile"))?;
         if *bits != 8 || shape.len() != 2 || shape[1] != 2048 {
-            return Err(invalid("embedding requires the published INT8 row profile"));
+            return Err(invalid("embedding requires an INT8 row profile"));
         }
         if ids.is_empty() || ids.iter().any(|&id| id >= shape[0]) {
             return Err(EngError::BadRequest(

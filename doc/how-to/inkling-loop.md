@@ -29,7 +29,7 @@ For Apple Silicon, see [Run Inkling 2 Mini on Apple Silicon](inkling.md).
          "id": "inkling2",
          "family": "inkling2_loop",
          "model": "inkling2",
-         "model_dir": "/home/you/models/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+         "model_dir": "/home/you/models/Inkling-2-Mini",
          "tokenizer_dir": "/home/you/models/inkling2-mini-tokenizer"
        }
      ]

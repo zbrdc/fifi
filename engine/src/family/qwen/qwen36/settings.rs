@@ -2798,9 +2798,9 @@ mod tests {
         assert_eq!(DEFAULT_PREFILL_CHUNK, 256);
         assert_eq!(BF16_DEFAULT_PREFILL_CHUNK, 256);
         assert_eq!(NO_BUDGET_PIECE, 16);
-        // The reserve of `config/qwen36-mac-studio-36gb.json` is a plan sum (see its README): the
-        // 8-bit cache at 262,144 positions, the DeltaNet state, the cache limit of the file, and
-        // the pressure margin.
+        // The reserve of the 36 GB MLX profile is a plan sum: the 8-bit cache at 262,144
+        // positions, the DeltaNet state, the cache limit of the profile, and the pressure
+        // margin.
         assert_eq!(262_144u64 * 10_880, 2_852_126_720);
         assert_eq!(
             2_852_126_720u64 + 65_863_680 + 4_294_967_296 + (1 << 30),
@@ -2905,9 +2905,10 @@ mod tests {
         assert_eq!(got.tokenizer_dir, PathBuf::from("/t"));
     }
 
-    /// The compile key: the default is false (the shipped Mac file sets true, pinned by
-    /// `the_shipped_mac_studio_config_passes_every_check_before_the_backend`), the MLX arm reads
-    /// the member, and the CUDA arm keeps false and records the key for its start line.
+    /// The compile key: the default is false (the MLX profile of
+    /// `an_mlx_chunked_prefill_profile_is_accepted_by_mlx_and_refused_by_name_on_cuda` sets
+    /// true), the MLX arm reads the member, and the CUDA arm keeps false and records the key for
+    /// its start line.
     #[test]
     fn the_compile_key_defaults_to_false_the_mlx_arm_reads_it_and_the_cuda_arm_ignores_it() {
         let off = settings_for(Some(&with_limit()), &Q36Env::default(), Backend::Mlx).unwrap();
@@ -3305,9 +3306,9 @@ mod tests {
     }
 
     #[test]
-    fn the_derived_reserve_reproduces_the_shipped_mac_profile() {
-        // `config/qwen36-mac-studio-36gb.json` with the reserve member
-        // removed must resolve to the file's hand-summed reserve.
+    fn the_derived_reserve_reproduces_the_36gb_mlx_profile() {
+        // The 36 GB MLX profile (30 GiB budget, 4 GiB cache limit, 262,144 positions) with the
+        // reserve member removed must resolve to the profile's hand-summed reserve.
         let options = Q36Options {
             cache_limit_bytes: Some(4_294_967_296),
             context_limit: Some(262_144),
@@ -3345,23 +3346,10 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_config_files_resolve_unchanged() {
-        // Byte-for-byte parity for the configurations the repository
+    fn the_shipped_cuda_config_file_resolves_unchanged() {
+        // Byte-for-byte parity for the CUDA configuration the repository
         // ships: explicit files must not move when derivations exist.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("config");
-        let mac: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(root.join("qwen36-mac-studio-36gb.json")).unwrap(),
-        )
-        .unwrap();
-        let options: Q36Options =
-            serde_json::from_value(mac["engines"][0]["qwen36"].clone()).unwrap();
-        let got = settings(Some(&options), &Q36Env::default()).unwrap();
-        assert_eq!(got.cache_limit, 4_294_967_296);
-        assert_eq!(got.context_limit, 262_144);
-        assert_eq!(got.session_cap, 4_294_967_296);
-        assert_eq!(got.prefill_budget, Some(32_212_254_720));
-        assert_eq!(got.prefill_reserve, 8_286_699_520);
-
         let cuda: serde_json::Value = serde_json::from_slice(
             &std::fs::read(root.join("qwen36-cuda-3090-kv8-prefix-262k.json")).unwrap(),
         )

@@ -50,7 +50,7 @@ fn four_k_decode_sync_profile() -> io::Result<()> {
     }
     fs::create_dir(&out)?;
     let mut info = json!({"source_commit":super::git("HEAD")?,"source_tree":super::git("HEAD^{tree}")?,
-        "model_revision":"3b93f9053b530488405ae9fca51d4900d6ce21f0","token_ids_sha256":digest,
+        "model":root.file_name().map(|name| name.to_string_lossy().into_owned()),"token_ids_sha256":digest,
         "prefill_piece":512,"prefix_fed_untimed":4095,"requested_forwards":128,"start_position":4095,
         "discarded_warm_decode_forwards":128,
         "first_feed_id":ids[4095],"unused_trailing_ids":1,"vocab":150144,"ignores_eos":true,
@@ -267,7 +267,7 @@ fn kv_plane_copy_scale() -> io::Result<()> {
     let (root, _, out) = qualification_paths()?;
     fs::create_dir(&out)?;
     let mut info = json!({"source_commit": super::git("HEAD")?,"measurement":"kv_plane_copy_scale",
-        "one_row_bytes":1024,"model_revision":"3b93f9053b530488405ae9fca51d4900d6ce21f0",
+        "one_row_bytes":1024,"model":root.file_name().map(|name| name.to_string_lossy().into_owned()),
         "profile_build_not_production_throughput":true,"completed":false});
     let mut model = Model::open(&root).map_err(err)?;
     let id = |i: u32| (i.wrapping_mul(7919).wrapping_add(11)) % 150_000;

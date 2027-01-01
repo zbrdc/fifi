@@ -1985,41 +1985,30 @@ fn flint_preflight(
     )
 }
 
-/// Use the loader's own selection and lightweight identity check. Full content
-/// verification and tensor validation still belong to model open.
+/// Use the loader's own selection. Full content verification and tensor validation still belong
+/// to model open.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn cuda_gguf_check(model_dir: &Path, _inspection: &ModelInspection) -> (Check, Option<u64>) {
-    use crate::family::qwen::qwen36::cuda::start::ALLOW_UNPINNED_VAR;
-    gguf_admission_check(model_dir, std::env::var(ALLOW_UNPINNED_VAR).ok().as_deref())
+    gguf_admission_check(model_dir)
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-fn gguf_admission_check(model_dir: &Path, raw: Option<&str>) -> (Check, Option<u64>) {
-    use crate::family::qwen::qwen36::cuda::start::{
-        ALLOW_UNPINNED_VAR, allow_unpinned_wanted, check_gguf_identity, select_gguf,
-    };
+fn gguf_admission_check(model_dir: &Path) -> (Check, Option<u64>) {
+    use crate::family::qwen::qwen36::cuda::start::select_gguf;
     let selection = (|| {
-        let (path, pinned) = select_gguf(model_dir, allow_unpinned_wanted(raw)?)?;
-        check_gguf_identity(&path, false, pinned)?;
+        let path = select_gguf(model_dir)?;
         let (_, files) = crate::family::gguf_select::candidates(&path)?;
-        Ok::<_, crate::EngError>((path, pinned, files[0].bytes))
+        Ok::<_, crate::EngError>((path, files[0].bytes))
     })();
     let (status, detail, bytes) = match selection {
-        Ok((path, pinned, bytes)) => {
-            let basis = if pinned {
-                "preferred checkpoint name".to_string()
-            } else {
-                format!("unpinned checkpoint; {ALLOW_UNPINNED_VAR}=0 requires the preferred name")
-            };
-            (
-                CheckStatus::Pass,
-                format!(
-                    "selected {} ({bytes} bytes; {basis}); model open validates it",
-                    path.display()
-                ),
-                Some(bytes),
-            )
-        }
+        Ok((path, bytes)) => (
+            CheckStatus::Pass,
+            format!(
+                "selected {} ({bytes} bytes); model open validates it",
+                path.display()
+            ),
+            Some(bytes),
+        ),
         Err(error) => (
             CheckStatus::Fail,
             format!(
@@ -3480,7 +3469,7 @@ mod tests {
         assert!(!Verdict::Unsupported.servable());
     }
 
-    // The preflight mirror of the loader's GGUF admission: every branch of
+    // The preflight mirror of the loader's GGUF selection: every branch of
     // `gguf_admission_check` without touching process-global state.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     #[test]
@@ -3489,46 +3478,30 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let foreign = dir.path().join("Qwen3.6-35B-A3B-Q5_K_M.gguf");
         std::fs::write(&foreign, b"small").expect("write");
-        // Switch off, pinned file absent: Fail naming the pinned identity and the switch.
-        let (off, bytes) = gguf_admission_check(dir.path(), Some("0"));
+        // An empty directory: Fail naming the loader's own refusal.
+        let empty = tempfile::tempdir().expect("temp dir");
+        let (off, bytes) = gguf_admission_check(empty.path());
         assert_eq!(bytes, None);
         assert_eq!(off.name, "weight format");
         assert_eq!(off.status, super::CheckStatus::Fail);
         assert!(
-            off.detail.contains("Qwen3.6-35B-A3B-Q4_K_M.gguf")
-                && off.detail.contains("Q36_ALLOW_UNPINNED_GGUF"),
+            off.detail.contains("no .gguf weights file"),
             "{}",
             off.detail
         );
-        // Switch unset or on, one foreign file: Pass with the admitted-checkpoint note.
-        for raw in [None, Some("1")] {
-            let (on, bytes) = gguf_admission_check(dir.path(), raw);
-            assert_eq!(bytes, Some(5));
-            assert_eq!(on.status, super::CheckStatus::Pass);
-            assert!(
-                on.detail.contains("Q5_K_M") && on.detail.contains("Q36_ALLOW_UNPINNED_GGUF=0"),
-                "{}",
-                on.detail
-            );
-        }
-        // A bad spelling: Fail before any selection, naming the refusal.
-        let (bad, bytes) = gguf_admission_check(dir.path(), Some("yes"));
-        assert_eq!(bytes, None);
-        assert_eq!(bad.status, super::CheckStatus::Fail);
-        assert!(bad.detail.contains("must be 0 or 1"), "{}", bad.detail);
+        // One file of any name: Pass with the selected-checkpoint note.
+        let (on, bytes) = gguf_admission_check(dir.path());
+        assert_eq!(bytes, Some(5));
+        assert_eq!(on.status, super::CheckStatus::Pass);
+        assert!(on.detail.contains("Q5_K_M"), "{}", on.detail);
         // Two candidates: the larger file is the one the loader serves.
         std::fs::write(dir.path().join("Qwen3.6-35B-A3B-Q8_0.gguf"), b"larger").expect("write");
-        let (many, bytes) = gguf_admission_check(dir.path(), Some("1"));
+        let (many, bytes) = gguf_admission_check(dir.path());
         assert_eq!(many.status, super::CheckStatus::Pass);
         assert_eq!(bytes, Some(6));
         assert!(many.detail.contains("Q8_0"), "{}", many.detail);
-
-        let preferred = dir
-            .path()
-            .join(crate::family::qwen::qwen36::cuda::start::GGUF_NAME);
-        std::fs::write(preferred, b"p").expect("write preferred file");
-        assert_eq!(gguf_admission_check(dir.path(), Some("1")).1, Some(1));
-        assert_eq!(gguf_admission_check(&foreign, Some("1")).1, Some(5));
+        // A path to one file selects that file.
+        assert_eq!(gguf_admission_check(&foreign).1, Some(5));
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -3540,7 +3513,7 @@ mod tests {
         std::fs::write(dir.path().join("model-00002-of-00002.gguf"), b"defg")
             .expect("second shard");
         std::fs::write(dir.path().join("other.gguf"), b"unrelated").expect("unrelated checkpoint");
-        let (check, bytes) = super::gguf_admission_check(&first, None);
+        let (check, bytes) = super::gguf_admission_check(&first);
         assert_eq!(check.status, CheckStatus::Pass);
         assert_eq!(bytes, Some(7));
     }

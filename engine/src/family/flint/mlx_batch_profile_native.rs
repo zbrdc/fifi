@@ -265,7 +265,7 @@ fn batched_prefill_identity_and_pp4096() -> io::Result<()> {
     }
     fs::create_dir(&out)?;
     let mut info = json!({"source_commit":git("HEAD")?,"source_tree":git("HEAD^{tree}")?,
-        "model_revision":"3b93f9053b530488405ae9fca51d4900d6ce21f0",
+        "model":root.file_name().map(|name| name.to_string_lossy().into_owned()),
         "identity_authority":"01a1676b-56d8-7146-8d01-bc2207ef990b",
         "corpus_authority":"01a16623-6180-758f-9fcf-87ff916f88fd",
         "identity_protocol":"teacher-forced-t1-reference","identity_execution_order":["per-token","batched"],

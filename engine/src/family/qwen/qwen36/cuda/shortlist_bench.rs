@@ -172,19 +172,19 @@ fn device_shortlist_served_decode() -> Result<(), EngError> {
         .create_new(true)
         .open(output)
         .map_err(bad)?;
-    let profile: Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/config/qwen36-rtx3090-24gb-fp16kv.json",
-    )))
+    // The bench's own profile: the 98,304-token fp32 control cache with capture, and prefix
+    // reuse, that the repository shipped as `qwen36-rtx3090-24gb-fp16kv.json` before the shipped
+    // examples moved to smaller models.
+    let options: Q36Options = serde_json::from_value(json!({
+        "context_limit": 98_304,
+        "kv_dtype": "f32",
+        "capture": true,
+    }))
     .map_err(bad)?;
-    let options: Q36Options =
-        serde_json::from_value(profile["engines"][0]["qwen36"].clone()).map_err(bad)?;
     let dir = Path::new(&model);
     let mut settings =
         Q36Settings::new(dir, dir, Some(&options), &Q36Env::default(), Backend::Cuda)?;
-    settings.prefix_reuse = profile["prefix_reuse"]
-        .as_bool()
-        .ok_or_else(|| bad("prefix_reuse"))?;
+    settings.prefix_reuse = true;
     let (engine, tokenizer, _served) = start(&settings, None)?;
     let measured = run_jobs(&engine.handle(), &tokenizer, &mut output);
     let shutdown = engine.shutdown();

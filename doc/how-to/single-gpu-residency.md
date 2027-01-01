@@ -27,6 +27,8 @@ Create the parent directory and let `fifisrv` create the leaf cache directory (o
 
 A ready-to-edit copy lives at [`engine/config/residency-3090-qwen36-inkling2-raon1.json`](../../engine/config/residency-3090-qwen36-inkling2-raon1.json).
 
+The paths name models, not conversions. Each loader serves any valid GGUF of its model. A 24 GB card holds each of these models only at about 4 bits per weight.
+
 The file's `prefix_reuse` turns reuse on for Qwen3.6 and Raon-1. The Inkling 2 entry turns reuse off for itself. The CUDA path of Inkling 2 holds each saved prefix as a full copy of its state in host memory. With reuse on, that makes four copies. At a long context, the four copies exceed the host's memory. An engine's own `prefix_reuse` overrides the file value for that engine. The Inkling 2 entry sets no `context_limit`. For that family, the engine checks a fixed limit against the model's geometry only. The example thus leaves the context to the engine, which plans it from free host and device memory at worker load.
 
 ```json
@@ -59,7 +61,7 @@ The file's `prefix_reuse` turns reuse on for Qwen3.6 and Raon-1. The Inkling 2 e
       "id": "inkling2",
       "family": "inkling2_loop",
       "model": "inkling2",
-      "model_dir": "/path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+      "model_dir": "/path/to/Inkling-2-Mini.gguf",
       "tokenizer_dir": "/path/to/Inkling-2-Mini-tokenizer",
       "prefix_reuse": false,
       "kv_cache": {
@@ -71,7 +73,7 @@ The file's `prefix_reuse` turns reuse on for Qwen3.6 and Raon-1. The Inkling 2 e
       "id": "raon1",
       "family": "raon1",
       "model": "raon1",
-      "model_dir": "/path/to/raon-1-mini-preview-Q4_K_M.gguf",
+      "model_dir": "/path/to/raon-1-mini-preview.gguf",
       "context_limit": 16384,
       "kv_cache": {
         "dir": "/var/cache/fifi/kv",

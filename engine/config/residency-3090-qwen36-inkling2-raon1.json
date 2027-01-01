@@ -27,7 +27,7 @@
       "id": "inkling2",
       "family": "inkling2_loop",
       "model": "inkling2",
-      "model_dir": "/path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+      "model_dir": "/path/to/Inkling-2-Mini.gguf",
       "tokenizer_dir": "/path/to/Inkling-2-Mini-tokenizer",
       "prefix_reuse": false,
       "kv_cache": {
@@ -39,7 +39,7 @@
       "id": "raon1",
       "family": "raon1",
       "model": "raon1",
-      "model_dir": "/path/to/raon-1-mini-preview-Q4_K_M.gguf",
+      "model_dir": "/path/to/raon-1-mini-preview.gguf",
       "context_limit": 16384,
       "kv_cache": {
         "dir": "/var/cache/fifi/kv",

@@ -974,7 +974,7 @@ impl crate::family::window::WindowRows for MultiSessionFlint<'_> {
     }
 }
 
-/// Live `flint-int4` MLX multi-session `decode_window` parity and throughput A/B qualification.
+/// Live Flint MLX multi-session `decode_window` parity and throughput A/B qualification.
 ///
 /// Compares solo sequential `FlintExecutor::decode()` (default `async_chain=on`, `ring_view=on`,
 /// `step_greedy`) against batched `crate::family::window::decode_window()` over
@@ -982,7 +982,7 @@ impl crate::family::window::WindowRows for MultiSessionFlint<'_> {
 /// staggered SWA ring wrap (`pos > WINDOW=513`). Run with `FLINT_MODEL_DIR` and optionally
 /// `FIFI_FLINT_MLX_CONTEXT_LIMIT=8192`.
 #[test]
-#[ignore = "explicit Mac GPU allocation; real flint-int4 live multi-session decode_window A/B"]
+#[ignore = "explicit Mac GPU allocation; real Flint MLX pack live multi-session decode_window A/B"]
 fn flint_mlx_live_decode_window_parity_and_ab() {
     use crate::family::executor::GenerationState;
     use crate::tokenizer::IncrementalDecoder;
@@ -995,7 +995,7 @@ fn flint_mlx_live_decode_window_parity_and_ab() {
         .map_or_else(|| Path::new("/not-set").to_path_buf(), Into::into);
     assert!(
         root.is_dir(),
-        "set FLINT_MODEL_DIR to the local flint-int4 directory (got {})",
+        "set FLINT_MODEL_DIR to the local Flint MLX pack directory (got {})",
         root.display()
     );
 

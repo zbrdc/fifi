@@ -25,7 +25,7 @@ use super::resources::StepResources;
 use super::rules::QwenRules;
 use super::run_report::CaptureOutcome;
 use super::section_timing::section_plan;
-use super::start::GGUF_NAME;
+use super::start::select_gguf;
 use super::step::{CaptureConfig, QwenResidentStep};
 use crate::{
     EngError,
@@ -113,7 +113,7 @@ fn options() -> StepOptions {
 
 fn gguf_path() -> Result<PathBuf, EngError> {
     let dir = crate::test_paths::required("Q36_CUDA_MODEL_DIR");
-    Ok(Path::new(&dir).join(GGUF_NAME))
+    select_gguf(Path::new(&dir))
 }
 
 fn load_options() -> LoadOptions<'static> {

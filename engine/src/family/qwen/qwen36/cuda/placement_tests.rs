@@ -651,8 +651,7 @@ fn mixed_tensor_types_determine_cut_alignment_and_match_the_upload_manifest() {
 #[ignore = "requires the Qwen3.6 35B GGUF checkpoint on disk; CPU only"]
 fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
     let dir = std::env::var_os("FIFI_QWEN36_MODEL_DIR").expect("set the model directory");
-    let (model, _) =
-        super::start::open_gguf(std::path::Path::new(&dir), false, false, None).unwrap();
+    let (model, _) = super::start::open_gguf(std::path::Path::new(&dir), None).unwrap();
     let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
     let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, 64).unwrap();
     let dims = StepDims::new(&shape, &inventory).unwrap();
@@ -774,8 +773,7 @@ fn physical_checkpoint_preflight() {
     let name = "physical_checkpoint_preflight";
     assert!(device_present(name));
     let dir = std::env::var_os("FIFI_QWEN36_MODEL_DIR").unwrap();
-    let (model, _) =
-        super::start::open_gguf(std::path::Path::new(&dir), false, false, None).unwrap();
+    let (model, _) = super::start::open_gguf(std::path::Path::new(&dir), None).unwrap();
     let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
     let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, ROTARY_DIM).unwrap();
     let dims = StepDims::new(&shape, &inventory).unwrap();
@@ -852,7 +850,7 @@ fn physical_checkpoint_capacity_matrix() {
     let name = "physical_checkpoint_capacity_matrix";
     assert!(device_present(name));
     let dir = std::env::var_os("FIFI_QWEN36_MODEL_DIR").unwrap();
-    let (model, _) = open_gguf(std::path::Path::new(&dir), false, false, None).unwrap();
+    let (model, _) = open_gguf(std::path::Path::new(&dir), None).unwrap();
     let spec = &QWEN3_6_35B_A3B;
     let inventory = Inventory::for_spec(spec).unwrap();
     let shape = HostShape::from_spec(spec, ROTARY_DIM).unwrap();

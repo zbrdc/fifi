@@ -110,8 +110,6 @@ struct StartupPlan {
     reserve: u64,
     paged: Option<PagedResourcesPlan>,
     device_first_native: Option<usize>,
-    verify: bool,
-    allow_unpinned: bool,
     modes: RuntimeModes,
     /// The initial cells for the step state under on-demand growth by the sessions executor (the
     /// tiered rung). For that mode, the context names a cache ceiling rather than a reservation.
@@ -120,14 +118,9 @@ struct StartupPlan {
 
 impl StartupPlan {
     /// Reserve only fixed storage before weights. Exact native fit wins after the load.
-    fn new_device_first(
-        settings: &Q36Settings,
-        verify: bool,
-        allow_unpinned: bool,
-        modes: RuntimeModes,
-    ) -> Result<Self, EngError> {
+    fn new_device_first(settings: &Q36Settings, modes: RuntimeModes) -> Result<Self, EngError> {
         let Some(limit) = settings.kv_offload_host_bytes else {
-            return Self::new(settings, verify, allow_unpinned, modes);
+            return Self::new(settings, modes);
         };
         let kv_mode = serve_kv_mode(settings)?;
         if kv_mode != KvMode::Int8G32 || settings.tiered.is_some() {
@@ -163,8 +156,6 @@ impl StartupPlan {
             reserve,
             paged: None,
             device_first_native: Some(native),
-            verify,
-            allow_unpinned,
             modes,
             initial_cells: None,
         })
@@ -220,12 +211,7 @@ impl StartupPlan {
         Ok(self)
     }
 
-    fn new(
-        settings: &Q36Settings,
-        verify: bool,
-        allow_unpinned: bool,
-        modes: RuntimeModes,
-    ) -> Result<Self, EngError> {
+    fn new(settings: &Q36Settings, modes: RuntimeModes) -> Result<Self, EngError> {
         let kv_mode = serve_kv_mode(settings)?;
         let capacity = context_tokens(settings.context_limit, kv_mode)?;
         let paged = match settings.kv_offload_host_bytes {
@@ -254,33 +240,12 @@ impl StartupPlan {
             reserve,
             paged,
             device_first_native: None,
-            verify,
-            allow_unpinned,
             modes,
             initial_cells: None,
         })
     }
 }
 
-/// The pinned checkpoint of the CUDA arm: the file NAME inside `model_dir` and its exact SIZE. Both
-/// match the pinned identity that the qualification tool checks before every gated run. The start
-/// checks the full-file SHA-256 beside them only for `Q36_VERIFY_GGUF_SHA256` equal to `1`. Hashing
-/// 20 GB costs about 15-40 s per start (ESTIMATE), and the qualification script checks it.
-pub(crate) const GGUF_NAME: &str = "Qwen3.6-35B-A3B-Q4_K_M.gguf";
-pub(super) const GGUF_BYTES: u64 = 20_419_565_568;
-const GGUF_SHA256: &str = "671e47e0ec53c665d048b98c3ecbfd5236b5ca9c3e02ed19fc8f81f7b85140c7";
-/// The start checks the full-file SHA-256 only for a value of EXACTLY `1`. Unset or `0` leaves the
-/// check off. Every OTHER spelling — `true`, `yes`, or an empty value — raises a typed refusal in
-/// `make` after the CUDA context exists. Thus a misspelled promise cannot silently skip the check.
-/// A value that Rust cannot read as UTF-8 reads as unset (std's `env::var`), so it leaves the
-/// check off.
-const VERIFY_SHA256_VAR: &str = "Q36_VERIFY_GGUF_SHA256";
-/// The admission of a checkpoint other than the pinned file. With the pinned file absent, unset
-/// or `1` serves the directory's `.gguf` (the highest-precision file among several). The strict
-/// model open — architecture metadata, full tensor set, types, and dims — stays the gate. Thus only
-/// a Qwen3.6-35B-A3B conversion loads. `0` keeps the pinned-only behavior. Every other spelling
-/// raises a typed refusal at startup, just like `Q36_VERIFY_GGUF_SHA256`.
-pub(crate) const ALLOW_UNPINNED_VAR: &str = "Q36_ALLOW_UNPINNED_GGUF";
 const CHUNK_PREFILL_VAR: &str = "Q36_CUDA_CHUNK_PREFILL";
 const CHUNK_ROWS_VAR: &str = "Q36_CUDA_CHUNK_ROWS";
 const CONTEXT_STAGING_VAR: &str = "Q36_CUDA_KV8_STAGE_CONTEXT";
@@ -483,75 +448,21 @@ fn kv8_prefill_start_line(verdict: &ChunkVerdict) -> String {
     )
 }
 
-/// The pinned GGUF inside the artifact directory: the NAME is part of the identity, so the
-/// join itself is the check.
-pub(super) fn pinned_gguf(artifact: &Path) -> PathBuf {
-    artifact.join(GGUF_NAME)
-}
-
-/// The GGUF to serve and whether it is the pinned file. The pinned file wins where present.
-/// Otherwise, with unpinned admission on, the directory's `.gguf` serves, and an empty directory is
-/// a typed refusal. A directory with several files serves the first from the ranking
-/// (`gguf_select`: the largest, so the highest precision). A path to one `.gguf` file serves
-/// that file.
-pub(crate) fn select_gguf(
-    artifact: &Path,
-    allow_unpinned: bool,
-) -> Result<(PathBuf, bool), EngError> {
-    select_gguf_noted(artifact, allow_unpinned).map(|(path, pinned, _)| (path, pinned))
+/// The GGUF to serve. A path to one `.gguf` file serves that file. A directory serves the first
+/// candidate of the size ranking (`gguf_select`: the largest, so the highest precision), and an
+/// empty directory is a typed refusal. The strict model open — architecture metadata, full tensor
+/// set, types, and dims — is the gate, so only a Qwen3.6-35B-A3B conversion loads.
+pub(crate) fn select_gguf(artifact: &Path) -> Result<PathBuf, EngError> {
+    select_gguf_noted(artifact).map(|(path, _)| path)
 }
 
 /// [`select_gguf`] and the log line that names the other candidates in a multi-file choice.
-pub(crate) fn select_gguf_noted(
-    artifact: &Path,
-    allow_unpinned: bool,
-) -> Result<(PathBuf, bool, Option<String>), EngError> {
-    let pinned = pinned_gguf(artifact);
-    if pinned.is_file() {
-        return Ok((pinned, true, None));
-    }
-    if artifact.is_file()
-        && artifact
-            .file_name()
-            .is_some_and(|name| name == std::ffi::OsStr::new(GGUF_NAME))
-    {
-        return Ok((artifact.to_path_buf(), true, None));
-    }
-    if !allow_unpinned {
-        return Err(EngError::Checkpoint(format!(
-            "cuda checkpoint: {} is missing (pinned: {GGUF_NAME}, {GGUF_BYTES} bytes); set \
-             {ALLOW_UNPINNED_VAR}=1 to serve the directory's single .gguf of the family",
-            pinned.display()
-        )));
-    }
+pub(crate) fn select_gguf_noted(artifact: &Path) -> Result<(PathBuf, Option<String>), EngError> {
     let (_, files) = crate::family::gguf_select::candidates(artifact)
         .map_err(|error| EngError::Checkpoint(format!("cuda checkpoint: {}", error.describe())))?;
     // The weights stream through the tier ladder, so the first file in rank order serves.
     let choice = crate::family::gguf_select::choose(&files, &|_| Ok(()))?;
-    Ok((choice.chosen.path, false, choice.line))
-}
-
-pub(super) fn sha256_wanted(raw: Option<&str>) -> Result<bool, EngError> {
-    match raw {
-        None | Some("0") => Ok(false),
-        Some("1") => Ok(true),
-        Some(other) => Err(EngError::BadRequest(format!(
-            "{VERIFY_SHA256_VAR} must be 0 or 1, found {other:?}"
-        ))),
-    }
-}
-
-/// The `Q36_ALLOW_UNPINNED_GGUF` resolution, the same promise shape as `sha256_wanted`: unset and
-/// `1` admit an unpinned checkpoint, `0` keeps the pinned-only behavior, and every other
-/// spelling is a typed refusal.
-pub(crate) fn allow_unpinned_wanted(raw: Option<&str>) -> Result<bool, EngError> {
-    match raw {
-        Some("0") => Ok(false),
-        None | Some("1") => Ok(true),
-        Some(other) => Err(EngError::BadRequest(format!(
-            "{ALLOW_UNPINNED_VAR} must be 0 or 1, found {other:?}"
-        ))),
-    }
+    Ok((choice.chosen.path, choice.line))
 }
 
 pub(super) fn file_sha256(path: &Path) -> Result<String, EngError> {
@@ -590,42 +501,6 @@ pub(super) fn check_sha256(path: &Path, expected: &str) -> Result<(), EngError> 
         "q36 cuda: gguf sha256 {digest} verified in {} s",
         began.elapsed().as_secs()
     );
-    Ok(())
-}
-
-/// Checks the pinned identity of the GGUF. `select_gguf` ensures the NAME by construction. This
-/// check always compares the exact SIZE from metadata alone, and hashes the full-file SHA-256 only
-/// as `verify` asks. A checkpoint admitted by `Q36_ALLOW_UNPINNED_GGUF` has no pinned size
-/// or digest (the EXL3 precedent). Its identity is the strict model open, so this check passes it
-/// through. The caller (`start()`) resolves the toggle value itself. Thus a bad spelling is refused
-/// at startup before any device work. Unset stays OFF with no error.
-pub(crate) fn check_gguf_identity(path: &Path, verify: bool, pinned: bool) -> Result<(), EngError> {
-    if !pinned {
-        if verify {
-            eprintln!(
-                "q36 cuda: {VERIFY_SHA256_VAR}=1 has no pinned digest for {}; skipping",
-                path.display()
-            );
-        }
-        return Ok(());
-    }
-    let metadata = std::fs::metadata(path).map_err(|_| {
-        EngError::Checkpoint(format!(
-            "cuda checkpoint: {} is missing (pinned: {GGUF_NAME}, {GGUF_BYTES} bytes)",
-            path.display()
-        ))
-    })?;
-    let size = metadata.len();
-    if size != GGUF_BYTES {
-        // Another conversion under the same name: the strict model open decides whether it loads.
-        eprintln!(
-            "q36 cuda: {} has {size} bytes; the pinned {GGUF_NAME} has {GGUF_BYTES}; serving it",
-            path.display()
-        );
-    }
-    if verify {
-        check_sha256(path, GGUF_SHA256)?;
-    }
     Ok(())
 }
 
@@ -739,23 +614,13 @@ pub(super) fn load_options(kv_cache: u64, fixed_admission: bool) -> LoadOptions<
 
 pub(super) fn open_gguf(
     artifact: &Path,
-    verify: bool,
-    allow_unpinned: bool,
     expected_sha256: Option<&str>,
 ) -> Result<(GgufModel, PathBuf), EngError> {
-    let (gguf, pinned, note) = select_gguf_noted(artifact, allow_unpinned)?;
+    let (gguf, note) = select_gguf_noted(artifact)?;
     if let Some(line) = note {
         eprintln!("q36 cuda: {line}");
     }
-    if !pinned {
-        eprintln!(
-            "q36 cuda: serving checkpoint {}, which is not the pinned file (the model open \
-             validates it; {ALLOW_UNPINNED_VAR}=0 refuses it)",
-            gguf.display()
-        );
-    }
-    // An explicit content pin replaces the built-in digest, but not filename/size admission.
-    check_gguf_identity(&gguf, verify && expected_sha256.is_none(), pinned)?;
+    // The operator's own content pin is the only digest the start checks.
     if let Some(expected) = expected_sha256 {
         check_sha256(&gguf, expected)?;
     }
@@ -887,7 +752,6 @@ fn shared_step_pools(settings: &Q36Settings, device_first: bool) -> bool {
 /// An empty list means the configuration is fully handled by the shared `LoopStep` executor.
 pub(crate) fn shared_step_unsupported_reasons(
     settings: &Q36Settings,
-    verify_sha256: bool,
     device_first: bool,
     disk: &DiskPersistence,
 ) -> Vec<&'static str> {
@@ -911,7 +775,7 @@ pub(crate) fn shared_step_unsupported_reasons(
     if settings.speculation.enabled() {
         reasons.push("config-level speculation");
     }
-    if settings.gguf_sha256.is_some() || verify_sha256 {
+    if settings.gguf_sha256.is_some() {
         reasons.push("GGUF SHA-256 verification");
     }
     if device_first {
@@ -932,7 +796,7 @@ pub(crate) fn shared_step_unsupported_reasons(
 /// Whether `settings` uses the single-card resident configuration handled by [`start_shared_step`].
 #[cfg(test)]
 pub(crate) fn shared_step_supports(settings: &Q36Settings) -> bool {
-    shared_step_unsupported_reasons(settings, false, false, &disk_off()).is_empty()
+    shared_step_unsupported_reasons(settings, false, &disk_off()).is_empty()
 }
 
 #[cfg(test)]
@@ -945,12 +809,11 @@ fn disk_off() -> DiskPersistence {
 #[cfg(test)]
 pub(crate) fn shared_step_route(
     value: Option<&str>,
-    verify_sha256: bool,
     device_first: bool,
     disk: &DiskPersistence,
     settings: &Q36Settings,
 ) -> Result<route::Route, EngError> {
-    let reasons = shared_step_unsupported_reasons(settings, verify_sha256, device_first, disk);
+    let reasons = shared_step_unsupported_reasons(settings, device_first, disk);
     route::choose(&BACKENDS, value, &reasons, disk)
 }
 
@@ -964,24 +827,21 @@ pub(crate) fn shared_step_route(
 ///   naming every unsupported setting rather than silently dropping requested behavior.
 pub(crate) fn shared_step_selected_with_env(
     value: Option<&str>,
-    verify_sha256: bool,
     device_first: bool,
     disk: &DiskPersistence,
     settings: &Q36Settings,
 ) -> Result<bool, EngError> {
-    let reasons = shared_step_unsupported_reasons(settings, verify_sha256, device_first, disk);
+    let reasons = shared_step_unsupported_reasons(settings, device_first, disk);
     route::select(&BACKENDS, value, &reasons, disk)
 }
 
 /// Resolves [`SHARED_STEP_VAR`] from the live process environment together with the CUDA startup
 /// check and device-first toggles and the effective disk persistence.
 pub(crate) fn shared_step_selected_from_env(settings: &Q36Settings) -> Result<bool, EngError> {
-    let verify_sha256 = sha256_wanted(std::env::var(VERIFY_SHA256_VAR).ok().as_deref())?;
     let device_first = device_first_wanted(std::env::var_os(DEVICE_FIRST_VAR).as_deref())?;
     let disk = DiskPersistence::of(&disk_plan(settings)?);
     shared_step_selected_with_env(
         std::env::var(SHARED_STEP_VAR).ok().as_deref(),
-        verify_sha256,
         device_first,
         &disk,
         settings,
@@ -993,7 +853,7 @@ pub(crate) fn shared_step_selected(
     value: Option<&str>,
     settings: &Q36Settings,
 ) -> Result<bool, EngError> {
-    shared_step_selected_with_env(value, false, false, &disk_off(), settings)
+    shared_step_selected_with_env(value, false, &disk_off(), settings)
 }
 
 /// The names of the five prefill options the specialist route takes.
@@ -1042,9 +902,8 @@ pub(crate) fn start_shared_step(
     settings: &Q36Settings,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, Q36Settings), EngError> {
-    let allow_unpinned = allow_unpinned_wanted(std::env::var(ALLOW_UNPINNED_VAR).ok().as_deref())?;
-    // The specialist `start` makes the same checks and report before its tokenizer load: a
-    // misspelled admission flag is refused and an ignored MLX key named on either path.
+    // The specialist `start` makes the same checks and report before its tokenizer load: an
+    // ignored MLX key is named on either path.
     check_start(settings)?;
     let (geometry, fixed_admission_explicit) = shared_step_flags(std::env::var_os)?;
     if fixed_admission_explicit {
@@ -1058,7 +917,7 @@ pub(crate) fn start_shared_step(
     }
     let bundle =
         TokenizerBundle::load_for(&settings.tokenizer_dir, &tokenizer_pin()?, QWEN_PROTOCOL)?;
-    let (gguf, _, note) = select_gguf_noted(&settings.artifact, allow_unpinned)?;
+    let (gguf, note) = select_gguf_noted(&settings.artifact)?;
     if let Some(line) = note {
         eprintln!("q36 cuda: {line}");
     }
@@ -1133,15 +992,8 @@ pub(crate) fn start(
     settings: &Q36Settings,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, Q36Settings), EngError> {
-    // The toggle is resolved HERE, before any work: a bad `Q36_VERIFY_GGUF_SHA256` spelling is
-    // refused at startup, not on the engine thread after the projector exists; unset stays OFF
-    // with no error (`sha256_wanted(None)` is `Ok(false)`, pinned in start_tests).
-    let verify = sha256_wanted(std::env::var(VERIFY_SHA256_VAR).ok().as_deref())?;
-    // Likewise the unpinned admission: a bad `Q36_ALLOW_UNPINNED_GGUF` spelling stops the start
-    // before any weight is read; unset stays off.
-    let allow_unpinned = allow_unpinned_wanted(std::env::var(ALLOW_UNPINNED_VAR).ok().as_deref())?;
     let device_first = device_first_wanted(std::env::var_os(DEVICE_FIRST_VAR).as_deref())?;
-    let plan = startup_plan_of(settings, verify, allow_unpinned)?;
+    let plan = startup_plan_of(settings)?;
     for key in &settings.ignored_mlx_keys {
         eprintln!("{}", ignored_mlx_line(key));
     }
@@ -1325,12 +1177,7 @@ fn make_multi(
         exec_plan.transport,
         exec_plan.min_staged_link_effective_gb_s(),
     );
-    let (model, gguf) = open_gguf(
-        &settings.artifact,
-        plan.verify,
-        plan.allow_unpinned,
-        settings.gguf_sha256.as_deref(),
-    )?;
+    let (model, gguf) = open_gguf(&settings.artifact, settings.gguf_sha256.as_deref())?;
     let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B)?;
     let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, ROTARY_DIM)?;
     let dims = StepDims::new(&shape, &inventory)?;
@@ -1636,8 +1483,7 @@ fn lower_rung(
         CardVerdict::Short(short) => {
             let variant = settings.tiered_variant();
             let modes = runtime_modes(&variant)?;
-            let mut variant_plan =
-                StartupPlan::new(&variant, plan.verify, plan.allow_unpinned, modes)?;
+            let mut variant_plan = StartupPlan::new(&variant, modes)?;
             if settings.max_seqs_set && short.sessions < settings.max_seqs {
                 return Err(EngError::MemoryPlan(format!(
                     "tiered: context {} cannot hold {} initial sessions",
@@ -1685,10 +1531,7 @@ fn header_prefix_identity(
 /// The device bytes that the load's own admission asks for beside the weights at a cache form
 /// and context. This includes the cache, the work, and the headroom of the plan that start
 /// would run.
-fn load_need_of<'a>(
-    settings: &'a Q36Settings,
-    plan: &'a StartupPlan,
-) -> impl Fn(KvDtype, u32) -> Option<u64> + 'a {
+fn load_need_of<'a>(settings: &'a Q36Settings) -> impl Fn(KvDtype, u32) -> Option<u64> + 'a {
     move |kv, context| {
         let variant = Q36Settings {
             kv,
@@ -1696,7 +1539,7 @@ fn load_need_of<'a>(
             ..settings.clone()
         };
         let modes = runtime_modes(&variant).ok()?;
-        let probe = StartupPlan::new(&variant, plan.verify, plan.allow_unpinned, modes).ok()?;
+        let probe = StartupPlan::new(&variant, modes).ok()?;
         let reserve = load_options(probe.reserve, probe.modes.fixed_admission).reserve;
         probe
             .reserve
@@ -1981,7 +1824,7 @@ fn card_choice(
         kv: (!settings.kv_auto).then_some(settings.kv),
         context: (!settings.context_auto).then_some(settings.context_limit),
     };
-    let load_need = load_need_of(settings, plan);
+    let load_need = load_need_of(settings);
     let Some(fit) = choose_cuda_fit(
         &settings.spec,
         ask,
@@ -1998,7 +1841,7 @@ fn card_choice(
         ..settings.clone()
     };
     let modes = runtime_modes(&variant)?;
-    let variant_plan = StartupPlan::new(&variant, plan.verify, plan.allow_unpinned, modes)?;
+    let variant_plan = StartupPlan::new(&variant, modes)?;
     Ok(Some(CardChoice {
         variant,
         plan: variant_plan,
@@ -2065,17 +1908,13 @@ fn check_start(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
 /// The startup plan of settings, matching the one `start` builds before reading the card.
 /// Thus `start` and `check` refuse an EXL3 pack or a speculative window with the same message
 /// before reading any weight.
-fn startup_plan_of(
-    settings: &Q36Settings,
-    verify: bool,
-    allow_unpinned: bool,
-) -> Result<StartupPlan, EngError> {
+fn startup_plan_of(settings: &Q36Settings) -> Result<StartupPlan, EngError> {
     let modes = check_start(settings)?;
     let device_first = device_first_wanted(std::env::var_os(DEVICE_FIRST_VAR).as_deref())?;
     if device_first {
-        StartupPlan::new_device_first(settings, verify, allow_unpinned, modes)
+        StartupPlan::new_device_first(settings, modes)
     } else {
-        StartupPlan::new(settings, verify, allow_unpinned, modes)
+        StartupPlan::new(settings, modes)
     }
 }
 
@@ -2085,9 +1924,8 @@ fn startup_plan_of(
 /// fitting no form, or for a checkpoint that cannot be opened. The load reports an unreadable
 /// checkpoint itself.
 pub(crate) fn planned_fit(settings: &Q36Settings) -> Result<Option<(KvDtype, u32)>, EngError> {
-    let allow_unpinned = allow_unpinned_wanted(std::env::var(ALLOW_UNPINNED_VAR).ok().as_deref())?;
-    let plan = startup_plan_of(settings, false, allow_unpinned)?;
-    let (gguf, _, _) = select_gguf_noted(&settings.artifact, allow_unpinned)?;
+    let plan = startup_plan_of(settings)?;
+    let (gguf, _) = select_gguf_noted(&settings.artifact)?;
     let model = open_qwen3_6_35b_a3b(&gguf, None)?;
     let weights = native_load_bytes(&model.weights, &model.plan().device_names())?;
     let projector = CudaProjector::new()?;
@@ -2151,7 +1989,7 @@ fn replan_smaller(
             kv: Some(settings.kv),
             context: Some(settings.context_limit.saturating_sub(REPLAN_STEP)),
         },
-        &load_need_of(settings, plan),
+        &load_need_of(settings),
         &prefill_admits_of(device_nsm(projector)?, settings, plan, (free, weights))?,
     )?
     else {
@@ -2162,7 +2000,7 @@ fn replan_smaller(
         ..settings.clone()
     };
     let modes = runtime_modes(&variant)?;
-    let variant_plan = StartupPlan::new(&variant, plan.verify, plan.allow_unpinned, modes)?;
+    let variant_plan = StartupPlan::new(&variant, modes)?;
     eprintln!(
         "q36 cuda: the load's admission refused {} positions ({free} bytes free now); starting at {}",
         settings.context_limit, fit.context
@@ -2204,8 +2042,6 @@ fn make(
     announce: Option<&std::sync::mpsc::SyncSender<Announcement<Q36Settings>>>,
     on_demand: bool,
 ) -> Result<(QwenResidentStep<'static>, DecodeSession), EngError> {
-    let verify = plan.verify;
-    let allow_unpinned = plan.allow_unpinned;
     stages.begin("initializing CUDA");
     crate::family::mem::alloc_sampler::phase("load");
     // Boxed, so the projector's own address stays put through the leak. The bound address is
@@ -2215,12 +2051,7 @@ fn make(
     crate::family::mem::alloc_sampler::sample("q36_projector");
     let before = projector.memory_info()?;
     stages.begin("loading weights");
-    let gguf = open_gguf(
-        &settings.artifact,
-        verify,
-        allow_unpinned,
-        settings.gguf_sha256.as_deref(),
-    )?;
+    let gguf = open_gguf(&settings.artifact, settings.gguf_sha256.as_deref())?;
     // The cache form and context the config left open come from the free card.
     let (settings, plan) = match card_fit(&projector, &settings, &plan, &gguf.0)? {
         Some((variant, variant_plan)) => (variant, variant_plan),
@@ -3004,7 +2835,7 @@ mod paged_start_tests {
     #[test]
     fn absent_offload_preserves_the_resident_loader_reserve() {
         let settings = settings("{}");
-        let plan = StartupPlan::new(&settings, false, false, modes(false)).unwrap();
+        let plan = StartupPlan::new(&settings, modes(false)).unwrap();
         assert!(plan.paged.is_none());
         assert_eq!(
             plan.reserve,
@@ -3021,7 +2852,7 @@ mod paged_start_tests {
         let settings = settings(
             r#"{"kv_dtype":"q8","context_limit":131072,"kv_offload_host_bytes":2000000000,"capture":false}"#,
         );
-        let plan = StartupPlan::new(&settings, false, false, modes(false)).unwrap();
+        let plan = StartupPlan::new(&settings, modes(false)).unwrap();
         assert_eq!(
             plan.reserve,
             u64::try_from(plan.paged.as_ref().unwrap().device_bytes().unwrap()).unwrap()
@@ -3034,7 +2865,7 @@ mod paged_start_tests {
         let configured = settings(
             r#"{"kv_dtype":"q8","context_limit":33280,"kv_offload_host_bytes":1,"capture":false}"#,
         );
-        let plan = StartupPlan::new_device_first(&configured, false, false, modes(false)).unwrap();
+        let plan = StartupPlan::new_device_first(&configured, modes(false)).unwrap();
         assert!(plan.paged.is_none());
         let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
         let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, ROTARY_DIM).unwrap();
@@ -3055,12 +2886,10 @@ mod paged_start_tests {
         assert_eq!(plan.reserve, native as u64);
 
         let absent = settings("{}");
-        let plan = StartupPlan::new_device_first(&absent, false, false, modes(false)).unwrap();
+        let plan = StartupPlan::new_device_first(&absent, modes(false)).unwrap();
         assert_eq!(
             plan.reserve,
-            StartupPlan::new(&absent, false, false, modes(false))
-                .unwrap()
-                .reserve
+            StartupPlan::new(&absent, modes(false)).unwrap().reserve
         );
     }
 
@@ -3069,7 +2898,7 @@ mod paged_start_tests {
         let configured = settings(
             r#"{"kv_dtype":"q8","context_limit":2,"kv_offload_host_bytes":1,"capture":false}"#,
         );
-        let plan = StartupPlan::new_device_first(&configured, false, false, modes(false)).unwrap();
+        let plan = StartupPlan::new_device_first(&configured, modes(false)).unwrap();
         let native = plan.device_first_native.unwrap();
         assert!(plan.reserve as usize <= native);
         let plan = plan.after_load(&configured, floor() + native).unwrap();
@@ -3085,7 +2914,7 @@ mod paged_start_tests {
         let dims = super::super::common_tests::dims();
         let paging = super::super::paging_plan::PagingPlan::new(&dims, 1280).unwrap();
         let group = paging.group.total * paging.full_layers;
-        let plan = StartupPlan::new_device_first(&configured, false, false, modes(false)).unwrap();
+        let plan = StartupPlan::new_device_first(&configured, modes(false)).unwrap();
         let fixed = plan.reserve as usize;
         let plan = plan
             .after_load(&configured, floor() + fixed + 2 * group)
@@ -3096,15 +2925,14 @@ mod paged_start_tests {
         );
         assert_eq!(plan.reserve as usize, fixed + 2 * group);
 
-        let plan = StartupPlan::new_device_first(&configured, false, false, modes(false)).unwrap();
+        let plan = StartupPlan::new_device_first(&configured, modes(false)).unwrap();
         assert!(
             plan.after_load(&configured, floor() + fixed + group - 1)
                 .is_err()
         );
         let mut insufficient_host = configured;
         insufficient_host.kv_offload_host_bytes = Some(1);
-        let plan =
-            StartupPlan::new_device_first(&insufficient_host, false, false, modes(false)).unwrap();
+        let plan = StartupPlan::new_device_first(&insufficient_host, modes(false)).unwrap();
         assert!(
             plan.after_load(&insufficient_host, floor() + fixed + 2 * group)
                 .is_err()
@@ -3134,19 +2962,19 @@ mod paged_start_tests {
         let base = settings(
             r#"{"kv_dtype":"q8","context_limit":320,"kv_offload_host_bytes":1,"capture":false}"#,
         );
-        assert!(StartupPlan::new_device_first(&base, false, false, modes(true)).is_err());
+        assert!(StartupPlan::new_device_first(&base, modes(true)).is_err());
         let mut bad = base.clone();
         bad.capture = true;
-        assert!(StartupPlan::new_device_first(&bad, false, false, modes(false)).is_err());
+        assert!(StartupPlan::new_device_first(&bad, modes(false)).is_err());
         let mut bad = base.clone();
         bad.prefix_reuse = true;
-        assert!(StartupPlan::new_device_first(&bad, false, false, modes(false)).is_err());
+        assert!(StartupPlan::new_device_first(&bad, modes(false)).is_err());
         let mut bad = base.clone();
         bad.kv_offload_host_bytes = Some(0);
-        assert!(StartupPlan::new_device_first(&bad, false, false, modes(false)).is_err());
+        assert!(StartupPlan::new_device_first(&bad, modes(false)).is_err());
         let mut bad = base;
         bad.kv = KvDtype::F32;
-        assert!(StartupPlan::new_device_first(&bad, false, false, modes(false)).is_err());
+        assert!(StartupPlan::new_device_first(&bad, modes(false)).is_err());
     }
 
     #[test]
@@ -3154,16 +2982,16 @@ mod paged_start_tests {
         let settings = settings(
             r#"{"kv_dtype":"q8","context_limit":320,"kv_offload_host_bytes":8388608,"capture":false}"#,
         );
-        assert!(StartupPlan::new(&settings, false, false, modes(true)).is_err());
+        assert!(StartupPlan::new(&settings, modes(true)).is_err());
         let mut bad = settings.clone();
         bad.capture = true;
-        assert!(StartupPlan::new(&bad, false, false, modes(false)).is_err());
+        assert!(StartupPlan::new(&bad, modes(false)).is_err());
         let mut bad = settings.clone();
         bad.prefix_reuse = true;
-        assert!(StartupPlan::new(&bad, false, false, modes(false)).is_err());
+        assert!(StartupPlan::new(&bad, modes(false)).is_err());
         let mut bad = settings;
         bad.kv_offload_host_bytes = Some(1);
-        assert!(StartupPlan::new(&bad, false, false, modes(false)).is_err());
+        assert!(StartupPlan::new(&bad, modes(false)).is_err());
     }
 }
 
@@ -3208,7 +3036,7 @@ mod check_choice_tests {
             settings.kv_auto && settings.context_auto,
             "a config that names neither leaves both to the card"
         );
-        let plan = startup_plan_of(&settings, false, false).expect("startup plan");
+        let plan = startup_plan_of(&settings).expect("startup plan");
         let reading = DeviceReading {
             free: FREE,
             nsm: NSM,
@@ -3268,7 +3096,7 @@ mod check_choice_tests {
         // Prefix reuse pins a device tip at start, the admission's most expensive prefix mode:
         // a fit that holds it also holds the cheaper prefix modes the flag really serves.
         settings.prefix_reuse = true;
-        let plan = startup_plan_of(&settings, false, false).expect("startup plan");
+        let plan = startup_plan_of(&settings).expect("startup plan");
         assert!(matches!(plan.modes.prefix, PrefixMemory::DeviceTip));
         let free = 24_085_921_792;
         let choice = card_choice(
@@ -3360,18 +3188,10 @@ mod check_choice_tests {
         assert!(shared_step_selected(Some("1"), &pinned_sha).is_err());
 
         assert!(
-            !shared_step_selected_with_env(None, true, false, &disk_off(), &base)
-                .expect("verify fallback")
-        );
-        let err = shared_step_selected_with_env(Some("1"), true, false, &disk_off(), &base)
-            .expect_err("verify_sha256 refused when forced");
-        assert!(format!("{err:?}").contains("GGUF SHA-256 verification"));
-
-        assert!(
-            !shared_step_selected_with_env(None, false, true, &disk_off(), &base)
+            !shared_step_selected_with_env(None, false, &disk_off(), &base)
                 .expect("device_first fallback")
         );
-        let err = shared_step_selected_with_env(Some("1"), false, true, &disk_off(), &base)
+        let err = shared_step_selected_with_env(Some("1"), false, &disk_off(), &base)
             .expect_err("device_first refused when forced");
         assert!(format!("{err:?}").contains("device-first paged KV"));
     }
@@ -3463,7 +3283,7 @@ mod disk_routing_tests {
     }
 
     fn route(settings: &Q36Settings, disk: &DiskPersistence) -> Route {
-        shared_step_route(None, false, false, disk, settings).expect("a route")
+        shared_step_route(None, false, disk, settings).expect("a route")
     }
 
     #[test]
@@ -3696,7 +3516,7 @@ mod disk_routing_tests {
         let settings = reuse_on("{}");
         let on = DiskPersistence::On("default");
         // A default start pools its sessions: the forced shared step serves it with its tier.
-        let forced = shared_step_route(Some("1"), false, false, &on, &settings)
+        let forced = shared_step_route(Some("1"), false, &on, &settings)
             .expect("the pooled shared step keeps prefixes on disk");
         assert!(forced.shared, "{forced:?}");
         assert_eq!(forced.reason, "FIFI_Q36_SHARED_STEP=1");
@@ -3712,7 +3532,7 @@ mod disk_routing_tests {
         let mut single = reuse_on("{}");
         single.max_seqs_set = true;
         single.max_seqs = 1;
-        let err = shared_step_route(Some("1"), false, false, &on, &single)
+        let err = shared_step_route(Some("1"), false, &on, &single)
             .expect_err("the single-session shared step cannot persist prefixes to disk");
         let msg = format!("{err:?}");
         assert!(
@@ -3722,12 +3542,12 @@ mod disk_routing_tests {
         assert!(msg.contains("FIFI_KV_CACHE=0"), "{msg}");
         let off = DiskPersistence::Off("FIFI_KV_CACHE is off".into());
         assert!(
-            shared_step_route(Some("1"), false, false, &off, &single)
+            shared_step_route(Some("1"), false, &off, &single)
                 .expect("forced shared with disk off")
                 .shared
         );
-        let opted_out = shared_step_route(Some("0"), false, false, &off, &settings)
-            .expect("explicit specialist");
+        let opted_out =
+            shared_step_route(Some("0"), false, &off, &settings).expect("explicit specialist");
         assert!(!opted_out.shared);
         assert!(opted_out.line(&off).contains("FIFI_Q36_SHARED_STEP=0"));
     }

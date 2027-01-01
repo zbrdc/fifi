@@ -415,49 +415,40 @@ fn a_complete_entry_with_a_missing_tokenizer_directory_stops_startup_and_names_t
     assert!(!text.contains("could not be read"), "{text}");
 }
 
-/// The shipped 36 GB config goes through the real start path: `Config` deserialization,
-/// `Config::check`, and `Q36Settings`. Only `listen` and the two directories change. Startup then
-/// stops at the next step. That step is the backend check without the native backend
-/// (`native-mlx`), the tokenizer file on the Mac build with it, and on the CUDA build the named
-/// refusal of `prefill_budget_bytes` — the first chunked-prefill key the shipped Mac config
-/// carries that the CUDA arm refuses.
+/// An MLX chunked-prefill profile goes through the real start path: `Config` deserialization,
+/// `Config::check`, and `Q36Settings`. The repository ships no Qwen3.6 MLX config, so the profile
+/// is built here with the numbers of the 36 GB MLX profile: a 30 GiB budget, the 8-bit cache at
+/// 262,144 positions, and the reserve as the plan sum (the 8-bit cache at the limit, the DeltaNet
+/// state, the cache limit, and the pressure margin). Startup then stops at the next step. That
+/// step is the backend check without the native backend (`native-mlx`), the tokenizer file on the
+/// Mac build with it, and on the CUDA build the named refusal of `prefill_budget_bytes` — the
+/// first chunked-prefill key the profile carries that the CUDA arm refuses.
 #[test]
-fn the_shipped_mac_studio_config_passes_every_check_before_the_backend() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/qwen36-mac-studio-36gb.json");
-    let text = std::fs::read_to_string(&path).expect("read the shipped config");
-    let mut value: serde_json::Value = serde_json::from_str(&text).expect("parse the config");
-    let original: std::net::SocketAddr = value["listen"]
-        .as_str()
-        .expect("listen")
-        .parse()
-        .expect("listen address");
-    assert!(original.ip().is_loopback(), "{original}");
-    assert_ne!(original.port(), 8788);
-    let variable = value["api_key_env"]
-        .as_str()
-        .expect("api_key_env")
-        .to_owned();
-    assert_eq!(variable, "ENGINESRV_API_KEY");
-    // The numbers of the README: 30 GiB budget, the 8-bit cache at 262,144 positions, and the
-    // reserve as the plan sum (the 8-bit cache at the limit, the DeltaNet state, the cache limit,
-    // and the pressure margin).
-    let options = &value["engines"][0]["qwen36"];
-    assert_eq!(options["prefill_budget_bytes"], 30u64 << 30);
-    assert_eq!(options["cache_limit_bytes"], 4u64 << 30);
-    assert_eq!(options["kv_dtype"], "q8");
-    assert_eq!(options["compile"], true);
-    assert_eq!(options["context_limit"], 262_144u64);
-    assert_eq!(options["session_cap_bytes"], 4u64 << 30);
-    assert_eq!(
-        options["prefill_session_reserve_bytes"],
-        10_880u64 * 262_144 + 65_863_680 + (4u64 << 30) + (1 << 30)
-    );
-    assert!(options.get("prefill_chunk").is_none());
-    value["listen"] = serde_json::json!("127.0.0.1:0");
-    value["engines"][0]["model_dir"] = serde_json::json!("/does/not/exist");
-    value["engines"][0]["tokenizer_dir"] = serde_json::json!("/does/not/exist");
-    let output = run(&value, &[(variable.as_str(), KEY)]);
+fn an_mlx_chunked_prefill_profile_is_accepted_by_mlx_and_refused_by_name_on_cuda() {
+    let value = serde_json::json!({
+        "listen": "127.0.0.1:0",
+        "api_key_env": "ENGINESRV_API_KEY",
+        "prefix_reuse": false,
+        "engines": [{
+            "id": "q36",
+            "family": "qwen3_6_35b_a3b",
+            "model": "fifi-q36",
+            "model_dir": "/does/not/exist",
+            "tokenizer_dir": "/does/not/exist",
+            "qwen36": {
+                "cache_limit_bytes": 4u64 << 30,
+                "context_limit": 262_144,
+                "session_cap_bytes": 4u64 << 30,
+                "prefill_budget_bytes": 30u64 << 30,
+                "prefill_session_reserve_bytes":
+                    10_880u64 * 262_144 + 65_863_680 + (4u64 << 30) + (1 << 30),
+                "activation_dtype": "bf16",
+                "kv_dtype": "q8",
+                "compile": true
+            }
+        }]
+    });
+    let output = run(&value, &[("ENGINESRV_API_KEY", KEY)]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let text = stderr(&output);
     assert!(text.contains("engine q36 failed to start"), "{text}");
@@ -489,18 +480,17 @@ fn the_shipped_mac_studio_config_passes_every_check_before_the_backend() {
     }
 }
 
-/// The opt-in RTX 3090 profile goes through the real start path like the Mac config:
-/// `Config` deserialization, `Config::check`, and `Q36Settings`. Only `listen` and the two
-/// directories change. The profile names the fp16 cache (`kv_dtype` `f32` is the control cache
-/// on the CUDA arm, the one the chunked prefill needs), turns `prefix_reuse` on, and carries
-/// none of the MLX chunked-prefill keys that the CUDA arm refuses by name. Startup then stops at
-/// the next step: the tokenizer file on the CUDA build, and on the builds that read the settings
-/// as the MLX arm the prefix_reuse session cap, since the profile is CUDA-only (a cache limit
-/// is set in the environment because that reading requires one).
+/// The shipped 180K CUDA profile goes through the real start path: `Config` deserialization,
+/// `Config::check`, and `Q36Settings`. Only `listen` and the two directories change. The profile
+/// names the 8-bit cache, turns `prefix_reuse` on, and carries none of the MLX chunked-prefill
+/// keys that the CUDA arm refuses by name. Startup then stops at the next step: the tokenizer
+/// file on the CUDA build, and on the builds that read the settings as the MLX arm the
+/// prefix_reuse session cap, since the profile is CUDA-only (a cache limit is set in the
+/// environment because that reading requires one).
 #[test]
-fn the_shipped_rtx3090_fp16_config_passes_every_check_before_the_backend() {
+fn the_shipped_kv8_prefix_config_passes_every_check_before_the_backend() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("config/qwen36-rtx3090-24gb-fp16kv.json");
+        .join("config/qwen36-cuda-3090-kv8-prefix.json");
     let text = std::fs::read_to_string(&path).expect("read the shipped config");
     let mut value: serde_json::Value = serde_json::from_str(&text).expect("parse the config");
     let original: std::net::SocketAddr = value["listen"]
@@ -517,9 +507,10 @@ fn the_shipped_rtx3090_fp16_config_passes_every_check_before_the_backend() {
     assert_eq!(variable, "ENGINESRV_API_KEY");
     assert_eq!(value["prefix_reuse"], true);
     let options = &value["engines"][0]["qwen36"];
-    assert_eq!(options["kv_dtype"], "f32");
-    assert_eq!(options["context_limit"], 98_304u64);
+    assert_eq!(options["kv_dtype"], "q8");
+    assert_eq!(options["context_limit"], 180_224u64);
     assert_eq!(options["capture"], true);
+    assert_eq!(options["activation_dtype"], "f32");
     for refused in [
         "prefill_budget_bytes",
         "prefill_session_reserve_bytes",

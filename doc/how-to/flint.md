@@ -21,10 +21,10 @@ If you have not built fifi before, follow the [tutorial](../getting-started.md) 
 
    ```sh
    export ENGINESRV_API_KEY=my-secret-key
-   target/release/fifisrv serve --model /path/to/flint-v1.1-UD-Q4_K_XL.gguf --context 65536
+   target/release/fifisrv serve --model /path/to/<checkpoint>.gguf --context 65536
    ```
 
-   The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the key. The `ENGINESRV_API_KEY` line applies to that case only.
+   The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the key. The `ENGINESRV_API_KEY` line applies to that case only. The path names a model, not a conversion: the loader serves any valid Flint GGUF. A 24 GB card holds this 39.8B-parameter model only at about 4 bits per weight. A higher-precision conversion needs a larger card.
 
    Or write a JSON config file with explicit paths (optional `kv_cache` enables Honeycomb disk persistence across restarts):
 
@@ -36,7 +36,7 @@ If you have not built fifi before, follow the [tutorial](../getting-started.md) 
        {
          "id": "flint",
          "family": "flint",
-         "model_dir": "/path/to/flint-v1.1-UD-Q4_K_XL.gguf",
+         "model_dir": "/path/to/<checkpoint>.gguf",
          "tokenizer_dir": "/path/to/flint-v1.1-gguf",
          "context_limit": 65536
        }
@@ -55,14 +55,9 @@ Notes for Flint GGUF:
 
 Run Flint MLX in a server process of its own: it sets the MLX allocator cache limit to 64 MiB for the whole process (rollback: `FIFI_FLINT_MLX_CACHE_LIMIT=0`).
 You need Apple Silicon, Xcode with its command-line tools, CMake, and network access during the first build.
-The int4 safetensors checkpoint is 22.6 GB.
+The loader takes any Apple affine-quantized Flint pack: a `config.json` whose `quantization` object holds only `bits`, `group_size`, and `mode` and whose `mlx_export.scale_rule` is `mse`, and exactly the five shards `model-00000.safetensors` to `model-00004.safetensors`. It reads every shard header and derives each packed tensor's bit width (2 to 6 or 8 bits, group size 64). The embedding stays INT8. The published 4-bit pack is 22.6 GB.
 
-1. Download the checkpoint:
-
-   ```sh
-   hf download RecursiveSI/flint-int4 --revision 3b93f9053b530488405ae9fca51d4900d6ce21f0 \
-     --local-dir ~/models/flint-int4
-   ```
+1. Put the pack in a directory, for example `~/models/flint-mlx`.
 
 2. Build with the MLX backend:
 
@@ -81,8 +76,8 @@ The int4 safetensors checkpoint is 22.6 GB.
        {
          "id": "flint",
          "family": "flint",
-         "model_dir": "/Users/you/models/flint-int4",
-         "tokenizer_dir": "/Users/you/models/flint-int4"
+         "model_dir": "/Users/you/models/flint-mlx",
+         "tokenizer_dir": "/Users/you/models/flint-mlx"
        }
      ]
    }

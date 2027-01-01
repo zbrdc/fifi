@@ -117,15 +117,13 @@ fn make_takes_the_step_layout_from_the_loaded_weights() {
     // Admission now retains a CPU plan before startup effects. Resident mode still charges
     // its resolved KV form; paged mode charges the checked physical resource plan.
     let start = pinned(fn_section("fn start("));
-    let planned = start
-        .find("startup_plan_of(settings,verify,allow_unpinned)?")
-        .unwrap();
+    let planned = start.find("startup_plan_of(settings)?").unwrap();
     let tokenizer = start.find("TokenizerBundle::load").unwrap();
     assert!(planned < tokenizer);
     // Both arms build the plan, in the one function the start and the check share.
     let arms = pinned(fn_section("fn startup_plan_of("));
-    assert!(arms.contains("StartupPlan::new_device_first(settings,verify,allow_unpinned,modes)"));
-    assert!(arms.contains("StartupPlan::new(settings,verify,allow_unpinned,modes)"));
+    assert!(arms.contains("StartupPlan::new_device_first(settings,modes)"));
+    assert!(arms.contains("StartupPlan::new(settings,modes)"));
     let plan = pinned(fn_section("fn new("));
     assert!(plan.contains("serve_kv_mode(settings)?"));
     assert!(plan.contains("context_tokens(settings.context_limit,kv_mode)?"));
@@ -379,15 +377,15 @@ fn the_rules_are_built_before_the_first_device_call() {
     let device = make
         .find("CudaProjector::new()")
         .expect("make opens the device");
-    // The GGUF arm opens the file through `open_gguf`, which checks the identity first.
+    // The GGUF arm opens the file through `open_gguf`, which selects it before the strict open.
     assert!(make.find("open_gguf(").unwrap() > device);
     assert!(make.find("load_model(").unwrap() > device);
     let open = pinned(fn_section("fn open_gguf("));
-    let identity = open
-        .find("check_gguf_identity(")
-        .expect("open_gguf checks the identity");
+    let select = open
+        .find("select_gguf_noted(")
+        .expect("open_gguf selects the file");
     assert!(
-        identity
+        select
             < open
                 .find("open_qwen3_6_35b_a3b(")
                 .expect("open_gguf opens the file")
@@ -432,38 +430,6 @@ fn the_ignored_key_lines_print_through_the_helper_before_the_bundle() {
 }
 
 #[test]
-fn the_sha256_toggle_is_resolved_in_start_not_in_make() {
-    // A bad Q36_VERIFY_GGUF_SHA256 spelling must fail FAST, at startup — start() resolves the
-    // toggle before the bundle, the guard and the spawn — while make() receives only the resolved
-    // bool (a mutant that moves the read or the validation onto the engine thread, after the
-    // projector exists, breaks both halves of the pin).
-    let start = pinned(fn_section("fn start("));
-    let resolve = start
-        .find("sha256_wanted(std::env::var(VERIFY_SHA256_VAR).ok().as_deref())?")
-        .expect("start resolves the toggle");
-    let load = start
-        .find("TokenizerBundle::load")
-        .expect("start loads the bundle");
-    assert!(resolve < load, "resolve {resolve}, bundle {load}");
-    let spawn = start
-        .find("spawn_engine_noted(")
-        .expect("start spawns the engine thread");
-    assert!(resolve < spawn, "resolve {resolve}, spawn {spawn}");
-    let make = pinned(fn_section("fn make("));
-    assert!(
-        !make.contains("sha256_wanted(") && !make.contains("std::env::var("),
-        "make must not read or validate the toggle on the engine thread"
-    );
-    // The identity check gates the 20 GB hash on the RESOLVED bool alone.
-    let identity = pinned(fn_section("fn check_gguf_identity("));
-    let gate = identity.find("ifverify{").expect("the verify gate");
-    let hash = identity
-        .find("check_sha256(path,GGUF_SHA256)?;")
-        .expect("the full-file hash");
-    assert!(gate < hash, "gate {gate}, hash {hash}");
-}
-
-#[test]
 fn the_explicit_gguf_pin_reaches_both_loaders_and_precedes_model_open() {
     for name in ["fn make(", "fn make_multi("] {
         let make = pinned(fn_section(name));
@@ -477,51 +443,25 @@ fn the_explicit_gguf_pin_reaches_both_loaders_and_precedes_model_open() {
         .find("open_qwen3_6_35b_a3b(")
         .expect("strict model open");
     assert!(hash < parse);
-    assert!(
-        open.contains("verify&&expected_sha256.is_none()"),
-        "hash once per file"
-    );
 }
 
 #[test]
-fn the_unpinned_admission_is_resolved_in_start_and_selects_in_open_only() {
-    // A bad Q36_ALLOW_UNPINNED_GGUF spelling must fail FAST, at startup — start() resolves the
-    // switch beside the SHA-256 toggle, before the bundle and the spawn — while the engine
-    // thread only selects the file: open_gguf selects through select_gguf_noted and passes the
-    // resolved bools to the identity check, and an unpinned checkpoint passes that check
-    // through (no pinned size or digest; the strict model open is the gate).
-    let start = pinned(fn_section("fn start("));
-    let resolve = start
-        .find("allow_unpinned_wanted(std::env::var(ALLOW_UNPINNED_VAR).ok().as_deref())?")
-        .expect("start resolves the switch");
-    let load = start
-        .find("TokenizerBundle::load")
-        .expect("start loads the bundle");
-    assert!(resolve < load, "resolve {resolve}, bundle {load}");
+fn the_checkpoint_selection_happens_in_open_only_and_precedes_the_model_open() {
+    // The engine thread selects the file through open_gguf: select_gguf_noted first, the strict
+    // model open last. `make` selects nothing itself and reads no environment.
     let make = pinned(fn_section("fn make("));
     assert!(
-        !make.contains("allow_unpinned_wanted("),
-        "make must not validate the switch on the engine thread"
+        !make.contains("select_gguf") && !make.contains("std::env::var("),
+        "make must not select the checkpoint on the engine thread"
     );
     let open = pinned(fn_section("fn open_gguf("));
     let select = open
         .find("select_gguf_noted(")
         .expect("open_gguf selects the file");
-    let identity = open
-        .find("check_gguf_identity(")
-        .expect("open_gguf checks the identity");
     let model_open = open
         .find("open_qwen3_6_35b_a3b(")
         .expect("open_gguf opens the model");
-    assert!(
-        select < identity && identity < model_open,
-        "{select} {identity} {model_open}"
-    );
-    let identity = pinned(fn_section("fn check_gguf_identity("));
-    assert!(
-        identity.contains("if!pinned{"),
-        "the unpinned pass-through is explicit"
-    );
+    assert!(select < model_open, "{select} {model_open}");
 }
 
 #[test]

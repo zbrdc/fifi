@@ -1,0 +1,12 @@
+{
+  "listen": "127.0.0.1:18791",
+  "api_key_env": "ENGINESRV_API_KEY",
+  "engines": [
+    {
+      "id": "bolt",
+      "family": "gemma4",
+      "model": "bolt-e4b",
+      "model_dir": "/path/to/bolt-e4b-q8_0.gguf"
+    }
+  ]
+}

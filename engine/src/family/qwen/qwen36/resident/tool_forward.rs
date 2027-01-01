@@ -10,11 +10,11 @@
 //!
 //! - M1 `m1_serving_path`: the serving path as the executor plans it for the run activation, then
 //!   the final decode step in `StepMode::Logits`. The plan calls `Q36Executor::plan_prefill` on
-//!   `engine/config/qwen36-mac-studio-36gb.json`. That shipped config sets `prefill_budget_bytes`
+//!   this harness's own MLX serving profile. That profile sets `prefill_budget_bytes`
 //!   32,212,254,720, `prefill_session_reserve_bytes` 8,286,699,520, and `cache_limit_bytes`
 //!   4,294,967,296. The largest chunk is NOT a copied constant. `serve_chunk_setting` below reads
 //!   it through the same `Q36Settings` path the server uses. Thus it follows the `prefill_chunk`
-//!   member of the config. Otherwise it uses `DEFAULT_PREFILL_CHUNK`/`BF16_DEFAULT_PREFILL_CHUNK`
+//!   member of the profile. Otherwise it uses `DEFAULT_PREFILL_CHUNK`/`BF16_DEFAULT_PREFILL_CHUNK`
 //!   of `settings.rs` (256 for both activations today). The chunk path is dtype aware
 //!   (`chunked_prefill_allowed` holds for F32 and BF16). Thus a bf16 run plans and runs the same
 //!   chunks as an f32 run. Only a budget that keeps every chunk out leaves the serving path token
@@ -173,18 +173,18 @@ use crate::{
 
 type Result<T> = std::result::Result<T, EngError>;
 
-/// `prefill_budget_bytes` of the shipped config `engine/config/qwen36-mac-studio-36gb.json`.
+/// `prefill_budget_bytes` of this harness's MLX serving profile, built in `serve_chunk_setting`.
 /// Shared with `decode_timing`.
 pub(super) const PREFILL_BUDGET: u64 = 32_212_254_720;
-/// `prefill_session_reserve_bytes` of the shipped config. Shared with `decode_timing`.
+/// `prefill_session_reserve_bytes` of the profile. Shared with `decode_timing`.
 pub(super) const PREFILL_RESERVE: u64 = 8_286_699_520;
-/// `cache_limit_bytes` of the shipped config: the MLX allocator cache limit. Shared with
+/// `cache_limit_bytes` of the profile: the MLX allocator cache limit. Shared with
 /// `decode_timing`.
 pub(super) const CACHE_LIMIT: u64 = 4_294_967_296;
-/// `session_cap_bytes` of the shipped config (4 GiB, the default of `settings.rs` on the MLX
+/// `session_cap_bytes` of the profile (4 GiB, the default of `settings.rs` on the MLX
 /// arm). Shared with `decode_timing`.
 pub(super) const SESSION_CAP: u64 = 4 << 30;
-/// The context limit of the shipped config (262,144, the default of `settings.rs` on the MLX
+/// The context limit of the profile (262,144, the default of `settings.rs` on the MLX
 /// arm). Shared with `decode_timing`.
 pub(super) const CONTEXT_LIMIT: u32 = 262_144;
 /// The largest chunk of M2.
@@ -222,29 +222,25 @@ pub(super) fn create_out_dir(out: &str) -> PathBuf {
 }
 
 /// The largest serving chunk of the run, read through the same `Q36Settings` path the server uses.
-/// The loader parses the `qwen36` object of `engine/config/qwen36-mac-studio-36gb.json`
-/// as `Q36Options`. It substitutes the run's `Q36_ACTIVATION` for the config's `activation_dtype`
-/// member (the lever this harness varies). It passes those options to `Q36Settings::new`. Its
-/// `prefill_chunk` uses the config member for a config that sets one. Otherwise it uses
-/// `DEFAULT_PREFILL_CHUNK` (f32) or `BF16_DEFAULT_PREFILL_CHUNK` (bf16) of `settings.rs`. No copied
-/// constant remains, so a re-pin of either default keeps the `serving` label of M1 true. Shared
-/// with `decode_timing`.
+/// The harness owns its MLX serving profile (the repository ships no Qwen3.6 MLX config) and
+/// builds it as `Q36Options` from the constants above. The run's `Q36_ACTIVATION` is the profile's
+/// `activation_dtype` member (the lever this harness varies). It passes those options to
+/// `Q36Settings::new`. Its `prefill_chunk` uses the profile member for a profile that sets one.
+/// Otherwise it uses `DEFAULT_PREFILL_CHUNK` (f32) or `BF16_DEFAULT_PREFILL_CHUNK` (bf16) of
+/// `settings.rs`. No copied constant remains, so a re-pin of either default keeps the `serving`
+/// label of M1 true. Shared with `decode_timing`.
 pub(super) fn serve_chunk_setting(activation: Activation) -> u32 {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/qwen36-mac-studio-36gb.json");
-    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let entry = config["engines"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["family"] == QWEN3_6_35B_A3B.name)
-        .unwrap_or_else(|| {
-            panic!(
-                "the shipped config names no {} engine",
-                QWEN3_6_35B_A3B.name
-            )
-        });
-    let mut options: Q36Options = serde_json::from_value(entry["qwen36"].clone()).unwrap();
-    options.activation_dtype = Some(activation_name(activation).to_string());
+    let options: Q36Options = serde_json::from_value(serde_json::json!({
+        "cache_limit_bytes": CACHE_LIMIT,
+        "context_limit": CONTEXT_LIMIT,
+        "session_cap_bytes": SESSION_CAP,
+        "prefill_budget_bytes": PREFILL_BUDGET,
+        "prefill_session_reserve_bytes": PREFILL_RESERVE,
+        "activation_dtype": activation_name(activation),
+        "kv_dtype": "q8",
+        "compile": true,
+    }))
+    .unwrap();
     Q36Settings::new(
         Path::new("."),
         Path::new("."),

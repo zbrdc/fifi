@@ -444,8 +444,8 @@ fn direct_teacher_forcing_logits() -> io::Result<()> {
             .open(out.join("logits.f32le"))?,
     );
     let started = Instant::now();
-    let mut info = json!({"source_commit":source,"source_tree":tree,"model":"RecursiveSI/flint-int4",
-        "model_revision":"3b93f9053b530488405ae9fca51d4900d6ce21f0","model_dir":root,
+    let mut info = json!({"source_commit":source,"source_tree":tree,
+        "model":root.file_name().map(|name| name.to_string_lossy().into_owned()),"model_dir":root,
         "token_ids_path":token_path,"token_ids_sha256":format!("{:x}",Sha256::digest(&raw)),
         "input_ids":ids.len(),"rows_expected":ids.len()-1,"rows_written":0,"vocab":150144,"dtype":"F32LE",
         "row_semantics":"row i predicts input_ids[i+1] after consuming input_ids[i]",

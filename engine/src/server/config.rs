@@ -2814,4 +2814,57 @@ mod tests {
     fn the_engine_names_the_same_fake_family_as_the_server() {
         assert_eq!(super::FAKE_FAMILY, crate::family::serve_config::FAKE_FAMILY);
     }
+
+    /// The `*.json` files of `engine/config`, sorted by name.
+    fn shipped_example_configs() -> Vec<std::path::PathBuf> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config");
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&root)
+            .expect("the config directory exists")
+            .map(|entry| entry.expect("a directory entry").path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Every example config the repository ships passes the real load path: deserialization,
+    /// family and tokenizer resolution, KV-cache folding, and `Config::check`. The files are
+    /// templates, so their placeholder paths do not have to exist.
+    #[test]
+    fn every_shipped_example_config_loads() {
+        let paths = shipped_example_configs();
+        assert!(!paths.is_empty(), "no example config found");
+        for path in paths {
+            Config::from_file(&path)
+                .unwrap_or_else(|error| panic!("{}: {}", path.display(), error.0));
+        }
+    }
+
+    /// No shipped example config names a 4-bit weight file in `model_dir` or `tokenizer_dir`.
+    /// Examples do not pin int4 artifacts: a user picks the conversion their hardware admits.
+    #[test]
+    fn no_shipped_example_config_names_a_four_bit_weight_file() {
+        for path in shipped_example_configs() {
+            let text = std::fs::read_to_string(&path).expect("read the example config");
+            let raw: serde_json::Value = serde_json::from_str(&text).expect("parse the config");
+            for engine in raw["engines"].as_array().expect("engines") {
+                for key in ["model_dir", "tokenizer_dir"] {
+                    let Some(value) = engine[key].as_str() else {
+                        continue;
+                    };
+                    let lower = value.to_lowercase();
+                    for needle in ["q4", "iq4", "iq3", "int4", "4bit", "4-bit"] {
+                        assert!(
+                            !lower.contains(needle),
+                            "{} names a 4-bit artifact in {key}: {value}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

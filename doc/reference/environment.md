@@ -70,8 +70,6 @@ For disk prefix-cache variables (`FIFI_KV_CACHE_*`), see [Prefix cache on disk](
 
 | Variable | Default | Accepted values | Meaning |
 | --- | --- | --- | --- |
-| `Q36_VERIFY_GGUF_SHA256` | `0` | `0`, `1` | `1` checks the built-in GGUF SHA-256 at load. Explicit `qwen36.gguf_sha256` overrides this. |
-| `Q36_ALLOW_UNPINNED_GGUF` | `1` | `0`, `1` | `0` serves only the pinned file. `1` or unset serves the directory's largest valid `.gguf` when the pinned file is absent. |
 | `Q36_CUDA_CHUNK_PREFILL` | `1` | `0`, `1` | `0` processes the prompt one token at a time instead of in chunks (specialist `QwenResidentStep`). The shared `LoopStep` route chunks every prefill and refuses an explicit `0` at start, naming `FIFI_Q36_SHARED_STEP=0`. Start-up refuses an unrecognized value before the start decides whether the int8 cache is usable; that decision would otherwise count it as `0`. |
 | `Q36_CUDA_CHUNK_ROWS` | `1024` | `16`, `128`, `512`, `1024`, `2048` | Prompt chunk size in rows on both shared `LoopStep` and specialist `QwenResidentStep` (`piece_rows * hidden <= 4,194,304`). |
 | `Q36_CUDA_PINNED_PREFIX` | on | only `1` is on | Any other value keeps saved prefixes in pageable host memory and turns off the GPU copy. |

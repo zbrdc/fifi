@@ -6,10 +6,9 @@
 use super::dims::{KvMode, StepDims};
 use super::pinned::ROTARY_DIM;
 use super::start::{
-    BuildGuard, CUDA_ENGINE_BUILT, GGUF_BYTES, GGUF_NAME, allow_unpinned_wanted, already_built,
-    check_gguf_identity, check_sha256, check_tiered_start, context_tokens, file_sha256,
-    ignored_mlx_line, kv_cache_bytes, kv_mode_of, load_options, open_gguf, pinned_gguf,
-    select_gguf, select_gguf_noted, serve_kv_mode, sha256_wanted, step_options, tiered_plan_of,
+    BuildGuard, CUDA_ENGINE_BUILT, already_built, check_sha256, check_tiered_start, context_tokens,
+    file_sha256, ignored_mlx_line, kv_cache_bytes, kv_mode_of, load_options, open_gguf,
+    select_gguf, select_gguf_noted, serve_kv_mode, step_options, tiered_plan_of,
 };
 use crate::EngError;
 use crate::family::QWEN3_6_35B_A3B;
@@ -142,116 +141,33 @@ fn ignored_mlx_keys_produce_a_start_line() {
 }
 
 #[test]
-fn the_gguf_identity_is_checked_by_name_and_size() {
+fn the_selection_serves_one_file_and_leaves_the_open_as_the_gate() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let gguf = pinned_gguf(dir.path());
-    assert_eq!(
-        gguf.file_name().expect("name"),
-        GGUF_NAME,
-        "the name is pinned"
-    );
-    let text = |result: Result<(), EngError>| match result {
+    let text = |result: Result<std::path::PathBuf, EngError>| match result {
         Err(EngError::Checkpoint(message)) => message,
         other => panic!("expected Checkpoint, got {other:?}"),
     };
-    let missing = text(check_gguf_identity(&gguf, false, true));
-    assert!(
-        missing.contains("is missing") && missing.contains(GGUF_NAME),
-        "{missing}"
-    );
-    // A size off by one, then the pinned size: only the metadata is read (a sparse file, no
-    // 20 GB written). The off-size file is served, not refused.
-    let file = std::fs::File::create(&gguf).expect("create");
-    file.set_len(GGUF_BYTES - 1).expect("truncate");
-    assert!(
-        check_gguf_identity(&gguf, false, true).is_ok(),
-        "another size under the pinned name is served with a warning line"
-    );
-    file.set_len(GGUF_BYTES).expect("sparse to the pinned size");
-    assert!(
-        check_gguf_identity(&gguf, false, true).is_ok(),
-        "metadata admits the size"
-    );
-    for (raw, want) in [(None, false), (Some("0"), false), (Some("1"), true)] {
-        assert_eq!(sha256_wanted(raw), Ok(want));
-    }
-    // Every other spelling is a typed refusal naming the variable: only `1` turns the check
-    // on, `0` and unset leave it off, and `true`/`yes`/`` cannot promise an unchecked check.
-    for raw in ["yes", "true", ""] {
-        let text = match sha256_wanted(Some(raw)) {
-            Err(EngError::BadRequest(text)) => text,
-            other => panic!("raw {raw:?} was accepted: {other:?}"),
-        };
-        assert!(
-            text.contains("Q36_VERIFY_GGUF_SHA256 must be 0 or 1"),
-            "{text}"
-        );
-    }
-}
-
-#[test]
-fn the_unpinned_admission_selects_one_file_and_leaves_the_open_as_the_gate() {
-    // The switch: unset or `1` on, `0` off, every other spelling a typed refusal naming the
-    // variable — the same promise shape as the SHA-256 toggle.
-    for (raw, want) in [(None, true), (Some("0"), false), (Some("1"), true)] {
-        assert_eq!(allow_unpinned_wanted(raw), Ok(want));
-    }
-    for raw in ["yes", "true", ""] {
-        let text = match allow_unpinned_wanted(Some(raw)) {
-            Err(EngError::BadRequest(text)) => text,
-            other => panic!("raw {raw:?} was accepted: {other:?}"),
-        };
-        assert!(
-            text.contains("Q36_ALLOW_UNPINNED_GGUF must be 0 or 1"),
-            "{text}"
-        );
-    }
-    let dir = tempfile::tempdir().expect("temp dir");
-    let text = |result: Result<(std::path::PathBuf, bool), EngError>| match result {
-        Err(EngError::Checkpoint(message)) => message,
-        other => panic!("expected Checkpoint, got {other:?}"),
-    };
-    // Off, no pinned file: the refusal names the pinned identity and the switch.
-    let off = text(select_gguf(dir.path(), false));
-    assert!(
-        off.contains(GGUF_NAME) && off.contains("Q36_ALLOW_UNPINNED_GGUF"),
-        "{off}"
-    );
-    // On, empty directory: nothing to serve.
-    let empty = text(select_gguf(dir.path(), true));
+    // An empty directory: nothing to serve.
+    let empty = text(select_gguf(dir.path()));
     assert!(empty.contains("no .gguf weights file"), "{empty}");
-    // On, one foreign file: admitted, and it is not the pinned identity.
+    // One file of any name: admitted, and the strict open is the gate.
     let foreign = dir.path().join("Qwen3.6-35B-A3B-Q5_K_M.gguf");
     std::fs::write(&foreign, b"").expect("write");
-    let (path, pinned) = select_gguf(dir.path(), true).expect("single file serves");
+    let path = select_gguf(dir.path()).expect("single file serves");
     assert_eq!(path, foreign);
-    assert!(!pinned);
-    // The pinned file wins whenever it is present, switch or not.
-    let pinned_path = dir.path().join(GGUF_NAME);
-    std::fs::write(&pinned_path, b"").expect("write");
-    for allow in [false, true] {
-        let (path, pinned) = select_gguf(dir.path(), allow).expect("pinned file wins");
-        assert_eq!(path, pinned_path);
-        assert!(pinned);
-    }
     // Two candidates: the larger file, the higher precision, is served and the note names both.
-    std::fs::remove_file(&pinned_path).expect("remove");
     let second = dir.path().join("Qwen3.6-35B-A3B-Q8_0.gguf");
     std::fs::write(&second, b"larger").expect("write");
-    let (path, pinned, note) = select_gguf_noted(dir.path(), true).expect("ranked choice");
+    let (path, note) = select_gguf_noted(dir.path()).expect("ranked choice");
     assert_eq!(path, second);
-    assert!(!pinned);
     let note = note.expect("a choice is noted");
     assert!(note.contains("Q8_0") && note.contains("Q5_K_M"), "{note}");
     // A path to one file serves that file, in any directory.
-    let (path, pinned, note) = select_gguf_noted(&foreign, true).expect("a file path");
-    assert_eq!((path, pinned, note), (foreign.clone(), false, None));
+    let (path, note) = select_gguf_noted(&foreign).expect("a file path");
+    assert_eq!((path, note), (foreign.clone(), None));
     std::fs::remove_file(&second).expect("remove");
-    // An unpinned file has no pinned size or digest: the identity check passes it through, and
-    // the strict open is the gate — the admission ends at the GGUF parser (prefix `gguf:`),
-    // not at the pinned-identity refusal.
-    assert!(check_gguf_identity(&foreign, true, false).is_ok());
-    let text = match open_gguf(dir.path(), false, true, None) {
+    // The admission ends at the GGUF parser (prefix `gguf:`), not at a name or size refusal.
+    let text = match open_gguf(dir.path(), None) {
         Err(EngError::Checkpoint(message)) => message,
         other => panic!("expected the open to refuse, got {other:?}"),
     };
@@ -259,7 +175,7 @@ fn the_unpinned_admission_selects_one_file_and_leaves_the_open_as_the_gate() {
 }
 
 #[test]
-fn an_explicit_content_pin_checks_unpinned_files_before_model_open() {
+fn an_explicit_content_pin_checks_the_selected_file_before_model_open() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("alternate.gguf");
     let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -268,37 +184,21 @@ fn an_explicit_content_pin_checks_unpinned_files_before_model_open() {
         Err(EngError::Checkpoint(message)) => message,
         other => panic!("expected Checkpoint, got {other:?}"),
     };
-    for verify in [false, true] {
-        let matched = checkpoint(open_gguf(dir.path(), verify, true, Some(digest)));
-        assert!(
-            matched.starts_with("gguf"),
-            "a matching pin reaches the parser: {matched}"
-        );
-    }
+    let matched = checkpoint(open_gguf(dir.path(), Some(digest)));
+    assert!(
+        matched.starts_with("gguf"),
+        "a matching pin reaches the parser: {matched}"
+    );
     std::fs::write(&path, b"abd").unwrap();
-    for verify in [false, true] {
-        let changed = checkpoint(open_gguf(dir.path(), verify, true, Some(digest)));
-        assert!(
-            changed.contains("sha256") && changed.contains(digest),
-            "{changed}"
-        );
-        assert!(changed.contains("does not match"), "{changed}");
-    }
-    let admission = checkpoint(open_gguf(dir.path(), false, false, Some(digest)));
-    assert!(admission.contains("Q36_ALLOW_UNPINNED_GGUF"), "{admission}");
-    std::fs::write(dir.path().join(GGUF_NAME), b"abc").unwrap();
-    // A pinned name with another size is served with a warning; the content pin still holds.
-    let size = checkpoint(open_gguf(dir.path(), false, true, Some(digest)));
+    let changed = checkpoint(open_gguf(dir.path(), Some(digest)));
     assert!(
-        size.starts_with("gguf"),
-        "the size alone does not refuse: {size}"
+        changed.contains("sha256") && changed.contains(digest),
+        "{changed}"
     );
-    std::fs::write(dir.path().join(GGUF_NAME), b"abd").unwrap();
-    let other = checkpoint(open_gguf(dir.path(), false, true, Some(digest)));
-    assert!(
-        other.contains("does not match"),
-        "the digest still refuses: {other}"
-    );
+    assert!(changed.contains("does not match"), "{changed}");
+    // Without a pin the selection and the strict open decide, whatever the file's name.
+    let unpinned = checkpoint(open_gguf(dir.path(), None));
+    assert!(unpinned.starts_with("gguf"), "{unpinned}");
 }
 
 #[test]
@@ -654,7 +554,7 @@ fn an_exl3_pack_given_to_a_cuda_start_is_refused_by_a_message_naming_gguf() {
 /// precision; the single card uses the existing expert banks, the pair
 /// uses the existing host-mapped routed weights. Never a managed launch.
 #[test]
-#[ignore = "requires exclusive coordinated CUDA and the pinned local 35B GGUF"]
+#[ignore = "requires exclusive coordinated CUDA and the local 35B GGUF"]
 fn physical_35b_greedy_reference() {
     use crate::family::executor::GenerationState;
     use crate::kernels::cuda::{device_present, record_device_test_passed};
@@ -665,8 +565,6 @@ fn physical_35b_greedy_reference() {
 
     let test = "physical_35b_greedy_reference";
     assert!(device_present(test));
-    assert_eq!(std::env::var("Q36_VERIFY_GGUF_SHA256").as_deref(), Ok("1"));
-    assert_eq!(std::env::var("Q36_ALLOW_UNPINNED_GGUF").as_deref(), Ok("0"));
     let dir = std::path::PathBuf::from(std::env::var_os("FIFI_QWEN36_MODEL_DIR").unwrap());
     let cards = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
     let json = match cards.split(',').count() {

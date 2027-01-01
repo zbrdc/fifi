@@ -125,7 +125,7 @@ Entries hold exact tokens and state, verified on read with CRC32C, SHA-256, and 
 ### GGUF content pinning (CUDA)
 
 Set `qwen36.gguf_sha256` to a 64-hex-digit SHA-256 digest to bind startup to exact GGUF file bytes.
-Startup verifies the digest before loading weights and refuses mismatches (overriding `Q36_VERIFY_GGUF_SHA256`).
+Startup verifies the digest before loading weights and refuses mismatches.
 
 ### Host-memory KV cache (CUDA)
 

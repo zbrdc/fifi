@@ -1121,7 +1121,7 @@ fn decode_phase_timing_by_mode() {
 /// arm also reports calls that published more than one token. The pinned serving tokenizer
 /// (`DT_TOKENIZER_DIR`) is required because a serving decode builds the record chain of every
 /// published token. `DT_SPEC_DRAFTS` (default 2) sets `num_draft_tokens`. The session cap defaults
-/// to the shipped `SESSION_CAP`, and `DT_SPEC_SESSION_CAP` (bytes) overrides it. The ngram window
+/// to the harness's `SESSION_CAP`, and `DT_SPEC_SESSION_CAP` (bytes) overrides it. The ngram window
 /// snapshot charges the fixed DeltaNet bytes beside the row growth, so a tight cap refuses with
 /// `MemoryPlan`. Run like the decode timing with this example command:
 /// `Q36_CKPT_DIR=<CKPT> DT_TOKENIZER_DIR=<TOKENIZER> Q36_ACTIVATION=bf16 Q36_KV_DTYPE=q8 \

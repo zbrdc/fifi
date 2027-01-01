@@ -174,29 +174,53 @@ fn embedding_api_gathers_int8_rows_in_request_order() {
 }
 
 #[test]
-fn inventory_matches_all_1751_publisher_header_records() {
-    use sha2::{Digest, Sha256};
-    let profile = Profile::pinned();
-    assert_eq!(profile.tensors.len(), 1751);
-    let mut manifest = String::new();
-    for (name, (dtype, shape)) in profile.tensors {
-        let dtype = match dtype {
-            Dtype::U8 => "U8",
-            Dtype::Bf16 => "BF16",
-            _ => panic!("unexpected dtype"),
-        };
-        let dims = shape
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        manifest.push_str(&format!("{name}\t{dtype}\t{dims}\n"));
+fn the_derived_inventory_matches_the_architecture_at_any_affine_bit_width() {
+    for bits in [2u8, 3, 4, 5, 6, 8] {
+        let entries = Profile::header_entries(bits);
+        let profile = Profile::derive(entries.len(), |name| entries.get(name).cloned()).unwrap();
+        assert_eq!(profile.tensors.len(), 1751);
+        assert_eq!(profile.tensors, entries);
+        for (stem, (_, found)) in &profile.packed {
+            let expected = if stem == "model.embed_tokens" {
+                8
+            } else {
+                bits
+            };
+            assert_eq!(*found, expected, "{stem}");
+        }
     }
-    // Frozen independently from the five real headers at revision 3b93f905.
-    assert_eq!(
-        format!("{:x}", Sha256::digest(manifest.as_bytes())),
-        "71faa325abcaadef1551935b181ff67baffc76995e066f3d10acc412a379515b"
-    );
+}
+
+#[test]
+fn a_pack_outside_the_architecture_is_refused() {
+    let entries = Profile::header_entries(4);
+    let derive = |tensors: &BTreeMap<String, (Dtype, Vec<u32>)>| {
+        Profile::derive(tensors.len(), |name| tensors.get(name).cloned())
+    };
+    // An extra tensor.
+    let mut extra = entries.clone();
+    extra.insert("model.extra.weight".into(), (Dtype::Bf16, vec![1]));
+    assert!(derive(&extra).is_err());
+    // A missing tensor.
+    let mut absent = entries.clone();
+    absent.remove("model.norm.weight");
+    assert!(derive(&absent).is_err());
+    // A bit width the affine kernels do not implement.
+    let mut seven = entries.clone();
+    seven.get_mut("lm_head.weight").unwrap().1[1] = 2048 / 8 * 7;
+    assert!(derive(&seven).is_err());
+    // A payload extent that is not a whole number of bits per weight.
+    let mut partial = entries.clone();
+    partial.get_mut("lm_head.weight").unwrap().1[1] += 1;
+    assert!(derive(&partial).is_err());
+    // Group parameters of the wrong dtype.
+    let mut f32_scales = entries.clone();
+    f32_scales.get_mut("lm_head.scales").unwrap().0 = Dtype::F32;
+    assert!(derive(&f32_scales).is_err());
+    // A payload whose leading extent differs from the logical one.
+    let mut leading = entries;
+    leading.get_mut("lm_head.weight").unwrap().1[0] += 1;
+    assert!(derive(&leading).is_err());
 }
 
 type Entry = (String, Dtype, Vec<u32>);
@@ -209,7 +233,7 @@ fn sparse_checkpoint(change: impl FnOnce(&mut [Vec<Entry>])) -> tempfile::TempDi
     )
     .unwrap();
     let mut shards: Vec<Vec<Entry>> = vec![Vec::new(); 5];
-    for (index, (name, (dtype, shape))) in Profile::pinned().tensors.into_iter().enumerate() {
+    for (index, (name, (dtype, shape))) in Profile::header_entries(4).into_iter().enumerate() {
         shards[index % 5].push((name, dtype, shape));
     }
     change(&mut shards);

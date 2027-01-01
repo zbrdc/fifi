@@ -301,7 +301,7 @@ fn sixteen_step_class_attribution() -> io::Result<()> {
     };
     fs::create_dir(&out)?;
     let mut info = json!({"source_commit":git("HEAD")?,"source_tree":git("HEAD^{tree}")?,
-        "model_revision":"3b93f9053b530488405ae9fca51d4900d6ce21f0","token_ids_sha256":digest,
+        "model":root.file_name().map(|name| name.to_string_lossy().into_owned()),"token_ids_sha256":digest,
         "requested_depth":depth,"stimulus_source":stimulus_source,
         "prefill_piece":512,"prefix_fed_untimed":depth-1,"requested_forwards":16,"start_position":depth-1,
         "first_feed_id":ids[depth-1],"vocab":150144,"ignores_eos":true,"d1_coalescing":true,

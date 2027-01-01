@@ -29,7 +29,7 @@ use super::native_device_rig::{Rng, device_present};
 use super::pinned::{ROTARY_DIM, head_rows_of};
 use super::resources::StepResources;
 use super::rules::QwenRules;
-use super::start::GGUF_NAME;
+use super::start::select_gguf;
 use super::state::{
     ResidentState, StateIdentity,
     export::{DeltaExport, ExportedState, KvExport, plane_sizes},
@@ -113,11 +113,11 @@ fn p5_ids() -> Result<Vec<u32>, EngError> {
         .collect()
 }
 
-/// The pinned model's GGUF: the directory from `Q36_CUDA_MODEL_DIR`, the pinned NAME (the name
-/// is part of the identity, `start::pinned_gguf`).
+/// The model's GGUF: the path or directory from `Q36_CUDA_MODEL_DIR`, selected the way the
+/// serve start selects it (`start::select_gguf`).
 fn gguf_path() -> Result<PathBuf, EngError> {
     let dir = crate::test_paths::required("Q36_CUDA_MODEL_DIR");
-    Ok(Path::new(&dir).join(GGUF_NAME))
+    select_gguf(Path::new(&dir))
 }
 
 fn load_options() -> LoadOptions<'static> {
