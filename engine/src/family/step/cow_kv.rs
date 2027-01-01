@@ -2047,7 +2047,8 @@ mod cuda {
 
         /// Ensures `[start_pos..end_pos)` is writable in `GpuKvBlockPool`. First evicts eligible
         /// older full blocks to `dormant` (RAM/NVMe) on low free physical blocks or a high
-        /// watermark. Returns `Ok(true)` iff any block was evicted to cold tiers.
+        /// watermark. Returns `Ok(true)` iff any block was evicted to cold tiers. A latched dormant
+        /// executor is refused before any eviction (the latch convention at `check_latched`).
         pub(crate) fn ensure_writable_with_dormant(
             &mut self,
             ctx: &CudaContext,
@@ -2066,6 +2067,10 @@ mod cuda {
                 && d.is_cow_backed()
                 && end_pos > start_pos
             {
+                // A decode step reaches the eviction through `ensure_cow_writable` before its first
+                // asking entry (`record_decode_token`), so the latch is asked here, ahead of the
+                // block count and the eviction.
+                d.check_latched()?;
                 let bt = pool.block_tokens();
                 let first_blk = start_pos / bt;
                 let last_blk = (end_pos - 1) / bt;
@@ -3804,6 +3809,9 @@ mod cuda {
         let Some(dormant) = dormant else {
             return Ok(false);
         };
+        // Ask before the cow pre-work, so a latched executor evicts no block before `put_back`
+        // refuses.
+        dormant.check_latched()?;
         if let Some(cow) = cow
             && dormant.is_cow_backed()
             && kept_rows > 0
@@ -6329,6 +6337,28 @@ mod tests {
             .export_snapshot(&stream, &state_a, Some(&dormant), fed)
             .expect("tiered export a after grow");
         assert_eq!(rt_a_prefix.buffer(), payload.as_slice());
+
+        // A latched executor refuses the writable check before any eviction: the ask sits in the
+        // dormant branch, ahead of the block count (#653).
+        dormant.test_latch("ensure writable");
+        let hot_before = cow_a.handle().host_blocks().len();
+        let refused = cow_a
+            .ensure_writable_with_dormant(
+                &ctx,
+                &stream,
+                896,
+                1024,
+                pool.active_namespace(),
+                Some(&dormant),
+            )
+            .expect_err("a latched executor must refuse the writable check");
+        assert!(
+            refused
+                .to_string()
+                .contains("latched (test fault hook): ensure writable"),
+            "{refused}"
+        );
+        assert_eq!(cow_a.handle().host_blocks().len(), hot_before);
 
         drop(cow_a);
         stream.synchronize().expect("sync");

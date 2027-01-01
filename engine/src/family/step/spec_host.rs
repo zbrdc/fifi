@@ -909,7 +909,7 @@ pub(crate) fn feed_tapped_model<M: StepModelHost>(
         if chunk_pos.saturating_add(m) <= taps.prefill_skip_until() {
             walk_untapped_host(model, rows, m, chunk_pos)?;
             if let Some((_, _, _, d)) = model.host_dormant_parts() {
-                d.note_prefill_chunk(chunk_pos, m);
+                d.note_prefill_chunk(chunk_pos, m)?;
             }
             taps.push_skipped(m);
             continue;
@@ -931,7 +931,7 @@ pub(crate) fn feed_tapped_model<M: StepModelHost>(
             )?;
         }
         if let Some((_, _, _, d)) = model.host_dormant_parts() {
-            d.note_prefill_chunk(chunk_pos, m);
+            d.note_prefill_chunk(chunk_pos, m)?;
         }
         taps.finish_chunk(m)?;
     }

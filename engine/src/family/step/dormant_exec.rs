@@ -2831,6 +2831,32 @@ impl StepDormantExecutor {
     ///
     /// Every step entry point calls this before any device work, so a failed settle is never
     /// followed by a step.
+    ///
+    /// The latch convention of this executor:
+    ///
+    /// - An entry that steps or changes executor state asks the latch first. It returns the
+    ///   latched fault. Such an entry steps, records the chain atoms of a step, resets device
+    ///   state, selects or guards a session, or changes the namespace. A counter entry that
+    ///   advances executor state (`note_tokens`, `note_prefill_chunk`) asks too. A latched
+    ///   executor takes no step and advances no counter.
+    /// - `release_session` does not ask: the release must always run, and it returns the drain
+    ///   error afterwards. `set_namespace` asks after its no-op return, so a call that changes
+    ///   nothing stays permitted. Constructors, attachers, getters and the ledger sync do not
+    ///   ask: they step no device work.
+    /// - The device-work entries do not ask. The step paths to them sit behind an asking entry:
+    ///   `rotary_row`, `run_cow_tiered_attention`, `read_cow_cold_block` and
+    ///   `commit_verify_window`. A step reaches `evict_cow_blocks_if_needed` through
+    ///   `ensure_cow_writable`, whose dormant branch asks before the eviction. The snapshot
+    ///   import, export and park anchor paths reach `evict_cow_blocks_if_needed` and
+    ///   `read_cow_cold_block` with no ask.
+    /// - The maintenance entries do not ask, and no step precedes them. `reset_running` drains
+    ///   the layer-ahead prefetch and sets markers. `note_cow_restored_tokens` and
+    ///   `park_cow_cold_block` change host cold-tier state, tracker marks and the chain atoms.
+    ///   `note_imported_snapshot` does that and may also reset the sparse bounds and demote cold
+    ///   blocks on the stream. They belong to snapshot import and park anchors.
+    ///   `set_recurrent_basis` changes executor state, and tests are its only callers. The latch is
+    ///   sticky, so the next step still refuses. TODO(#709): ask at the top of these entries and
+    ///   of the snapshot paths.
     pub(crate) fn check_latched(&self) -> Result<(), EngError> {
         match self.fatal.borrow().as_ref() {
             Some(err) => Err(err.clone()),
@@ -2844,6 +2870,18 @@ impl StepDormantExecutor {
     pub(crate) fn test_arm_fail_next_drain(&self, reason: &'static str) {
         self.fail_next_drain.set(true);
         self.fail_next_drain_reason.set(reason);
+    }
+
+    /// Test-only: latch a fault as a failed settle does, without staging a session switch.
+    #[cfg(test)]
+    pub(crate) fn test_latch(&self, reason: &'static str) {
+        let mut fatal = self.fatal.borrow_mut();
+        if fatal.is_none() {
+            *fatal = Some(bad_request(format!(
+                "dormant executor latched (test fault hook): {}",
+                reason
+            )));
+        }
     }
 
     /// Test-only: how many session-switch fences the staging copy stream waited on.
@@ -3424,6 +3462,8 @@ impl StepDormantExecutor {
         if self.prefix_chain.borrow().namespace() == ns {
             return Ok(());
         }
+        // A latched executor takes no new namespace: every later step would refuse it.
+        self.check_latched()?;
         #[cfg(unix)]
         self.drain_layer_ahead_prefetch()?;
         self.prefix_chain.borrow_mut().set_namespace(ns);
@@ -3650,10 +3690,13 @@ impl StepDormantExecutor {
         self.write_chain_atoms(pos, &[atom])
     }
 
-    pub(crate) fn note_prefill_chunk(&self, p0: usize, rows: usize) {
+    pub(crate) fn note_prefill_chunk(&self, p0: usize, rows: usize) -> Result<(), EngError> {
+        // A latched executor records no chunk counter.
+        self.check_latched()?;
         if let Some(sparse) = &self.sparse {
             sparse.note_prefill(p0, rows);
         }
+        Ok(())
     }
 
     /// Runs on `cache.slot` for an allocated `SparseExec`. For enabled block sketches, calls
@@ -7937,6 +7980,7 @@ impl StepDormantExecutor {
         p0: usize,
         total_rows: usize,
     ) -> Result<(), EngError> {
+        self.check_latched()?;
         if p0 == 0 {
             self.handle_pending_running_reset_at_zero(ctx, stream, state)?;
         }
@@ -9556,6 +9600,8 @@ impl StepPlanSpec {
             self.tenant_scope
         };
         self.apply_gguf_identity(header, self.adapter_digest, tenant);
+        // The identity is applied before `set_namespace` can refuse. A latched executor never
+        // steps again, so the order is harmless.
         if let Some(d) = dormant {
             d.set_namespace(self.causal_namespace(d.block_tokens()))?;
         }
@@ -19230,5 +19276,99 @@ mod tests {
             assert_eq!(slot.logical_to_phys.len(), 8192usize.div_ceil(16));
         }
         assert!(no_pool.is_none());
+    }
+
+    /// The spec of the namespace isolation test, under `tenant`.
+    fn namespace_test_spec(tenant: u8) -> StepPlanSpec {
+        let mut spec = StepPlanSpec::with_geometry(
+            "qwen",
+            2,
+            256,
+            256,
+            2,
+            16,
+            2,
+            256,
+            true,
+            (64, [11, 11, 10, 0], 1_000_000.0, 1.0, 32768),
+        );
+        spec.tokenizer_digest = [0xAA; 32];
+        spec.tenant_scope = [tenant; 32];
+        spec
+    }
+
+    /// An executor on `ctx` under the namespace of `spec`, with no peer pool.
+    fn namespace_test_executor(
+        ctx: &CudaContext,
+        spec: &StepPlanSpec,
+        config: DormantExecConfig,
+    ) -> StepDormantExecutor {
+        StepDormantExecutor::new_with_peer_pool(
+            ctx,
+            spec.attend_slots,
+            spec.heads_q,
+            spec.heads_kv,
+            spec.head_dim,
+            1024,
+            spec.delta_slots,
+            config,
+            spec.causal_namespace(128),
+            None,
+        )
+        .expect("executor under the namespace")
+    }
+
+    #[test]
+    fn set_namespace_asks_the_latch_after_its_no_op_return() {
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::set_namespace_asks_the_latch_after_its_no_op_return",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("primary context");
+        let spec_a = namespace_test_spec(0x01);
+        let ns_a = spec_a.causal_namespace(128);
+        let ns_b = namespace_test_spec(0x02).causal_namespace(128);
+        assert_ne!(ns_a, ns_b);
+        let exec = namespace_test_executor(&ctx, &spec_a, test_dormant_config(None));
+        exec.set_namespace(ns_b)
+            .expect("an executor that latched nothing takes a new namespace");
+        assert_eq!(exec.prefix_chain.borrow().namespace(), ns_b);
+        exec.set_namespace(ns_a).expect("switching back");
+        exec.test_latch("namespace switch");
+        let err = exec
+            .set_namespace(ns_b)
+            .expect_err("a latched executor takes no new namespace");
+        assert!(err.to_string().contains("namespace switch"), "{err}");
+        assert_eq!(exec.prefix_chain.borrow().namespace(), ns_a);
+        exec.set_namespace(ns_a)
+            .expect("a call that changes nothing stays permitted");
+    }
+
+    #[test]
+    fn note_prefill_chunk_asks_the_latch() {
+        if !crate::kernels::cuda::device_present("dormant_exec::note_prefill_chunk_asks_the_latch")
+        {
+            return;
+        }
+        let ctx = CudaContext::new().expect("primary context");
+        let spec = namespace_test_spec(0x01);
+        let sparse = DormantExecConfig {
+            mode: DormantMode::Sparse,
+            ..test_dormant_config(None)
+        };
+        let exec = namespace_test_executor(&ctx, &spec, sparse);
+        let covers = |keys: usize| exec.sparse.as_ref().is_some_and(|s| s.sketch_covers(keys));
+        assert!(!covers(8));
+        exec.note_prefill_chunk(0, 8)
+            .expect("an executor that latched nothing records the chunk");
+        assert!(covers(8), "the recorded chunk advanced the sketch prefix");
+        exec.test_latch("prefill chunk");
+        // A chunk that starts at the prefix would advance it to 16 if it were recorded.
+        let err = exec
+            .note_prefill_chunk(8, 8)
+            .expect_err("a latched executor records no chunk counter");
+        assert!(err.to_string().contains("prefill chunk"), "{err}");
+        assert!(!covers(16), "the refused chunk advanced nothing");
     }
 }

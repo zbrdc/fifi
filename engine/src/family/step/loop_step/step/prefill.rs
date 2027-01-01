@@ -495,7 +495,7 @@ impl LoopStep<'_> {
                 drop(_drv);
                 self.derived.sync();
                 if let Some(d) = &self.dormant {
-                    d.note_prefill_chunk(chunk_p0, m);
+                    d.note_prefill_chunk(chunk_p0, m)?;
                 }
             }
             cur += m;
@@ -580,7 +580,7 @@ impl LoopStep<'_> {
         drop(_drv);
         self.derived.sync();
         if let Some(d) = &self.dormant {
-            d.note_prefill_chunk(p0, m);
+            d.note_prefill_chunk(p0, m)?;
             d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, m)?;
         }
         let output_norm = self
