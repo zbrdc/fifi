@@ -326,8 +326,9 @@ fn load_raon1_parts(
     let fixup = ctx.gemm_q_fixup_bytes()?;
     let (passes, layers, mla_of_slot, [kv_per_position, work_base, scratch_bytes]) =
         plan_demand_summary(spec, &hy, fixup)?;
-    // The headroom already covers `DEVICE.embedding_table_reserve`, so only the table's own bytes
-    // are added: the fixed demand, the context ceiling and the loader reserve all carry them.
+    // The headroom already covers the keep-free base, the larger of `DEVICE.runtime_overhead_floor`
+    // and `DEVICE.embedding_table_reserve`, so only the table's own bytes are added: the fixed
+    // demand, the context ceiling and the loader reserve all carry them.
     let table_bytes = embed_table_keep_free(model.weights(), true).1;
     let state_and_margin = step_fixed_demand(work_base, table_bytes);
     let recurrence = RecurrenceDescriptor {
@@ -430,15 +431,17 @@ fn load_raon1_parts(
     )?;
     announce(ceiling);
     let t_weights = std::time::Instant::now();
+    // Both loads reserve the same step floor: the context ceiling, the work bytes with the
+    // table's bytes, and the headroom.
+    let step_reserve = Reserve {
+        kv_cache: ceiling as u64 * kv_per_position,
+        work: work_base.saturating_add(table_bytes),
+        headroom: DEVICE.raon_headroom,
+    };
     let (weights, expert_store) = if evict_cfg.enabled {
         // The budgeted startup loads the non-routed weights itself and sizes the store against
         // what stays free for the step. The dense load therefore reserves the step floor alone;
         // the routed experts are the store's, and it plans its own slots.
-        let step_reserve = Reserve {
-            kv_cache: ceiling as u64 * kv_per_position,
-            work: work_base + table_bytes,
-            headroom: DEVICE.raon_headroom,
-        };
         let step_floor_bytes = step_reserve
             .kv_cache
             .saturating_add(step_reserve.work)
@@ -484,10 +487,10 @@ fn load_raon1_parts(
         evict_cfg.log_armed("raon1", store.routed_layer_count());
         (weights, Some(store))
     } else {
+        // The dense load keeps the routed experts on the device: its work bytes add them.
         let reserve = Reserve {
-            kv_cache: ceiling as u64 * kv_per_position,
-            work: work_base + routed_bytes + table_bytes,
-            headroom: DEVICE.raon_headroom,
+            work: step_reserve.work.saturating_add(routed_bytes),
+            ..step_reserve
         };
         let loader = BorrowedLoader::new(&ctx)?;
         let weights = loader.load_sliced_dense(
@@ -1470,11 +1473,10 @@ mod tests {
     #[test]
     fn step_fixed_demand_carries_the_embedding_table() {
         let work = 1 << 20;
-        let without = super::step_fixed_demand(work, 0);
-        assert_eq!(without, work + crate::family::mem::DEVICE.raon_headroom);
-        let table = 1 << 30;
-        assert_eq!(super::step_fixed_demand(work, table), without + table);
-        assert_eq!(super::step_fixed_demand(u64::MAX, 1), u64::MAX);
+        let without = work + DEVICE.raon_headroom;
+        assert_eq!(step_fixed_demand(work, 0), without);
+        assert_eq!(step_fixed_demand(work, 1 << 30), without + (1 << 30));
+        assert_eq!(step_fixed_demand(u64::MAX, 1), u64::MAX);
     }
 
     #[test]
