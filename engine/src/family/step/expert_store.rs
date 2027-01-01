@@ -1675,7 +1675,6 @@ fn validate_initial_slots(
     initial_slots: Option<&[usize]>,
     layer_count: usize,
     dims: moe::Dims,
-    vmm_enabled: bool,
     evict_enabled: bool,
 ) -> Result<Vec<usize>, EngError> {
     let Some(slots) = initial_slots else {
@@ -1705,15 +1704,62 @@ fn validate_initial_slots(
                 .into(),
         ));
     }
-    if vmm_enabled && compacts_any {
-        return Err(EngError::BadRequest(
-            "expert_store: initial_slots compaction cannot be combined with VMM full-stack backing"
-                .into(),
-        ));
-    }
     Ok(slots.to_vec())
 }
 
+/// Full-stack VMM backing for a compacted initial residency. The virtual range spans the full
+/// expert stack. The initial prefix consumes `ExpertWeights` hooks.
+#[derive(Clone)]
+struct VmmPrefixBacking {
+    hooks: ResourceLedgerVmmHooks,
+    full_stack_bytes: [usize; 3],
+}
+
+fn compacted_vmm_prefix_backing(
+    hooks: Option<&ResourceLedgerVmmHooks>,
+    slice_bytes: [usize; 3],
+    n_experts: usize,
+) -> Result<Option<VmmPrefixBacking>, EngError> {
+    let Some(hooks) = hooks else {
+        return Ok(None);
+    };
+    let mut full_stack_bytes = [0usize; 3];
+    for (w, slot) in full_stack_bytes.iter_mut().enumerate() {
+        *slot = slice_bytes[w].checked_mul(n_experts).ok_or_else(|| {
+            EngError::MemoryPlan("expert_store: full VMM stack bytes overflow".into())
+        })?;
+    }
+    Ok(Some(VmmPrefixBacking {
+        hooks: hooks.clone(),
+        full_stack_bytes,
+    }))
+}
+
+struct PrefixUploadVmm<'a> {
+    hooks: &'a ResourceLedgerVmmHooks,
+    reserve_bytes: usize,
+}
+
+/// Selects conventional or VMM prefix upload, failing closed on a short reservation.
+fn prefix_upload_vmm<'a>(
+    vmm: Option<(&'a ResourceLedgerVmmHooks, usize)>,
+    source_len: usize,
+) -> Result<Option<PrefixUploadVmm<'a>>, EngError> {
+    let Some((hooks, reserve_bytes)) = vmm else {
+        return Ok(None);
+    };
+    if reserve_bytes < source_len {
+        return Err(EngError::BadRequest(format!(
+            "expert_store: VMM prefix reserve {reserve_bytes} bytes is smaller than {source_len} byte prefix"
+        )));
+    }
+    Ok(Some(PrefixUploadVmm {
+        hooks,
+        reserve_bytes,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upload_prefix_stack(
     ctx: &CudaContext,
     gguf: &GgufWeights,
@@ -1722,6 +1768,7 @@ fn upload_prefix_stack(
     k: usize,
     slots: usize,
     slice_bytes: usize,
+    vmm: Option<(&ResourceLedgerVmmHooks, usize)>,
 ) -> Result<NativeWeight, EngError> {
     let tensor = gguf
         .header()
@@ -1750,9 +1797,17 @@ fn upload_prefix_stack(
     let mut read = |offset: usize, out: &mut [u8]| {
         gguf.read_range_parallel(name, offset as u64, out, read_threads)
     };
-    Ok(ctx
-        .upload_native(qt, CHUNK_LIMIT, &mut read)?
-        .with_experts(Some(slots)))
+    let weight = match prefix_upload_vmm(vmm, source_len)? {
+        Some(vmm) => ctx.upload_native_vmm_prefix(
+            qt,
+            CHUNK_LIMIT,
+            vmm.hooks.clone(),
+            vmm.reserve_bytes,
+            &mut read,
+        )?,
+        None => ctx.upload_native(qt, CHUNK_LIMIT, &mut read)?,
+    };
+    Ok(weight.with_experts(Some(slots)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1765,7 +1820,9 @@ fn upload_initial_compacted_residency(
     dims: moe::Dims,
     slots: usize,
     layer_idx: usize,
+    vmm: Option<&VmmPrefixBacking>,
 ) -> Result<LayerResidency, EngError> {
+    let vmm_stack = |which: usize| vmm.map(|b| (&b.hooks, b.full_stack_bytes[which]));
     let gate_w = upload_prefix_stack(
         ctx,
         gguf,
@@ -1774,6 +1831,7 @@ fn upload_initial_compacted_residency(
         dims.hidden,
         slots,
         slice_bytes[0],
+        vmm_stack(0),
     )?;
     let up_w = upload_prefix_stack(
         ctx,
@@ -1783,6 +1841,7 @@ fn upload_initial_compacted_residency(
         dims.hidden,
         slots,
         slice_bytes[1],
+        vmm_stack(1),
     )?;
     let down_w = upload_prefix_stack(
         ctx,
@@ -1792,6 +1851,7 @@ fn upload_initial_compacted_residency(
         dims.inner,
         slots,
         slice_bytes[2],
+        vmm_stack(2),
     )?;
     let bank = ExpertBank::from_stacks([gate_w, up_w, down_w], slots, geometry)?;
     let expert_bytes = slice_bytes[0]
@@ -2530,7 +2590,7 @@ pub(crate) fn load_non_routed_weights(
 
 /// Resolves the environment-driven [`CompactedStoreOptions`] for the default constructor and the
 /// budgeted startup, so both read the same raw stage pool switch. The budgeted startup passes its
-/// planned slots and then forces the overlap, the pinned host cache and VMM off.
+/// planned slots and then forces the overlap and the pinned host cache off.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn env_compacted_store_options(
     initial_slots: Option<Vec<usize>>,
@@ -2705,9 +2765,6 @@ where
         let mut opts = env_compacted_store_options(Some(vec![slots_per_layer; layer_count]))?;
         opts.compacted_overlap = false;
         opts.pinned_host_cache = false;
-        if slots_per_layer < dims.experts {
-            opts.vmm = VmmSwitchConfig::disabled();
-        }
         let raw_stage_pool = opts.raw_stage_pool;
         let store = CompactedExpertStore::from_gguf_with_options(
             ctx,
@@ -3239,7 +3296,6 @@ impl CompactedExpertStore {
             opts.initial_slots.as_deref(),
             visit_entries.len(),
             dims,
-            opts.vmm.enabled,
             cfg.enabled,
         )?;
         let (vmm_backed, vmm_ledger_init, vmm_owner_id, vmm_granule_bytes) = if opts.vmm.enabled {
@@ -3276,6 +3332,10 @@ impl CompactedExpertStore {
         } else {
             (false, None, None, 0u64)
         };
+        let vmm_hooks = vmm_ledger_init
+            .as_ref()
+            .zip(vmm_owner_id)
+            .map(|(ledger, owner)| ledger.device_vmm_hooks(owner, ResourceCategory::ExpertWeights));
         let mut layers = Vec::new();
         let mut layer_expert_bytes = Vec::new();
         let mut widest_expert_bytes = 0u64;
@@ -3300,6 +3360,8 @@ impl CompactedExpertStore {
             let slice_bytes = geometry.slice_bytes()?;
             let names = [gate_name.clone(), up_name.clone(), down_name.clone()];
             let slots = resolved_slots[layer_idx];
+            let vmm_prefix =
+                compacted_vmm_prefix_backing(vmm_hooks.as_ref(), slice_bytes, dims.experts)?;
             let residency = if slots < dims.experts {
                 upload_initial_compacted_residency(
                     ctx,
@@ -3310,11 +3372,9 @@ impl CompactedExpertStore {
                     dims,
                     slots,
                     layer_idx,
+                    vmm_prefix.as_ref(),
                 )?
-            } else if let (Some(ledger), Some(owner_id)) = (vmm_ledger_init.as_ref(), vmm_owner_id)
-            {
-                let mk_hooks =
-                    || ledger.device_vmm_hooks(owner_id, ResourceCategory::ExpertWeights);
+            } else if let Some(hooks) = &vmm_hooks {
                 LayerResidency::Full([
                     upload_full_stack_vmm(
                         ctx,
@@ -3323,7 +3383,7 @@ impl CompactedExpertStore {
                         dims.inner,
                         dims.hidden,
                         dims.experts,
-                        mk_hooks(),
+                        hooks.clone(),
                     )?,
                     upload_full_stack_vmm(
                         ctx,
@@ -3332,7 +3392,7 @@ impl CompactedExpertStore {
                         dims.inner,
                         dims.hidden,
                         dims.experts,
-                        mk_hooks(),
+                        hooks.clone(),
                     )?,
                     upload_full_stack_vmm(
                         ctx,
@@ -3341,7 +3401,7 @@ impl CompactedExpertStore {
                         dims.hidden,
                         dims.inner,
                         dims.experts,
-                        mk_hooks(),
+                        hooks.clone(),
                     )?,
                 ])
             } else {
@@ -17328,7 +17388,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_initial_slots_enforces_bounds_and_refuses_vmm() {
+    fn validate_initial_slots_enforces_bounds_and_allows_vmm_with_compaction() {
         let dims = moe::Dims {
             hidden: 64,
             inner: 32,
@@ -17337,37 +17397,65 @@ mod tests {
             gated_shared: false,
         };
         assert_eq!(
-            validate_initial_slots(None, 3, dims, true, false).expect("none allows vmm"),
+            validate_initial_slots(None, 3, dims, false).expect("none"),
             vec![16, 16, 16]
         );
         assert_eq!(
-            validate_initial_slots(Some(&[16, 16, 16]), 3, dims, true, false)
-                .expect("full allows vmm"),
+            validate_initial_slots(Some(&[16, 16, 16]), 3, dims, false).expect("full"),
             vec![16, 16, 16]
         );
         assert_eq!(
-            validate_initial_slots(Some(&[5, 8, 16]), 3, dims, false, true)
-                .expect("valid compacted"),
+            validate_initial_slots(Some(&[5, 8, 16]), 3, dims, true).expect("valid compacted"),
             vec![5, 8, 16]
         );
+        // VMM backing does not restrict compacted slot plans; the prefix upload reserves full-stack
+        // VA and maps only the active prefix.
+        assert_eq!(
+            validate_initial_slots(Some(&[8, 16, 16]), 3, dims, true).expect("compacted with vmm"),
+            vec![8, 16, 16]
+        );
         assert!(matches!(
-            validate_initial_slots(Some(&[8, 8]), 3, dims, false, true),
+            validate_initial_slots(Some(&[8, 8]), 3, dims, true),
             Err(EngError::BadRequest(_))
         ));
         assert!(matches!(
-            validate_initial_slots(Some(&[4, 8, 8]), 3, dims, false, true),
+            validate_initial_slots(Some(&[4, 8, 8]), 3, dims, true),
             Err(EngError::BadRequest(_))
         ));
         assert!(matches!(
-            validate_initial_slots(Some(&[17, 8, 8]), 3, dims, false, true),
+            validate_initial_slots(Some(&[17, 8, 8]), 3, dims, true),
             Err(EngError::BadRequest(_))
         ));
         assert!(matches!(
-            validate_initial_slots(Some(&[8, 16, 16]), 3, dims, true, true),
+            validate_initial_slots(Some(&[8, 16, 16]), 3, dims, false),
             Err(EngError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn prefix_upload_vmm_selects_vmm_only_for_vmm_backed_stores() {
+        let ledger = Arc::new(ResourceLedger::discrete(8 << 30, 16 << 30));
+        let owner = ledger.register_owner(ResourceOwnerKind::ExpertPool, "prefix_upload_test");
+        let hooks = ledger.device_vmm_hooks(owner, ResourceCategory::ExpertWeights);
+        let slice_bytes = 147_456usize;
+        let slots = 10usize;
+        let experts = 32usize;
+        let source_len = slice_bytes * slots;
+        let full_stack_bytes = slice_bytes * experts;
+
+        assert!(
+            prefix_upload_vmm(None, source_len)
+                .expect("conventional")
+                .is_none(),
+            "conventional stores keep ctx.upload_native"
+        );
+        let decision = prefix_upload_vmm(Some((&hooks, full_stack_bytes)), source_len)
+            .expect("vmm prefix")
+            .expect("vmm backing");
+        assert_eq!(decision.reserve_bytes, full_stack_bytes);
+        assert!(decision.reserve_bytes > source_len);
         assert!(matches!(
-            validate_initial_slots(Some(&[8, 16, 16]), 3, dims, false, false),
+            prefix_upload_vmm(Some((&hooks, source_len - 1)), source_len),
             Err(EngError::BadRequest(_))
         ));
     }
@@ -18138,6 +18226,318 @@ mod tests {
             execute_cuda_cassette_op(&ctx, &stream, &weights, Some(&store), target, &revert_op);
         assert!(final_rev.result.is_ok() && !store.has_cassette_overrides());
         assert_eq!(run_step(&store, 4, false), base_n4);
+
+        let _ = std::fs::remove_file(&tmp);
+        crate::kernels::cuda::record_device_test_passed(test_name);
+    }
+
+    #[test]
+    fn c5_compacted_vmm_prefix_va_ledger_mailbox_and_restore() {
+        let test_name = "c5_compacted_vmm_prefix_va_ledger_mailbox_and_restore";
+        if !device_present(test_name) {
+            return;
+        }
+        use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::scratch::OnDevice;
+        use std::rc::Rc;
+
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let caps = ctx.probe_vmm();
+        if !caps.supported {
+            eprintln!("skipping {test_name}: VMM unsupported ({:?})", caps.refusal);
+            return;
+        }
+        let stream = ctx.stream().expect("stream");
+        let (hidden, inter, n_experts, top_k, slots) =
+            (512usize, 512usize, 32usize, 4usize, 16usize);
+        let tmp =
+            std::env::temp_dir().join(format!("fifi_c5_compacted_vmm_{}.gguf", std::process::id()));
+        let mut seed = 0xC502_BEEFu64;
+        let mut entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        for which in 0..3 {
+            let (rows, k) = if which == 2 {
+                (hidden, inter)
+            } else {
+                (inter, hidden)
+            };
+            let suffix = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"][which];
+            entries.push((
+                format!("blk.0.{suffix}.weight"),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12,
+                random_q4k_weight(n_experts * rows, k, &mut seed),
+            ));
+        }
+        let mk_router = |hot: bool| {
+            let mut out = vec![0.0f32; n_experts * hidden];
+            let picks: [(usize, f32); 4] = if hot {
+                [(0, 3.2), (1, 3.0), (2, 2.8), (3, 2.6)]
+            } else {
+                [(28, 3.4), (29, 3.2), (30, 3.0), (31, 2.8)]
+            };
+            for (e, bias) in picks {
+                out[e * hidden..(e + 1) * hidden].fill(bias / (hidden as f32).sqrt());
+            }
+            encode_f32s(&out)
+        };
+        entries.push((
+            "blk.0.ffn_gate_inp.weight".into(),
+            vec![hidden as u64, n_experts as u64],
+            0,
+            mk_router(true),
+        ));
+        entries.push((
+            "blk.0.ffn_gate_inp_cold.weight".into(),
+            vec![hidden as u64, n_experts as u64],
+            0,
+            mk_router(false),
+        ));
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut raw_gguf = Vec::new();
+        raw_gguf.extend_from_slice(b"GGUF");
+        raw_gguf.extend_from_slice(&3u32.to_le_bytes());
+        raw_gguf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        raw_gguf.extend_from_slice(&0u64.to_le_bytes());
+        for ((name, dims_v, ty, _), &off) in entries.iter().zip(&offsets) {
+            raw_gguf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            raw_gguf.extend_from_slice(name.as_bytes());
+            raw_gguf.extend_from_slice(&(dims_v.len() as u32).to_le_bytes());
+            for &dim in dims_v {
+                raw_gguf.extend_from_slice(&dim.to_le_bytes());
+            }
+            raw_gguf.extend_from_slice(&ty.to_le_bytes());
+            raw_gguf.extend_from_slice(&off.to_le_bytes());
+        }
+        while raw_gguf.len() % 32 != 0 {
+            raw_gguf.push(0);
+        }
+        let data_start = raw_gguf.len();
+        for ((_, _, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if raw_gguf.len() < at + payload.len() {
+                raw_gguf.resize(at + payload.len(), 0);
+            }
+            raw_gguf[at..at + payload.len()].copy_from_slice(payload);
+        }
+        std::fs::write(&tmp, raw_gguf).expect("write c5 gguf");
+
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let routers = vec![
+            "blk.0.ffn_gate_inp.weight".to_owned(),
+            "blk.0.ffn_gate_inp_cold.weight".to_owned(),
+        ];
+        let weights =
+            BorrowedLoader::load_native_dense(&ctx, &gguf, &routers, &[], &[]).expect("routers");
+        let mk_names = |router: &str| Names {
+            router: router.to_owned(),
+            rule: moe::Router::SoftmaxOnly,
+            stacks: [
+                "blk.0.ffn_gate_exps.weight".into(),
+                "blk.0.ffn_up_exps.weight".into(),
+                "blk.0.ffn_down_exps.weight".into(),
+            ],
+            shared: [String::new(), String::new(), String::new()],
+        };
+        let names_hot = mk_names("blk.0.ffn_gate_inp.weight");
+        let names_cold = mk_names("blk.0.ffn_gate_inp_cold.weight");
+        let model_layers = vec![Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::Attend {
+                scoring: crate::family::step::attend::Scoring::Rotary {
+                    stem: "blk.0.".into(),
+                    norms: true,
+                    gate: None,
+                    sinks: None,
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(mk_names("blk.0.ffn_gate_inp.weight")),
+        }];
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            use_mailbox: true,
+            staging_reserve_bytes: 4 << 20,
+            ..MoeEvictConfig::default()
+        };
+        let ledger = VmmAdmission::cuda(&ctx, None).unwrap().ledger;
+        let open = |vmm: VmmSwitchConfig,
+                    vmm_ledger: Option<Arc<ResourceLedger>>,
+                    initial_slots: Option<Vec<usize>>| {
+            CompactedExpertStore::from_gguf_with_options(
+                &ctx,
+                Arc::clone(&gguf),
+                Some(&tmp),
+                &model_layers,
+                dims,
+                ffn::Join::Swiglu,
+                4,
+                10_880,
+                cfg,
+                CompactedStoreOptions {
+                    raw_stage_pool: false,
+                    compacted_overlap: false,
+                    pinned_host_cache: false,
+                    vmm,
+                    vmm_ledger,
+                    initial_slots,
+                },
+            )
+            .expect("store")
+        };
+        let conv_store = open(
+            VmmSwitchConfig::explicit_disabled(),
+            None,
+            Some(vec![slots]),
+        );
+        let mut vmm_store = open(
+            VmmSwitchConfig::explicit_enabled(),
+            Some(Arc::clone(&ledger)),
+            Some(vec![slots]),
+        );
+        assert!(vmm_store.is_vmm_backed());
+        assert!(vmm_store.mailbox.is_some());
+        assert!(!vmm_store.disables_graph());
+        vmm_store.bind_resource_ledger(&ledger, true);
+        let va_before = vmm_store.layer_va_bases(0).expect("va_before");
+        let tel_init = vmm_store.vmm_telemetry();
+        assert_eq!(tel_init.vmm_backed_layers, 1);
+        let backed_bytes = || {
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights,
+                )
+                .backed_bytes
+        };
+        assert_eq!(backed_bytes(), tel_init.mapped_physical_bytes);
+        vmm_store.sync_resource_ledger(false);
+        assert_eq!(backed_bytes(), tel_init.mapped_physical_bytes);
+
+        let LayerResidency::Compacted { bank, .. } = &vmm_store.layers[0].residency else {
+            panic!("expected compacted initial VMM residency");
+        };
+        for (w, stack) in [bank.gate(), bank.up(), bank.down()].iter().enumerate() {
+            let vmm = stack.vmm().expect("vmm stack");
+            let prefix = vmm_published_prefix_chunks(vmm);
+            assert!(
+                prefix > 0 && prefix < vmm.chunk_count(),
+                "stack {w} must reserve full-stack VA beyond the mapped prefix"
+            );
+            assert_eq!(vmm.chunk_state(prefix), Some(VmmChunkState::Unallocated));
+        }
+
+        let alloc = OnDevice(&ctx);
+        let sc = moe::Scratch::new(&alloc, dims, 1).expect("moe scratch");
+        let product_q8 = ctx
+            .allocate(crate::family::step::rows::q8(hidden.max(inter), 1))
+            .expect("pq8");
+        let fixup = ctx.allocate(1024).expect("fixup");
+        let x_host: Vec<f32> = (0..hidden)
+            .map(|i| 0.05 + 0.002 * ((i * 7) % 17) as f32)
+            .collect();
+        let x_f32_buf = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+        let x_q8_buf = ctx.allocate(q8(hidden, 1)).expect("x_q8");
+        let out_buf = ctx.allocate(hidden * 4).expect("out");
+        let io = StepIo {
+            family: "c5-vmm-compacted-test",
+            ctx: ctx.as_ref(),
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+        CudaDev::quantize_q8_1_rows(
+            &io,
+            x_f32_buf.range(0, hidden * 4).unwrap(),
+            &x_q8_buf,
+            hidden,
+            1,
+        )
+        .expect("quantize");
+        stream.synchronize().expect("sync quant");
+
+        let run_mailbox = |st: &CompactedExpertStore, nm: &Names| -> Vec<f32> {
+            out_buf.zero_at(&stream, 0, hidden * 4).expect("zero");
+            st.prepare_decode_step();
+            st.forward_routed(
+                &io,
+                0,
+                nm,
+                (dims, ffn::Join::Swiglu),
+                &sc,
+                None,
+                Rows::both(&x_q8_buf, &x_f32_buf),
+                1,
+                &out_buf,
+                true,
+            )
+            .expect("forward_routed");
+            stream.synchronize().expect("sync fwd");
+            st.finish_decode_after_sync(&ctx, &stream)
+                .expect("finish mailbox");
+            let mut raw = vec![0u8; hidden * 4];
+            out_buf.read_at(&stream, 0, &mut raw).expect("read out");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        };
+        crate::test_parity::assert_bits_eq_finite(
+            "compacted VMM mailbox hot matches conventional to 0 ULP",
+            &run_mailbox(&vmm_store, &names_hot),
+            &run_mailbox(&conv_store, &names_hot),
+        );
+        let misses_before = vmm_store.report().mailbox_decode_misses_total;
+        crate::test_parity::assert_bits_eq_finite(
+            "compacted VMM mailbox cold matches conventional to 0 ULP",
+            &run_mailbox(&vmm_store, &names_cold),
+            &run_mailbox(&conv_store, &names_cold),
+        );
+        assert!(
+            vmm_store.report().mailbox_decode_misses_total > misses_before,
+            "cold router must exercise the FIFI_MOE_EVICT_MAILBOX=1 CPU path"
+        );
+
+        vmm_store
+            .migrate_layer_vmm_in_place_full(&ctx, &stream, 0)
+            .expect("in-place full restore");
+        assert_eq!(vmm_store.layer_va_bases(0), Some(va_before));
+        let LayerResidency::Full(stacks) = &vmm_store.layers[0].residency else {
+            panic!("expected restored full VMM residency");
+        };
+        for stack in stacks {
+            assert!(stack.vmm_resident());
+        }
+        let tel_restored = vmm_store.vmm_telemetry();
+        assert_eq!(backed_bytes(), tel_restored.mapped_physical_bytes);
+        let conv_full = open(VmmSwitchConfig::explicit_disabled(), None, None);
+        crate::test_parity::assert_bits_eq_finite(
+            "restored compacted VMM stack matches conventional full to 0 ULP",
+            &run_mailbox(&vmm_store, &names_cold),
+            &run_mailbox(&conv_full, &names_cold),
+        );
 
         let _ = std::fs::remove_file(&tmp);
         crate::kernels::cuda::record_device_test_passed(test_name);

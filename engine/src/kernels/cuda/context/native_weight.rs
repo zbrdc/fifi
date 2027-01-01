@@ -804,6 +804,38 @@ impl CudaContext {
         hooks: ResourceLedgerVmmHooks,
         read: BlockReader<'_>,
     ) -> Result<NativeWeight, EngError> {
+        self.upload_native_vmm_with_reserve(tensor, chunk_limit, hooks, None, read)
+    }
+
+    /// Uploads a compacted expert-stack prefix into a VMM buffer whose virtual address range
+    /// spans `reserve_bytes`, the full stack. The upload maps and publishes only chunks covering
+    /// `tensor.source_len`. Full-stack VA reservation leaves the tail `Unallocated` on stable
+    /// virtual addresses for in-place VMM growth and full restore.
+    pub(crate) fn upload_native_vmm_prefix(
+        &self,
+        tensor: QuantTensor<'_>,
+        chunk_limit: usize,
+        hooks: ResourceLedgerVmmHooks,
+        reserve_bytes: usize,
+        read: BlockReader<'_>,
+    ) -> Result<NativeWeight, EngError> {
+        if reserve_bytes < tensor.source_len {
+            return Err(EngError::BadRequest(format!(
+                "tensor {} VMM prefix reserve {reserve_bytes} bytes is smaller than its {} byte prefix",
+                tensor.name, tensor.source_len
+            )));
+        }
+        self.upload_native_vmm_with_reserve(tensor, chunk_limit, hooks, Some(reserve_bytes), read)
+    }
+
+    fn upload_native_vmm_with_reserve(
+        &self,
+        tensor: QuantTensor<'_>,
+        chunk_limit: usize,
+        hooks: ResourceLedgerVmmHooks,
+        reserve_bytes: Option<usize>,
+        read: BlockReader<'_>,
+    ) -> Result<NativeWeight, EngError> {
         self.ensure_usable()?;
         super::graph::ensure_closed("a VMM native upload")?;
         let quant = checked_native(tensor)?;
@@ -814,14 +846,28 @@ impl CudaContext {
                 tensor.k
             ))
         })?;
+        let reserve_bytes = reserve_bytes.unwrap_or(tensor.source_len);
+        if !reserve_bytes.is_multiple_of(row_bytes) {
+            return Err(EngError::BadRequest(format!(
+                "tensor {name} VMM reserve {reserve_bytes} bytes is not a whole row of {row_bytes} bytes"
+            )));
+        }
+        let reserve_rows = reserve_bytes / row_bytes;
         let plan = RowChunkPlan::new(tensor.n_rows, row_bytes, chunk_limit);
-        let mut vmm = self.reserve_vmm(hooks, tensor.source_len, None)?;
-        let chunk_count = vmm.chunk_count();
-        vmm.map_chunks(0..chunk_count, 0, &|| false)?;
+        let mut vmm = self.reserve_vmm(hooks, reserve_bytes, None)?;
+        let map_chunks = if reserve_bytes == tensor.source_len {
+            vmm.chunk_count()
+        } else {
+            tensor.source_len.div_ceil(vmm.chunk_bytes())
+        };
+        vmm.map_chunks(0..map_chunks, 0, &|| false)?;
         sync_vmm_occupied_bytes(&mut vmm, tensor.source_len)?;
         let buffer = DeviceBuffer::from_vmm(vmm);
         self.populate_vmm_buffer(&buffer, plan, name, read)?;
-        NativeWeight::from_buffer(buffer, quant, tensor.k, tensor.n_rows, None)
+        let mut weight = NativeWeight::from_buffer(buffer, quant, tensor.k, reserve_rows, None)?;
+        // The VA spans the full stack, while only the uploaded prefix rows are active.
+        weight.n_rows = tensor.n_rows;
+        Ok(weight)
     }
 
     fn populate_vmm_buffer(
