@@ -40,8 +40,9 @@ fn unrecognized_value() -> StartupError {
 /// another origin.
 pub(crate) fn is_cross_site_browser_request(headers: &HeaderMap) -> bool {
     headers
-        .get("sec-fetch-site")
-        .is_some_and(|value| !matches!(value.to_str(), Ok("same-origin" | "none")))
+        .get_all("sec-fetch-site")
+        .iter()
+        .any(|value| !matches!(value.to_str(), Ok("same-origin" | "none")))
 }
 
 /// Logical tenant identity attached to an authenticated request.
@@ -515,6 +516,9 @@ mod tests {
             "sec-fetch-site",
             HeaderValue::from_bytes(&[0xff]).expect("header value"),
         );
+        assert!(is_cross_site_browser_request(&headers));
+        headers.append("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        headers.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(is_cross_site_browser_request(&headers));
     }
 }

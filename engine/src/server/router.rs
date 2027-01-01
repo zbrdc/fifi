@@ -900,11 +900,12 @@ mod tests {
             request
                 .headers_mut()
                 .insert("sec-fetch-site", HeaderValue::from_static(site));
-            let (status, _headers, reply) = testkit::send(&router(state), request).await;
+            let (status, _headers, reply) = testkit::send(&router(state.clone()), request).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{site}");
             let body = testkit::json_of(&reply);
             assert_schema("Error", &body);
             assert_eq!(body["error"]["code"], "forbidden");
+            assert!(state.recent_ring().rows_newest_first().is_empty());
         }
     }
 
@@ -936,11 +937,13 @@ mod tests {
         request
             .headers_mut()
             .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        let (status, _headers, reply) = testkit::send(&router(state), request).await;
+        let (status, _headers, reply) = testkit::send(&router(state.clone()), request).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let body = testkit::json_of(&reply);
+        assert_schema("AnthropicError", &body);
         assert_eq!(body["type"], "error");
         assert_eq!(body["error"]["type"], "permission_error");
+        assert!(state.recent_ring().rows_newest_first().is_empty());
     }
 
     #[tokio::test]

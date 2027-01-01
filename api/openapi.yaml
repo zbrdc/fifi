@@ -1576,6 +1576,7 @@ components:
               enum:
                 - invalid_request_error
                 - authentication_error
+                - permission_error
                 - not_found_error
                 - request_too_large
                 - api_error
@@ -3571,6 +3572,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicError"
+        "403":
+          description: >-
+            A keyless server refuses a request from a page on another origin.
+            error.type is permission_error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicError"
         "404":
           description: >-
             No engine serves the model. error.type is not_found_error.
@@ -3640,6 +3649,14 @@ paths:
           description: >-
             The credential is missing or wrong. error.type is
             authentication_error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicError"
+        "403":
+          description: >-
+            A keyless server refuses a request from a page on another origin.
+            error.type is permission_error.
           content:
             application/json:
               schema:
