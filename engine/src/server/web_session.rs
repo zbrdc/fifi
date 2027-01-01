@@ -165,6 +165,10 @@ pub(crate) fn clear_cookie_header() -> &'static str {
     "fifi_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
 }
 
+/// Whether an authority names one of the loopback spellings accepted by this server:
+/// `localhost`, `127.0.0.1` or `::1`, with an optional port. A bracketed IPv6 literal may
+/// carry a port after `]`. Otherwise the host is the text before the first `:`. Browsers never
+/// put userinfo in `Host` or `Origin`, so that leniency is not reachable from a page.
 pub(crate) fn is_loopback_authority(authority: &str) -> bool {
     let host = if let Some(rest) = authority.strip_prefix('[') {
         match rest.split_once(']') {
@@ -175,6 +179,15 @@ pub(crate) fn is_loopback_authority(authority: &str) -> bool {
         authority.split_once(':').map_or(authority, |(h, _)| h)
     };
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// The loopback authority of an `http://` or `https://` `Origin` value, or `None` otherwise.
+/// Refuses a path, any other scheme, and non-loopback hosts.
+pub(crate) fn loopback_origin_authority(origin: &str) -> Option<&str> {
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    (!authority.contains('/') && is_loopback_authority(authority)).then_some(authority)
 }
 
 /// Validates same-origin loopback browser metadata on cookie-bearing or session-lifecycle requests.
@@ -210,16 +223,10 @@ pub(crate) fn validate_same_origin(method: &Method, headers: &HeaderMap) -> Resu
         let Some(host) = host else {
             return Err(StatusCode::FORBIDDEN);
         };
-        let Some(origin_authority) = origin
-            .strip_prefix("http://")
-            .or_else(|| origin.strip_prefix("https://"))
-        else {
+        let Some(origin_authority) = loopback_origin_authority(origin) else {
             return Err(StatusCode::FORBIDDEN);
         };
-        if origin_authority.contains('/')
-            || !is_loopback_authority(origin_authority)
-            || !origin_authority.eq_ignore_ascii_case(host)
-        {
+        if !origin_authority.eq_ignore_ascii_case(host) {
             return Err(StatusCode::FORBIDDEN);
         }
     }

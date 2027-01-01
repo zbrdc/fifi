@@ -46,8 +46,8 @@ pub(crate) fn is_cross_site_browser_request(headers: &HeaderMap) -> bool {
 }
 
 /// Whether a request names a non-loopback `Host` or `Origin` authority. A DNS-rebinding page
-/// sends `Sec-Fetch-Site: same-origin` with its own domain as `Host`. Loopback browser clients
-/// and non-browser clients that omit `Origin` pass.
+/// sends `Sec-Fetch-Site: same-origin` with its own domain as `Host`. Clients that address a
+/// loopback authority and omit `Origin` pass. Non-loopback aliases are refused.
 pub(crate) fn has_non_loopback_authority(headers: &HeaderMap) -> bool {
     use axum::http::header::{HOST, ORIGIN};
     let bad_host = headers.get_all(HOST).iter().any(|value| {
@@ -56,16 +56,9 @@ pub(crate) fn has_non_loopback_authority(headers: &HeaderMap) -> bool {
             .is_ok_and(|text| super::web_session::is_loopback_authority(text.trim()))
     });
     let bad_origin = headers.get_all(ORIGIN).iter().any(|value| {
-        !value.to_str().is_ok_and(|text| {
-            let text = text.trim();
-            let Some(authority) = text
-                .strip_prefix("http://")
-                .or_else(|| text.strip_prefix("https://"))
-            else {
-                return false;
-            };
-            !authority.contains('/') && super::web_session::is_loopback_authority(authority)
-        })
+        !value
+            .to_str()
+            .is_ok_and(|text| super::web_session::loopback_origin_authority(text.trim()).is_some())
     });
     bad_host || bad_origin
 }
@@ -565,6 +558,18 @@ mod tests {
         headers.insert(ORIGIN, HeaderValue::from_static("http://127.0.0.1:5173"));
         assert!(!has_non_loopback_authority(&headers));
         headers.insert(ORIGIN, HeaderValue::from_static("http://evil.example"));
+        assert!(has_non_loopback_authority(&headers));
+        headers.insert(ORIGIN, HeaderValue::from_static("null"));
+        assert!(has_non_loopback_authority(&headers));
+        headers.insert(ORIGIN, HeaderValue::from_static("https://[::1]:5173"));
+        assert!(!has_non_loopback_authority(&headers));
+        headers.insert(HOST, HeaderValue::from_static("LOCALHOST:18791"));
+        assert!(!has_non_loopback_authority(&headers));
+        headers.append(HOST, HeaderValue::from_static("evil.example"));
+        assert!(has_non_loopback_authority(&headers));
+        headers.remove(HOST);
+        headers.append(ORIGIN, HeaderValue::from_static("http://127.0.0.1:5173"));
+        headers.append(ORIGIN, HeaderValue::from_static("http://evil.example"));
         assert!(has_non_loopback_authority(&headers));
         headers.insert(
             ORIGIN,

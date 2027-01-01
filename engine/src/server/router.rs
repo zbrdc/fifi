@@ -917,10 +917,22 @@ mod tests {
     #[tokio::test]
     async fn a_keyless_cross_site_request_never_reaches_a_worker() {
         use axum::http::HeaderValue;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let (state, _engine) = keyless_state(testkit::script("Pong."));
+        let contacts = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback worker port");
+        let addr = listener.local_addr().expect("worker address").to_string();
+        let seen = Arc::clone(&contacts);
+        tokio::spawn(async move {
+            while let Ok((_stream, _peer)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
         state
             .workers()
-            .insert_for_test("w1", "model-w", "127.0.0.1:1", "worker-key");
+            .insert_for_test("w1", "model-w", &addr, "worker-key");
         let mut request = testkit::post_bytes("/v1/chat/completions", None, CHAT_BODY.to_vec());
         request
             .headers_mut()
@@ -932,6 +944,48 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(testkit::json_of(&reply)["error"]["code"], "forbidden");
         assert!(state.recent_ring().rows_newest_first().is_empty());
+        assert_eq!(contacts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_keyless_cross_site_messages_request_never_reaches_a_worker() {
+        use axum::http::HeaderValue;
+        let (state, _engine) = keyless_state(testkit::script("Pong."));
+        state
+            .workers()
+            .insert_for_test("w1", "model-w", "127.0.0.1:1", "worker-key");
+        let body =
+            br#"{"model":"model-w","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}"#;
+        let mut request = testkit::post_bytes("/v1/messages", None, body.to_vec());
+        request
+            .headers_mut()
+            .insert("x-engine", HeaderValue::from_static("w1"));
+        request
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let (status, _headers, reply) = testkit::send(&router(state.clone()), request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            testkit::json_of(&reply)["error"]["type"],
+            "permission_error"
+        );
+        assert!(state.recent_ring().rows_newest_first().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_keyless_read_with_a_non_loopback_host_is_refused() {
+        use axum::http::HeaderValue;
+        let (state, _engine) = keyless_state(Vec::new());
+        let mut request = testkit::get("/v1/models", None);
+        request
+            .headers_mut()
+            .insert("host", HeaderValue::from_static("evil.example"));
+        request
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        let (status, _headers, reply) = testkit::send(&router(state), request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(testkit::json_of(&reply)["error"]["code"], "forbidden");
     }
 
     #[tokio::test]

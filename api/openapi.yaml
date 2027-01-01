@@ -14,8 +14,9 @@ info:
     The root `security` requirement and the `401` responses apply only with
     `ENGINESRV_REQUIRE_API_KEY` set to `1`, `true` or `on`. A server that
     requires no key serves these paths without a credential. Such a server
-    refuses a request whose `Sec-Fetch-Site` header is present and is neither
-    `same-origin` nor `none` with `403` and code `forbidden`.
+    refuses a request with `403` and code `forbidden` when `Sec-Fetch-Site` is
+    neither `same-origin` nor `none`, or when `Host` or `Origin` names a
+    non-loopback authority. The Anthropic routes use `permission_error`.
 
     Request fields whose names start with `x-` are extensions of this server.
     The chat path ignores request fields that this document does not define.
@@ -55,8 +56,8 @@ components:
         serve` with ENGINESRV_API_KEY unset it creates or reuses
         `~/.config/fifi/loopback-key`. A request with more than one
         Authorization header gets 401. With the requirement off, a request
-        whose `Sec-Fetch-Site` header is present and is neither `same-origin`
-        nor `none` gets 403.
+        gets 403 when `Sec-Fetch-Site` is neither `same-origin` nor `none`,
+        or when `Host` or `Origin` names a non-loopback authority.
     apiKeyHeader:
       type: apiKey
       in: header
