@@ -20,6 +20,7 @@ use std::mem::{offset_of, size_of};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use crate::kernels::cuda::native::resident::qsa_index::{QSA_MAX_M, optional, word_fits};
+use crate::kernels::cuda::resident::qsa_attn::{QsaDonorBytes, QsaDonorShape};
 
 /// Limits of `qsa_attn.h`.
 pub(crate) const QSA_ATTN_HEAD: usize = 256;
@@ -79,10 +80,6 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
-    #[expect(
-        dead_code,
-        reason = "staged donor ABI; the two-zone kernels and launch wrapper land in S3c and S3e"
-    )]
     #[link_name = "inference_cuda_qsa_donor_launch"]
     fn qsa_donor_raw(
         args: *const QsaDonorArgsRaw,
@@ -93,10 +90,6 @@ unsafe extern "C" {
 
 /// The `repr(C)` mirror of `inference_cuda_qsa_donor_args` in `qsa_attn.h` (#644, S3). It is
 /// staged: no entry calls `qsa_donor_raw` until the two-zone kernel lands.
-#[expect(
-    dead_code,
-    reason = "staged donor ABI; the two-zone kernels and launch wrapper land in S3c and S3e"
-)]
 #[repr(C)]
 struct QsaDonorArgsRaw {
     q: *const c_void,
@@ -319,5 +312,137 @@ pub(in crate::kernels::cuda) fn qsa_attn_launch(
     // (`inference_cuda_free` synchronizes first). `args` is a live local that the entry reads
     // only during the call, `stream` is live, and `stage` is a writable c_int.
     let status = unsafe { qsa_attn_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+/// The staged raw call of the two-zone donor entry (`inference_cuda_qsa_donor_args`). No executor
+/// builds one yet. S3c device parity tests and S4 construct it.
+pub(in crate::kernels::cuda) struct QsaDonorRaw<'a> {
+    pub(in crate::kernels::cuda) shape: QsaDonorShape,
+    pub(in crate::kernels::cuda) ld: usize,
+    pub(in crate::kernels::cuda) scale: f32,
+    pub(in crate::kernels::cuda) cache_element: usize,
+    pub(in crate::kernels::cuda) q: RawRange<'a>,
+    pub(in crate::kernels::cuda) proj: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_own: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_own: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_donor: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_donor: RawRange<'a>,
+    pub(in crate::kernels::cuda) chosen: RawRange<'a>,
+    pub(in crate::kernels::cuda) pos: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) part: RawRange<'a>,
+    pub(in crate::kernels::cuda) part_donor: RawRange<'a>,
+    pub(in crate::kernels::cuda) donor_out: RawRange<'a>,
+    pub(in crate::kernels::cuda) out: RawRange<'a>,
+    pub(in crate::kernels::cuda) status: Option<RawRange<'a>>,
+}
+
+fn check_donor(call: &QsaDonorRaw<'_>) -> Result<QsaDonorBytes, DeviceFailure> {
+    let need = call
+        .shape
+        .bytes(call.cache_element)
+        .ok_or_else(invalid_argument)?;
+    let proj = (call.shape.m - 1)
+        .checked_mul(call.ld)
+        .and_then(|v| v.checked_add(call.shape.n_head * 2 * QSA_ATTN_HEAD))
+        .and_then(|v| v.checked_mul(FLOAT))
+        .ok_or_else(invalid_argument)?;
+    let sized = call.q.fits(need.q, WIDE)
+        && call.proj.fits(proj, FLOAT)
+        && call.k_own.fits(need.own_cache, WIDE)
+        && call.v_own.fits(need.own_cache, WIDE)
+        && call.k_donor.fits(need.donor_cache, WIDE)
+        && call.v_donor.fits(need.donor_cache, WIDE)
+        && call.chosen.fits(need.chosen, FLOAT)
+        && call.part.fits(need.part, FLOAT)
+        && call.part_donor.fits(need.part, FLOAT)
+        && call.donor_out.fits(need.donor_out, FLOAT)
+        && call.out.fits(need.out, FLOAT)
+        && word_fits(&call.pos)
+        && word_fits(&call.status);
+    let mut written = vec![
+        Span::of(&call.part, need.part),
+        Span::of(&call.part_donor, need.part),
+        Span::of(&call.donor_out, need.donor_out),
+        Span::of(&call.out, need.out),
+    ];
+    written.extend(call.status.as_ref().map(|r| Span::of(r, FLOAT)));
+    let mut read = vec![
+        Span::of(&call.q, need.q),
+        Span::of(&call.proj, proj),
+        Span::of(&call.k_own, need.own_cache),
+        Span::of(&call.v_own, need.own_cache),
+        Span::of(&call.k_donor, need.donor_cache),
+        Span::of(&call.v_donor, need.donor_cache),
+        Span::of(&call.chosen, need.chosen),
+    ];
+    read.extend(call.pos.as_ref().map(|r| Span::of(r, FLOAT)));
+    if !(call.scale.is_finite() && sized && Span::written_apart(&written, &read)) {
+        return Err(invalid_argument());
+    }
+    Ok(need)
+}
+
+/// Queues the split, donor reduce and two-zone combine kernels on `stream`. Staged: no executor
+/// caller until S4, and `use_adapter == 0` until S3d.
+#[expect(
+    dead_code,
+    reason = "staged two-zone entry; no executor caller until S4"
+)]
+pub(in crate::kernels::cuda) fn qsa_donor_launch(
+    stream: &RawStream,
+    call: QsaDonorRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    check_donor(&call)?;
+    let s = call.shape;
+    let int = |v: usize| c_int::try_from(v).map_err(|_| invalid_argument());
+    let args = QsaDonorArgsRaw {
+        q: call.q.address().cast_const(),
+        proj: call.proj.address().cast_const(),
+        k_own: call.k_own.address().cast_const(),
+        v_own: call.v_own.address().cast_const(),
+        k_donor: call.k_donor.address().cast_const(),
+        v_donor: call.v_donor.address().cast_const(),
+        chosen: call.chosen.address().cast_const(),
+        pos: optional(&call.pos).cast_const(),
+        part: call.part.address(),
+        part_donor: call.part_donor.address(),
+        donor_out: call.donor_out.address(),
+        out: call.out.address(),
+        status: optional(&call.status),
+        m_k: std::ptr::null(),
+        m_v_packed: std::ptr::null(),
+        dynq_w1: std::ptr::null(),
+        dynq_w3: std::ptr::null(),
+        dynq_w2: std::ptr::null(),
+        dyno_w1: std::ptr::null(),
+        dyno_wq: std::ptr::null(),
+        dyno_w2: std::ptr::null(),
+        ld: int(call.ld)?,
+        n_head: int(s.n_head)?,
+        n_kv_head: int(s.n_kv_head)?,
+        own_rows: int(s.sink + s.ring_capacity)?,
+        donor_rows: int(s.donor_rows)?,
+        ratio: int(s.ratio)?,
+        budget_blocks: int(s.budget_blocks)?,
+        max_splits: int(s.max_splits)?,
+        pos0: 0,
+        window: int(s.window)?,
+        sink: int(s.sink)?,
+        ring: int(s.ring_capacity)?,
+        rank: int(s.rank)?,
+        m: int(s.m)?,
+        kv_f32: c_int::from(call.cache_element == F32_ELEMENT),
+        scale: call.scale,
+        use_adapter: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: `check_donor` proved every range inside its live allocation (`RawRange::new`), large
+    // enough for the D7 bytes, aligned (16 bytes for q and the caches, 4 for the rest), and every
+    // written range (part, part_donor, donor_out, out, status) apart from the other written ranges
+    // and from every read range; the C entry checks the addresses again. The allocations outlive
+    // the queued work (`inference_cuda_free` synchronizes first). `args` is a live local that the
+    // entry reads only during the call, `stream` is live, and `stage` is a writable c_int.
+    let status = unsafe { qsa_donor_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
