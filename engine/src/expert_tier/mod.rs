@@ -27,6 +27,7 @@
 
 mod cpu;
 pub mod cpu_pool;
+pub mod cpu_topology;
 pub(crate) mod gpu_stream;
 pub mod guess;
 pub mod locator;

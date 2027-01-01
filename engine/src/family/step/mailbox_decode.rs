@@ -163,7 +163,7 @@ impl MailboxDecode {
             Ok(mb) => mb,
             Err(_) => return Ok(None),
         };
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+        let threads = crate::expert_tier::cpu_topology::cold_expert_pool_workers();
         let pool = CpuPool::with_kernel_and_activation(
             threads,
             shape,
