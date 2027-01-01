@@ -1,7 +1,7 @@
 import { strictEqual } from "node:assert";
 import { test } from "node:test";
 import {
-  bannerText, buildViewModel, createLoadGuard, describeEntity, formatAge, formatChain, safeHref,
+  bannerText, buildViewModel, createLoadGuard, describeEntity, formatAge, formatChain, parseSseFrame, safeHref,
   type BlockerEntity, type BlockerPayload, type BlockerSource,
 } from "./blockers.js";
 
@@ -99,4 +99,13 @@ test("the load guard drops overlapping requests and frees the slot on failure", 
   await guard(async () => { started += 1; throw new Error("failed"); }).catch(() => undefined);
   await guard(async () => { started += 1; });
   strictEqual(started, 3);
+});
+
+test("parseSseFrame reads invalidation events and ignores keepalive", () => {
+  strictEqual(parseSseFrame(": keepalive"), null);
+  const frame = parseSseFrame("id: 12\nevent: blockers.invalidate\ndata: {\"cursor\":12}");
+  strictEqual(frame?.id, 12);
+  strictEqual(frame?.event, "blockers.invalidate");
+  strictEqual(frame?.data, "{\"cursor\":12}");
+  strictEqual(parseSseFrame("id: bogus\ndata: x")?.id, null);
 });
