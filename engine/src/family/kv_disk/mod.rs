@@ -7034,6 +7034,10 @@ pub(crate) struct PurgeReport {
     /// Per-file removal failures that did not abort the purge. The purge is preflight-verified
     /// but not atomic across directories. These names say exactly what remains.
     pub(crate) errors: Vec<String>,
+    /// Ledgered slabs the purge left alone on purpose, one line each with its path. A retry keeps
+    /// such a slab as a record, and the orphan sweep removes the free slab. These are not failures:
+    /// the purge command prints them and exits as it would without them.
+    pub(crate) kept: Vec<String>,
 }
 
 /// Empties a cache directory. It refuses a directory that holds anything besides the cache's own
@@ -7088,13 +7092,18 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
     let mut park_holds_payload = false;
     #[cfg(unix)]
     if let Some(park) = honeycomb.take() {
-        let HoneycombPurge { sweep, slabs } = park;
+        let HoneycombPurge { sweep, slabs, kept } = park;
+        report.kept.extend(kept.into_iter().map(|path| {
+            format!(
+                "{} is ledgered with another identity; it is left alone",
+                path.display()
+            )
+        }));
         for (path, file, bytes, identity) in slabs {
             // Keep the exclusive slab flock alive through both unlink and ledger clear so a
             // concurrent opener cannot race onto the path before the entry and obligation settle.
-            let outcome = remove_honeycomb_slab(&path, identity, bytes, &park_path);
-            match outcome {
-                Ok(true) => {
+            match remove_honeycomb_slab(&path, identity, bytes, &park_path) {
+                Ok(()) => {
                     report.honeycomb_slabs += 1;
                     report.honeycomb_bytes += bytes;
                     if let Err(record) =
@@ -7109,7 +7118,6 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
                         ));
                     }
                 }
-                Ok(false) => {}
                 Err(error) => report.errors.push(error),
             }
             drop(file);
@@ -7151,14 +7159,14 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
 
 /// Removes one locked Honeycomb slab only for a path still naming the preflight identity. On a
 /// mismatch or removal failure it publishes the preflight identity in the ledger so the next purge
-/// vetoes a replacement. Returns `Ok(true)` for a removal and `Ok(false)` for a slab left alone.
+/// vetoes a replacement.
 #[cfg(unix)]
 fn remove_honeycomb_slab(
     path: &Path,
     identity: (u64, u64),
     bytes: u64,
     park_path: &Path,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
 
     let identity_ok = std::fs::symlink_metadata(path)
@@ -7169,22 +7177,20 @@ fn remove_honeycomb_slab(
     } else {
         Err(std::io::Error::other("slab identity changed during purge"))
     };
-    match removal {
-        Ok(()) => Ok(true),
-        Err(e) => {
-            let mut error = format!("removing {}: {e}", path.display());
-            // Publish the preflight identity even when the path now names a replacement.
-            if let Err(record) = crate::family::step::dormant_stage::record_unlink_obligation_locked(
-                park_path, path, bytes, identity,
-            ) {
-                error.push_str(&format!(
-                    "; recording the unlink obligation: {}",
-                    record.describe()
-                ));
-            }
-            Err(error)
+    if let Err(e) = removal {
+        let mut error = format!("removing {}: {e}", path.display());
+        // Publish the preflight identity even when the path now names a replacement.
+        if let Err(record) = crate::family::step::dormant_stage::record_unlink_obligation_locked(
+            park_path, path, bytes, identity,
+        ) {
+            error.push_str(&format!(
+                "; recording the unlink obligation: {}",
+                record.describe()
+            ));
         }
+        return Err(error);
     }
+    Ok(())
 }
 
 /// A verified Honeycomb slab directory held for purge. The sweep-lock file stays in place: it is
@@ -7193,12 +7199,15 @@ fn remove_honeycomb_slab(
 struct HoneycombPurge {
     sweep: std::fs::File,
     slabs: Vec<(PathBuf, std::fs::File, u64, (u64, u64))>,
+    /// The paths of the ledgered slabs the purge left alone.
+    kept: Vec<PathBuf>,
 }
 
-/// Verifies the derived `honeycomb-park` directory and takes every slab's exclusive `flock`. A
-/// foreign entry, a symlink, or a slab held by a live process refuses the purge before touching the
-/// KV entries. The sweep lock and slab handles stay open while the caller removes the slab files. A
-/// concurrent opener thus cannot create or reclaim a slab in between.
+/// Verifies the derived `honeycomb-park` directory and takes an exclusive `flock` on every slab it
+/// hands back. A foreign entry, a symlink, or a slab held by a live process refuses the purge
+/// before touching the KV entries. A slab whose ledger entry does not name its backing is left
+/// alone and reported. The sweep lock and slab handles stay open while the caller removes the slab
+/// files. A concurrent opener thus cannot create or reclaim a slab in between.
 #[cfg(unix)]
 fn inspect_honeycomb_park(dir: &Path) -> Result<Option<HoneycombPurge>, String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -7226,6 +7235,7 @@ fn inspect_honeycomb_park(dir: &Path) -> Result<Option<HoneycombPurge>, String> 
     crate::family::step::dormant_stage::validate_unlink_ledger(&park).map_err(|e| e.describe())?;
     let uid = rustix::process::geteuid().as_raw();
     let mut slabs = Vec::new();
+    let mut kept = Vec::new();
     for entry in
         std::fs::read_dir(&park).map_err(|e| io_err("reading the Honeycomb cache directory", e))?
     {
@@ -7265,16 +7275,17 @@ fn inspect_honeycomb_park(dir: &Path) -> Result<Option<HoneycombPurge>, String> 
             ));
         }
         let identity = (meta.dev(), meta.ino());
-        // A ledger entry names the backing that may be purged. A different inode at the slab
-        // name stays: the retry keeps it as a record, and the orphan sweep removes it when it
-        // is free.
+        // A ledger entry names the backing that may be purged. An entry for another backing, or
+        // for none: `(0, 0)` is what `record_unlink_obligation` writes when the path had no
+        // identity. Both leave the slab in place: the retry keeps it as a record, and the orphan
+        // sweep removes it when it is free. The report names it, so a purge that keeps a slab is
+        // never silent (#661).
         if let Some(recorded) =
             crate::family::step::dormant_stage::unlink_obligation_identity(&park, &path)
                 .map_err(|e| e.describe())?
             && recorded != identity
         {
-            // TODO(#661): report this skip, or judge a ledgered slab by its lock as the orphan
-            // sweep does.
+            kept.push(path);
             continue;
         }
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
@@ -7287,7 +7298,7 @@ fn inspect_honeycomb_park(dir: &Path) -> Result<Option<HoneycombPurge>, String> 
             }
         }
     }
-    Ok(Some(HoneycombPurge { sweep, slabs }))
+    Ok(Some(HoneycombPurge { sweep, slabs, kept }))
 }
 
 /// The settings of the tier as the operator wrote them, before the host is probed.

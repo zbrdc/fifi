@@ -3836,6 +3836,47 @@ fn purge_keeps_the_root_lock_when_slabs_survive() {
 
 #[cfg(unix)]
 #[test]
+fn purge_reports_a_ledgered_slab_whose_backing_differs_and_keeps_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("cache");
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    std::fs::create_dir_all(&park).expect("park");
+    std::fs::write(root.join(MARKER_FILE), b"{}").expect("marker");
+    let sweep_lock = park.join(SLAB_SWEEP_LOCK_FILE);
+    std::fs::write(&sweep_lock, b"").expect("sweep lock");
+    std::fs::set_permissions(&sweep_lock, std::fs::Permissions::from_mode(0o600))
+        .expect("sweep lock mode");
+    let slab = park.join(format!("{HONEYCOMB_SLAB_PREFIX}kept.slab"));
+    std::fs::write(&slab, [7u8; 64]).expect("slab");
+    // `(0, 0)` is what `record_unlink_obligation` writes when the path had no backing identity;
+    // it is not this slab's.
+    crate::family::step::dormant_stage::record_unlink_obligation_with_identity(
+        &park,
+        &slab,
+        64,
+        (0, 0),
+    )
+    .expect("record");
+
+    let report = purge(&root).expect("purge");
+
+    assert_eq!(report.honeycomb_slabs, 0);
+    assert_eq!(report.honeycomb_bytes, 0);
+    assert_eq!(
+        report.kept,
+        vec![format!(
+            "{} is ledgered with another identity; it is left alone",
+            slab.display()
+        )]
+    );
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert_eq!(std::fs::read(&slab).expect("the slab stays"), [7u8; 64]);
+}
+
+#[cfg(unix)]
+#[test]
 fn purge_leaves_a_replacement_vetoed_by_the_ledger() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3860,6 +3901,14 @@ fn purge_leaves_a_replacement_vetoed_by_the_ledger() {
         report.honeycomb_slabs, 0,
         "a ledger-vetoed replacement is not a purge candidate"
     );
+    assert_eq!(
+        report.kept,
+        vec![format!(
+            "{} is ledgered with another identity; it is left alone",
+            slab.display()
+        )]
+    );
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
     assert!(slab.exists(), "the replacement survives purge preflight");
     assert!(original.exists(), "the original backing is untouched");
     assert!(
@@ -3925,6 +3974,7 @@ fn purge_clears_matching_unlink_obligation_after_slab_removal() {
     let report = purge(&root).expect("purge removes recorded slab");
     assert_eq!(report.honeycomb_slabs, 1);
     assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert!(report.kept.is_empty(), "kept: {:?}", report.kept);
     assert!(!slab.exists(), "original slab removed");
     assert_eq!(
         crate::family::step::dormant_stage::unlink_obligation_identity(&park, &slab)
@@ -3936,6 +3986,7 @@ fn purge_clears_matching_unlink_obligation_after_slab_removal() {
     std::fs::write(&slab, vec![2u8; 48]).expect("later slab at same path");
     let second = purge(&root).expect("second purge removes new slab");
     assert_eq!(second.honeycomb_slabs, 1);
+    assert!(second.kept.is_empty(), "kept: {:?}", second.kept);
     assert!(!slab.exists());
 }
 
@@ -3979,6 +4030,13 @@ fn purge_prunes_missing_slab_obligation_while_keeping_replacement_veto() {
 
     let report = purge(&root).expect("purge");
     assert_eq!(report.honeycomb_slabs, 0);
+    assert_eq!(
+        report.kept,
+        vec![format!(
+            "{} is ledgered with another identity; it is left alone",
+            kept_path.display()
+        )]
+    );
     assert!(kept_path.exists(), "replacement must stay vetoed");
     assert_eq!(
         crate::family::step::dormant_stage::unlink_obligation_identity(&park, &gone)

@@ -89,6 +89,10 @@ fn purge_kv_caches(config: &Config) -> Result<(), StartupError> {
                 dir.join(kv_cache::HONEYCOMB_PARK_SUBDIR).display()
             );
         }
+        // Slabs the purge kept on purpose (#661). Informational: only `errors` fail the command.
+        for kept in &report.kept {
+            eprintln!("kv cache purge: engine {}: {kept}", engine.id);
+        }
         for error in &report.errors {
             eprintln!("kv cache purge: engine {}: {error}", engine.id);
             errors.push(format!("engine {}: {error}", engine.id));
