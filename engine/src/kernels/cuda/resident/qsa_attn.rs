@@ -409,3 +409,104 @@ pub(crate) fn pack_m_v(m_v: &[f32], n_kv_head: usize) -> Vec<f32> {
         })
         .collect()
 }
+
+/// One two-zone call uses these buffers. `q` is f32 `[m][n_head][256]`.
+/// `proj` holds the f32 projection rows `[m][ld]`. `chosen` is i32 `[m][budget_blocks]` over
+/// the donor cache. `k_own` and `v_own` are the consumer plane `[sink + R][n_kv_head][256]`.
+/// `k_donor` and `v_donor` are the donor plane `[donor_rows][n_kv_head][256]`.
+/// `part` and `part_donor` hold the split scratch of the two zones.
+/// `donor_out` holds the reduced donor output `[m][n_head][258]`. `out` holds the output
+/// `[m][n_head][256]`. The adapter buffers follow [`QsaDonorBytes`].
+///
+/// No executor builds this call yet.
+#[derive(Debug)]
+pub(crate) struct QsaDonorCall<'b> {
+    pub(crate) shape: QsaDonorShape,
+    pub(crate) ld: usize,
+    pub(crate) scale: f32,
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) proj: DeviceRange<'b>,
+    pub(crate) k_own: DeviceRange<'b>,
+    pub(crate) v_own: DeviceRange<'b>,
+    pub(crate) k_donor: DeviceRange<'b>,
+    pub(crate) v_donor: DeviceRange<'b>,
+    pub(crate) chosen: DeviceRange<'b>,
+    pub(crate) part: DeviceRange<'b>,
+    pub(crate) part_donor: DeviceRange<'b>,
+    pub(crate) donor_out: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+    pub(crate) m_k: DeviceRange<'b>,
+    pub(crate) m_v: DeviceRange<'b>,
+    pub(crate) status: Option<DeviceRange<'b>>,
+}
+
+/// Checks the buffers of `call` against its shape and `cache_element` bytes.
+/// Each range must hold the bytes its line uses at the alignment of that line.
+/// `q` and the caches align to 16 bytes. The other ranges align to 4 bytes.
+/// No written range may overlap another range. Returns the bytes the call uses.
+pub(crate) fn check_donor_call(
+    call: &QsaDonorCall<'_>,
+    cache_element: usize,
+) -> Result<QsaDonorBytes, EngError> {
+    let need = call.shape.bytes(cache_element).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "the CUDA two-zone QSA attention needs a ring of at least window + m - 1 cells, a \
+             block ratio of at most window + 1, a rank of at most {QSA_DONOR_MAX_RANK} and a donor \
+             plane of at most {QSA_ATTN_MAX_ROWS} rows, got {:?}",
+            call.shape
+        ))
+    })?;
+    let proj = call.shape.proj_bytes(call.ld, cache_element).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "the CUDA two-zone QSA attention row of {} floats cannot hold {} heads of query and \
+             gate, or exceeds i32",
+            call.ld, call.shape.n_head
+        ))
+    })?;
+    if !call.scale.is_finite() {
+        return Err(EngError::BadRequest(format!(
+            "the CUDA two-zone QSA attention scale must be finite, got {}",
+            call.scale
+        )));
+    }
+    // One line per buffer: its name, its range, the bytes the call uses, its alignment, and
+    // whether the call writes it. The fit check and the overlap rule both read this table.
+    // The six residual weight ranges of D7 are absent: they arrive with the adapter in S3d.
+    let lines = [
+        ("q", &call.q, need.q, 16, false),
+        ("proj", &call.proj, proj, 4, false),
+        ("k_own", &call.k_own, need.own_cache, 16, false),
+        ("v_own", &call.v_own, need.own_cache, 16, false),
+        ("k_donor", &call.k_donor, need.donor_cache, 16, false),
+        ("v_donor", &call.v_donor, need.donor_cache, 16, false),
+        ("chosen", &call.chosen, need.chosen, 4, false),
+        ("part", &call.part, need.part, 4, true),
+        ("part_donor", &call.part_donor, need.part, 4, true),
+        ("donor_out", &call.donor_out, need.donor_out, 4, true),
+        ("out", &call.out, need.out, 4, true),
+        ("m_k", &call.m_k, need.m_k, 16, false),
+        ("m_v", &call.m_v, need.m_v, 16, false),
+    ];
+    let mut written = Vec::with_capacity(5);
+    let mut read = Vec::with_capacity(lines.len());
+    for (name, range, bytes, align, writes) in lines {
+        require_fit(name, range, bytes, align)?;
+        let claim = Claim::of(name, range, bytes);
+        if writes {
+            written.push(claim)
+        } else {
+            read.push(claim)
+        }
+    }
+    if let Some(status) = &call.status {
+        require_fit("status", status, 4, 4)?;
+        written.push(Claim::of("status", status, 4));
+    }
+    require_all_apart(&written, &read)?;
+    Ok(need)
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod donor_tests;
+#[cfg(all(test, feature = "native-cuda"))]
+mod tests;

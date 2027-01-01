@@ -680,3 +680,123 @@ fn qsa_attn_of_two_tokens_reads_no_row_past_each_position_and_poisons_per_token(
     assert_eq!(rig.status(), POISON_BITS, "chunk past the cache: status");
     Ok(())
 }
+
+// The two-zone plan of S3a: its validation needs no kernel, only device ranges. The buffers hold
+// one call; a short or misaligned range and an overlap are refused before any launch.
+mod donor {
+    use super::{HEAD, N_HEAD, N_KV, ROWS, Rig};
+    use crate::EngError;
+    use crate::kernels::cuda::DeviceBuffer;
+    use crate::kernels::cuda::resident::qsa_attn::{QsaDonorCall, QsaDonorShape, check_donor_call};
+
+    fn shape() -> QsaDonorShape {
+        QsaDonorShape {
+            m: 1,
+            n_head: N_HEAD,
+            n_kv_head: N_KV,
+            ratio: 2,
+            budget_blocks: 4,
+            max_splits: 8,
+            window: 4,
+            sink: 2,
+            ring_capacity: 4,
+            donor_rows: 64,
+            rank: 0,
+        }
+    }
+
+    fn refused(result: Result<_, EngError>, expect: &str, case: &str) {
+        match result {
+            Err(EngError::BadRequest(text)) => {
+                assert!(text.contains(expect), "{case}: {text:?} lacks {expect:?}");
+            }
+            other => panic!("{case}: expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_two_zone_call_admits_apart_ranges_and_refuses_overlap() -> Result<(), EngError> {
+        if !crate::kernels::cuda::device_present(
+            "the_two_zone_call_admits_apart_ranges_and_refuses_overlap",
+        ) {
+            return Ok(());
+        }
+        let rig = Rig::new(ROWS, &[0, 1]);
+        let ctx = &rig.ctx;
+        let range = |b: &DeviceBuffer| b.range(0, b.bytes()).expect("range");
+        let need = shape().bytes(2).expect("admits");
+        let buf = |bytes: usize| ctx.upload(&vec![0u8; bytes]).expect("buffer");
+        let (q, k_own, v_own, k_donor, v_donor) = (
+            buf(need.q),
+            buf(need.own_cache),
+            buf(need.own_cache),
+            buf(need.donor_cache),
+            buf(need.donor_cache),
+        );
+        let (part, part_donor, donor_out, out, m_k, m_v) = (
+            buf(need.part),
+            buf(need.part),
+            buf(need.donor_out),
+            buf(need.out),
+            buf(need.m_k),
+            buf(need.m_v),
+        );
+        let (proj, chosen) = (buf(need.proj), buf(need.chosen));
+        let call = |part_donor: &DeviceBuffer| QsaDonorCall {
+            shape: shape(),
+            ld: N_HEAD * 2 * HEAD,
+            scale: 1.0 / 16.0,
+            q: range(&q),
+            proj: range(&proj),
+            k_own: range(&k_own),
+            v_own: range(&v_own),
+            k_donor: range(&k_donor),
+            v_donor: range(&v_donor),
+            chosen: range(&chosen),
+            part: range(&part),
+            part_donor: range(part_donor),
+            donor_out: range(&donor_out),
+            out: range(&out),
+            m_k: range(&m_k),
+            m_v: range(&m_v),
+            status: None,
+        };
+        check_donor_call(&call(&part_donor), 2)?;
+        // The donor scratch aliasing the own scratch is an overlap of two written ranges.
+        let alias = call(&part);
+        refused(
+            check_donor_call(&alias, 2),
+            "overlap",
+            "donor scratch over own scratch",
+        );
+        // A donor cache one row short.
+        let short = ctx
+            .upload(&vec![0u8; need.donor_cache - 16])
+            .expect("buffer");
+        let mut tight = call(&part_donor);
+        tight.k_donor = range(&short);
+        refused(
+            check_donor_call(&tight, 2),
+            "k_donor range holds",
+            "short donor cache",
+        );
+        // The status word at offset 8.
+        let status = ctx.upload(&vec![0u8; 24]).expect("buffer");
+        let mut skewed = call(&part_donor);
+        skewed.status = Some(status.range(8, 4).expect("range"));
+        refused(
+            check_donor_call(&skewed, 2),
+            "status range starts at offset 8",
+            "status at 8",
+        );
+        // A non-finite scale.
+        let mut bad_scale = call(&part_donor);
+        bad_scale.scale = f32::NAN;
+        refused(
+            check_donor_call(&bad_scale, 2),
+            "scale must be finite",
+            "NaN scale",
+        );
+        Ok(())
+    }
+}
