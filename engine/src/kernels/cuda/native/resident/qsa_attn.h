@@ -81,7 +81,8 @@ int inference_cuda_qsa_attn_launch(const inference_cuda_qsa_attn_args *args, voi
  * cross-head maps. The six residual weight arrays follow the shapes of the stage-2 host
  * reference Adapter: dynq_w1, dynq_w3, dyno_w1, dyno_wq are [n_head][256][rank], and dynq_w2,
  * dyno_w2 are [n_head][rank][256]. rank == 0 leaves the residual out. use_adapter == 0 scores
- * the donor zone with raw q and skips the output map and residual; use_adapter == 1 applies them.
+ * the donor zone with raw q and skips the output map and residual; use_adapter == 1 applies
+ * them once S3d lands, and poisons in the staged S3b/S3c kernel.
  *
  * The limits of inference_cuda_qsa_attn_args apply. q, k_own, v_own, k_donor and v_donor are
  * 16-byte aligned, as are m_k, m_v_packed and the six residual weights. part, part_donor,

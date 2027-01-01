@@ -252,6 +252,188 @@ __global__ void __launch_bounds__(kMaxGroup * 32) qsa_attn_split_k(AttnArgs a) {
     for (int i = 0; i < kLaneDims; ++i) part[2 + lane * kLaneDims + i] = acc[i];
 }
 
+/* The two-zone donor variant (#644, S3). Every structure and kernel below is additive: the
+ * existing args, split and combine kernels stay unchanged. */
+struct DonorArgs {
+    const float *q, *proj;
+    const void *k_own, *v_own, *k_donor, *v_donor;
+    const int *chosen, *pos;
+    float *part, *part_donor;
+    int *status;
+    int n_head, n_kv, own_rows, donor_rows, ratio, budget, splits, pos0, window, sink, ring, m;
+    float scale;
+    int use_adapter;
+};
+
+/* The entry list of token t: own entries first, then donor entries from `chosen` blocks.
+ * A negative first position is poisoned through ok. */
+struct DonorWindow {
+    bool ok;
+    int p, pinned, first, own_count, donor_count, donor_end, blocks;
+    const int *chosen;
+};
+
+__device__ DonorWindow donor_window_of(const DonorArgs &a, int t) {
+    const long long first_pos = a.pos != NULL ? (long long)*a.pos : (long long)a.pos0;
+    DonorWindow w{first_pos >= 0, 0, 0, 0, 0, 0, 0, 0, a.chosen + (size_t)t * a.budget};
+    if (!w.ok) return w;
+    const long long p = first_pos + t;
+    const int window = a.window > 1 ? a.window : 1;
+    w.p = (int)p;
+    w.pinned = a.sink < p + 1 ? a.sink : (int)(p + 1);
+    const long long first = p + 1 - window;
+    w.first = first > w.pinned ? (int)first : w.pinned;
+    const long long tail = p + 1 - w.first;
+    w.own_count = w.pinned + (int)(tail > 0 ? tail : 0);
+    w.donor_end = w.p - window;
+    w.blocks = w.donor_end >= a.sink ? w.donor_end / a.ratio + 1 : 0;
+    w.donor_count = (w.blocks < a.budget ? w.blocks : a.budget) * a.ratio;
+    return w;
+}
+
+/* zone: 0 own, 1 donor, -1 poison (bad chosen block), -2 skip (outside the donor zone). */
+struct DonorEntry {
+    int row, zone;
+};
+
+__device__ DonorEntry donor_entry_of(const DonorArgs &a, const DonorWindow &w, int j) {
+    if (j < w.own_count) {
+        if (j < w.pinned) return {j, 0};
+        const int p = w.first + (j - w.pinned);
+        return {a.sink + (p - a.sink) % a.ring, 0};
+    }
+    const int d = j - w.own_count;
+    const int b = w.chosen[d / a.ratio];
+    if (b < 0 || b >= a.donor_rows / a.ratio) return {0, -1};
+    const int p = b * a.ratio + d % a.ratio;
+    if (p < a.sink || p > w.donor_end) return {0, -2};
+    return {p, 1};
+}
+
+template <class T, int Rows>
+struct DonorTiles {
+    T k[Rows][kHead];
+    T v[Rows][kHead];
+    int rows[Rows];
+    int zone[Rows];
+    int bad;
+};
+
+template <class T, int Rows>
+__device__ void stage_donor(const DonorArgs &a, const DonorWindow &w, int g, int t0, int n,
+                            DonorTiles<T, Rows> &s) {
+    if (threadIdx.x < Rows) {
+        int row = -1, zone = -2;
+        if (threadIdx.x < n) {
+            const DonorEntry e = donor_entry_of(a, w, t0 + threadIdx.x);
+            row = e.row;
+            zone = e.zone;
+            if (zone == -1) atomicExch((unsigned int *)&s.bad, 1);
+        }
+        s.rows[threadIdx.x] = row;
+        s.zone[threadIdx.x] = zone;
+    }
+    __syncthreads();
+    constexpr int kChunks = kHead / 8;
+    constexpr int kWords = 8 * sizeof(T) / 16;
+    for (int i = threadIdx.x; i < 2 * n * kChunks; i += blockDim.x) {
+        const bool is_v = i >= n * kChunks;
+        const int rest = is_v ? i - n * kChunks : i;
+        const int entry = rest / kChunks, c = rest % kChunks;
+        const int r = s.rows[entry], zone = s.zone[entry];
+        uint4 *dst = reinterpret_cast<uint4 *>((T *)(is_v ? s.v[entry] : s.k[entry]) + c * 8);
+        if (r < 0) {
+#pragma unroll
+            for (int w4 = 0; w4 < kWords; ++w4) dst[w4] = make_uint4(0u, 0u, 0u, 0u);
+            continue;
+        }
+        const void *cache =
+            zone == 0 ? (is_v ? a.v_own : a.k_own) : (is_v ? a.v_donor : a.k_donor);
+        const uint4 *src = reinterpret_cast<const uint4 *>(
+            (const T *)cache + ((size_t)r * a.n_kv + g) * kHead + c * 8);
+#pragma unroll
+        for (int w4 = 0; w4 < kWords; ++w4) dst[w4] = src[w4];
+    }
+    __syncthreads();
+}
+
+struct Softmax {
+    float m, l, acc[kLaneDims];
+};
+
+__device__ __forceinline__ void softmax_push(Softmax &s, const float *q, const float *k,
+                                             const float *v, float scale) {
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kLaneDims; ++i) dot += q[i] * k[i];
+    const float score = warp_sum(dot) * scale;
+    const float m_new = fmaxf(s.m, score);
+    const float carry = expf(s.m - m_new);
+    const float e = expf(score - m_new);
+    s.l = s.l * carry + e;
+#pragma unroll
+    for (int i = 0; i < kLaneDims; ++i) s.acc[i] = s.acc[i] * carry + e * v[i];
+    s.m = m_new;
+}
+
+// One block per (kv head, split, token), group * 32 threads, warp w = query head g * group + w.
+// The own accumulator scores raw q against the consumer plane, the donor accumulator scores raw
+// q against the donor plane. use_adapter == 1 is reserved for S3d and poisons until it lands.
+template <class T, int Rows>
+__global__ void __launch_bounds__(kMaxGroup * 32) qsa_donor_split_k(DonorArgs a) {
+    __shared__ __align__(16) DonorTiles<T, Rows> s;
+    const int g = blockIdx.x, split = blockIdx.y, t = blockIdx.z;
+    const int group = a.n_head / a.n_kv;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int h = g * group + warp;
+    const size_t th = (size_t)t * a.n_head + h;
+    const DonorWindow w = donor_window_of(a, t);
+    const int count = w.ok ? w.own_count + w.donor_count : 0;
+    const int per = (count + a.splits - 1) / a.splits;
+    const int lo = split * per, hi = lo + per < count ? lo + per : count;
+    float q[kLaneDims], qd[kLaneDims];
+    const float4 *q4 = reinterpret_cast<const float4 *>(a.q + th * kHead + lane * kLaneDims);
+    const float4 qa = q4[0], qb = q4[1];
+    q[0] = qa.x, q[1] = qa.y, q[2] = qa.z, q[3] = qa.w;
+    q[4] = qb.x, q[5] = qb.y, q[6] = qb.z, q[7] = qb.w;
+#pragma unroll
+    for (int i = 0; i < kLaneDims; ++i) qd[i] = q[i];
+    Softmax own{-INFINITY, 0.0f, {}}, donor{-INFINITY, 0.0f, {}};
+    if (threadIdx.x == 0) s.bad = (w.ok && a.use_adapter == 0) ? 0 : 1;
+    __syncthreads();
+    for (int t0 = lo; t0 < hi; t0 += Rows) {
+        const int n = hi - t0 < Rows ? hi - t0 : Rows;
+        stage_donor(a, w, g, t0, n, s);
+        for (int j = 0; j < n; ++j) {
+            const int zone = s.zone[j];
+            if (zone < 0) continue;
+            float k[kLaneDims], v[kLaneDims];
+            widen(&s.k[j][lane * kLaneDims], k);
+            widen(&s.v[j][lane * kLaneDims], v);
+            if (zone == 0) softmax_push(own, q, k, v, a.scale);
+            else softmax_push(donor, qd, k, v, a.scale);
+        }
+        __syncthreads();
+    }
+    const float nan = __int_as_float(0x7fc00000);
+    float *po = a.part + (th * a.splits + split) * kPartStride;
+    float *pd = a.part_donor + (th * a.splits + split) * kPartStride;
+    if (lane == 0) {
+        po[0] = s.bad ? nan : own.m;
+        po[1] = own.l;
+        pd[0] = s.bad ? nan : donor.m;
+        pd[1] = donor.l;
+    }
+#pragma unroll
+    for (int i = 0; i < kLaneDims; ++i) {
+        po[2 + lane * kLaneDims + i] = own.acc[i];
+        pd[2 + lane * kLaneDims + i] = donor.acc[i];
+    }
+}
+
+template __global__ void qsa_donor_split_k<__half, kTile>(DonorArgs);
+template __global__ void qsa_donor_split_k<float, kTileF32>(DonorArgs);
+
 // One block per (query head, token), one thread per value.
 __global__ void __launch_bounds__(kHead) qsa_attn_combine_k(AttnArgs a) {
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
