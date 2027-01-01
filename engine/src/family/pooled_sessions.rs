@@ -6075,11 +6075,15 @@ impl<E: PartHost> PooledSessions<E> {
         session.slot.inner.borrow().lease.cells()
     }
 
+    // A turn keeps the warm state of the step only when a prefix boundary can adopt it. A step
+    // whose forward failed holds no warm state: the marker of the failure stays set until a reset
+    // or a restore clears it (#662), so such a turn is not warm for either caller.
     fn preserves_warm_for_prefix(&self, has_prefix_boundary: bool) -> bool {
         self.effective_park_mode() == SessionParkMode::Auto
             && !self.single
             && !self.warm_idle.is_empty()
             && has_prefix_boundary
+            && !self.step.forward_failed()
     }
 
     fn compute_cell_room_for_slot(
@@ -6548,10 +6552,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 has_prefix_boundary,
             )?;
         }
-        // A failed forward holds no warm state to preserve: the turn takes the sizing and the
-        // reset of any other turn, or its first prefill piece refuses on the marker the failure
-        // left (#662).
-        if self.preserves_warm_for_prefix(has_prefix_boundary) && !self.step.forward_failed() {
+        // The warm branch keeps the state of the step for a prefix restore. A failed forward is
+        // not warm (`preserves_warm_for_prefix`), so its turn takes the reset of any other turn.
+        if self.preserves_warm_for_prefix(has_prefix_boundary) {
             st.core = DecodeSession::default();
             st.slot.inner.borrow_mut().pending_target_cells = Some(cells);
             self.sync_allocated_cells();
@@ -10115,8 +10118,8 @@ mod tests {
         assert_eq!(engine.step.resets, resets);
         assert!(warm.slot.inner.borrow().pending_target_cells.is_some());
 
-        // The step failed since. The next turn with a boundary takes the sizing and the reset of
-        // any other turn instead of keeping a step whose first piece would refuse (#662).
+        // The step reports a failed forward. The next turn with a boundary takes the sizing and
+        // the reset of any other turn, so the step does not keep the marker of the failure (#662).
         engine.step.forward_failed = true;
         let mut after = engine.new_session().expect("turn after the failure");
         engine
