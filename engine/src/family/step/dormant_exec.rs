@@ -19032,7 +19032,9 @@ mod tests {
         const HOT_BLOCKS: usize = 8;
         const HOT_ROWS: usize = HOT_BLOCKS * BT;
         const CAP: usize = 1024;
-        const HQ: usize = 4;
+        // GQA 16 at head dim 128: a geometry the q8 paged decode accepts. The bounded executor
+        // checks it at construction, and this test is about the session switch, not attention.
+        const HQ: usize = 32;
         const HKV: usize = 2;
         const HD: usize = 128;
         let ctx = CudaContext::new().expect("cuda ctx");
