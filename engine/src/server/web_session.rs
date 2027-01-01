@@ -165,7 +165,7 @@ pub(crate) fn clear_cookie_header() -> &'static str {
     "fifi_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
 }
 
-fn is_loopback_authority(authority: &str) -> bool {
+pub(crate) fn is_loopback_authority(authority: &str) -> bool {
     let host = if let Some(rest) = authority.strip_prefix('[') {
         match rest.split_once(']') {
             Some((ipv6, suffix)) if suffix.is_empty() || suffix.starts_with(':') => ipv6,
@@ -181,13 +181,8 @@ fn is_loopback_authority(authority: &str) -> bool {
 /// Rejects cross-site `Sec-Fetch-Site` values, mismatched or non-loopback `Origin`, and any
 /// state-changing request missing an explicit matching `Origin`.
 pub(crate) fn validate_same_origin(method: &Method, headers: &HeaderMap) -> Result<(), StatusCode> {
-    if let Some(site) = headers.get("sec-fetch-site") {
-        let Ok(site) = site.to_str() else {
-            return Err(StatusCode::FORBIDDEN);
-        };
-        if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
-            return Err(StatusCode::FORBIDDEN);
-        }
+    if super::auth::is_cross_site_browser_request(headers) {
+        return Err(StatusCode::FORBIDDEN);
     }
 
     let host = headers

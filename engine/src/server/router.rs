@@ -13,7 +13,8 @@
 
 use super::anthropic::{count_tokens, messages};
 use super::auth::{
-    TenantId, authenticate_bearer, authenticate_messages, is_cross_site_browser_request,
+    TenantId, authenticate_bearer, authenticate_messages, has_non_loopback_authority,
+    is_cross_site_browser_request,
 };
 use super::chat::chat;
 use super::completions::completions;
@@ -372,7 +373,9 @@ async fn require_auth(
     if !state.auth_required() {
         // A start that requires no credential serves every request as the default tenant, except
         // one that a page on another origin made the browser send.
-        if is_cross_site_browser_request(request.headers()) {
+        if is_cross_site_browser_request(request.headers())
+            || has_non_loopback_authority(request.headers())
+        {
             return ServerError::Forbidden.into_response();
         }
         request.extensions_mut().insert(TenantId::default_tenant());
@@ -423,7 +426,9 @@ async fn require_messages_auth(
     next: Next,
 ) -> Response {
     if !state.auth_required() {
-        if is_cross_site_browser_request(request.headers()) {
+        if is_cross_site_browser_request(request.headers())
+            || has_non_loopback_authority(request.headers())
+        {
             return super::anthropic::error_response(&ServerError::Forbidden);
         }
         request.extensions_mut().insert(TenantId::default_tenant());
@@ -907,6 +912,67 @@ mod tests {
             assert_eq!(body["error"]["code"], "forbidden");
             assert!(state.recent_ring().rows_newest_first().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_keyless_cross_site_request_never_reaches_a_worker() {
+        use axum::http::HeaderValue;
+        let (state, _engine) = keyless_state(testkit::script("Pong."));
+        state
+            .workers()
+            .insert_for_test("w1", "model-w", "127.0.0.1:1", "worker-key");
+        let mut request = testkit::post_bytes("/v1/chat/completions", None, CHAT_BODY.to_vec());
+        request
+            .headers_mut()
+            .insert("x-engine", HeaderValue::from_static("w1"));
+        request
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let (status, _headers, reply) = testkit::send(&router(state.clone()), request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(testkit::json_of(&reply)["error"]["code"], "forbidden");
+        assert!(state.recent_ring().rows_newest_first().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_keyless_request_with_a_non_loopback_alias_is_refused() {
+        use axum::http::HeaderValue;
+        use axum::http::header::{HOST, ORIGIN};
+        for (host, origin) in [
+            ("evil.example", None),
+            ("127.0.0.1:18791", Some("http://evil.example")),
+        ] {
+            let (state, _engine) = keyless_state(testkit::script("Pong."));
+            let mut request = testkit::post_bytes("/v1/chat/completions", None, CHAT_BODY.to_vec());
+            request
+                .headers_mut()
+                .insert("host", HeaderValue::from_static(host));
+            request
+                .headers_mut()
+                .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+            if let Some(origin) = origin {
+                request
+                    .headers_mut()
+                    .insert(ORIGIN, HeaderValue::from_static(origin));
+            }
+            let (status, _headers, reply) = testkit::send(&router(state.clone()), request).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host} {origin:?}");
+            assert_eq!(testkit::json_of(&reply)["error"]["code"], "forbidden");
+            assert!(state.recent_ring().rows_newest_first().is_empty());
+        }
+        let (state, _engine) = keyless_state(testkit::script("Pong."));
+        let mut request = testkit::post_bytes("/v1/chat/completions", None, CHAT_BODY.to_vec());
+        request
+            .headers_mut()
+            .insert(HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        request
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        request
+            .headers_mut()
+            .insert(ORIGIN, HeaderValue::from_static("http://127.0.0.1:5173"));
+        let (status, _headers, _reply) = testkit::send(&router(state), request).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

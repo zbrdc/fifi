@@ -45,6 +45,31 @@ pub(crate) fn is_cross_site_browser_request(headers: &HeaderMap) -> bool {
         .any(|value| !matches!(value.to_str(), Ok("same-origin" | "none")))
 }
 
+/// Whether a request names a non-loopback `Host` or `Origin` authority. A DNS-rebinding page
+/// sends `Sec-Fetch-Site: same-origin` with its own domain as `Host`. Loopback browser clients
+/// and non-browser clients that omit `Origin` pass.
+pub(crate) fn has_non_loopback_authority(headers: &HeaderMap) -> bool {
+    use axum::http::header::{HOST, ORIGIN};
+    let bad_host = headers.get_all(HOST).iter().any(|value| {
+        !value
+            .to_str()
+            .is_ok_and(|text| super::web_session::is_loopback_authority(text.trim()))
+    });
+    let bad_origin = headers.get_all(ORIGIN).iter().any(|value| {
+        !value.to_str().is_ok_and(|text| {
+            let text = text.trim();
+            let Some(authority) = text
+                .strip_prefix("http://")
+                .or_else(|| text.strip_prefix("https://"))
+            else {
+                return false;
+            };
+            !authority.contains('/') && super::web_session::is_loopback_authority(authority)
+        })
+    });
+    bad_host || bad_origin
+}
+
 /// Logical tenant identity attached to an authenticated request.
 ///
 /// Carries the tenant label (never raw secret key bytes). Single-key servers
@@ -520,5 +545,31 @@ mod tests {
         headers.append("sec-fetch-site", HeaderValue::from_static("same-origin"));
         headers.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(is_cross_site_browser_request(&headers));
+    }
+
+    #[test]
+    fn host_and_origin_must_name_a_loopback_authority() {
+        use super::has_non_loopback_authority;
+        use axum::http::header::{HOST, ORIGIN};
+        let mut headers = HeaderMap::new();
+        assert!(!has_non_loopback_authority(&headers));
+        for allowed in ["127.0.0.1:18791", "localhost:18791", "[::1]:18791"] {
+            headers.insert(HOST, HeaderValue::from_static(allowed));
+            assert!(!has_non_loopback_authority(&headers), "{allowed}");
+        }
+        for denied in ["evil.example", "127.0.0.1.evil.example:18791", ""] {
+            headers.insert(HOST, HeaderValue::from_static(denied));
+            assert!(has_non_loopback_authority(&headers), "{denied}");
+        }
+        headers.remove(HOST);
+        headers.insert(ORIGIN, HeaderValue::from_static("http://127.0.0.1:5173"));
+        assert!(!has_non_loopback_authority(&headers));
+        headers.insert(ORIGIN, HeaderValue::from_static("http://evil.example"));
+        assert!(has_non_loopback_authority(&headers));
+        headers.insert(
+            ORIGIN,
+            HeaderValue::from_bytes(&[0xff]).expect("header value"),
+        );
+        assert!(has_non_loopback_authority(&headers));
     }
 }
