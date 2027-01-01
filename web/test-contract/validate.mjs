@@ -36,7 +36,8 @@ const recordPath = args.get("record");
 // What the binary is, as written by the build that made it: its commit and its digest.
 const provenancePath = args.get("provenance");
 if (key === "") {
-  console.error("a key is required: --key-file <path> or --key <value>; a server that requires none ignores it");
+  console.error("a key is required for redaction: --key-file <path> or --key <value>; " +
+    "a server that requires none ignores it");
   process.exit(2);
 }
 const redact = redactWith(key);
@@ -528,7 +529,8 @@ async function main() {
   // The server requires an explicit matching Origin on a POST or a DELETE, and refuses a
   // Sec-Fetch-Site that is not same-origin.
   const sameOrigin = { origin: new URL(base).origin, "sec-fetch-site": "same-origin" };
-  const session = await request("/v1/web-session", { method: "POST", headers: sameOrigin });
+  // A server that requires no key gives the page its session without a credential.
+  const session = await request("/v1/web-session", { method: "POST", auth: requiresKey, headers: sameOrigin });
   const cookie = session.headers.get("set-cookie");
   const cookiePair = cookie === null ? null : cookie.split(";")[0];
   const COOKIE = "POST /v1/web-session sets an HttpOnly, SameSite=Strict session cookie";
@@ -548,7 +550,10 @@ async function main() {
       // The answers the cookie gets are answers like any other: each is held to the schema for
       // the status it comes with.
       const alone = await request("/v1/models", withCookie);
-      judge(ALONE, alone, "/v1/models", "get", { expect: 200 });
+      // A server that requires no key answers the read with or without the cookie, so the
+      // cookie's own authentication shows only when the key is required.
+      if (requiresKey) judge(ALONE, alone, "/v1/models", "get", { expect: 200 });
+      else judge("GET /v1/models with the session cookie answers without a key", alone, "/v1/models", "get", { expect: 200 });
       const revoked = await request("/v1/web-session", { method: "DELETE", ...withCookie, headers: { ...sameOrigin, cookie: cookiePair } });
       judge(REVOKED, revoked, "/v1/web-session", "delete", { expect: 204 });
       const after = await request("/v1/models", withCookie);

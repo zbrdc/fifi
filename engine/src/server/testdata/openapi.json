@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "f8724beb7af77c05daa7781e6f79bbc336dd7897060da92cfc9dd87be4590f12",
+ "x-source-sha256": "2a7d238562f8151b5899c597e1dcdbecc2253fbee6b8cded26aad94506d69824",
  "components": {
   "securitySchemes": {
    "apiKey": {

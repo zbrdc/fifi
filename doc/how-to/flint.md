@@ -95,6 +95,8 @@ The int4 safetensors checkpoint is 22.6 GB.
    target/release/fifisrv --config flint.json
    ```
 
+   The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require this key.
+
 The MLX default context limit is 32,768 tokens. Set `FIFI_FLINT_MLX_CONTEXT_LIMIT` to any capacity in `513..=262144` that unified memory can admit (for example `8192` for a tight memory budget, or `262144` when unified memory admits the model and requested KV capacity). Out-of-range or un-admittable settings refuse startup explicitly.
 Experimental MLX conversation prefix reuse remains opt-in via `"prefix_reuse": true` and `FIFI_FLINT_PREFIX_REUSE=1`. Its incremental `PageChunk` disk persistence (qualified up to 256K on Apple Silicon unified memory) opts in through `FIFI_KV_CACHE=1` or `FIFI_KV_CACHE_DIR` rather than the `kv_cache` configuration key; `FIFI_MLX_CANONICAL_SNAPSHOT=0` rolls back canonical snapshots.
 

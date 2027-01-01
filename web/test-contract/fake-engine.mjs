@@ -3,7 +3,7 @@
 // session, which the engine used for qualification does not offer — without a model or a GPU.
 // A breakRule makes it answer one rule wrongly, so that the script can be seen to fail.
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -72,7 +72,10 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
     let raw = "";
     for await (const part of req) raw += part;
     const token = (req.headers.cookie?.match(/fifi_session=([^;]+)/) ?? [])[1];
-    const authenticated = req.headers.authorization === `Bearer ${key}` || (token !== undefined && sessions.has(token));
+    // A server that requires no key (break rule "keyless") answers the model list without a bearer.
+    const authenticated = req.headers.authorization === `Bearer ${key}`
+      || (token !== undefined && sessions.has(token))
+      || (breakRule === "keyless" && path === "/v1/models");
     const sameOrigin = (mutating) => {
       const site = req.headers["sec-fetch-site"];
       if (site !== undefined && site !== "same-origin" && site !== "none") return false;
@@ -95,7 +98,8 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
       if (!sameOrigin(true)) return json(res, 403, { error: "refused" });
       if (method === "post") {
         if (breakRule === "no-session") return json(res, 404, sample(contract, schemaFor("/v1/web-session", "post", 404)));
-        if (req.headers.authorization !== `Bearer ${key}`) return refused(res);
+        // A server that requires no key (break rule "keyless") gives the page its session without one.
+        if (req.headers.authorization !== `Bearer ${key}` && breakRule !== "keyless") return refused(res);
         const fresh = `tok${Math.random().toString(36).slice(2)}`;
         sessions.add(fresh);
         const flags = breakRule === "session-flags" ? "SameSite=Strict; Path=/" : "HttpOnly; SameSite=Strict; Path=/";

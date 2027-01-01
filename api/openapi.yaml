@@ -11,6 +11,10 @@ info:
     One server process runs the engines listed in its configuration file.
     Each engine holds one model and has its own context limit.
 
+    The root `security` requirement and the `401` responses apply only with
+    `ENGINESRV_REQUIRE_API_KEY` set to `1`, `true` or `on`. A server that
+    requires no key serves these paths without a credential.
+
     Request fields whose names start with `x-` are extensions of this server.
     The chat path ignores request fields that this document does not define.
     The Messages paths ignore them too and log their names.

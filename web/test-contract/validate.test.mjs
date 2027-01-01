@@ -24,6 +24,10 @@ const ALONE = "the session cookie authenticates a request on its own";
 const REVOKED = "DELETE /v1/web-session with the cookie revokes it";
 const AFTER = "the revoked session no longer authenticates";
 const MODEL = "the model of the engine that served the completion is identified";
+// The probes a run makes only against a server that requires a key, and the ones it makes only
+// against a server that requires none.
+const KEYED_ONLY = ["GET /v1/models without a key is refused", "GET /v1/models with a wrong key is refused", ALONE, AFTER];
+const KEYLESS = ["GET /v1/models answers without a key", "GET /v1/models with the session cookie answers without a key", "GET /v1/models with the revoked cookie answers without a key"];
 const ATTRIBUTION = "the process that listens on the base's address and port is the binary named on the command line";
 // Every probe a run against the fixture makes, by name. A run that made fewer, or other, probes
 // is not this run, whatever its counts say.
@@ -115,6 +119,20 @@ test("an engine that follows the contract passes every probe the contract itself
   assert.equal(record.served.model, "fake-model");
   // The record of a stopped run goes through the same redaction as everything else: the path
   // of the record is checked by the run itself, which refuses to write a record holding the key.
+});
+
+test("a server that requires no key answers the model list without one", { timeout: 180_000 }, async () => {
+  const { status, record, result } = await check("keyless");
+  const expected = [...PROBES.filter((name) => !KEYED_ONLY.includes(name)), ...KEYLESS].sort();
+  assert.deepEqual(record.results.map((entry) => entry.probe).sort(), expected);
+  for (const probe of KEYLESS) assert.equal(result(probe)?.ok, true, probe);
+  // The refusals a keyless server does not make are not asked for.
+  for (const probe of KEYED_ONLY) assert.equal(result(probe), undefined, probe);
+  const listener = record.binary.listening_process;
+  const established = listener.pid !== undefined && listener.inspection?.not_inspectable === 0;
+  assert.equal(status, established ? 0 : 1);
+  const others = record.results.filter((entry) => entry.probe !== ATTRIBUTION);
+  assert.deepEqual(others.filter((entry) => entry.ok !== true), []);
 });
 
 test("an engine whose last stream chunk carries text is reported", { timeout: 180_000 }, async () => {

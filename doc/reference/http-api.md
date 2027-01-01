@@ -44,7 +44,7 @@ The full schema contract is in [`api/openapi.yaml`](../../api/openapi.yaml).
 
 No credential is required by default. Set `ENGINESRV_REQUIRE_API_KEY` to `1`, `true` or `on` to require the API key described below. Leave it unset, or set it to `0`, `false` or `off`, to require none. An empty value counts as unset. Any other value stops startup. A non-loopback listen without the requirement on also stops startup. A configuration that names `tenant_keys_env` without the requirement on also stops startup.
 
-Without a key, any process on the machine can run inference on this server. A page on another origin can send such a request from the browser as well. The browser sends a simple `POST` with a `text/plain` body to a raw-body route such as `/v1/chat/completions` without a preflight. The server runs the request. The page cannot read the reply.
+Without a key, any process on the machine can run inference on this server. A page on another origin can send such a request from the browser as well. A simple `POST` with a `text/plain` body to a raw-body route such as `/v1/chat/completions` needs no preflight in the common case. The server runs the request. The page cannot read the reply.
 
 Send the API key as `Authorization: Bearer <key>`.
 - **Primary operator key (`api_key_env`)**: Grants access to all authenticated routes, including `/v1/slo*`, `/v1/engines/{id}/stage`, and `/v1/web-session`. With the requirement on and `ENGINESRV_API_KEY` unset, `fifisrv serve` auto-provisions `~/.config/fifi/loopback-key`. When `ENGINESRV_API_KEY` is unset it first accepts `FIFI_API_KEY`, the variable the getting-started configuration names.

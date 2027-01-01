@@ -95,22 +95,22 @@ pub(crate) fn listen_address_of(text: &str, allow_lan: bool) -> Result<SocketAdd
     Ok(address)
 }
 
-/// The reason a start that requires no API key may not proceed with `config` on `address`. `None`
-/// says it may. A non-loopback address is reachable from the network segment, and named tenants
-/// need their keys, so both always require a credential.
-pub(crate) fn keyless_refusal(config: &Config, address: &SocketAddr) -> Option<String> {
+/// The reasons a start that requires no API key may not proceed with `config` on `address`,
+/// appended to `refusals`. An empty list says it may. A non-loopback address is reachable from
+/// the network segment, and named tenants need their keys, so both always require a credential.
+pub(crate) fn keyless_refusals(config: &Config, address: &SocketAddr, refusals: &mut Vec<String>) {
     if !address.ip().is_loopback() {
-        return Some(format!(
+        refusals.push(format!(
             "listen {address} is not a loopback address; a start that requires no API key must stay on loopback (set {} to 1)",
             super::auth::REQUIRE_API_KEY_ENV
         ));
     }
-    (!config.tenant_keys_env.is_empty()).then(|| {
-        format!(
+    if !config.tenant_keys_env.is_empty() {
+        refusals.push(format!(
             "tenant_keys_env names tenants; a start that requires no API key serves the default tenant only (set {} to 1)",
             super::auth::REQUIRE_API_KEY_ENV
-        )
-    })
+        ));
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -674,18 +674,17 @@ fn key_requirement_errors(
     let auth_required = match super::auth::api_key_required(lookup) {
         Ok(required) => required,
         Err(error) => {
+            // The start stops on this error alone, so the preflight lists nothing else.
             errors.push(error.0);
-            true
+            return true;
         }
     };
     if auth_required {
         key_variable_errors(config, &|name| lookup(name).ok(), errors);
         return true;
     }
-    if let Ok(address) = config.listen_address()
-        && let Some(message) = keyless_refusal(config, &address)
-    {
-        errors.push(message);
+    if let Ok(address) = config.listen_address() {
+        keyless_refusals(config, &address, errors);
     }
     false
 }
@@ -1276,6 +1275,19 @@ mod tests {
         .expect_err("the key variable is unset");
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("ENGINESRV_KEY"), "{errors:?}");
+
+        // A non-loopback listen and named tenants together report both reasons.
+        value["tenant_keys_env"] = serde_json::json!({"alpha": "ALPHA_KEY"});
+        let path = write(dir.path(), &value.to_string());
+        let errors = super::preflight_config_errors(&path, |_| Err(std::env::VarError::NotPresent))
+            .expect_err("both reasons");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("must stay on loopback"), "{errors:?}");
+        assert!(
+            errors[1].contains("tenant_keys_env names tenants"),
+            "{errors:?}"
+        );
+        value["tenant_keys_env"] = serde_json::json!({});
 
         // A loopback listen needs no key at all.
         value["listen"] = serde_json::json!("127.0.0.1:8100");

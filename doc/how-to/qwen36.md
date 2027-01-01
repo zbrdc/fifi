@@ -53,6 +53,8 @@ Prerequisites on macOS:
    target/release/fifisrv --config config/qwen36-mac-studio-36gb.json
    ```
 
+   The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require this key.
+
 3. Wait until `curl http://127.0.0.1:18791/ready` returns `{"status":"ready"}`. Requests use `"model": "fifi-q36"`.
 
 ## On an NVIDIA GPU (RTX 3090 24 GB example)
@@ -104,6 +106,8 @@ Prerequisites on Linux:
    export ENGINESRV_API_KEY=my-secret-key
    target/release/fifisrv --config config/qwen36-cuda-3090-kv8-prefix.json
    ```
+
+   The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require this key.
 
 To verify the GGUF SHA-256 digest at load, set `Q36_VERIFY_GGUF_SHA256=1` or `qwen36.gguf_sha256`. One `fifisrv` process runs at most one in-process Qwen3.6 CUDA engine (use [dynamic single-GPU residency](single-gpu-residency.md) to rotate multiple models).
 

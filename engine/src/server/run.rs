@@ -164,10 +164,7 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     } else {
         &without_purge
     };
-    // The switch is read before the configuration, so a bad value fails before a download or a
-    // device probe.
-    let auth_required = super::auth::api_key_required(&|name| std::env::var(name))?;
-    let Some((config, simplified)) = load_cli_config(args, served)? else {
+    let Some((config, simplified, auth_required)) = load_cli_config(args, served)? else {
         return Ok(());
     };
     // One hardware capability record per engine start, computed here - after the arguments and
@@ -191,8 +188,10 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
         )?
     } else {
         let address = config.listen_address()?;
-        if let Some(message) = super::config::keyless_refusal(&config, &address) {
-            return Err(StartupError(message));
+        let mut refusals = Vec::new();
+        super::config::keyless_refusals(&config, &address, &mut refusals);
+        if !refusals.is_empty() {
+            return Err(StartupError(refusals.join("; ")));
         }
         eprintln!(
             "api key: not required (set {}=1 to require one)",
@@ -248,13 +247,21 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     outcome(served, failures)
 }
 
-fn load_cli_config(args: &[String], served: bool) -> Result<Option<(Config, bool)>, StartupError> {
+fn load_cli_config(
+    args: &[String],
+    served: bool,
+) -> Result<Option<(Config, bool, bool)>, StartupError> {
     // The simplified startup is a front end to the same path: it builds
     // a normal in-memory `Config` and everything downstream (key check,
     // listen validation, engine start, serving) is the `--config` path.
     let simplified = !args.iter().any(|arg| arg == "--config")
         && (served || args.first().map(String::as_str) == Some("--model"));
-    let config = if simplified {
+    // The API key requirement, read once. The arguments are settled first, so `--help`,
+    // `--print-config` and a usage error answer without it: asking what a flag means must not
+    // depend on an unrelated environment value. A start reads it before its configuration is
+    // built, so a bad value fails before a download or a device probe.
+    let read_auth_required = || super::auth::api_key_required(&|name| std::env::var(name));
+    let (config, auth_required) = if simplified {
         // `serve --help` (and `--model <path> --help`) prints the serve flags and stops, before
         // any resolution: asking what a flag means must never start a download.
         if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -262,16 +269,22 @@ fn load_cli_config(args: &[String], served: bool) -> Result<Option<(Config, bool
             return Ok(None);
         }
         let parsed = crate::server::model_serve::parse_args(args)?;
-        let config = crate::server::model_serve::build_config(&parsed)?;
         if parsed.print_config {
+            let config = crate::server::model_serve::build_config(&parsed)?;
             println!("{}", crate::server::model_serve::config_json(&config));
             return Ok(None);
         }
-        config
+        let auth_required = read_auth_required()?;
+        (
+            crate::server::model_serve::build_config(&parsed)?,
+            auth_required,
+        )
     } else {
-        Config::from_file(&config_path(args)?)?
+        let config = Config::from_file(&config_path(args)?)?;
+        let auth_required = read_auth_required()?;
+        (config, auth_required)
     };
-    Ok(Some((config, simplified)))
+    Ok(Some((config, simplified, auth_required)))
 }
 
 type StartedEngines = (

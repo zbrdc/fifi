@@ -24,6 +24,12 @@ fn tokenizer_dir() -> PathBuf {
 }
 
 fn config_text(listen: &str, family: &str) -> String {
+    config_text_with_model_dir(listen, family, &model_dir())
+}
+
+/// The configuration text with `model` as the engine's model directory. The preflight checks
+/// that the directory exists, so a test that runs `--check-config` names a directory it made.
+fn config_text_with_model_dir(listen: &str, family: &str, model: &Path) -> String {
     // The `fake` member belongs to the fake family alone; any other family carries neither
     // `fake` nor `context_limit`.
     let fake = if family == "fake" {
@@ -41,7 +47,7 @@ fn config_text(listen: &str, family: &str) -> String {
             }}]
         }}"#,
         tokenizer_dir().display(),
-        model = model_dir().display()
+        model = model.display()
     )
 }
 
@@ -396,8 +402,14 @@ fn a_start_that_requires_no_key_accepts_loopback_addresses() {
         "GET /v1/models HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
     );
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-    // The preflight accepts ::1 without binding it.
-    let path = write_config(dir.path(), &config_text("[::1]:0", "fake"));
+    // The preflight accepts ::1 without binding it. It also checks that the model directory
+    // exists, so this configuration names a directory of the test's own temp dir.
+    let model = dir.path().join("model");
+    std::fs::create_dir_all(&model).expect("model directory");
+    let path = write_config(
+        dir.path(),
+        &config_text_with_model_dir("[::1]:0", "fake", &model),
+    );
     let (code, stderr) = fail_with(
         &["--check-config", path.to_str().expect("utf-8")],
         None,
@@ -442,6 +454,30 @@ fn a_key_requirement_value_that_is_not_utf8_stops_startup() {
             "{args:?}: {stderr}"
         );
     }
+}
+
+#[test]
+fn the_serve_flags_and_a_usage_error_do_not_read_the_key_requirement() {
+    // Asking what a flag means, and making a usage error, answer without reading the switch.
+    let help = command_with_requirement(&["serve", "--help"], None, Some("maybe"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run fifisrv");
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    assert!(stdout.contains("--model"), "{stdout}");
+    let usage = command_with_requirement(&["serve", "--no-such-flag"], None, Some("maybe"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run fifisrv");
+    let stderr = String::from_utf8_lossy(&usage.stderr);
+    assert_eq!(usage.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--no-such-flag"), "{stderr}");
+    assert!(!stderr.contains(REQUIRE_VARIABLE), "{stderr}");
 }
 
 #[test]
