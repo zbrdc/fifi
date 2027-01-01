@@ -238,7 +238,7 @@ mod tests {
     fn cold_expert_pool_workers_stays_within_bounds() {
         let available = std::thread::available_parallelism().map_or(1, |n| n.get());
         let workers = cold_expert_pool_workers();
-        assert!(workers >= 1 && workers <= MAX_WORKERS);
+        assert!((1..=MAX_WORKERS).contains(&workers));
         assert!(workers <= available);
     }
 
