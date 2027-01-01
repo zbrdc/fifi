@@ -81,7 +81,7 @@ unsafe extern "C" {
     ) -> c_int;
     #[expect(
         dead_code,
-        reason = "staged donor ABI; the kernel and launch wrapper land in S3b"
+        reason = "staged donor ABI; the two-zone kernels and launch wrapper land in S3c and S3e"
     )]
     #[link_name = "inference_cuda_qsa_donor_launch"]
     fn qsa_donor_raw(
@@ -95,7 +95,7 @@ unsafe extern "C" {
 /// staged: no entry calls `qsa_donor_raw` until the two-zone kernel lands.
 #[expect(
     dead_code,
-    reason = "staged donor ABI; the kernel and launch wrapper land in S3b"
+    reason = "staged donor ABI; the two-zone kernels and launch wrapper land in S3c and S3e"
 )]
 #[repr(C)]
 struct QsaDonorArgsRaw {
