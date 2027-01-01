@@ -16303,7 +16303,8 @@ mod tests {
             256,
             true,
         )
-        .unwrap_err();
+        .err()
+        .expect("RecurrentKind::None with delta_slots=1 is refused");
         assert!(
             matches!(
                 none_with_slots,
@@ -16324,7 +16325,8 @@ mod tests {
             256,
             true,
         )
-        .unwrap_err();
+        .err()
+        .expect("DeltaNet with delta_slots=0 is refused");
         assert!(
             matches!(
                 kind_without_slots,
