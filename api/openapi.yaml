@@ -421,7 +421,8 @@ components:
         the contract defaults. Applied whenever a chat request omits a field.
         repetition_penalty is the neutral 1.0 unless the server started with
         FIFI_SAMPLING_FILE_EXTENSIONS=1 and the file set it. repetition_penalty
-        and sampling_file_extensions are absent on builds before they were added.
+        and sampling_file_extensions are absent on builds before they were
+        added.
       required: [temperature, top_p, top_k]
       properties:
         temperature:
@@ -442,14 +443,15 @@ components:
         sampling_file_extensions:
           type: boolean
           description: >-
-            Whether the generation_config.json extensions policy read this engine's
-            file. With it on, do_sample false made temperature 0 (greedy) the
-            default and the file's repetition_penalty is the default of a request
-            that omits it; with it off the file is a source of temperature, top_p
-            and top_k only.
+            Whether the generation_config.json extensions policy read this
+            engine's file. With it on, do_sample false made temperature 0
+            (greedy) the default and the file's repetition_penalty is the
+            default of a request that omits it; with it off the file is a source
+            of temperature, top_p and top_k only.
     ThinkingCapability:
       type: object
-      description: Authoritative per-engine thinking and reasoning-effort capability.
+      description: Authoritative per-engine thinking and reasoning-effort
+        capability.
       required: [supported, toggleable, default, efforts]
       properties:
         supported:
@@ -489,8 +491,9 @@ components:
         decision:
           type: boolean
           description: >-
-            True only when the loaded executor implements `ExecutorOps::decision`.
-            The `POST /v1/decision` route refuses an engine that advertises false.
+            True only when the loaded executor implements
+            `ExecutorOps::decision`. The `POST /v1/decision` route refuses an
+            engine that advertises false.
         context_limit_override:
           type: boolean
         kv_dtypes:
@@ -2253,7 +2256,8 @@ components:
           minimum: 0
           maximum: 100
           default: 5
-          description: The number of entries in each top_logprobs report; zero reports none.
+          description: The number of entries in each top_logprobs report; zero
+            reports none.
         include_prompt_logprobs:
           type: boolean
           default: false
@@ -2294,7 +2298,8 @@ components:
             $ref: "#/components/schemas/ScoreToken"
         nll:
           type: [number, "null"]
-          description: Negative log-likelihood of the continuation; null when it is empty.
+          description: Negative log-likelihood of the continuation; null when it
+            is empty.
         mean_logprob:
           type: [number, "null"]
         perplexity:
@@ -2305,19 +2310,19 @@ components:
         bits:
           type: [number, "null"]
           description: >-
-            Negative log-likelihood of the continuation in bits (nll / ln 2); null when the
-            continuation is empty.
+            Negative log-likelihood of the continuation in bits (nll / ln 2);
+            null when the continuation is empty.
         continuation_bytes:
           type: integer
           description: >-
-            UTF-8 bytes emitted by the continuation tokens when decoded in sequence. This is
-            the tokenizer-independent byte denominator of bpb.
+            UTF-8 bytes emitted by the continuation tokens when decoded in
+            sequence. This is the tokenizer-independent byte denominator of bpb.
         bpb:
           type: [number, "null"]
           description: >-
-            bits / continuation_bytes; null when the continuation is empty or emits no bytes.
-            Identical document text has the same byte count under every tokenizer, so bpb is
-            comparable across tokenizers.
+            bits / continuation_bytes; null when the continuation is empty or
+            emits no bytes. Identical document text has the same byte count
+            under every tokenizer, so bpb is comparable across tokenizers.
         usage:
           type: object
           required: [prompt_tokens, scored_tokens, total_tokens]
@@ -2348,7 +2353,8 @@ components:
           type: integer
         logprob:
           type: number
-          description: log p(token) in nats, normalised over the full vocabulary.
+          description: log p(token) in nats, normalised over the full
+            vocabulary.
         argmax:
           type: integer
         runner_up:
@@ -2362,9 +2368,9 @@ components:
         bytes:
           type: integer
           description: >-
-            UTF-8 bytes this token emits when decoded in sequence. Zero for a token that
-            emits nothing; a token that completes a multi-byte character carries the whole
-            character.
+            UTF-8 bytes this token emits when decoded in sequence. Zero for a
+            token that emits nothing; a token that completes a multi-byte
+            character carries the whole character.
         top_logprobs:
           type: array
           items:
@@ -2417,7 +2423,10 @@ components:
             a long text with many unknown words is faster with false.
     SpellCheckResponse:
       type: object
-      required: [dictionary, dictionary_sha256, word_lists, count, truncated, truncation, issues]
+      required: [
+        dictionary, dictionary_sha256, word_lists, count, truncated,
+        truncation, issues
+      ]
       properties:
         dictionary:
           type: string
@@ -2479,7 +2488,8 @@ components:
                   with messages; null with text.
               start:
                 type: integer
-                description: The byte offset of the word's first byte in the text or message content.
+                description: The byte offset of the word's first byte in the
+                  text or message content.
               end:
                 type: integer
                 description: The byte offset just past the word.
@@ -3060,10 +3070,12 @@ components:
           description: The worker instance that produced this snapshot.
         reservation_id:
           type: [string, "null"]
-          description: The parent reservation this allocation belongs to, when bound.
+          description: The parent reservation this allocation belongs to, when
+            bound.
         commitment_version:
           type: integer
-          description: The parent commitment version the report was produced against.
+          description: The parent commitment version the report was produced
+            against.
         allocation_generation:
           type: integer
           description: The physical backing generation this snapshot describes.
@@ -3092,7 +3104,8 @@ components:
           description: The resource category this row describes.
         finalized_requirement_bytes:
           type: [integer, "null"]
-          description: Resolved requirement for the admitted configuration, when stated.
+          description: Resolved requirement for the admitted configuration, when
+            stated.
         backed_bytes:
           type: integer
           description: Physical memory currently committed to the resource.
@@ -3101,10 +3114,12 @@ components:
           description: Physical backing containing materialized, valid state.
         live_bytes:
           type: [integer, "null"]
-          description: Occupied backing protected by active use; null when untracked.
+          description: Occupied backing protected by active use; null when
+            untracked.
         retained_bytes:
           type: [integer, "null"]
-          description: Occupied backing under a preservation obligation; overlaps live_bytes.
+          description: Occupied backing under a preservation obligation;
+            overlaps live_bytes.
         sidecar_bytes:
           type: [integer, "null"]
           description: Separately attributable metadata and auxiliary backing.
@@ -3214,7 +3229,10 @@ components:
           type: boolean
     EngineCassetteList:
       type: object
-      required: [engine, model, active_id, dirty, generation, snapshot_bytes, cassettes]
+      required: [
+        engine, model, active_id, dirty, generation, snapshot_bytes,
+        cassettes
+      ]
       additionalProperties: false
       description: Cassette registry state for one in-process engine.
       properties:
@@ -3342,13 +3360,15 @@ paths:
   /v1/web-session:
     post:
       operationId: createWebSession
-      summary: Exchange a bearer API key for a loopback HttpOnly web session cookie (server extension)
+      summary: Exchange a bearer API key for a loopback HttpOnly web session
+        cookie (server extension)
       description: >-
         Active only when `web_dir` is served on a loopback socket. Validates
         loopback peer, same-origin `Origin` and `Sec-Fetch-Site`, and the
-        `Authorization: Bearer` key, then sets an in-memory `HttpOnly; SameSite=Strict`
-        session cookie (`fifi_session`) with bounded idle (2h) and absolute (8h)
-        lifetimes. Revoked on `DELETE /v1/web-session` or server restart.
+        `Authorization: Bearer` key, then sets an in-memory `HttpOnly;
+        SameSite=Strict` session cookie (`fifi_session`) with bounded idle (2h)
+        and absolute (8h) lifetimes. Revoked on `DELETE /v1/web-session` or
+        server restart.
       responses:
         "204":
           description: Session cookie set.
@@ -4296,13 +4316,15 @@ paths:
   /v1/slo:
     get:
       operationId: listEngineSlo
-      summary: Inspect runtime SLO configuration and status for all engines (server extension)
+      summary: Inspect runtime SLO configuration and status for all engines
+        (server extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Returns the active SLO configuration, any staged pending configuration, and
-        point-in-time scheduler SLO telemetry for every in-process engine. When
-        `FIFI_NVML_TELEMETRY=1` is enabled at startup, includes an optional
-        `gpu_telemetry` object with per-GPU NVML readings and serving efficiency.
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Returns the active SLO configuration, any staged pending
+        configuration, and point-in-time scheduler SLO telemetry for every
+        in-process engine. When `FIFI_NVML_TELEMETRY=1` is enabled at startup,
+        includes an optional `gpu_telemetry` object with per-GPU NVML readings
+        and serving efficiency.
       responses:
         "200":
           description: Current SLO configuration and telemetry for every engine.
@@ -4319,9 +4341,9 @@ paths:
                   gpu_telemetry:
                     type: object
                     description: >-
-                      Present only when `FIFI_NVML_TELEMETRY=1` is enabled at startup.
-                      Contains availability status, per-GPU NVML snapshots, and serving
-                      energy-efficiency metrics.
+                      Present only when `FIFI_NVML_TELEMETRY=1` is enabled at
+                      startup. Contains availability status, per-GPU NVML
+                      snapshots, and serving energy-efficiency metrics.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -4329,11 +4351,13 @@ paths:
   /v1/engines/{id}/slo:
     get:
       operationId: getEngineSlo
-      summary: Inspect runtime SLO configuration and status for one engine (server extension)
+      summary: Inspect runtime SLO configuration and status for one engine
+        (server extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Returns the engine's active SLO configuration, staged pending configuration
-        when a live update awaits worker reconciliation, and live SLO telemetry.
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Returns the engine's active SLO configuration, staged pending
+        configuration when a live update awaits worker reconciliation, and live
+        SLO telemetry.
       parameters:
         - name: id
           in: path
@@ -4357,12 +4381,14 @@ paths:
           $ref: "#/components/responses/NotFound"
     put:
       operationId: replaceEngineSlo
-      summary: Replace runtime SLO configuration for one engine (server extension)
+      summary: Replace runtime SLO configuration for one engine (server
+        extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Validates and replaces the engine's SLO configuration atomically. Applies
-        immediately when the engine is idle; when jobs are active or queued, stages
-        the update for generation-safe live reconciliation on the worker's next tick.
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Validates and replaces the engine's SLO configuration atomically.
+        Applies immediately when the engine is idle; when jobs are active or
+        queued, stages the update for generation-safe live reconciliation on the
+        worker's next tick.
       parameters:
         - name: id
           in: path
@@ -4407,12 +4433,14 @@ paths:
           $ref: "#/components/responses/NotFound"
     patch:
       operationId: patchEngineSlo
-      summary: Partially update runtime SLO configuration for one engine (server extension)
+      summary: Partially update runtime SLO configuration for one engine (server
+        extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Atomically merges specified fields onto the engine's current effective SLO
-        configuration (pending_config if staged, else active config), validates the
-        result, and applies immediately when idle or stages for worker reconciliation.
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Atomically merges specified fields onto the engine's current
+        effective SLO configuration (pending_config if staged, else active
+        config), validates the result, and applies immediately when idle or
+        stages for worker reconciliation.
       parameters:
         - name: id
           in: path
@@ -4458,16 +4486,17 @@ paths:
   /v1/engines/{id}/stage:
     post:
       operationId: stageEngine
-      summary: Start advisory predictive page-cache staging for a dormant managed engine (server extension)
+      summary: Start advisory predictive page-cache staging for a dormant
+        managed engine (server extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Queues an advisory in-process OS page-cache warming job (or immediate skip
-        receipt when already warm or over headroom) for a dormant managed engine
-        ahead of an expected model switch when dynamic residency and predictive
-        staging are enabled. Returns `started: true` when a job or skip receipt
-        is queued for adoption by the next switch, and `started: false` when
-        predictive staging is disabled, a switch is in flight, or the target is
-        already active.
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Queues an advisory in-process OS page-cache warming job (or
+        immediate skip receipt when already warm or over headroom) for a dormant
+        managed engine ahead of an expected model switch when dynamic residency
+        and predictive staging are enabled. Returns `started: true` when a job
+        or skip receipt is queued for adoption by the next switch, and `started:
+        false` when predictive staging is disabled, a switch is in flight, or
+        the target is already active.
       parameters:
         - name: id
           in: path
@@ -4476,7 +4505,8 @@ paths:
             type: string
       responses:
         "200":
-          description: Staging request outcome and predictive-staging policy state.
+          description: Staging request outcome and predictive-staging policy
+            state.
           content:
             application/json:
               schema:
@@ -4506,11 +4536,13 @@ paths:
   /v1/engines/{id}/moe-heat:
     get:
       operationId: getEngineMoeHeat
-      summary: Read cumulative per-(layer, expert) MoE routing-heat counts for one engine (server extension)
+      summary: Read cumulative per-(layer, expert) MoE routing-heat counts for
+        one engine (server extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Mounted outside `proxy_to_worker` and decoupled from `FIFI_CASSETTES`.
-        Returns 503 when routing-heat telemetry is inactive on the engine.
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Mounted outside `proxy_to_worker` and decoupled from
+        `FIFI_CASSETTES`. Returns 503 when routing-heat telemetry is inactive on
+        the engine.
       parameters:
         - name: id
           in: path
@@ -4519,7 +4551,8 @@ paths:
             type: string
       responses:
         "200":
-          description: Cumulative per-(layer, expert) decode and prefill routing counts.
+          description: Cumulative per-(layer, expert) decode and prefill routing
+            counts.
           content:
             application/json:
               schema:
@@ -4570,17 +4603,21 @@ paths:
         "500":
           description: Engine failed natively before reading routing heat.
         "503":
-          description: Routing-heat telemetry is inactive, engine failed to load or stopped, or queue is overloaded.
+          description: Routing-heat telemetry is inactive, engine failed to load
+            or stopped, or queue is overloaded.
   /v1/cassettes:
     get:
       operationId: listAllCassettes
-      summary: List MoE cassette state across all in-process engines (server extension)
+      summary: List MoE cassette state across all in-process engines (server
+        extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Default-off behind `FIFI_CASSETTES=1`; when disabled, returns `enabled: false`.
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Default-off behind `FIFI_CASSETTES=1`; when disabled, returns
+        `enabled: false`.
       responses:
         "200":
-          description: Cassette enablement flag and per-engine cassette summaries.
+          description: Cassette enablement flag and per-engine cassette
+            summaries.
           content:
             application/json:
               schema:
@@ -4603,8 +4640,9 @@ paths:
       operationId: listEngineCassettes
       summary: List loaded MoE cassettes for one engine (server extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Default-off behind `FIFI_CASSETTES=1`; when disabled, returns `enabled: false`.
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Default-off behind `FIFI_CASSETTES=1`; when disabled, returns
+        `enabled: false`.
       parameters:
         - name: id
           in: path
@@ -4613,12 +4651,16 @@ paths:
             type: string
       responses:
         "200":
-          description: Cassette enablement flag, active generation, and loaded bundles.
+          description: Cassette enablement flag, active generation, and loaded
+            bundles.
           content:
             application/json:
               schema:
                 type: object
-                required: [enabled, engine, model, active_id, dirty, generation, snapshot_bytes, cassettes]
+                required: [
+                  enabled, engine, model, active_id, dirty, generation,
+                  snapshot_bytes, cassettes
+                ]
                 additionalProperties: false
                 properties:
                   enabled:
@@ -4649,11 +4691,13 @@ paths:
           $ref: "#/components/responses/NotFound"
     post:
       operationId: loadEngineCassette
-      summary: Validate and register a MoE cassette bundle from disk (server extension)
+      summary: Validate and register a MoE cassette bundle from disk (server
+        extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Requires `FIFI_CASSETTES=1`; returns 503 when disabled. Request body is capped
-        at 8 KiB. Host filesystem paths are not echoed in responses.
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Requires `FIFI_CASSETTES=1`; returns 503 when disabled. Request
+        body is capped at 8 KiB. Host filesystem paths are not echoed in
+        responses.
       parameters:
         - name: id
           in: path
@@ -4703,11 +4747,13 @@ paths:
   /v1/engines/{id}/cassettes/select:
     post:
       operationId: selectEngineCassette
-      summary: Switch the active MoE cassette at a step boundary (server extension)
+      summary: Switch the active MoE cassette at a step boundary (server
+        extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Requires `FIFI_CASSETTES=1`; returns 503 when disabled. Pass `id: null` (or omit
-        `id`) to revert to base weights. Request body is capped at 8 KiB.
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Requires `FIFI_CASSETTES=1`; returns 503 when disabled. Pass `id:
+        null` (or omit `id`) to revert to base weights. Request body is capped
+        at 8 KiB.
       parameters:
         - name: id
           in: path
@@ -4753,15 +4799,16 @@ paths:
         "409":
           description: Requested cassette state conflicts with active cassette.
         "503":
-          description: Cassettes are disabled, engine stopped, or queue overloaded.
+          description: Cassettes are disabled, engine stopped, or queue
+            overloaded.
   /v1/engines/{id}/cassettes/{cassette_id}:
     delete:
       operationId: removeEngineCassette
       summary: Unload an inactive MoE cassette from an engine (server extension)
       description: >-
-        Operator-only extension (primary API key required; tenant keys receive 403).
-        Requires `FIFI_CASSETTES=1`; returns 503 when disabled. Refuses to unload the
-        active cassette (409).
+        Operator-only extension (primary API key required; tenant keys receive
+        403). Requires `FIFI_CASSETTES=1`; returns 503 when disabled. Refuses to
+        unload the active cassette (409).
       parameters:
         - name: id
           in: path
@@ -4895,7 +4942,8 @@ paths:
                   free_bytes:
                     type: integer
                     nullable: true
-                    description: Free bytes available on the cache volume, or null when unavailable.
+                    description: Free bytes available on the cache volume, or
+                      null when unavailable.
                   models:
                     type: array
                     items:
@@ -4958,11 +5006,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
     delete:
       operationId: removeHubCache
-      summary: Remove a cached repository from the local hub cache (server extension)
+      summary: Remove a cached repository from the local hub cache (server
+        extension)
       description: >-
         Server extension. Deletes one models--<org>--<repo> directory from the
-        local hub cache after verifying that no active download or running engine
-        uses it.
+        local hub cache after verifying that no active download or running
+        engine uses it.
       parameters:
         - name: repo
           in: query
@@ -5084,9 +5133,9 @@ paths:
                   type: array
                   minItems: 1
                   description: >-
-                    Optional relative file paths (for example one GGUF quant's shards) to fetch
-                    alongside the revision's non-weight config and tokenizer files. Omit to
-                    download the full revision.
+                    Optional relative file paths (for example one GGUF quant's
+                    shards) to fetch alongside the revision's non-weight config
+                    and tokenizer files. Omit to download the full revision.
                   items:
                     type: string
       responses:
