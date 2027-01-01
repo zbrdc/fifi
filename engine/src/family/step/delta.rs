@@ -518,7 +518,7 @@ pub(crate) fn mix_with_form<D: Device>(
     let (hidden, read_floats) = (D::weight_rows(layer.out), vh * vd);
     let read_f32 = f32_rows(io, rows.read.f32, "what it reads")?;
     if let Rule::Householder(hh) = layer.rule {
-        return mix_householder(io, layer, hh, rows, read_f32, state, n);
+        return mix_householder(io, layer, hh, rows, read_f32, state, n, None);
     }
     // The row the convolution reads: `ld` floats apart, the projections at their columns.
     let (ld, parts) = match layer.rule {
@@ -871,6 +871,13 @@ fn mix_multi_state_channels<D: Device>(
 /// Batches all Householder DeltaProduct input/output projections across `n` chunk rows, then
 /// steps `BlockOp::gdp_step` on-device per token with zero host round-trips or mid-layer syncs.
 #[cfg_attr(not(feature = "native-cuda"), allow(unused_variables))]
+/// Per-row recurrent checkpoints for a multi-row Householder walk: the walk's
+/// [`super::state::RunningCheckpoints`] and its layer slot under `native-cuda`, nothing elsewhere.
+#[cfg(feature = "native-cuda")]
+type RowCheckpoints<'a> = (&'a super::state::RunningCheckpoints, usize);
+#[cfg(not(feature = "native-cuda"))]
+type RowCheckpoints<'a> = ();
+
 fn mix_householder<D: Device>(
     io: &StepIo<'_, D>,
     layer: &Delta<'_, D>,
@@ -879,9 +886,11 @@ fn mix_householder<D: Device>(
     read_f32: &D::Buffer,
     state: DeltaState<'_, D>,
     n: usize,
+    checkpoints: Option<RowCheckpoints<'_>>,
 ) -> Result<(), EngError> {
     #[cfg(not(feature = "native-cuda"))]
     {
+        let _ = checkpoints;
         Err(EngError::BadRequest(format!(
             "{}: the Householder DeltaProduct mixer requires native-cuda",
             io.family
@@ -1004,6 +1013,22 @@ fn mix_householder<D: Device>(
                 (taps, a_w, dt_bias, norm_w),
                 (ring, record, out_row, mixed_row),
             )?;
+            // The row stepped `ring` and `record` in place, so both buffers are the exact state
+            // after row `r`. A partial acceptance restores row `k - 1`; a full one keeps the live state.
+            if r + 1 < n
+                && let Some((checkpoints, slot)) = checkpoints
+            {
+                let (ckpt_ring, ckpt_record) = checkpoints.ranges_for(
+                    r,
+                    slot,
+                    layer.ring_floats() * F32,
+                    layer.record_floats() * F32,
+                )?;
+                io.ctx
+                    .copy_device_pinned(io.stream, state.ring, ckpt_ring)?;
+                io.ctx
+                    .copy_device_pinned(io.stream, state.record, ckpt_record)?;
+            }
         }
         let read = floats::<D>(read_f32, n * inner)?;
         if io.reads_q8(layer.out, rows.read, n) {
@@ -1068,8 +1093,34 @@ pub(crate) fn mix_checkpointed_with_form(
     p0: usize,
     form: GdnHeadsForm,
 ) -> Result<(), EngError> {
-    if n <= 1 || !matches!(layer.rule, Rule::Heads { .. }) {
+    if n <= 1 {
         return mix_with_form(io, layer, rows, state, n, p0, form);
+    }
+    match layer.rule {
+        Rule::Heads { .. } => {}
+        Rule::Householder(hh) => {
+            let read_f32 = f32_rows(io, rows.read.f32, "what it reads")?;
+            return mix_householder(
+                io,
+                layer,
+                hh,
+                rows,
+                read_f32,
+                state,
+                n,
+                checkpoints.map(|checkpoints| (checkpoints, slot)),
+            );
+        }
+        // The channel-decay rule steps all `n` rows in one call and has no per-row writer. Allocated
+        // checkpoints would stay zeroed while `handles_window_rollback()` reports true, and a partial
+        // acceptance would restore zeros: refuse rather than corrupt.
+        Rule::Channels(_) if checkpoints.is_some() => {
+            return Err(EngError::BadRequest(format!(
+                "{}: per-row recurrent checkpoints are allocated, but the channel-decay rule has no checkpoint writer",
+                io.family
+            )));
+        }
+        Rule::Channels(_) => return mix_with_form(io, layer, rows, state, n, p0, form),
     }
     let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
     let (hidden, read_floats) = (

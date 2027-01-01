@@ -851,9 +851,12 @@ fn nemochonk_serial_disk_tier_restarts_with_parity_and_isolates_tenants() {
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod cuda_compact_decode_tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use super::{
@@ -1215,5 +1218,214 @@ mod cuda_compact_decode_tests {
         let got_score = got_row.into_token_score(0, 5, 5).expect("score");
         let want_score = score_row(0, &ref_logits, 32, 5, 5).expect("want score");
         assert_token_scores_close(&[got_score], &[want_score]);
+    }
+
+    /// The fixture's GDP block alone on a plain site, verify graphs ready. The production recipe
+    /// sets DSA, static-hyper and the ungated store. `enable_verify_spec` refuses all three
+    /// (#751). The block keeps the recipe's `RuleNames::Householder` tensors, its FFN and the
+    /// `DeltaProduct` kind. It drops the rest. `limit` is the rows the step takes.
+    fn open_householder_step(
+        ctx: &Rc<CudaContext>,
+        gguf: &Arc<GgufWeights>,
+        g: &Geometry,
+        limit: usize,
+        drafts: usize,
+    ) -> LoopStep<'static> {
+        use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
+        use crate::family::nemochonk::{
+            FAMILY,
+            recipe::{MAX_PIECE, build_layers_and_names},
+            weights::CONV_KERNEL,
+        };
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::{
+            attend, delta,
+            dormant_exec::StepPlanSpec,
+            layout::RecurrentKind,
+            loop_shape::LoopShape,
+            loop_step::step::{LoopStep, Routing, StepExtensions, StepSpec},
+            recipe::{Layer, Mixer, Site},
+        };
+        use crate::kernels::cuda::CudaContext;
+
+        let mut layers: Vec<Layer> = build_layers_and_names(g)
+            .layers
+            .into_iter()
+            .filter(|layer| matches!(layer.mixer, Mixer::Delta { .. }))
+            .collect();
+        let [layer] = layers.as_mut_slice() else {
+            panic!("the fixture has one GDP block")
+        };
+        let Mixer::Delta { names: rule, .. } = &layer.mixer else {
+            unreachable!("filtered to Delta")
+        };
+        let stem = rule.out.trim_end_matches(".attn_output.weight");
+        let norms = [
+            Some(format!("{stem}.attn_norm.weight")),
+            Some(format!("{stem}.ffn_norm.weight")),
+        ];
+        layer.site = Site::Plain;
+        layer.norms = norms;
+        let mut names = vec!["output_norm.weight".to_owned()];
+        names.extend(layers.iter().flat_map(Layer::tensors));
+        let mut dense = vec!["output.weight".to_owned()];
+        dense.extend(layers.iter().flat_map(Layer::dense_tensors));
+        let (ring, record) = (g.conv_dim() * (CONV_KERNEL - 1), g.inner() * g.qk_head_dim);
+        let plan_spec = StepPlanSpec::from_parts(
+            FAMILY,
+            [1, ring, record, 0],
+            [g.heads, g.kv_heads, g.head_dim],
+            false,
+            (0, [0; 4], 10_000.0, 1.0, g.context),
+        )
+        .with_kv_pair(KvPlanePair::uniform(KvFormat::F32, KvTransformMeta::NONE))
+        .with_recurrent_kind(RecurrentKind::DeltaProduct)
+        .with_layers_of(&layers)
+        .expect("layers plan");
+        #[rustfmt::skip]
+        let spec = StepSpec {
+            family: FAMILY, routing: Routing::PLAIN, layers, experts: None, gated_shared: false,
+            dense_ff: g.dense_ff, shared_ff: g.expert_ff, has_gate: false, inv_freq: vec![1.0],
+            softcap: None, embed_norm_eps: None, mamba_dims: None, ungated_moe_rule: None,
+            shape: LoopShape {
+                hidden: g.dim, feed_forward: g.expert_ff, heads_q: g.heads, heads_kv: g.kv_heads,
+                head_dim: g.head_dim, delta_key_heads: g.qk_heads, delta_key_dim: g.qk_head_dim,
+                delta_value_heads: g.v_heads, delta_value_dim: g.v_head_dim,
+                conv_kernel: CONV_KERNEL, vocab: g.vocab, context: g.context, eps: g.eps,
+            },
+            delta_dims: delta::Dims {
+                key_heads: g.qk_heads, key_dim: g.qk_head_dim, value_heads: g.v_heads,
+                value_dim: g.v_head_dim, conv_kernel: CONV_KERNEL, conv_dim: g.conv_dim(),
+            },
+            attn_dims: attend::Dims {
+                heads: g.heads, kv_heads: g.kv_heads, head_dim: g.head_dim,
+                scale: 1.0 / (g.head_dim as f32).sqrt(), eps: g.eps, rot_dims: 0,
+                freq_base: 10_000.0, row_splits: 1,
+            },
+            attn_slot_dims: Vec::new(), attn_slot_window: Vec::new(),
+            extensions: StepExtensions::default(), plan_spec,
+        };
+        let loaded = BorrowedLoader::load_native_dense(ctx, gguf, &names, &dense, &[])
+            .expect("load the block");
+        let mut none_store = None;
+        #[rustfmt::skip]
+        let mut step = LoopStep::open_spec_with(
+            ctx.clone(), Rc::new(loaded), spec, limit, false, None, &mut none_store, false,
+            g.context, MAX_PIECE, None, (0, 0),
+        )
+        .expect("open the Householder LoopStep");
+        step.enable_verify_spec(drafts).expect("verify spec");
+        step
+    }
+
+    /// The subject is a verify window that drops its last row on the Householder (GDP) step
+    /// (#751). It must leave the step where sequential one-row decodes of the accepted rows leave
+    /// it. Three windows chain as a speculative session runs them. The first and the last drop a
+    /// row. A later window replays the graph an earlier one captured, so the rollback also runs
+    /// through the graph path. The test compares every row bit for bit with the steps' row.
+    #[test]
+    #[ignore = "requires a CUDA device; run with --ignored --test-threads=1"]
+    fn nemochonk_householder_partial_verify_rollback_matches_sequential_decodes() {
+        use crate::family::speculate::driver::WindowModel;
+        use crate::family::speculate::taps::{
+            FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, GgufEmbedding, TargetTapSpec,
+        };
+        use crate::family::speculate::window::Commit;
+        use crate::family::step::loop_step::step::LoopStep;
+        use crate::family::step::spec_host::{StepModelHost, take_verify_graph_counts};
+        use crate::family::step::tapped_spec::TappedSpecBackend;
+        use crate::family::step::verify::{StepVerifyBackend, StepWindowModel};
+        use crate::family::step::window_parity;
+        use crate::kernels::cuda::CudaContext;
+
+        if !crate::kernels::cuda::device_present(
+            "nemochonk_householder_partial_verify_rollback_matches_sequential_decodes",
+        ) {
+            return;
+        }
+        // The fixture's context: three windows of three rows, then the row after the last rollback.
+        const LIMIT: usize = 8;
+        const DRAFTS: usize = 2;
+        const IDS: [u32; 8] = [1, 2, 3, 5, 7, 11, 13, 17];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-nemochonk-householder-window.gguf");
+        write_model_with_metadata(&path, &cuda_metadata(), &cuda_tensors());
+        let gguf = Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).expect("open gguf"));
+        let g = Weights::open(Arc::clone(&gguf))
+            .expect("weights")
+            .geometry()
+            .clone();
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let model = |step: LoopStep<'static>| {
+            let taps = FeatureTapBuffer::new(
+                TargetTapSpec::new(vec![FINAL_NORM_TAP_SENTINEL], g.dim, step.visit_count())
+                    .expect("tap spec"),
+            );
+            StepWindowModel::over(TappedSpecBackend::over(
+                step,
+                taps,
+                GgufEmbedding::new(&gguf, g.vocab, g.dim).expect("token_embd"),
+            ))
+        };
+        let steps = {
+            let mut step = open_householder_step(&ctx, &gguf, &g, LIMIT, DRAFTS);
+            step.host_set_verify_graphs_enabled(false);
+            let mut steps = model(step);
+            IDS.iter()
+                .map(|&token| steps.logits(token).expect("one-row step"))
+                .collect::<Vec<_>>()
+        };
+        let mut step = open_householder_step(&ctx, &gguf, &g, LIMIT, DRAFTS);
+        let mut windows = model(step);
+        assert!(
+            windows.backend().handles_window_rollback(),
+            "the Householder step keeps no per-row checkpoints"
+        );
+        let _ = take_verify_graph_counts();
+        let mut rows = Vec::with_capacity(IDS.len());
+        let (mut committed, mut turn) = (0, 0);
+        while committed + 1 < IDS.len() {
+            let tokens = &IDS[committed..(committed + DRAFTS + 1).min(IDS.len())];
+            windows.run_window(tokens).expect("the window");
+            turn += 1;
+            // Every other window drops its last row, as a rejected draft does.
+            let dropped = usize::from(turn % 2 == 1 && tokens.len() > 1);
+            let kept = tokens.len() - dropped;
+            for row in 0..kept {
+                let logits = WindowModel::row_logits(&mut windows, row, g.vocab)
+                    .expect("window row")
+                    .expect("a logits row");
+                rows.push(logits);
+            }
+            windows
+                .commit_window(&Commit {
+                    committed_rows: committed + kept,
+                    kept_rows: kept,
+                    discarded_rows: dropped,
+                    state_slot: kept - 1,
+                })
+                .expect("the commit");
+            committed += kept;
+        }
+        let (captures, replays) = take_verify_graph_counts();
+        let last = IDS[IDS.len() - 1];
+        let after = windows.logits(last).expect("the row after the rollback");
+        rows.push(after);
+        let difference = window_parity::differing(&rows, &steps);
+        eprintln!(
+            "nemochonk householder windows: captures={captures} replays={replays} {difference:?}"
+        );
+        assert!(
+            rows.iter().flatten().all(|v| v.is_finite()),
+            "a logit is not finite"
+        );
+        assert!(
+            difference.is_none(),
+            "a partial window left the step elsewhere: {difference:?}"
+        );
+        assert!(
+            captures >= 1 && replays >= 1,
+            "no window captured ({captures}) or none replayed ({replays}) a graph: the rollback did not run through the graph path"
+        );
     }
 }

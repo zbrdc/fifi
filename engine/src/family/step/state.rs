@@ -4631,7 +4631,10 @@ pub(crate) struct RunningCheckpoints {
 impl RunningCheckpoints {
     /// Allocates `slots` device checkpoints sized to `state`'s recurrent buffers. Returns
     /// `Ok(None)` for `slots == 0`, for states carrying QSA `raw_rings` (batched without per-row
-    /// checkpoints), and for recurrent kinds without per-row checkpointing.
+    /// checkpoints), and for recurrent kinds without per-row checkpointing (`Conv`). Admission is
+    /// by kind: `DeltaNet`, `Mamba` and `DeltaProduct` get rows. Writing is by rule: the heads and
+    /// Householder rules snapshot `ring` and `record` after each row in
+    /// `delta::mix_checkpointed_with_form`. The channel-decay rule has no writer and refuses.
     pub(crate) fn allocate(
         ctx: &crate::kernels::cuda::CudaContext,
         state: &State,
@@ -4641,8 +4644,8 @@ impl RunningCheckpoints {
             return Ok(None);
         }
         match state.recurrent_kind() {
-            Some(RecurrentKind::DeltaNet | RecurrentKind::Mamba) => {}
-            Some(RecurrentKind::DeltaProduct | RecurrentKind::Conv) | None => return Ok(None),
+            Some(RecurrentKind::DeltaNet | RecurrentKind::Mamba | RecurrentKind::DeltaProduct) => {}
+            Some(RecurrentKind::Conv) | None => return Ok(None),
         }
         let Some((ring_buf, record_buf)) = state.delta_buffers_opt() else {
             return Ok(None);
@@ -7447,7 +7450,7 @@ mod tests {
                 .is_none(),
             "states carrying QSA raw_rings must decline RunningCheckpoints fail-closed"
         );
-        // Zero slots, Mamba + QSA raw_rings, pure attention, DeltaProduct, and Conv also decline.
+        // Zero slots, Mamba + QSA raw_rings, pure attention and Conv decline; DeltaProduct allocates. also decline.
         let mamba_plain = State::from_layout(
             &zeroed,
             &StepStateLayout::builder(16)
@@ -7515,7 +7518,32 @@ mod tests {
                 .expect("pure attn")
                 .is_none()
         );
-        for unsupported in [RecurrentKind::DeltaProduct, RecurrentKind::Conv] {
+        // DeltaProduct's Householder walk snapshots `ring` and `record` after each row
+        // (`delta::mix_householder`), so it allocates like DeltaNet; Conv still has no writer.
+        let gdp = State::from_layout(
+            &zeroed,
+            &StepStateLayout::builder(16)
+                .recurrent_with_kind(RecurrentKind::DeltaProduct, 1, 16, 32)
+                .attention_uniform(
+                    1,
+                    KvFormat::F16,
+                    KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 64,
+                    },
+                    None,
+                )
+                .finalize()
+                .expect("DeltaProduct"),
+        )
+        .expect("DeltaProduct state");
+        assert!(
+            RunningCheckpoints::allocate(&ctx, &gdp, 4)
+                .expect("DeltaProduct alloc")
+                .is_some(),
+            "DeltaProduct allocates per-row checkpoints for its Householder writer"
+        );
+        for unsupported in [RecurrentKind::Conv] {
             let st = State::from_layout(
                 &zeroed,
                 &StepStateLayout::builder(16)
