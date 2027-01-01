@@ -688,10 +688,10 @@ fn server_refuses_a_bad_request_with_an_error_answer() {
     let cases = [
         ("count 0", 1, Vec::new(), Vec::new(), false),
         (
-            "count 13",
+            "count 17",
             1,
-            vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4],
-            vec![0.5; 13],
+            (0..17).map(|i| i % 8).collect(),
+            vec![0.5; 17],
             false,
         ),
         (

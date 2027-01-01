@@ -3,8 +3,8 @@
 //! through it, with no host synchronization inside the token.
 //!
 //! ```text
-//!   0    request line, 128 B   seq u64 (the release word) | layer u32 | count u32 | ids i32[8] @16 | weights f32[8] @48
-//!                          | ids i32[4] @80 | weights f32[4] @96 (picks 8 to 11, written by a launch of more than 8 picks)
+//!   0    request line, 256 B   seq u64 (the release word) | layer u32 | count u32 | ids i32[8] @16 | weights f32[8] @48
+//!                          | ids i32[8] @128 | weights f32[8] @160 (picks 8 to 15, written by a launch of more than 8 picks)
 //!   128  row, 4 * hidden B     the normed row (the device writes it before it releases `seq`)
 //!   ...  answer line, 128 B    done u64 (the release word, written by the host) | code u32 @8
 //!   ...  partial, 4 * hidden B the CPU experts' partial sum (the host writes it before it releases `done`)
@@ -57,8 +57,9 @@ const LINE: usize = 128;
 const MAX_HIDDEN: usize = 65536;
 /// Byte offsets inside the request line.
 const LAYER_AT: usize = 8;
-/// Words of the request header that follow `seq`: layer, count, 8 ids, 8 weights, 4 tail ids, 4 tail weights.
-const HEADER_WORDS: usize = 26;
+/// Words of the request header that follow `seq` through the last tail weight. The tail starts at
+/// byte 128, so the full header spans byte 8 to byte 192.
+const HEADER_WORDS: usize = 46;
 /// Picks held by the tail of the line.
 const TAIL_PICKS: usize = MAX_TOP_K - BASE_PICKS;
 /// Offset of `code` inside the answer line.
@@ -137,10 +138,9 @@ pub(crate) struct Request {
     pub(crate) ids: [i32; 8],
     /// The router weights of the first eight misses in pick order, 0.0 after the first `count`.
     pub(crate) weights: [f32; 8],
-    /// The ids of misses 8 to 11. Only a launch of more than 8 picks writes them. Otherwise they
-    /// are stale, so read them only for `count` above 8.
+    /// The ids of misses 8 to 15. `count > 8` marks these entries valid.
     pub(crate) tail_ids: [i32; TAIL_PICKS],
-    /// The router weights of misses 8 to 11, with the same rule as `tail_ids`.
+    /// The router weights of misses 8 to 15. `count > 8` marks these entries valid.
     pub(crate) tail_weights: [f32; TAIL_PICKS],
 }
 
@@ -232,22 +232,22 @@ impl Mailbox {
         self.layout.hidden
     }
 
-    /// The request line as a device range, for the classify launch's `mbox_req`.
+    /// Device range for `mbox_req`.
     pub(in crate::kernels::cuda) fn request_range(&self) -> Result<RawRange<'_>, EngError> {
         self.range(0, REQUEST_BYTES)
     }
 
-    /// The row as a device range, for the classify launch's `mbox_row`.
+    /// Device range for `mbox_row`.
     pub(in crate::kernels::cuda) fn row_range(&self) -> Result<RawRange<'_>, EngError> {
         self.range(self.layout.row_offset(), self.layout.row_bytes())
     }
 
-    /// The answer line as a device range, for the wait-add launch's `mbox_ans`.
+    /// Device range for `mbox_ans`.
     pub(in crate::kernels::cuda) fn answer_range(&self) -> Result<RawRange<'_>, EngError> {
         self.range(self.layout.answer_offset(), ANSWER_BYTES)
     }
 
-    /// The partial as a device range, for the wait-add launch's `mbox_partial`.
+    /// Device range for `mbox_partial`.
     pub(in crate::kernels::cuda) fn partial_range(&self) -> Result<RawRange<'_>, EngError> {
         self.range(self.layout.partial_offset(), self.layout.row_bytes())
     }

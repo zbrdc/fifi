@@ -28,12 +28,12 @@ use super::{
 };
 
 const MAX_EXPERT: usize = 4096;
-const MAX_TOP_K: usize = 12;
+const MAX_TOP_K: usize = 16;
 const MAX_HIDDEN: usize = 65536;
 const MAX_LAYER: usize = 1023;
 const LOG_BYTES_PER_PICK: usize = 8;
 const CTRL_BYTES: usize = 64;
-const REQUEST_BYTES: usize = 128;
+const REQUEST_BYTES: usize = 256;
 
 /// Field for field the `inference_cuda_tiered_classify_args` of `tiered_classify.h`.
 #[repr(C)]

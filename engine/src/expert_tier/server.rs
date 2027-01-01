@@ -16,7 +16,7 @@ use super::cpu_pool::{CpuPool, MappedRegion, PoolError};
 use super::locator::{ExpertLocator, LocatorError};
 
 /// Maximum missed experts a single [`ServerRequest`] carries (matches device `MAX_TOP_K`).
-pub const MAX_PICKS: usize = 12;
+pub const MAX_PICKS: usize = 16;
 
 /// One request the device published (mirror of the mailbox header).
 #[derive(Clone, Copy, Debug, PartialEq)]

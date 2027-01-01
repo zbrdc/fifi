@@ -2,7 +2,7 @@
  * The tiered classification of one layer. Semantics: see tiered_classify.h; the host oracle is
  * family/qwen/qwen36/tiered/classify.rs. Original CUDA C.
  *
- * One block, 256 threads. Thread 0 does the classification (top_k <= 12 picks, a handful of integer compares, in pick
+ * One block, 256 threads. Thread 0 does the classification (top_k <= 16 picks, a handful of integer compares, in pick
  * order, so the result cannot depend on scheduling) into registers and shared memory; the block then copies the normed
  * row into the mailbox when there is a miss. The mailbox memory is written by plain stores and made visible to the
  * host server by a system-scope fence per writing thread, a block barrier, and a RELEASE store of the sequence number
@@ -19,10 +19,10 @@
 namespace {
 
 constexpr int kThreads = 256;
-constexpr int kMaxTop = 12;
+constexpr int kMaxTop = 16;
 /* The first kBaseTop picks of the request line keep their original place (ids at byte 16, weights at byte 48); picks
- * kBaseTop to kMaxTop - 1 use the tail of the line (ids at byte 80, weights at byte 96) and are written only by a launch
- * with top_k > kBaseTop, so a launch with top_k <= 8 writes the same bytes as before the tail existed. */
+ * kBaseTop to kMaxTop - 1 use the second 128-byte half (ids at byte 128, weights at byte 160) and are written only by a
+ * launch with top_k > kBaseTop, so a launch with top_k <= 8 writes the same bytes as before the tail existed. */
 constexpr int kBaseTop = 8;
 constexpr int kMaxExpert = 4096;
 constexpr int kMaxHidden = 65536;
@@ -30,7 +30,9 @@ constexpr int kMaxLayer = 1023;
 constexpr int kRouteInvalid = 4;
 constexpr size_t kLogBytes = 8;     /* per pick: i32 id, f32 weight bits */
 constexpr size_t kCtrlBytes = 64;
-constexpr size_t kRequestBytes = 128;
+constexpr size_t kRequestBytes = 256;
+static_assert(kMaxTop == 16, "keep the request-line tail offsets in sync with kMaxTop");
+static_assert(kRequestBytes >= 128 + 8 * 4 + 8 * 4, "the tail picks must fit in the request line");
 
 __device__ __forceinline__ void store_release_system(uint64_t *p, uint64_t v) {
     asm volatile("st.release.sys.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
@@ -114,8 +116,8 @@ __global__ void __launch_bounds__(kThreads) tiered_classify_k(const inference_cu
             weights_line[k] = k < count ? s_miss_w[k] : 0.0f;
         }
         if (a.top_k > kBaseTop) {
-            int32_t *ids_tail = reinterpret_cast<int32_t *>(a.mbox_req) + 20;   /* byte 80 */
-            float *weights_tail = reinterpret_cast<float *>(a.mbox_req) + 24;   /* byte 96 */
+            int32_t *ids_tail = reinterpret_cast<int32_t *>(a.mbox_req) + 32;   /* byte 128 */
+            float *weights_tail = reinterpret_cast<float *>(a.mbox_req) + 40;   /* byte 160 */
             for (int k = kBaseTop; k < kMaxTop; ++k) {
                 ids_tail[k - kBaseTop] = k < count ? s_miss_id[k] : -1;
                 weights_tail[k - kBaseTop] = k < count ? s_miss_w[k] : 0.0f;

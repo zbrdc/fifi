@@ -324,13 +324,13 @@ fn random_layer(rng: &mut Rng, shape: &ClassifyShape, route: usize) -> Layer {
 }
 
 /// The ids and weights of the request line's pick entries: the first eight. For a launch of more
-/// than eight picks, this also includes the four of the tail (bytes 80 and 96).
+/// than eight picks, this also includes the eight of the tail (bytes 128 and 160).
 fn pick_lines(request: &[u8], top_k: usize) -> (Vec<i32>, Vec<f32>) {
     let mut ids = i32s(&request[16..48]);
     let mut weights = testkit::floats(&request[48..80]);
     if top_k > 8 {
-        ids.extend(i32s(&request[80..96]));
-        weights.extend(testkit::floats(&request[96..112]));
+        ids.extend(i32s(&request[128..160]));
+        weights.extend(testkit::floats(&request[160..192]));
     }
     (ids, weights)
 }
@@ -496,8 +496,8 @@ fn tiered_classify_matches_the_reference_bit_for_bit() {
             if shape.top_k <= 8 {
                 // Qwen3.6 sizes: the tail of the line is not written, as before it existed.
                 assert!(
-                    got.request[80..112].iter().all(|&b| b == UNTOUCHED),
-                    "{at}: a launch of at most 8 picks leaves bytes 80 to 111 alone"
+                    got.request[128..192].iter().all(|&b| b == UNTOUCHED),
+                    "{at}: a launch of at most 8 picks leaves bytes 128 to 191 alone"
                 );
             }
             assert!(
@@ -830,7 +830,7 @@ fn check_shape_refuses_every_limit_and_names_the_values() {
         ("slots 0", ClassifyShape { slots: 0, ..good }),
         ("slots past n_expert", ClassifyShape { slots: 257, ..good }),
         ("top_k 0", ClassifyShape { top_k: 0, ..good }),
-        ("top_k 13", ClassifyShape { top_k: 13, ..good }),
+        ("top_k 17", ClassifyShape { top_k: 17, ..good }),
         ("hidden 0", ClassifyShape { hidden: 0, ..good }),
         ("hidden 6", ClassifyShape { hidden: 6, ..good }),
         (
@@ -869,7 +869,7 @@ fn check_shape_refuses_every_limit_and_names_the_values() {
         );
     }
     let edge_ok = [
-        // Flash-Next: 512 experts, 10 picks. The request line holds up to 12 picks.
+        // Flash-Next: 512 experts, 10 picks. The request line holds up to 16 picks.
         ClassifyShape {
             n_expert: 512,
             slots: 184,
@@ -883,6 +883,14 @@ fn check_shape_refuses_every_limit_and_names_the_values() {
             top_k: 12,
             hidden: 2560,
             layer: 47,
+        },
+        // MiniCPM5: 160 experts, 16 picks, 62 hot slots.
+        ClassifyShape {
+            n_expert: 160,
+            slots: 62,
+            top_k: 16,
+            hidden: 2560,
+            layer: 26,
         },
         ClassifyShape {
             n_expert: 4096,

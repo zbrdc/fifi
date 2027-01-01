@@ -73,7 +73,8 @@ use crate::kernels::cuda::prefill::gemm_q::{GemmQIds, GemmQIdsOut, GemmQIdsShape
 use crate::kernels::cuda::prefill::grouped::{Q8Cursor, RoutedQuant, RoutedX, routed_gemm};
 use crate::kernels::cuda::prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
 use crate::kernels::cuda::resident::tiered_classify::{
-    BASE_PICKS, CTRL_BYTES, ClassifyCall, ClassifyShape, LOG_BYTES_PER_PICK, REQUEST_BYTES,
+    BASE_PICKS, CTRL_BYTES, ClassifyCall, ClassifyShape, LOG_BYTES_PER_PICK, MAX_TOP_K,
+    REQUEST_BYTES,
 };
 use crate::kernels::cuda::resident::tiered_wait_add::WaitAddCall;
 use crate::kernels::cuda::{
@@ -2626,7 +2627,8 @@ where
 /// The store reads the raw stage pool switch from the environment, like the default constructor.
 /// The switch's qualified default therefore applies, and an explicit off stays off.
 /// The direct-compacted startup instead forces the pool on for never-uploaded stacks.
-/// The compacted overlap, the pinned host cache and the eviction mailbox are off.
+/// The compacted overlap and the pinned host cache are off. The eviction mailbox follows
+/// `FIFI_MOE_EVICT_MAILBOX` (default off, `=0` rolls back to the GPU Q8_1 miss path).
 /// VMM is off while the plan compacts the routed experts.
 /// A full-fit plan keeps the environment value.
 ///
@@ -2695,11 +2697,10 @@ where
     let mut evict_cfg = evict_cfg;
     if evict_cfg.use_mailbox {
         eprintln!(
-            "expert_store: budgeted compacted startup disables FIFI_MOE_EVICT_MAILBOX=1 (using GPU Q8_1 miss path)"
+            "expert_store: budgeted compacted startup enables FIFI_MOE_EVICT_MAILBOX=1 (host CPU cold tier)"
         );
     }
     evict_cfg.enabled = true;
-    evict_cfg.use_mailbox = false;
     for attempt in 1..=BUDGETED_STARTUP_ATTEMPTS {
         let mut opts = env_compacted_store_options(Some(vec![slots_per_layer; layer_count]))?;
         opts.compacted_overlap = false;
@@ -3009,12 +3010,11 @@ pub(crate) fn load_planned_native_dense_or_compacted_store(
     )?;
     if evict_cfg.use_mailbox {
         eprintln!(
-            "{}: direct-compacted startup disables FIFI_MOE_EVICT_MAILBOX=1 (using GPU Q8_1 miss path)",
+            "{}: direct-compacted startup enables FIFI_MOE_EVICT_MAILBOX=1 (host CPU cold tier)",
             spec.label
         );
     }
     evict_cfg.enabled = true;
-    evict_cfg.use_mailbox = false;
     let first_slots = slots.first().copied().unwrap_or(0);
     let layer_count = slots.len();
     let store = CompactedExpertStore::from_gguf_with_options(
@@ -5882,7 +5882,7 @@ impl CompactedExpertStore {
         let use_mailbox = self.controller.borrow().config().use_mailbox;
         if use_mailbox
             && self.mailbox.is_none()
-            && self.dims.used <= BASE_PICKS
+            && self.dims.used <= MAX_TOP_K
             && let Some(block_indices) = standard_block_indices
             && !self.shard_regions.is_empty()
         {

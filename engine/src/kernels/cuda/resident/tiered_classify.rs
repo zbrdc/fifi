@@ -30,8 +30,9 @@ use crate::kernels::cuda::native::resident::tiered_classify::{
 };
 
 const MAX_EXPERT: usize = 4096;
-/// Picks one launch may classify. Flash-Next selects 10, and Qwen3.6 selects 8.
-pub(crate) const MAX_TOP_K: usize = 12;
+/// Picks one launch may classify. MiniCPM5 selects 16, Flash-Next selects 10, and Qwen3.6 selects 8.
+pub(crate) const MAX_TOP_K: usize = 16;
+const _: () = assert!(MAX_TOP_K == crate::expert_tier::server::MAX_PICKS);
 /// Picks whose entries sit in the first half of the request line, where they always sat. A launch
 /// of more picks also fills the tail entries (see [`request_pick_at`]). A launch of at most this
 /// many leaves the tail alone.
@@ -41,16 +42,21 @@ const MAX_LAYER: usize = 1023;
 /// Bytes of the control block: u64 `[0]` miss count, `[1]` expected sequence, `[2]` sequence
 /// counter, `[3]` visit sequence (`tiered_classify_lru` only).
 pub(crate) const CTRL_BYTES: usize = 64;
-pub(crate) const REQUEST_BYTES: usize = 128;
+/// The request line fills two 128-byte lines. The first holds seq, layer, count, and 8 base picks
+/// at 16 and 48. The second holds 8 tail ids at 128 and 8 tail weights at 160.
+pub(crate) const REQUEST_BYTES: usize = 256;
 /// Byte offsets inside the request line of pick `index` (`0..MAX_TOP_K`): its expert id and its
 /// router weight. Picks 0 to 7 are `ids[8]` at byte 16 and `weights[8]` at byte 48. Picks 8 to
-/// 11 are `ids[4]` at byte 80 and `weights[4]` at byte 96. `native/resident/tiered_classify.h` is
-/// the other copy of this table.
+/// 15 are `ids[8]` at byte 128 and `weights[8]` at byte 160. `native/resident/tiered_classify.h`
+/// is the other copy of this table.
 pub(crate) const fn request_pick_at(index: usize) -> (usize, usize) {
     if index < BASE_PICKS {
         (16 + 4 * index, 48 + 4 * index)
     } else {
-        (80 + 4 * (index - BASE_PICKS), 96 + 4 * (index - BASE_PICKS))
+        (
+            128 + 4 * (index - BASE_PICKS),
+            160 + 4 * (index - BASE_PICKS),
+        )
     }
 }
 

@@ -89,7 +89,7 @@ fn the_layout_puts_every_line_on_a_boundary_and_refuses_bad_widths() {
     }
     assert_eq!(
         MailboxLayout::new(2048).expect("layout").total_bytes(),
-        128 + 8192 + 128 + 8192
+        256 + 8192 + 128 + 8192
     );
     for bad in [0usize, 1, 3, 6, 65540, usize::MAX] {
         assert!(
@@ -100,14 +100,14 @@ fn the_layout_puts_every_line_on_a_boundary_and_refuses_bad_widths() {
 }
 
 /// The request line's pick table. Picks 0 to 7 sit where they always sat (Qwen3.6 reads them
-/// there). Picks 8 to 11 use the tail of the 128-byte line. No two entries share a word.
+/// there). Picks 8 to 15 use the second 128-byte half of the line. No two entries share a word.
 #[test]
-fn the_request_line_keeps_the_first_eight_picks_in_place_and_adds_four_in_the_tail() {
+fn the_request_line_keeps_the_first_eight_picks_in_place_and_adds_eight_in_the_tail() {
     for index in 0..8 {
         assert_eq!(request_pick_at(index), (16 + 4 * index, 48 + 4 * index));
     }
-    assert_eq!(request_pick_at(8), (80, 96));
-    assert_eq!(request_pick_at(11), (92, 108));
+    assert_eq!(request_pick_at(8), (128, 160));
+    assert_eq!(request_pick_at(15), (156, 188));
     let mut words: Vec<usize> = (0..MAX_TOP_K)
         .flat_map(|index| {
             let (id, weight) = request_pick_at(index);
@@ -126,15 +126,15 @@ fn the_request_line_keeps_the_first_eight_picks_in_place_and_adds_four_in_the_ta
 }
 
 #[test]
-fn the_port_polls_ten_misses_in_pick_order() {
+fn the_port_polls_sixteen_misses_in_pick_order() {
     let mut backing = vec![0u64; 600];
     let port = host_port(&mut backing, 256);
     let raw = &port.shared.raw;
     assert!(raw.write_f32s(port.shared.layout.row_offset(), &pattern_vec(0, 1, 256)));
     let mut header = vec![0u32; HEADER_WORDS];
     header[0] = 5;
-    header[1] = 10;
-    for index in 0..10 {
+    header[1] = 16;
+    for index in 0..16 {
         let (id_at, weight_at) = request_pick_at(index);
         header[(id_at - LAYER_AT) / 4] = 100 + index as u32;
         header[(weight_at - LAYER_AT) / 4] = (0.5f32 + index as f32).to_bits();
@@ -142,15 +142,15 @@ fn the_port_polls_ten_misses_in_pick_order() {
     assert!(raw.write_words(LAYER_AT, &header));
     assert!(raw.store_release(0, 1));
     let request = port.poll(0).expect("the request");
-    assert_eq!((request.layer, request.count), (5, 10));
-    for index in 0..10 {
+    assert_eq!((request.layer, request.count), (5, 16));
+    for index in 0..16 {
         assert_eq!(
             request.miss(index),
             Some((100 + index as i32, 0.5 + index as f32)),
             "miss {index}"
         );
     }
-    assert_eq!(request.miss(10), None, "past count");
+    assert_eq!(request.miss(16), None, "past count");
 }
 
 #[test]
