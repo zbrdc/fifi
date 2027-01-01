@@ -258,9 +258,9 @@ struct DonorArgs {
     const float *q, *proj;
     const void *k_own, *v_own, *k_donor, *v_donor;
     const int *chosen, *pos;
-    float *part, *part_donor;
+    float *part, *part_donor, *donor_out, *out;
     int *status;
-    int n_head, n_kv, own_rows, donor_rows, ratio, budget, splits, pos0, window, sink, ring, m;
+    int ld, n_head, n_kv, own_rows, donor_rows, ratio, budget, splits, pos0, window, sink, ring, m;
     float scale;
     int use_adapter;
 };
@@ -433,6 +433,86 @@ __global__ void __launch_bounds__(kMaxGroup * 32) qsa_donor_split_k(DonorArgs a)
 
 template __global__ void qsa_donor_split_k<__half, kTile>(DonorArgs);
 template __global__ void qsa_donor_split_k<float, kTileF32>(DonorArgs);
+
+// One block per (query head, token), one thread per value. Merges the donor split partials.
+__global__ void __launch_bounds__(kHead) qsa_donor_reduce_k(DonorArgs a) {
+    const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const size_t th = (size_t)t * a.n_head + h;
+    const float nan = __int_as_float(0x7fc00000);
+    float top = -INFINITY;
+    bool poisoned = false;
+    for (int sp = 0; sp < a.splits; ++sp) {
+        const float *p = a.part_donor + (th * a.splits + sp) * kPartStride;
+        if (p[0] != p[0]) poisoned = true;
+        top = fmaxf(top, p[0]);
+    }
+    float *dst = a.donor_out + th * kPartStride;
+    if (poisoned) {
+        dst[d] = nan;
+        if (d == kHead - 1) {
+            dst[kHead] = nan;
+            dst[kPartStride - 1] = nan;
+        }
+        if (a.status != NULL && h == 0 && d == 0) atomicOr(a.status, kStatusBits);
+        return;
+    }
+    float sum = 0.0f, value = 0.0f;
+    for (int sp = 0; sp < a.splits; ++sp) {
+        const float *p = a.part_donor + (th * a.splits + sp) * kPartStride;
+        if (p[1] > 0.0f) {
+            const float w = expf(p[0] - top);
+            sum += p[1] * w;
+            value += p[2 + d] * w;
+        }
+    }
+    const bool empty = !(sum > 0.0f);
+    dst[d] = empty ? 0.0f : value / sum;
+    if (d == kHead - 1) {
+        dst[kHead] = empty ? -INFINITY : top + logf(sum);
+        dst[kPartStride - 1] = sum;
+    }
+}
+
+// One block per (query head, token), one thread per value. Merges the own splits with donor_out.
+__global__ void __launch_bounds__(kHead) qsa_donor_combine_k(DonorArgs a) {
+    const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const size_t th = (size_t)t * a.n_head + h;
+    const float nan = __int_as_float(0x7fc00000);
+    float top = -INFINITY;
+    bool poisoned = false;
+    for (int sp = 0; sp < a.splits; ++sp) {
+        const float *p = a.part + (th * a.splits + sp) * kPartStride;
+        if (p[0] != p[0]) poisoned = true;
+        top = fmaxf(top, p[0]);
+    }
+    const float *don = a.donor_out + th * kPartStride;
+    if (don[kPartStride - 1] != don[kPartStride - 1]) poisoned = true;
+    float *out = a.out + th * kHead + d;
+    if (poisoned) {
+        *out = nan;
+        if (a.status != NULL && h == 0 && d == 0) atomicOr(a.status, kStatusBits);
+        return;
+    }
+    float sum = 0.0f, value = 0.0f;
+    for (int sp = 0; sp < a.splits; ++sp) {
+        const float *p = a.part + (th * a.splits + sp) * kPartStride;
+        if (p[1] > 0.0f) {
+            const float w = expf(p[0] - top);
+            sum += p[1] * w;
+            value += p[2 + d] * w;
+        }
+    }
+    const float own_lse = top + logf(sum);
+    float merged = value / sum;
+    if (don[kPartStride - 1] > 0.0f) {
+        const float donor_lse = don[kHead];
+        const float lse_top = fmaxf(donor_lse, own_lse);
+        const float wd = expf(donor_lse - lse_top), wo = expf(own_lse - lse_top);
+        merged = (wd * don[d] + wo * merged) / (wd + wo);
+    }
+    const float gate = a.proj[(size_t)t * a.ld + (size_t)h * 2 * kHead + kHead + d];
+    *out = merged * (1.0f / (1.0f + expf(-gate)));
+}
 
 // One block per (query head, token), one thread per value.
 __global__ void __launch_bounds__(kHead) qsa_attn_combine_k(AttnArgs a) {

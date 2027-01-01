@@ -74,8 +74,8 @@ int inference_cuda_qsa_attn_launch(const inference_cuda_qsa_attn_args *args, voi
  * [donor_rows][n_kv_head][256] at the positions named by `chosen` [m][budget_blocks]. The own
  * zone covers [0, pinned) and [first, row] with pinned = min(sink, row + 1) and
  * first = max(row + 1 - window, pinned); the donor zone covers [sink, row - window].
- * part and part_donor hold the split partials of the two zones; donor_out [m][n_head][258] holds
- * the reduced donor output and its log-sum-exp.
+ * part and part_donor hold the split partials in [0]=max, [1]=l, [2..258)=acc format; donor_out
+ * [m][n_head][258] holds [0..256)=normalized donor output, [256]=log-sum-exp, [257]=sum.
  *
  * m_k [N][N] and m_v_packed [n_kv_head][N][256] (N = n_kv_head * 256) are the adapter's
  * cross-head maps. The six residual weight arrays follow the shapes of the stage-2 host
