@@ -791,6 +791,7 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
         _part: &mut Self::Part,
         _st: &mut DecodeSession,
         _prompt: &[u32],
+        _part_id: u64,
     ) -> Result<Option<usize>> {
         Ok(None)
     }
@@ -848,7 +849,26 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
         None
     }
     /// Cancels an active copy-stream H2D restore on an inactive `part`, resetting device state.
-    fn abort_part_h2d_restore(&mut self, _part: &mut Self::Part, _st: &mut DecodeSession) {}
+    fn abort_part_h2d_restore(
+        &mut self,
+        _part: &mut Self::Part,
+        _st: &mut DecodeSession,
+        _part_id: u64,
+    ) {
+    }
+    /// Owner part id of the active async H2D import.
+    fn active_h2d_owner(&self) -> Option<u64> {
+        None
+    }
+    /// Aborts the import owned by `part_id`. Keeps the session state.
+    /// Marks the crossing abort so a later step fails instead of reporting done.
+    fn abort_active_h2d_import(&mut self, _part_id: u64, _part: &mut Self::Part) {}
+    /// Part id of an import aborted by a crossing. A start or cancel clears this id.
+    fn h2d_aborted_owner(&self) -> Option<u64> {
+        None
+    }
+    /// Clears the crossing-abort marker on an explicit cancel.
+    fn clear_h2d_aborted_owner(&mut self) {}
 }
 
 /// Derives linear `(fixed_bytes_per_part, bytes_per_cell)` from `part_bytes_at`, identifying
@@ -1423,14 +1443,21 @@ impl<E: PartHost> PooledSessions<E> {
         }
         match (crossed_warm, crossed_slot) {
             (Some(idx), None) => {
+                Self::abort_h2d_before_crossing(
+                    &mut self.step,
+                    self.warm_idle[idx].part_id,
+                    &mut self.warm_idle[idx].part,
+                );
                 self.step.swap_part_checked(&mut self.warm_idle[idx].part)?;
                 self.warm_idle[idx].crossed = false;
             }
             (None, Some(slot)) => {
                 let mut inner = slot.inner.borrow_mut();
+                let part_id = inner.part_id;
                 let Some(part) = inner.part.as_mut() else {
                     return Err(Self::crossed_invariant());
                 };
+                Self::abort_h2d_before_crossing(&mut self.step, part_id, part);
                 self.step.swap_part_checked(part)?;
                 inner.crossed = false;
             }
@@ -1448,8 +1475,18 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
+    fn slot_part_id(slot: &Rc<SeqSlot<E::Part>>) -> u64 {
+        slot.inner.borrow().part_id
+    }
+
+    fn abort_h2d_before_crossing(step: &mut E, part_id: u64, part: &mut E::Part) {
+        if PartHost::active_h2d_owner(step) == Some(part_id) {
+            PartHost::abort_active_h2d_import(step, part_id, part);
+        }
+    }
+
     /// Makes `slot`'s part the one the step runs. A part that takes the step's place carries the
-    /// turn's effort of `slot`.
+    /// turn's effort of `slot`. A crossing aborts its in-flight async H2D import first.
     fn activate(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<()> {
         // A crossed container gets its own part back before anything else happens. While that
         // is refused this returns the refusal and swaps nothing.
@@ -1475,12 +1512,14 @@ impl<E: PartHost> PooledSessions<E> {
         }
         // A save staged for the part that leaves finishes before the parts change places.
         self.step.finish_save()?;
+        let part_id = Self::slot_part_id(slot);
         let Some(mut part) = slot.inner.borrow_mut().part.take() else {
             return Err(EngError::Backend {
                 operation: "qwen36_cuda_sessions",
                 message: "the session's sequence part is missing".to_owned(),
             });
         };
+        Self::abort_h2d_before_crossing(&mut self.step, part_id, &mut part);
         if let Err(err) = self.step.swap_part_checked(&mut part) {
             // A refused swap exchanges nothing, so the part is still the slot's: it goes back
             // and the caller sees the fault.
@@ -4081,6 +4120,11 @@ impl<E: PartHost> PooledSessions<E> {
         }
         self.deactivate()?;
         self.step.check_dormant_latch()?;
+        Self::abort_h2d_before_crossing(
+            &mut self.step,
+            part_id,
+            &mut self.warm_idle[warm_idx].part,
+        );
         self.step
             .swap_part_checked(&mut self.warm_idle[warm_idx].part)?;
         let res = self.materialize_resident_part(part_id, &valid_prefix, 0);
@@ -4235,6 +4279,7 @@ impl<E: PartHost> PooledSessions<E> {
         // Asked before the entry leaves `warm_idle`, so a refusal keeps it and its part in place.
         self.step.check_dormant_latch()?;
         let mut entry = self.warm_idle.remove(idx);
+        Self::abort_h2d_before_crossing(&mut self.step, entry.part_id, &mut entry.part);
         if let Err(err) = self.step.swap_part_checked(&mut entry.part) {
             // A refused swap exchanges nothing, so the entry goes back where it was.
             self.warm_idle.insert(idx, entry);
@@ -4531,9 +4576,13 @@ impl<E: PartHost> PooledSessions<E> {
         // saved anchor.
         self.repair_crossed()?;
         self.deactivate()?;
-        let (key, part) = {
+        let (part_id, key, part) = {
             let mut inner = slot.inner.borrow_mut();
-            (Arc::clone(&inner.valid_prefix), inner.part.take())
+            (
+                inner.part_id,
+                Arc::clone(&inner.valid_prefix),
+                inner.part.take(),
+            )
         };
         let Some(mut part) = part else {
             return Ok(true);
@@ -4549,6 +4598,7 @@ impl<E: PartHost> PooledSessions<E> {
             slot.inner.borrow_mut().part = Some(part);
             return Err(err);
         }
+        Self::abort_h2d_before_crossing(&mut self.step, part_id, &mut part);
         if let Err(err) = self.step.swap_part_checked(&mut part) {
             // A refused swap exchanges nothing: the part goes back into its slot.
             slot.inner.borrow_mut().part = Some(part);
@@ -7100,11 +7150,12 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         // to `st`'s inactive device buffers while active sessions keep decoding on `compute_stream`.
         self.deactivate()?;
         let mut inner = st.slot.inner.borrow_mut();
+        let part_id = inner.part_id;
         let Some(part) = inner.part.as_mut() else {
             return Ok(None);
         };
         let restored =
-            PartHost::begin_part_h2d_restore(&mut self.step, part, &mut st.core, prompt)?;
+            PartHost::begin_part_h2d_restore(&mut self.step, part, &mut st.core, prompt, part_id)?;
         if restored.is_some() {
             self.last_restore_semantic = false;
         }
@@ -7126,12 +7177,25 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         let (credit_id, done) = {
             let mut inner = st.slot.inner.borrow_mut();
             let cid = inner.credit_id;
+            let part_id = inner.part_id;
+            if PartHost::h2d_aborted_owner(&self.step) == Some(part_id) {
+                return Err(EngError::BadRequest(
+                    "the async H2D restore was aborted when its part crossed under the step"
+                        .to_owned(),
+                ));
+            }
             let Some(part) = inner.part.as_mut() else {
                 return Err(EngError::Backend {
                     operation: "pooled_sessions_async_h2d",
                     message: "the restoring session's sequence part is missing".to_owned(),
                 });
             };
+            if PartHost::active_h2d_owner(&self.step).is_some_and(|owner| owner != part_id) {
+                return Err(EngError::Backend {
+                    operation: "pooled_sessions_async_h2d",
+                    message: "the active H2D import belongs to another part".to_owned(),
+                });
+            }
             let done = PartHost::step_part_h2d_restore(&mut self.step, part, max_chunks, blocking)?;
             (cid, done)
         };
@@ -7156,12 +7220,14 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         }
         let credit_id = {
             let mut inner = st.slot.inner.borrow_mut();
+            let part_id = inner.part_id;
             if let Some(part) = inner.part.as_mut() {
-                PartHost::abort_part_h2d_restore(&mut self.step, part, &mut st.core);
+                PartHost::abort_part_h2d_restore(&mut self.step, part, &mut st.core, part_id);
             }
             inner.valid_prefix = Arc::from([]);
             inner.credit_id
         };
+        PartHost::clear_h2d_aborted_owner(&mut self.step);
         if self.single {
             let _ = self.finish_progressive_turn(credit_id, 0);
         } else {
@@ -7841,6 +7907,12 @@ mod tests {
         /// positions: a refusal exchanges nothing.
         refused_swap: Option<[usize; 4]>,
         async_h2d_report: Option<crate::sched::job::PrefixReport>,
+        /// Owner part id of the single in-flight async H2D import, mirroring PooledStepHost.
+        active_h2d_owner: Option<u64>,
+        /// Part id whose import was aborted by a crossing, mirroring PooledStepHost.
+        aborted_h2d_owner: Option<u64>,
+        /// Scopes the no-active-import swap assert to the crossing test.
+        strict_h2d_swap: bool,
         progressive_kv: Option<StepProgressiveKvCoordinator>,
         growth_log: Vec<(usize, u64, usize)>,
         phase_log: Vec<crate::family::mem::phase_residency::ResidencyMode>,
@@ -7945,6 +8017,9 @@ mod tests {
                 refused_swap: None,
                 forward_steer_efforts: Vec::new(),
                 async_h2d_report: None,
+                active_h2d_owner: None,
+                aborted_h2d_owner: None,
+                strict_h2d_swap: false,
                 progressive_kv: None,
                 growth_log: Vec::new(),
                 phase_log: Vec::new(),
@@ -8435,6 +8510,12 @@ mod tests {
         }
 
         fn swap_part(&mut self, part: &mut FakePart) {
+            if self.strict_h2d_swap {
+                assert!(
+                    self.active_h2d_owner.is_none(),
+                    "an active H2D import must be aborted before its part swaps"
+                );
+            }
             std::mem::swap(&mut self.running, part);
         }
 
@@ -8844,8 +8925,12 @@ mod tests {
             part: &mut FakePart,
             st: &mut DecodeSession,
             prompt: &[u32],
+            part_id: u64,
         ) -> Result<Option<usize>> {
-            if self.async_h2d_report.is_none() || prompt.len() < 2 {
+            if self.async_h2d_report.is_none()
+                || self.active_h2d_owner.is_some()
+                || prompt.len() < 2
+            {
                 return Ok(None);
             }
             let covered = self
@@ -8865,13 +8950,50 @@ mod tests {
             );
             part.fed = covered - 1;
             st.apply_restored_prefix(&prompt[..covered]);
+            self.aborted_h2d_owner = None;
+            self.active_h2d_owner = Some(part_id);
             Ok(Some(covered))
         }
 
-        fn abort_part_h2d_restore(&mut self, part: &mut FakePart, st: &mut DecodeSession) {
-            self.abort_h2d_calls += 1;
-            part.fed = 0;
+        fn abort_part_h2d_restore(
+            &mut self,
+            part: &mut FakePart,
+            st: &mut DecodeSession,
+            part_id: u64,
+        ) {
+            self.abort_active_h2d_import(part_id, part);
             *st = DecodeSession::default();
+        }
+
+        fn step_part_h2d_restore(
+            &mut self,
+            _part: &mut FakePart,
+            _max_chunks: usize,
+            _blocking: bool,
+        ) -> Result<bool> {
+            self.active_h2d_owner = None;
+            Ok(true)
+        }
+
+        fn active_h2d_owner(&self) -> Option<u64> {
+            self.active_h2d_owner
+        }
+
+        fn abort_active_h2d_import(&mut self, part_id: u64, part: &mut FakePart) {
+            if self.active_h2d_owner == Some(part_id) {
+                self.abort_h2d_calls += 1;
+                self.active_h2d_owner = None;
+                self.aborted_h2d_owner = Some(part_id);
+                part.fed = 0;
+            }
+        }
+
+        fn h2d_aborted_owner(&self) -> Option<u64> {
+            self.aborted_h2d_owner
+        }
+
+        fn clear_h2d_aborted_owner(&mut self) {
+            self.aborted_h2d_owner = None;
         }
     }
 
@@ -13387,6 +13509,7 @@ mod tests {
                 part: &mut FakePart,
                 st: &mut DecodeSession,
                 prompt: &[u32],
+                _part_id: u64,
             ) -> Result<Option<usize>> {
                 self.async_h2d_calls += 1;
                 let limit = prompt.len().saturating_sub(1);
@@ -16625,5 +16748,59 @@ mod tests {
             Some(&bank)
         );
         assert_eq!(ExecutorOps::layer_visit_report(&pooled), Some(visits));
+    }
+
+    #[test]
+    fn a_crossed_slot_aborts_its_in_flight_h2d_import_before_the_part_swaps() {
+        let mut fake = Fake::new(false);
+        fake.strict_h2d_swap = true;
+        fake.async_h2d_report = Some(crate::sched::job::PrefixReport {
+            entries: 1,
+            bytes: 4096,
+            hit: crate::sched::job::PrefixHit::Tip,
+            uncached_shared: 0,
+            tier: crate::sched::job::PrefixTier::default(),
+            ..crate::sched::job::PrefixReport::default()
+        });
+        let (mut engine, mut leader) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        let prompt: Vec<u32> = (1..=8).collect();
+        ExecutorOps::reset_for_request(&mut engine, &mut leader, prompt.len(), Some(128), true)
+            .expect("leader reset");
+        let mut follower = engine.new_session().expect("follower");
+        let covered =
+            ExecutorOps::begin_async_h2d_restore(&mut engine, &mut follower, &prompt, None)
+                .expect("begin async h2d")
+                .expect("covered");
+        assert_eq!(covered, 7);
+        assert_eq!(
+            engine.step.active_h2d_owner(),
+            Some(follower.slot.inner.borrow().part_id)
+        );
+
+        // A pressure demotion or park crosses the follower's slot, taking its part under the step.
+        engine.activate(&follower.slot).expect("cross slot");
+        assert_eq!(
+            engine.step.abort_h2d_calls, 1,
+            "the import must be aborted before its part crosses under the step"
+        );
+        assert_eq!(engine.step.active_h2d_owner(), None);
+        assert!(
+            matches!(
+                ExecutorOps::step_async_h2d_restore(&mut engine, &mut follower, usize::MAX, true),
+                Err(EngError::BadRequest(_))
+            ),
+            "a crossing-aborted restore must fail the step, not report done"
+        );
+        ExecutorOps::abort_async_h2d_restore(&mut engine, &mut follower);
+
+        // The cancelled session no longer strands the host's single import slot.
+        let mut third = engine.new_session().expect("third");
+        assert!(
+            ExecutorOps::begin_async_h2d_restore(&mut engine, &mut third, &prompt, None)
+                .expect("third begin")
+                .is_some(),
+            "a later restore must not be blocked by the crossed session's import"
+        );
     }
 }

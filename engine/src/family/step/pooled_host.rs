@@ -509,7 +509,10 @@ pub(crate) struct PooledStepHost<D: PooledDeviceStep> {
     disk: Option<HostStoreDisk>,
     park: Option<SessionParkStore>,
     prefix_tier: PrefixTier,
-    active_h2d: Option<AsyncSnapshotImport>,
+    active_h2d: Option<(u64, AsyncSnapshotImport)>,
+    /// Part id of an import aborted by a crossing. A start or cancel clears this id.
+    /// Lets `step_async_h2d_restore` fail the cancelled restore instead of reporting `Ok(true)`.
+    h2d_aborted_owner: Option<u64>,
     progressive_kv: Option<StepProgressiveKvCoordinator>,
     coalesce_qualified: bool,
     ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
@@ -2010,6 +2013,7 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         part: &mut Self::Part,
         st: &mut DecodeSession,
         prompt: &[u32],
+        part_id: u64,
     ) -> Result<Option<usize>, EngError> {
         if !crate::family::executor::async_disk_promote_enabled()
             || !self.has_prefix()
@@ -2035,10 +2039,11 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         if self.disk.is_some() {
             self.prefix_tier = self.restore_tier_of(covered, None);
         }
+        self.h2d_aborted_owner = None;
         if covered > 0
             && let Some(imp) = started
         {
-            self.active_h2d = Some(imp);
+            self.active_h2d = Some((part_id, imp));
             Ok(Some(covered))
         } else {
             Ok(None)
@@ -2051,7 +2056,7 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         max_chunks: usize,
         blocking: bool,
     ) -> Result<bool, EngError> {
-        let Some(mut imp) = self.active_h2d.take() else {
+        let Some((owner, mut imp)) = self.active_h2d.take() else {
             return Ok(true);
         };
         let done = self
@@ -2059,16 +2064,43 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
             .device()
             .step_part_h2d_restore(part, &mut imp, max_chunks, blocking)?;
         if !done {
-            self.active_h2d = Some(imp);
+            self.active_h2d = Some((owner, imp));
         }
         Ok(done)
     }
 
-    fn abort_part_h2d_restore(&mut self, part: &mut Self::Part, st: &mut DecodeSession) {
-        if let Some(mut imp) = self.active_h2d.take() {
-            self.stepper.device().abort_part_h2d_restore(part, &mut imp);
-        }
+    fn abort_part_h2d_restore(
+        &mut self,
+        part: &mut Self::Part,
+        st: &mut DecodeSession,
+        part_id: u64,
+    ) {
+        self.abort_active_h2d_import(part_id, part);
         *st = DecodeSession::default();
+    }
+
+    fn active_h2d_owner(&self) -> Option<u64> {
+        self.active_h2d.as_ref().map(|(owner, _)| *owner)
+    }
+
+    fn abort_active_h2d_import(&mut self, part_id: u64, part: &mut Self::Part) {
+        if self
+            .active_h2d
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == part_id)
+            && let Some((_, mut imp)) = self.active_h2d.take()
+        {
+            self.stepper.device().abort_part_h2d_restore(part, &mut imp);
+            self.h2d_aborted_owner = Some(part_id);
+        }
+    }
+
+    fn h2d_aborted_owner(&self) -> Option<u64> {
+        self.h2d_aborted_owner
+    }
+
+    fn clear_h2d_aborted_owner(&mut self) {
+        self.h2d_aborted_owner = None;
     }
 
     fn resource_ledger_arc(
@@ -2328,6 +2360,7 @@ fn finish_pooled_step_host_inner<D: PooledDeviceStep>(
         park,
         prefix_tier: PrefixTier::default(),
         active_h2d: None,
+        h2d_aborted_owner: None,
         progressive_kv,
         coalesce_qualified,
         ledger,
@@ -2615,6 +2648,7 @@ mod tests {
             park: None,
             prefix_tier: PrefixTier::default(),
             active_h2d: None,
+            h2d_aborted_owner: None,
             progressive_kv: Some(coord),
             coalesce_qualified: false,
             ledger: crate::family::mem::resource_ledger::ResourceLedger::host_arc(),
