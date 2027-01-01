@@ -81,6 +81,76 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+/// The `repr(C)` mirror of `inference_cuda_qsa_donor_args` in `qsa_attn.h` (#644, S3). It is
+/// staged: no entry calls `qsa_donor_raw` until the two-zone kernel lands.
+#[expect(
+    dead_code,
+    reason = "staged donor ABI; the kernel and launch wrapper land in S3b"
+)]
+#[repr(C)]
+struct QsaDonorArgsRaw {
+    q: *const c_void,
+    proj: *const c_void,
+    k_own: *const c_void,
+    v_own: *const c_void,
+    k_donor: *const c_void,
+    v_donor: *const c_void,
+    chosen: *const c_void,
+    pos: *const c_void,
+    part: *mut c_void,
+    part_donor: *mut c_void,
+    donor_out: *mut c_void,
+    out: *mut c_void,
+    status: *mut c_void,
+    m_k: *const c_void,
+    m_v: *const c_void,
+    dynq_w1: *const c_void,
+    dynq_w3: *const c_void,
+    dynq_w2: *const c_void,
+    dyno_w1: *const c_void,
+    dyno_wq: *const c_void,
+    dyno_w2: *const c_void,
+    ld: c_int,
+    n_head: c_int,
+    n_kv_head: c_int,
+    own_rows: c_int,
+    donor_rows: c_int,
+    ratio: c_int,
+    budget_blocks: c_int,
+    max_splits: c_int,
+    pos0: c_int,
+    window: c_int,
+    sink: c_int,
+    ring: c_int,
+    rank: c_int,
+    m: c_int,
+    kv_f32: c_int,
+    scale: f32,
+    use_adapter: c_int,
+}
+
+const _: () = assert!(
+    size_of::<QsaDonorArgsRaw>() == 240
+        && offset_of!(QsaDonorArgsRaw, status) == 96
+        && offset_of!(QsaDonorArgsRaw, ld) == 168
+        && offset_of!(QsaDonorArgsRaw, pos0) == 200
+        && offset_of!(QsaDonorArgsRaw, scale) == 228
+        && offset_of!(QsaDonorArgsRaw, use_adapter) == 232
+);
+
+unsafe extern "C" {
+    #[expect(
+        dead_code,
+        reason = "staged donor ABI; the kernel and launch wrapper land in S3b"
+    )]
+    #[link_name = "inference_cuda_qsa_donor_launch"]
+    fn qsa_donor_raw(
+        args: *const QsaDonorArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
 /// The geometry of one call. It gives `m` tokens, and `n_head` query heads over `n_kv_head` kv
 /// heads of 256. It gives a cache of `rows` positions and blocks of `ratio`. It gives at most
 /// `budget_blocks` chosen blocks per token, and `max_splits` splits per kv head and token.
