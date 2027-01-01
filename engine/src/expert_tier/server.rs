@@ -141,7 +141,7 @@ impl<P: RequestPort> Rig<P> {
         let locator = &self.locator;
         let count = request.count as usize;
         if request.count == 0 || count > request.ids.len() {
-            return bad("count outside 1..=12");
+            return bad("count outside 1..=16");
         }
         let layer = usize::try_from(request.layer).unwrap_or(usize::MAX);
         if layer >= locator.layers() {

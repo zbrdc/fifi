@@ -5,7 +5,7 @@
 //! ```text
 //!   0    request line, 256 B   seq u64 (the release word) | layer u32 | count u32 | ids i32[8] @16 | weights f32[8] @48
 //!                          | ids i32[8] @128 | weights f32[8] @160 (picks 8 to 15, written by a launch of more than 8 picks)
-//!   128  row, 4 * hidden B     the normed row (the device writes it before it releases `seq`)
+//!   256  row, 4 * hidden B     the normed row (the device writes it before it releases `seq`)
 //!   ...  answer line, 128 B    done u64 (the release word, written by the host) | code u32 @8
 //!   ...  partial, 4 * hidden B the CPU experts' partial sum (the host writes it before it releases `done`)
 //! ```
