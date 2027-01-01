@@ -6182,6 +6182,18 @@ pub(crate) enum RecurrentKind {
     None,
     /// Gated DeltaNet (`ring` + `record` buffers per recurrent slot, e.g., Qwen3.6, Raon).
     DeltaNet,
+    /// Gated DeltaProduct (`ring` + `record` buffers per recurrent slot, e.g. NemoChonk GDP). The
+    /// record holds the per-head Householder state matrix. The buffer shape is the DeltaNet shape
+    /// and the namespace is its own, so the two records never restore into each other. A park round
+    /// trip with a NemoChonk session is pending (#752).
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "used by Householder GDP step-state Honeycomb integration"
+        )
+    )]
+    DeltaProduct,
     /// 1D causal convolution ring only (`record_bytes == 0`, e.g., Inkling).
     #[cfg_attr(
         not(test),
@@ -8952,7 +8964,7 @@ impl SessionParkStore {
     }
 
     /// Saves a [`SemanticGdnAnchor`] for heterogeneous Global + LocalWindow attention visits plus
-    /// selectable recurrent state (`DeltaNet`, `ConvOnly`, or `None`).
+    /// selectable recurrent state (`DeltaNet`, `DeltaProduct`, `Mamba`, `ConvOnly`, or `None`).
     ///
     /// Only `Global` visits allocate 128-token content-addressed blocks (`read_block(block_idx,
     /// global_visit_slot)` receives the physical visit index). `LocalWindow` visits persist their
@@ -14100,9 +14112,7 @@ fn park_recurrent_kind_from_step(
     }
     match kind {
         Some(StepRecurrentKind::DeltaNet) => Ok(RecurrentKind::DeltaNet),
-        Some(StepRecurrentKind::DeltaProduct) => Err(bad_request(
-            "SessionParkStore does not support RecurrentKind::DeltaProduct",
-        )),
+        Some(StepRecurrentKind::DeltaProduct) => Ok(RecurrentKind::DeltaProduct),
         Some(StepRecurrentKind::Conv) => Ok(RecurrentKind::ConvOnly),
         Some(StepRecurrentKind::Mamba) => Ok(RecurrentKind::Mamba),
         None => Err(bad_request(
@@ -14115,6 +14125,7 @@ fn park_recurrent_kind_from_step(
 fn mix_step_state_recurrent_digest(base: [u8; 32], kind: RecurrentKind) -> [u8; 32] {
     let tag: &[u8] = match kind {
         RecurrentKind::None | RecurrentKind::DeltaNet => return base,
+        RecurrentKind::DeltaProduct => b"fifi-step-state-recurrent-deltaproduct-v1:",
         RecurrentKind::ConvOnly => b"fifi-step-state-recurrent-conv-v1:",
         RecurrentKind::Mamba => b"fifi-step-state-recurrent-mamba-v1:",
     };
@@ -15092,6 +15103,7 @@ fn namespace_for_mixed_device(
         RecurrentKind::DeltaNet => 1,
         RecurrentKind::ConvOnly => 2,
         RecurrentKind::Mamba => 3,
+        RecurrentKind::DeltaProduct => 4,
     };
     layout_hasher.update(&[rec_tag]);
     for v in visit_meta {
@@ -16256,6 +16268,7 @@ mod tests {
         for kind in [
             RecurrentKind::ConvOnly,
             RecurrentKind::Mamba,
+            RecurrentKind::DeltaProduct,
             RecurrentKind::DeltaNet,
         ] {
             let (ns, ident) = test_ns_and_ident();
@@ -25802,7 +25815,7 @@ mod tests {
     }
 
     #[test]
-    fn mamba_recurrent_kind_isolates_namespaces_and_preserves_deltanet_digests() {
+    fn recurrent_kinds_isolate_namespaces_and_none_and_deltanet_keep_the_base_digest() {
         let base = [0x42u8; 32];
         assert_eq!(
             mix_step_state_recurrent_digest(base, RecurrentKind::None),
@@ -25812,11 +25825,28 @@ mod tests {
             mix_step_state_recurrent_digest(base, RecurrentKind::DeltaNet),
             base
         );
-        let mamba_digest = mix_step_state_recurrent_digest(base, RecurrentKind::Mamba);
-        let conv_digest = mix_step_state_recurrent_digest(base, RecurrentKind::ConvOnly);
-        assert_ne!(mamba_digest, base);
-        assert_ne!(conv_digest, base);
-        assert_ne!(mamba_digest, conv_digest);
+        // Every tagged kind gets its own digest: a GDP record has the DeltaNet buffer shape and
+        // a different meaning, and a conv or mamba record has its own shape.
+        let tagged = [
+            RecurrentKind::DeltaProduct,
+            RecurrentKind::ConvOnly,
+            RecurrentKind::Mamba,
+        ];
+        for (i, kind) in tagged.iter().enumerate() {
+            let digest = mix_step_state_recurrent_digest(base, *kind);
+            assert_ne!(digest, base, "{kind:?}");
+            for other in &tagged[..i] {
+                assert_ne!(
+                    digest,
+                    mix_step_state_recurrent_digest(base, *other),
+                    "{kind:?} vs {other:?}"
+                );
+            }
+        }
+        assert_eq!(
+            park_recurrent_kind_from_step(2, Some(StepRecurrentKind::DeltaProduct)).unwrap(),
+            RecurrentKind::DeltaProduct
+        );
 
         let text_id = TokenizerIdentity {
             tokenizer_json: [1u8; 32],
@@ -25828,32 +25858,35 @@ mod tests {
             kind: AttentionVisitKind::Global,
             row_bytes: 512,
         }];
-        let (_, _, spec_delta) = namespace_for_mixed_device(
-            "mamba-test",
-            "00",
-            &text_id,
-            "q8",
-            &meta,
+        // The mixed-device namespace carries one layout-hash code per kind: every pair differs.
+        let mixed = |kind| {
+            namespace_for_mixed_device(
+                "mamba-test",
+                "00",
+                &text_id,
+                "q8",
+                &meta,
+                kind,
+                "q8",
+                128,
+                1,
+            )
+        };
+        let mut mixed_digests = Vec::new();
+        for kind in [
             RecurrentKind::DeltaNet,
-            "q8",
-            128,
-            1,
-        );
-        let (ns_mamba, ident_mamba, spec_mamba) = namespace_for_mixed_device(
-            "mamba-test",
-            "00",
-            &text_id,
-            "q8",
-            &meta,
+            RecurrentKind::ConvOnly,
             RecurrentKind::Mamba,
-            "q8",
-            128,
-            1,
-        );
-        assert_ne!(
-            spec_delta.rope_and_layout_digest,
-            spec_mamba.rope_and_layout_digest
-        );
+            RecurrentKind::DeltaProduct,
+        ] {
+            let (_, _, spec) = mixed(kind);
+            let digest = spec.rope_and_layout_digest;
+            for (other_kind, other) in &mixed_digests {
+                assert_ne!(digest, *other, "{kind:?} vs {other_kind:?}");
+            }
+            mixed_digests.push((kind, digest));
+        }
+        let (ns_mamba, ident_mamba, _) = mixed(RecurrentKind::Mamba);
         let cfg = SessionParkConfig {
             session_park: true,
             semantic_anchors: true,
@@ -25901,21 +25934,18 @@ mod tests {
             )
             .0
         };
-        let s_delta = step_ns(RecurrentKind::DeltaNet);
-        let s_mamba = step_ns(RecurrentKind::Mamba);
-        let s_conv = step_ns(RecurrentKind::ConvOnly);
-        assert_ne!(
-            s_delta.rope_and_layout_digest,
-            s_mamba.rope_and_layout_digest
-        );
-        assert_ne!(
-            s_delta.rope_and_layout_digest,
-            s_conv.rope_and_layout_digest
-        );
-        assert_ne!(
-            s_mamba.rope_and_layout_digest,
-            s_conv.rope_and_layout_digest
-        );
+        let step = [
+            RecurrentKind::DeltaNet,
+            RecurrentKind::DeltaProduct,
+            RecurrentKind::ConvOnly,
+            RecurrentKind::Mamba,
+        ]
+        .map(step_ns);
+        for (i, ns) in step.iter().enumerate() {
+            for other in &step[..i] {
+                assert_ne!(ns.rope_and_layout_digest, other.rope_and_layout_digest);
+            }
+        }
     }
 
     #[cfg(feature = "native-cuda")]
@@ -25930,7 +25960,6 @@ mod tests {
             park_recurrent_kind_from_step(1, Some(StepRecurrentKind::Mamba)).unwrap(),
             RecurrentKind::Mamba
         );
-        assert!(park_recurrent_kind_from_step(1, Some(StepRecurrentKind::DeltaProduct)).is_err());
         assert!(park_recurrent_kind_from_step(1, None).is_err());
 
         let base_spec = StepPlanSpec::with_geometry(
@@ -25951,6 +25980,14 @@ mod tests {
             namespace_for_loop_step_with_kind(&base_spec, true, 128, RecurrentKind::Mamba).0;
         let ns_conv =
             namespace_for_loop_step_with_kind(&base_spec, true, 128, RecurrentKind::ConvOnly).0;
+        let ns_product =
+            namespace_for_loop_step_with_kind(&base_spec, true, 128, RecurrentKind::DeltaProduct).0;
+        for other in [&ns_delta, &ns_mamba, &ns_conv] {
+            assert_ne!(
+                ns_product.rope_and_layout_digest,
+                other.rope_and_layout_digest
+            );
+        }
         assert_ne!(
             ns_delta.rope_and_layout_digest,
             ns_mamba.rope_and_layout_digest
