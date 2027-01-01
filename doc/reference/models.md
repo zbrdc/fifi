@@ -2,7 +2,7 @@
 
 | `family` | Model | Apple Silicon | NVIDIA CUDA | Checkpoint |
 | --- | --- | --- | --- | --- |
-| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | **yes** (native Metal GGUF default-on on M4 Max, MLX elsewhere) | **yes** (GGUF) | Metal / CUDA GGUF: any valid conversion from `ggml-org/Qwen3.6-35B-A3B-GGUF`. In a directory the loader picks the largest file. MLX: an Apple affine safetensors pack. A 24 GB card or a 36 GB Mac holds this 35B model only at about 4 bits per weight. CUDA refuses `exl3` for this family. |
+| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | **yes** (native Metal GGUF default-on on M4 Max, MLX elsewhere) | **yes** (GGUF) | Metal / CUDA GGUF: any valid conversion from `ggml-org/Qwen3.6-35B-A3B-GGUF`. In a directory the loader picks the largest file of the Qwen3.6 architecture. MLX: an Apple affine safetensors pack. A 24 GB card or a 36 GB Mac holds this 35B model only at about 4 bits per weight. CUDA refuses `exl3` for this family. |
 | `inkling2_mini` | Inkling 2 Mini | **yes** (native Metal safetensors default-on on M4 Max `<= 256K`, MLX fallback & GGUF) | no (use `inkling2_loop`) | [Official mixed NVFP4/MXFP8 safetensors](../how-to/inkling.md) (`thinkingmachines/Inkling-2-Mini` rev `ed40e7da`), or text GGUF (`inkling2_loop` / `inkling2` layout on MLX). |
 | `inkling2_loop` | Inkling 2 Mini | CPU | **yes** | Pinned safetensors release (`ed40e7da`) or text GGUF with `--config` (see [Run Inkling 2 Mini on CPU or CUDA](../how-to/inkling-loop.md)). |
 | `raon1` | Raon-1-mini-preview, 28.8B total, 4.3B active (MLA + DeltaNet) | no | **yes** (qualified on Ampere+) | GGUF from `KRAFTON/Raon-1-mini-preview-gguf` (`general.architecture` = `raon1`). Reads embedded tokenizer and chat template from the GGUF header. A 24 GB card holds this 28.8B model only at about 4 bits per weight. |
@@ -24,7 +24,7 @@ The table lists the `family` ids this build accepts. Inkling 2 Mini has two entr
 
 See [Serve a model without a config file](../how-to/serve-a-model.md) for CLI auto-detection rules and [Current status](../explanation/status.md) for how far each model is qualified. The table's qualification words (`merged`, `measured`, `qualified`, `enabled by default`) name how far each model is qualified.
 
-On CUDA (and Apple Silicon Metal), any valid `.gguf` quantization of `Qwen3.6-35B-A3B` in `model_dir` serves. For a directory with multiple `.gguf` files, the loader picks the largest valid file, which for one model is its highest precision. To bind CUDA startup to an exact SHA-256 file digest, set [`qwen36.gguf_sha256`](configuration.md#gguf-content-pinning-cuda).
+On CUDA (and Apple Silicon Metal), any valid `.gguf` quantization of `Qwen3.6-35B-A3B` in `model_dir` serves. For a directory with multiple `.gguf` files, the loader picks the largest file of the Qwen3.6 architecture, which for one model is its highest precision. To bind CUDA startup to an exact SHA-256 file digest, set [`qwen36.gguf_sha256`](configuration.md#gguf-content-pinning-cuda).
 
 ## SenseNova-Loop
 

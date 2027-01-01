@@ -10,7 +10,16 @@ pub(crate) const PREFILL_FLASH_HEAD_DIM: u32 = 128;
 pub(super) const LAYERS: usize = 49;
 pub(super) const FULL_LAYERS: [u64; 14] = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 48];
 
-/// Checks the pinned Flint inference metadata, not weights or backend availability.
+/// The affine group size of every packed stem. The configuration gate, the inventory reader and
+/// the weight reader all read this one value.
+pub(crate) const AFFINE_GROUP: u32 = 64;
+
+/// The affine bit widths the inventory reader and the affine kernels support.
+pub(crate) fn affine_bits_supported(bits: u64) -> bool {
+    matches!(bits, 2..=6 | 8)
+}
+
+/// Checks the Flint inference metadata, not weights or backend availability.
 pub fn check_config(json: &[u8]) -> Result<(), EngError> {
     let root = serde_json::from_slice::<UniqueValue>(json)
         .map_err(|error| EngError::Checkpoint(format!("Flint configuration JSON: {error}")))?
@@ -167,8 +176,13 @@ fn check_quantization(root: &Value) -> Result<(), EngError> {
     if !quantization.is_object() {
         return Err(mismatch("quantization"));
     }
-    expect(quantization, "bits", json!(4))?;
-    expect(quantization, "group_size", json!(64))?;
+    // The pack declares its own widths; the gate admits the set the reader supports.
+    let bits = quantization
+        .get("bits")
+        .and_then(Value::as_u64)
+        .filter(|bits| affine_bits_supported(*bits))
+        .ok_or_else(|| mismatch("quantization.bits"))?;
+    expect(quantization, "group_size", json!(AFFINE_GROUP))?;
     if quantization.get("mode").is_some() {
         expect(quantization, "mode", json!("affine"))?;
     }
@@ -176,13 +190,17 @@ fn check_quantization(root: &Value) -> Result<(), EngError> {
         .get("mlx_export")
         .filter(|value| value.is_object())
         .ok_or_else(|| mismatch("mlx_export"))?;
-    for (name, wanted) in [
-        ("bits", 4),
-        ("routed_expert_bits", 4),
-        ("embedding_bits", 8),
-    ] {
-        expect(export, name, json!(wanted))?;
+    if export.get("bits").and_then(Value::as_u64) != Some(bits) {
+        return Err(mismatch("mlx_export.bits"));
     }
+    if !export
+        .get("routed_expert_bits")
+        .and_then(Value::as_u64)
+        .is_some_and(affine_bits_supported)
+    {
+        return Err(mismatch("mlx_export.routed_expert_bits"));
+    }
+    expect(export, "embedding_bits", json!(8))?;
     expect_indices(export, "full_attention_layers", &FULL_LAYERS)
 }
 
@@ -212,6 +230,6 @@ fn expect(object: &Value, name: &str, wanted: Value) -> Result<(), EngError> {
 
 fn mismatch(name: &str) -> EngError {
     EngError::Checkpoint(format!(
-        "Flint configuration {name} differs from the pinned profile"
+        "Flint configuration {name} is outside the supported profile"
     ))
 }

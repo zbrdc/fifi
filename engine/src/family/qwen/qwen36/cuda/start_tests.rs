@@ -8,7 +8,7 @@ use super::pinned::ROTARY_DIM;
 use super::start::{
     BuildGuard, CUDA_ENGINE_BUILT, already_built, check_sha256, check_tiered_start, context_tokens,
     file_sha256, ignored_mlx_line, kv_cache_bytes, kv_mode_of, load_options, open_gguf,
-    select_gguf, select_gguf_noted, serve_kv_mode, step_options, tiered_plan_of,
+    select_gguf, serve_kv_mode, step_options, tiered_plan_of,
 };
 use crate::EngError;
 use crate::family::QWEN3_6_35B_A3B;
@@ -141,32 +141,46 @@ fn ignored_mlx_keys_produce_a_start_line() {
 }
 
 #[test]
-fn the_selection_serves_one_file_and_leaves_the_open_as_the_gate() {
+fn the_selection_serves_the_largest_qwen36_file_and_leaves_the_open_as_the_gate() {
+    use crate::tokenizer::gguf::tests::tiny_gguf;
     let dir = tempfile::tempdir().expect("temp dir");
     let text = |result: Result<std::path::PathBuf, EngError>| match result {
         Err(EngError::Checkpoint(message)) => message,
         other => panic!("expected Checkpoint, got {other:?}"),
     };
+    let write = |path: &std::path::Path, architecture: &str, bytes: usize| {
+        let mut content = tiny_gguf(architecture, "gpt2", "raon");
+        content.resize(content.len().max(bytes), 0);
+        std::fs::write(path, content).expect("write");
+    };
     // An empty directory: nothing to serve.
     let empty = text(select_gguf(dir.path()));
     assert!(empty.contains("no .gguf weights file"), "{empty}");
-    // One file of any name: admitted, and the strict open is the gate.
-    let foreign = dir.path().join("Qwen3.6-35B-A3B-Q5_K_M.gguf");
-    std::fs::write(&foreign, b"").expect("write");
-    let path = select_gguf(dir.path()).expect("single file serves");
-    assert_eq!(path, foreign);
-    // Two candidates: the larger file, the higher precision, is served and the note names both.
-    let second = dir.path().join("Qwen3.6-35B-A3B-Q8_0.gguf");
-    std::fs::write(&second, b"larger").expect("write");
-    let (path, note) = select_gguf_noted(dir.path()).expect("ranked choice");
-    assert_eq!(path, second);
-    let note = note.expect("a choice is noted");
-    assert!(note.contains("Q8_0") && note.contains("Q5_K_M"), "{note}");
+    // One file of the architecture: admitted, and the strict open is the gate.
+    let small = dir.path().join("Qwen3.6-35B-A3B-Q5_K_M.gguf");
+    write(&small, "qwen35moe", 64 << 10);
+    assert_eq!(select_gguf(dir.path()).expect("single file serves"), small);
+    // Two candidates: the larger file, the higher precision, is served.
+    let large = dir.path().join("Qwen3.6-35B-A3B-Q8_0.gguf");
+    write(&large, "qwen35moe", 128 << 10);
+    assert_eq!(select_gguf(dir.path()).expect("ranked choice"), large);
+    // A larger file of another architecture beside it is skipped, not served.
+    write(&dir.path().join("draft.gguf"), "llama", 256 << 10);
+    assert_eq!(
+        select_gguf(dir.path()).expect("the model, not the draft"),
+        large
+    );
     // A path to one file serves that file, in any directory.
-    let (path, note) = select_gguf_noted(&foreign).expect("a file path");
-    assert_eq!((path, note), (foreign.clone(), None));
-    std::fs::remove_file(&second).expect("remove");
-    // The admission ends at the GGUF parser (prefix `gguf:`), not at a name or size refusal.
+    assert_eq!(select_gguf(&small).expect("a file path"), small);
+    // A directory with no file of the architecture names what it found.
+    let other = tempfile::tempdir().expect("temp dir");
+    write(&other.path().join("draft.gguf"), "llama", 64 << 10);
+    let refused = text(select_gguf(other.path()));
+    assert!(
+        refused.contains("qwen35moe") && refused.contains("draft.gguf is llama"),
+        "{refused}"
+    );
+    // The admission ends at the GGUF open (prefix `gguf`), not at a name or size refusal.
     let text = match open_gguf(dir.path(), None) {
         Err(EngError::Checkpoint(message)) => message,
         other => panic!("expected the open to refuse, got {other:?}"),
@@ -219,7 +233,10 @@ fn the_file_digest_and_the_mismatch_text_come_from_one_pass() {
         Err(EngError::Checkpoint(message)) => message,
         other => panic!("expected Checkpoint, got {other:?}"),
     };
-    assert!(wrong.contains("does not match the pinned file"), "{wrong}");
+    assert!(
+        wrong.contains("does not match the configured digest"),
+        "{wrong}"
+    );
 }
 
 #[test]

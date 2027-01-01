@@ -382,7 +382,7 @@ fn the_rules_are_built_before_the_first_device_call() {
     assert!(make.find("load_model(").unwrap() > device);
     let open = pinned(fn_section("fn open_gguf("));
     let select = open
-        .find("select_gguf_noted(")
+        .find("select_file(")
         .expect("open_gguf selects the file");
     assert!(
         select
@@ -447,7 +447,7 @@ fn the_explicit_gguf_pin_reaches_both_loaders_and_precedes_model_open() {
 
 #[test]
 fn the_checkpoint_selection_happens_in_open_only_and_precedes_the_model_open() {
-    // The engine thread selects the file through open_gguf: select_gguf_noted first, the strict
+    // The engine thread selects the file through open_gguf: select_file first, the strict
     // model open last. `make` selects nothing itself and reads no environment.
     let make = pinned(fn_section("fn make("));
     assert!(
@@ -456,7 +456,7 @@ fn the_checkpoint_selection_happens_in_open_only_and_precedes_the_model_open() {
     );
     let open = pinned(fn_section("fn open_gguf("));
     let select = open
-        .find("select_gguf_noted(")
+        .find("select_file(")
         .expect("open_gguf selects the file");
     let model_open = open
         .find("open_qwen3_6_35b_a3b(")

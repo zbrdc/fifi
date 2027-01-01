@@ -2843,10 +2843,12 @@ mod tests {
         }
     }
 
-    /// No shipped example config names a 4-bit weight file in `model_dir` or `tokenizer_dir`.
-    /// Examples do not pin int4 artifacts: a user picks the conversion their hardware admits.
+    /// No shipped example config names a weight file of four bits or fewer in `model_dir` or
+    /// `tokenizer_dir`. Examples do not pin int4 or lower artifacts: a user picks the conversion
+    /// their hardware admits. The match is a substring of the path, so a name such as `q40-model`
+    /// is refused too.
     #[test]
-    fn no_shipped_example_config_names_a_four_bit_weight_file() {
+    fn no_shipped_example_config_names_a_weight_file_of_four_bits_or_fewer() {
         for path in shipped_example_configs() {
             let text = std::fs::read_to_string(&path).expect("read the example config");
             let raw: serde_json::Value = serde_json::from_str(&text).expect("parse the config");
@@ -2856,10 +2858,10 @@ mod tests {
                         continue;
                     };
                     let lower = value.to_lowercase();
-                    for needle in ["q4", "iq4", "iq3", "int4", "4bit", "4-bit"] {
+                    for needle in ["q4", "iq4", "iq3", "int4", "4bit", "4-bit", "4.0bpw", "w4"] {
                         assert!(
                             !lower.contains(needle),
-                            "{} names a 4-bit artifact in {key}: {value}",
+                            "{} names a weight file of four bits or fewer in {key}: {value}",
                             path.display()
                         );
                     }

@@ -17,10 +17,10 @@ Prerequisites on macOS:
 
 ### Option A: Native Metal with GGUF (M4 Max 36 GB+)
 
-1. Download a GGUF checkpoint of `Qwen3.6-35B-A3B`. The loader serves any valid conversion and, in a directory with several files, picks the largest one, which for one model is its highest precision. A 36 GB Mac holds this 35B model only at about 4 bits per weight. A higher-precision file needs a larger machine:
+1. Download a GGUF checkpoint of `Qwen3.6-35B-A3B`. The loader serves any valid conversion. In a directory with several files, the loader picks the largest file of the Qwen3.6 architecture, which for one model is its highest precision. A 36 GB Mac holds this 35B model only at about 4 bits per weight. A higher-precision file needs a larger machine:
 
    ```sh
-   hf download ggml-org/Qwen3.6-35B-A3B-GGUF <checkpoint>.gguf --local-dir ~/models/qwen3.6-gguf
+   hf download ggml-org/Qwen3.6-35B-A3B-GGUF "<checkpoint>.gguf" --local-dir ~/models/qwen3.6-gguf
    ```
 
 2. Build with `native-metal` (or `native-metal,native-mlx` to include MLX fallback) and serve:
@@ -29,7 +29,7 @@ Prerequisites on macOS:
    cd fifi/engine
    cargo build --release --bin fifisrv --features native-metal,native-mlx
    export ENGINESRV_API_KEY=my-secret-key
-   target/release/fifisrv serve --model ~/models/qwen3.6-gguf/<checkpoint>.gguf --context 32768
+   target/release/fifisrv serve --model ~/models/qwen3.6-gguf/"<checkpoint>.gguf" --context 32768
    ```
 
    The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the key. The `ENGINESRV_API_KEY` line applies to that case only.
@@ -82,7 +82,7 @@ The repository ships no Qwen3.6 MLX config. Write one for your pack. These membe
 
    The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require this key.
 
-3. Wait until `curl http://127.0.0.1:18791/ready` returns `{"status":"ready"}`. Requests use `"model": "fifi-q36"`.
+4. Wait until `curl http://127.0.0.1:18791/ready` returns `{"status":"ready"}`. Requests use `"model": "fifi-q36"`.
 
 ## On an NVIDIA GPU (RTX 3090 24 GB example)
 
@@ -91,10 +91,10 @@ Prerequisites on Linux:
 - NVIDIA driver and CUDA 12 toolkit (`nvcc --version` reporting release 12.x, and CUDA 12.8+ for `INFERENCE_CUDA_ARCHS=120` on RTX 50 series).
 - Hugging Face CLI (`pip install -U huggingface_hub`), or let `fifisrv serve --model ggml-org/Qwen3.6-35B-A3B-GGUF` download into the hub cache.
 
-1. Download a GGUF checkpoint of Qwen3.6-35B-A3B. The loader serves any valid conversion and, in a directory with several files, picks the largest one, which for one model is its highest precision. A 24 GB card holds this 35B model only at about 4 bits per weight. A higher-precision file needs a larger card:
+1. Download a GGUF checkpoint of Qwen3.6-35B-A3B. The loader serves any valid conversion. In a directory with several files, the loader picks the largest file of the Qwen3.6 architecture, which for one model is its highest precision. A 24 GB card holds this 35B model only at about 4 bits per weight. A higher-precision file needs a larger card:
 
    ```sh
-   hf download ggml-org/Qwen3.6-35B-A3B-GGUF <checkpoint>.gguf --local-dir ~/models/qwen3.6
+   hf download ggml-org/Qwen3.6-35B-A3B-GGUF "<checkpoint>.gguf" --local-dir ~/models/qwen3.6
    ```
 
 2. The GGUF carries its own tokenizer. For a `--config` file with an explicit `tokenizer_dir`, point it at the four tokenizer files (`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `generation_config.json`) of the same model release as the checkpoint.
@@ -110,13 +110,13 @@ Prerequisites on Linux:
 
    For faster single-architecture builds, set `INFERENCE_CUDA_ARCHS` (for example `INFERENCE_CUDA_ARCHS=86` for RTX 30 series or `89` for RTX 40 series).
 
-4. Choose a shipped profile from `config/` (or run `fifisrv serve --model ~/models/qwen3.6/<checkpoint>.gguf` for automatic VRAM context sizing):
+4. Choose a shipped profile from `config/` (or run `fifisrv serve --model ~/models/qwen3.6/"<checkpoint>.gguf"` for automatic VRAM context sizing):
 
    | Profile | Context | Use it when |
    | --- | ---: | --- |
    | `qwen36-cuda-3090-kv8-prefix.json` | 180,224 | Default desktop 24 GB profile (`Int8G32` Q8 KV, and it tolerates up to `1.5 GiB` used by other GPU apps). |
    | `qwen36-cuda-3090-kv8-prefix-131k.json` | 131,072 | Fastest long-prompt startup with extra VRAM margin. |
-   | `qwen36-cuda-3090-kv8-prefix-262k.json` | 262,144 | Full 256K ceiling. Needs a checkpoint file small enough to leave room: the published 4-bit files admit about 237,778 tokens, and 3-bit files reach the ceiling. Use a headless 24 GB card. |
+   | `qwen36-cuda-3090-kv8-prefix-262k.json` | 262,144 | Full 256K ceiling. Needs a checkpoint file small enough to leave room: the published `Q4_K_M` file admits about 237,778 tokens, and the smaller `UD-IQ4_XS` and `UD-IQ3_XXS` files reach the ceiling. Use a headless 24 GB card. |
 
    See [Benchmarks](../explanation/benchmarks.md#context-capacity-on-one-24-gb-card) for quantization comparisons.
 
@@ -131,7 +131,7 @@ Prerequisites on Linux:
 
    The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require this key.
 
-To verify the GGUF SHA-256 digest at load, set `qwen36.gguf_sha256`. One `fifisrv` process runs at most one in-process Qwen3.6 CUDA engine (use [dynamic single-GPU residency](single-gpu-residency.md) to rotate multiple models).
+To verify the GGUF SHA-256 digest at load, set `qwen36.gguf_sha256`. The digest is compared with the file the loader selected. In a directory with several files, point `model_dir` at the file itself to choose it. One `fifisrv` process runs at most one in-process Qwen3.6 CUDA engine (use [dynamic single-GPU residency](single-gpu-residency.md) to rotate multiple models).
 
 ## Conversation prefix reuse
 

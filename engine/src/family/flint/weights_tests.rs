@@ -192,6 +192,34 @@ fn the_derived_inventory_matches_the_architecture_at_any_affine_bit_width() {
 }
 
 #[test]
+fn the_four_bit_inventory_matches_the_publisher_manifest() {
+    use sha2::{Digest, Sha256};
+    let entries = Profile::header_entries(4);
+    assert_eq!(entries.len(), 1751);
+    let mut manifest = String::new();
+    for (name, (dtype, shape)) in entries {
+        let dtype = match dtype {
+            Dtype::U8 => "U8",
+            Dtype::Bf16 => "BF16",
+            _ => panic!("unexpected dtype"),
+        };
+        let dims = shape
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        manifest.push_str(&format!("{name}\t{dtype}\t{dims}\n"));
+    }
+    // Frozen independently from the five real headers at revision 3b93f905. The manifest encodes
+    // the stored shapes of the published 4-bit pack, so it fixes the names, dtypes and logical
+    // shapes of the generator; the stored shapes at another width follow from the same roles.
+    assert_eq!(
+        format!("{:x}", Sha256::digest(manifest.as_bytes())),
+        "71faa325abcaadef1551935b181ff67baffc76995e066f3d10acc412a379515b"
+    );
+}
+
+#[test]
 fn a_pack_outside_the_architecture_is_refused() {
     let entries = Profile::header_entries(4);
     let derive = |tensors: &BTreeMap<String, (Dtype, Vec<u32>)>| {

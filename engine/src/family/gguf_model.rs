@@ -25,7 +25,7 @@ pub(crate) use inventory::Role;
 pub use inventory::TensorPath;
 
 /// `general.architecture` of the llama.cpp conversion of Qwen3.6-35B-A3B.
-const ARCHITECTURE: &str = "qwen35moe";
+pub(crate) const ARCHITECTURE: &str = "qwen35moe";
 const LIMITS: GgufLimits = GgufLimits {
     max_header_bytes: 100_000_000,
     max_tensor_bytes: 1 << 30,

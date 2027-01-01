@@ -5,15 +5,15 @@ use std::collections::BTreeMap;
 
 use crate::{EngError, tensor::Dtype};
 
-/// The affine group size of every packed stem.
-const GROUP: u32 = 64;
+use super::super::config::{AFFINE_GROUP, affine_bits_supported};
 
 /// What the architecture requires of one tensor name.
 enum Role {
     /// An unpacked BF16 tensor of this shape.
     Plain(Vec<u32>),
     /// The payload of an affine-quantized stem of this logical shape. The stem's `scales` and
-    /// `biases` are BF16 tensors of the same shape with the last extent divided by [`GROUP`].
+    /// `biases` are BF16 tensors of the same shape with the last extent divided by
+    /// [`AFFINE_GROUP`](super::super::config::AFFINE_GROUP).
     Packed(Vec<u32>),
 }
 
@@ -146,7 +146,7 @@ impl Profile {
                     let mut payload = logical.clone();
                     payload[last] = logical[last] / 8 * u32::from(bits);
                     let mut groups = logical.clone();
-                    groups[last] /= GROUP;
+                    groups[last] /= AFFINE_GROUP;
                     entries.insert(name, (Dtype::U8, payload));
                     entries.insert(format!("{stem}.scales"), (Dtype::Bf16, groups.clone()));
                     entries.insert(format!("{stem}.biases"), (Dtype::Bf16, groups));
@@ -182,7 +182,7 @@ fn packed_bits(
     let bad = |message: &str| super::invalid(&format!("packed tensor: {message}"));
     let last = logical.len() - 1;
     let leading = &logical[..last];
-    let groups = logical[last] / GROUP;
+    let groups = logical[last] / AFFINE_GROUP;
     if payload.0 != Dtype::U8 || payload.1.len() != logical.len() || &payload.1[..last] != leading {
         return Err(bad(
             "the payload must be a U8 tensor of the logical rank and leading extents",
@@ -192,7 +192,7 @@ fn packed_bits(
         if *dtype != Dtype::Bf16
             || shape.len() != logical.len()
             || &shape[..last] != leading
-            || !logical[last].is_multiple_of(GROUP)
+            || !logical[last].is_multiple_of(AFFINE_GROUP)
             || shape[last] != groups
         {
             return Err(bad(&format!(
@@ -213,7 +213,7 @@ fn packed_bits(
     }
     u8::try_from(payload_bits / width)
         .ok()
-        .filter(|bits| matches!(bits, 2..=6 | 8))
+        .filter(|bits| affine_bits_supported(u64::from(*bits)))
         .ok_or_else(|| bad("the affine bit width must be 2 to 6 or 8"))
 }
 

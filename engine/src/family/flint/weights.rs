@@ -195,7 +195,7 @@ impl FlintCheckpoint {
             &[slices, rows, input / 32 * u32::from(*bits)],
             Dtype::U32,
         )?;
-        let aux = [slices, rows, input / 64];
+        let aux = [slices, rows, input / super::config::AFFINE_GROUP];
         let scales = self.gather_slices(&format!("{stem}.scales"), ids, &aux, Dtype::Bf16)?;
         let biases = self.gather_slices(&format!("{stem}.biases"), ids, &aux, Dtype::Bf16)?;
         PackedWeight::try_new(
@@ -369,8 +369,9 @@ impl FlintCheckpoint {
         let rows =
             u32::try_from(ids.len()).map_err(|_| invalid("embedding row count exceeds u32"))?;
         let payload = self.gather(&format!("{EMBEDDING}.weight"), ids, 2048, Dtype::U8)?;
-        let scales = self.gather(&format!("{EMBEDDING}.scales"), ids, 32, Dtype::Bf16)?;
-        let biases = self.gather(&format!("{EMBEDDING}.biases"), ids, 32, Dtype::Bf16)?;
+        let groups = 2048 / super::config::AFFINE_GROUP;
+        let scales = self.gather(&format!("{EMBEDDING}.scales"), ids, groups, Dtype::Bf16)?;
+        let biases = self.gather(&format!("{EMBEDDING}.biases"), ids, groups, Dtype::Bf16)?;
         PackedWeight::try_new(
             word_view(payload)?,
             scales,
@@ -465,7 +466,7 @@ fn affine(bits: u8) -> QuantizationSpec {
     QuantizationSpec {
         mode: QuantizationMode::Affine,
         bits: u32::from(bits),
-        group_size: 64,
+        group_size: super::config::AFFINE_GROUP,
     }
 }
 

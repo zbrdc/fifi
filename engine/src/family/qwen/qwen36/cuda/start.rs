@@ -448,21 +448,30 @@ fn kv8_prefill_start_line(verdict: &ChunkVerdict) -> String {
     )
 }
 
-/// The GGUF to serve. A path to one `.gguf` file serves that file. A directory serves the first
-/// candidate of the size ranking (`gguf_select`: the largest, so the highest precision), and an
-/// empty directory is a typed refusal. The strict model open — architecture metadata, full tensor
-/// set, types, and dims — is the gate, so only a Qwen3.6-35B-A3B conversion loads.
+/// The GGUF to serve. A path to one `.gguf` file serves that file. A directory serves the largest
+/// file whose `general.architecture` is Qwen3.6's. The ranking is `gguf_select::of_architecture`,
+/// which the Qwen3.6 admission path and the other CUDA families use. A larger file of another
+/// model beside it is skipped. An empty directory is a typed refusal. The strict model open —
+/// architecture metadata, full tensor set, types, and dims — is the gate, so only a
+/// Qwen3.6-35B-A3B conversion loads. A file that fails that open is reported in full. No smaller
+/// file is tried in its place.
 pub(crate) fn select_gguf(artifact: &Path) -> Result<PathBuf, EngError> {
-    select_gguf_noted(artifact).map(|(path, _)| path)
+    select_file(artifact).map(|file| file.path)
 }
 
-/// [`select_gguf`] and the log line that names the other candidates in a multi-file choice.
-pub(crate) fn select_gguf_noted(artifact: &Path) -> Result<(PathBuf, Option<String>), EngError> {
-    let (_, files) = crate::family::gguf_select::candidates(artifact)
-        .map_err(|error| EngError::Checkpoint(format!("cuda checkpoint: {}", error.describe())))?;
-    // The weights stream through the tier ladder, so the first file in rank order serves.
-    let choice = crate::family::gguf_select::choose(&files, &|_| Ok(()))?;
-    Ok((choice.chosen.path, choice.line))
+/// [`select_gguf`] with the candidate's size over its present shards.
+fn select_file(artifact: &Path) -> Result<crate::family::gguf_select::GgufFile, EngError> {
+    let files = crate::family::gguf_select::of_architecture(
+        artifact,
+        crate::family::gguf_model::ARCHITECTURE,
+    )
+    .map_err(|error| EngError::Checkpoint(format!("cuda checkpoint: {}", error.describe())))?;
+    files.first().cloned().ok_or_else(|| {
+        EngError::Checkpoint(format!(
+            "cuda checkpoint: no Qwen3.6 GGUF file in {}",
+            artifact.display()
+        ))
+    })
 }
 
 pub(super) fn file_sha256(path: &Path) -> Result<String, EngError> {
@@ -493,7 +502,7 @@ pub(super) fn check_sha256(path: &Path, expected: &str) -> Result<(), EngError> 
     let digest = file_sha256(path)?;
     if digest != expected {
         return Err(EngError::Checkpoint(format!(
-            "cuda checkpoint: {} sha256 {digest} does not match the pinned file ({expected})",
+            "cuda checkpoint: {} sha256 {digest} does not match the configured digest ({expected})",
             path.display()
         )));
     }
@@ -616,10 +625,13 @@ pub(super) fn open_gguf(
     artifact: &Path,
     expected_sha256: Option<&str>,
 ) -> Result<(GgufModel, PathBuf), EngError> {
-    let (gguf, note) = select_gguf_noted(artifact)?;
-    if let Some(line) = note {
-        eprintln!("q36 cuda: {line}");
-    }
+    let file = select_file(artifact)?;
+    let gguf = file.path;
+    eprintln!(
+        "q36 cuda: serving {} ({} MiB)",
+        gguf.display(),
+        file.bytes >> 20
+    );
     // The operator's own content pin is the only digest the start checks.
     if let Some(expected) = expected_sha256 {
         check_sha256(&gguf, expected)?;
@@ -917,10 +929,7 @@ pub(crate) fn start_shared_step(
     }
     let bundle =
         TokenizerBundle::load_for(&settings.tokenizer_dir, &tokenizer_pin()?, QWEN_PROTOCOL)?;
-    let (gguf, note) = select_gguf_noted(&settings.artifact)?;
-    if let Some(line) = note {
-        eprintln!("q36 cuda: {line}");
-    }
+    let gguf = select_gguf(&settings.artifact)?;
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".into()))?;
@@ -1925,7 +1934,7 @@ fn startup_plan_of(settings: &Q36Settings) -> Result<StartupPlan, EngError> {
 /// checkpoint itself.
 pub(crate) fn planned_fit(settings: &Q36Settings) -> Result<Option<(KvDtype, u32)>, EngError> {
     let plan = startup_plan_of(settings)?;
-    let (gguf, _) = select_gguf_noted(&settings.artifact)?;
+    let gguf = select_gguf(&settings.artifact)?;
     let model = open_qwen3_6_35b_a3b(&gguf, None)?;
     let weights = native_load_bytes(&model.weights, &model.plan().device_names())?;
     let projector = CudaProjector::new()?;

@@ -121,7 +121,7 @@ impl Check {
 
 /// The memory estimate: checkpoint **file** bytes plus closed-form cache and state bytes. File
 /// bytes are not promised to equal runtime-resident weight allocations. Residency is each loader's
-/// decision: the CUDA GGUF arm uploads the pinned file's tensors, and tiered and host-offload modes
+/// decision: the CUDA GGUF arm uploads the selected file's tensors, and tiered and host-offload modes
 /// deliberately do not. For that reason, the weight term is an upper-bound planning figure, labeled
 /// as file bytes wherever rendered. Workspace, activations, and driver overhead are **not** in
 /// `total_bytes`. On the CUDA path they enter through the runtime admission charges
@@ -2034,7 +2034,8 @@ fn cuda_gguf_check(_model_dir: &Path, inspection: &ModelInspection) -> (Check, O
         Check::new(
             "weight format",
             CheckStatus::Warn,
-            "the pinned-file identity check lives in the CUDA build; this binary cannot run it"
+            "the checkpoint selection and model open live in the CUDA build; this binary cannot \
+             run them"
                 .to_string(),
         )
     };
@@ -3385,7 +3386,7 @@ mod tests {
         use std::path::Path;
 
         // The 2026-11-03 qualification host: a display-attached RTX 3090,
-        // probe free 22.35 GiB, the pinned 19.02 GiB Q4_K_M checkpoint.
+        // probe free 22.35 GiB, the 19.02 GiB Q4_K_M checkpoint of that run.
         let free = 23_997_186_988u64;
         let weights = 20_419_565_568u64;
         let facts = cuda_facts(free);

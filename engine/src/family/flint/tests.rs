@@ -174,9 +174,27 @@ fn rejects_conflicting_export_aliases_and_rope_overrides() {
 }
 
 #[test]
+fn accepts_every_supported_affine_bit_width() {
+    for bits in [2, 3, 4, 5, 6, 8] {
+        let mut config: serde_json::Value = serde_json::from_slice(MLX).unwrap();
+        config["quantization"]["bits"] = bits.into();
+        config["mlx_export"]["bits"] = bits.into();
+        config["mlx_export"]["routed_expert_bits"] = bits.into();
+        check_config(&serde_json::to_vec(&config).unwrap())
+            .unwrap_or_else(|error| panic!("{bits} bits: {error:?}"));
+    }
+    // The routed experts may carry another supported width than the rest of the pack.
+    let mut config: serde_json::Value = serde_json::from_slice(MLX).unwrap();
+    config["quantization"]["bits"] = 8.into();
+    config["mlx_export"]["bits"] = 8.into();
+    check_config(&serde_json::to_vec(&config).unwrap()).expect("8-bit stems with 4-bit experts");
+}
+
+#[test]
 fn rejects_unqualified_quantization_and_missing_embedding_override() {
     for (field, changed) in [
-        ("bits", serde_json::json!(8)),
+        ("bits", serde_json::json!(7)),
+        ("bits", serde_json::json!(1)),
         ("group_size", serde_json::json!(32)),
         ("mode", serde_json::json!("mxfp4")),
     ] {
@@ -186,7 +204,7 @@ fn rejects_unqualified_quantization_and_missing_embedding_override() {
     }
     for (field, changed) in [
         ("bits", serde_json::json!(8)),
-        ("routed_expert_bits", serde_json::json!(8)),
+        ("routed_expert_bits", serde_json::json!(7)),
         ("embedding_bits", serde_json::json!(4)),
     ] {
         let mut config: serde_json::Value = serde_json::from_slice(MLX).unwrap();

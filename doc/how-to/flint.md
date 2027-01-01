@@ -21,7 +21,7 @@ If you have not built fifi before, follow the [tutorial](../getting-started.md) 
 
    ```sh
    export ENGINESRV_API_KEY=my-secret-key
-   target/release/fifisrv serve --model /path/to/<checkpoint>.gguf --context 65536
+   target/release/fifisrv serve --model /path/to/"<checkpoint>.gguf" --context 65536
    ```
 
    The server needs no API key by default. Set `ENGINESRV_REQUIRE_API_KEY=1` to require the key. The `ENGINESRV_API_KEY` line applies to that case only. The path names a model, not a conversion: the loader serves any valid Flint GGUF. A 24 GB card holds this 39.8B-parameter model only at about 4 bits per weight. A higher-precision conversion needs a larger card.
