@@ -120,7 +120,7 @@ fn the_native_classify_entry_refuses_bad_arguments_before_any_device_call() {
         ("slots 0", |n| n.slots = 0),
         ("slots past n_expert", |n| n.slots = 257),
         ("top_k 0", |n| n.top_k = 0),
-        ("top_k 13", |n| n.top_k = 13),
+        ("top_k 17", |n| n.top_k = 17),
         ("hidden 0", |n| n.hidden = 0),
         ("hidden 6", |n| n.hidden = 6),
         ("hidden 65540", |n| n.hidden = 65540),
@@ -204,7 +204,7 @@ fn raw_base(d: &[RawDevice; 11]) -> ClassifyRaw<'_> {
         log_out: range(&d[LOG_OUT], 0, 64),
         ctrl: range(&d[CTRL], 0, 64),
         word: range(&d[WORD], 0, 4),
-        mbox_req: range(&d[MBOX_REQ], 0, 128),
+        mbox_req: range(&d[MBOX_REQ], 0, 256),
         mbox_row: range(&d[MBOX_ROW], 0, 8192),
         n_expert: 256,
         slots: 31,
@@ -241,9 +241,9 @@ fn check_classify_refuses_limits_short_ranges_misalignment_and_overlap() {
             },
         ),
         (
-            "top_k 13",
+            "top_k 17",
             ClassifyRaw {
-                top_k: 13,
+                top_k: 17,
                 ..raw_base(&d)
             },
         ),
@@ -292,7 +292,7 @@ fn check_classify_refuses_limits_short_ranges_misalignment_and_overlap() {
         (
             "short mbox_req",
             ClassifyRaw {
-                mbox_req: range(&d[MBOX_REQ], 0, 120),
+                mbox_req: range(&d[MBOX_REQ], 0, 248),
                 ..raw_base(&d)
             },
         ),
@@ -355,7 +355,7 @@ fn check_classify_refuses_limits_short_ranges_misalignment_and_overlap() {
         (
             "mbox_req over log_out",
             ClassifyRaw {
-                mbox_req: range(&d[LOG_OUT], 0, 128),
+                mbox_req: range(&d[LOG_OUT], 0, 256),
                 ..raw_base(&d)
             },
         ),
@@ -369,7 +369,7 @@ fn check_classify_refuses_limits_short_ranges_misalignment_and_overlap() {
         (
             "misaligned mbox_req",
             ClassifyRaw {
-                mbox_req: range(&d[MBOX_REQ], 4, 128),
+                mbox_req: range(&d[MBOX_REQ], 4, 256),
                 ..raw_base(&d)
             },
         ),
@@ -404,7 +404,7 @@ fn check_classify_refuses_limits_short_ranges_misalignment_and_overlap() {
         (
             "mbox_req over an input",
             ClassifyRaw {
-                mbox_req: range(&d[IDS], 16, 128),
+                mbox_req: range(&d[IDS], 16, 256),
                 ..raw_base(&d)
             },
         ),
