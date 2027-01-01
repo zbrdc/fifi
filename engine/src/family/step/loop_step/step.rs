@@ -65,7 +65,7 @@ use crate::family::step::cow_kv::{
 };
 use crate::family::step::dormant_exec::{
     self, DormantExecConfig, DormantMode, DormantPhysicalPlan, DormantSessionGuard,
-    StepDormantExecutor, StepPlanSpec, plan_step_rows_for_store,
+    StepDormantExecutor, StepPlanSpec, plan_step_rows_with_ledger,
 };
 #[cfg(test)]
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
@@ -1697,7 +1697,10 @@ impl<'a> LoopStep<'a> {
         let weights: WeightsBacking<'a> = weights.into();
         let has_external_routed = expert_store.is_some();
         let max_ceiling = requested.map_or(trained, |req| req.min(trained));
-        let free_now = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
+        // The plan answers to the expert store's ledger, or to the grant a supervisor issued this
+        // load. Either way the planner cuts live free VRAM to that ledger's headroom. The free
+        // bytes come from the reading the ledger was built from.
+        let (ledger, free_now) = dormant_exec::step_plan_ledger(&ctx, expert_store.as_ref())?;
         let dormant_bypass_prog = dormant_exec::dormant_should_bypass_progressive_kv(
             &plan_spec,
             trained,
@@ -1715,7 +1718,7 @@ impl<'a> LoopStep<'a> {
                 prog_kv::initial_budget_for_progressive_kv(requested, trained)?
             };
         let floor = plan_requested.unwrap_or(plan_trained).min(prefill_rows);
-        let planned = plan_step_rows_for_store(
+        let planned = plan_step_rows_with_ledger(
             &ctx,
             &plan_spec,
             plan_trained,
@@ -1725,7 +1728,7 @@ impl<'a> LoopStep<'a> {
             prefill_rows,
             sessions,
             exact_sessions,
-            expert_store.as_ref(),
+            ledger.as_deref(),
             prog_active.then_some((trained, requested)),
             |q8| {
                 Self::open_planning_probe(

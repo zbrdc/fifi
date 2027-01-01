@@ -12096,38 +12096,82 @@ pub(crate) fn serial_fallback_budget(
     }
 }
 
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_step_rows_for_store<P>(
-    ctx: &CudaContext,
-    spec: &StepPlanSpec,
-    trained: usize,
-    requested: Option<usize>,
-    keep_free: u64,
-    floor: usize,
-    prefill_chunk_rows: usize,
-    sessions: usize,
-    exact_sessions: bool,
-    expert_store: Option<&crate::family::step::expert_store::CompactedExpertStore>,
-    unclamped_budget: Option<(usize, Option<usize>)>,
-    probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
-) -> Result<PlannedStepRows, EngError> {
-    let ledger = expert_store
-        .and_then(crate::family::step::expert_store::CompactedExpertStore::resource_ledger);
-    plan_step_rows_with_ledger(
-        ctx,
-        spec,
-        trained,
-        requested,
-        keep_free,
-        floor,
-        prefill_chunk_rows,
-        sessions,
-        exact_sessions,
-        ledger.as_deref(),
-        unclamped_budget,
-        probe_open,
+/// The ledger for a step plan whose expert store carries none.
+///
+/// A load a supervisor admitted holds its parent's worker grant. A process can also run with the
+/// ledger on. Either way the plan answers to the headroom of the device's process-wide ledger,
+/// which caps it at the grant's ceiling. Free VRAM above the grant never widens the plan. A
+/// peer's reservation that has not allocated yet still reads as free, and the plan never
+/// spends it. A standalone start holds no grant and keeps `None`, so it plans against live
+/// free VRAM as before. A malformed grant or a failed attachment refuses the plan.
+#[cfg_attr(
+    any(not(feature = "native-cuda"), not(target_os = "linux")),
+    allow(
+        dead_code,
+        reason = "host-tested; the Linux CUDA step planner is its production caller"
     )
+)]
+pub(crate) fn coordinated_step_ledger(
+    device_key: Option<String>,
+    device_bounds: (u64, u64, u64),
+) -> Result<Option<Arc<crate::family::mem::ResourceLedger>>, EngError> {
+    use crate::family::mem::{HostLedger, ResourceLedger};
+    if HostLedger::worker_grant_from_env()?.is_none() && !HostLedger::enabled() {
+        return Ok(None);
+    }
+    let (total, free, reserve) = device_bounds;
+    let build = |device_key: Option<String>| {
+        ResourceLedger::try_from_current_host_with_device_key(total, free, reserve, device_key)
+            .map(Arc::new)
+    };
+    Ok(Some(match device_key {
+        Some(key) => {
+            ResourceLedger::shared_or_insert_for_device(&key, || build(Some(key.clone())))?.0
+        }
+        None => build(None)?,
+    }))
+}
+
+/// The ledger a served step plan answers to.
+///
+/// A store's own VMM ledger wins. Without one, a load a supervisor admitted takes the device's
+/// process-wide ledger ([`coordinated_step_ledger`]). A standalone start keeps `None`. The
+/// planner cuts live free VRAM to the ledger's headroom. A granted worker's plan then stays inside
+/// its grant through progressive planning, the serial retry and every later rung. A standalone
+/// start keeps its live free VRAM.
+#[cfg_attr(
+    any(not(feature = "native-cuda"), not(target_os = "linux")),
+    allow(
+        dead_code,
+        reason = "host-tested; the Linux CUDA step planner is its production caller"
+    )
+)]
+pub(crate) fn select_step_plan_ledger(
+    store_ledger: Option<Arc<crate::family::mem::ResourceLedger>>,
+    device_key: Option<String>,
+    device_bounds: (u64, u64, u64),
+) -> Result<Option<Arc<crate::family::mem::ResourceLedger>>, EngError> {
+    match store_ledger {
+        Some(ledger) => Ok(Some(ledger)),
+        None => coordinated_step_ledger(device_key, device_bounds),
+    }
+}
+
+/// The plan ledger and the free device bytes from the same reading.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn step_plan_ledger(
+    ctx: &CudaContext,
+    expert_store: Option<&crate::family::step::expert_store::CompactedExpertStore>,
+) -> Result<(Option<Arc<crate::family::mem::ResourceLedger>>, u64), EngError> {
+    let info = ctx.memory_info()?;
+    let free_now = u64::try_from(info.free).unwrap_or(u64::MAX);
+    let ledger = select_step_plan_ledger(
+        expert_store
+            .and_then(crate::family::step::expert_store::CompactedExpertStore::resource_ledger),
+        Some(crate::family::mem::ResourceLedger::cuda_device_key(ctx)),
+        (info.total as u64, info.free as u64, 0),
+    )?;
+    Ok((ledger, free_now))
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -17785,6 +17829,122 @@ mod tests {
             ),
             (clamped_trained, clamped_requested, clamped_floor)
         );
+    }
+
+    /// A step a supervisor admitted plans against its grant, not against the free VRAM a peer has
+    /// reserved but not yet allocated. The parent issues this worker a strict grant. It issues a
+    /// peer a second grant it never spawns, so those bytes stay reserved and unallocated. The
+    /// child process holds the first grant; a standalone process holds none.
+    #[test]
+    fn a_granted_step_plan_answers_to_its_grant_not_to_a_peers_reserved_vram() {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+        };
+        use crate::family::mem::{HOST_LEDGER_VAR, HOST_LEDGER_WORKER_GRANT_ENV, HostLedger};
+
+        const GIB: u64 = 1 << 30;
+        const DEVICE: &str = "cuda:pci:0000:01:00.0";
+        const NAME: &str = "family::step::dormant_exec::tests::a_granted_step_plan_answers_to_its_grant_not_to_a_peers_reserved_vram";
+        // The fixture needs a separate GPU pool; a unified host shares one pool with its RAM.
+        if crate::family::mem::unified::is_integrated_uma_host() {
+            eprintln!("{NAME}: skipped on unified memory");
+            return;
+        }
+        let device = PhysicalMemoryDomain::DiscreteDevice;
+        // A 24 GiB card with this worker's weights loaded: 20 GiB live and free.
+        let bounds = (24 * GIB, 20 * GIB, 0);
+        let budget_of = |ledger: &ResourceLedger, free: u64| {
+            StepTierBudget::from_ledger(ledger, free, 0, 0, false, false).free_device_bytes
+        };
+
+        if HostLedger::worker_grant_from_env().unwrap().is_some() {
+            // The granted worker, its store carrying no VMM ledger: live free VRAM says 20 GiB,
+            // and 6 GiB of it is owed to a peer the parent never spawned. The strict grant of
+            // 8 GiB caps the plan below both.
+            let ledger = select_step_plan_ledger(None, Some(DEVICE.to_owned()), bounds)
+                .unwrap()
+                .expect("a granted load answers to its device ledger");
+            assert_eq!(
+                StepTierBudget::device_only(bounds.1).free_device_bytes,
+                20 * GIB
+            );
+            assert_eq!(budget_of(&ledger, bounds.1), 8 * GIB);
+            // Less live VRAM than the grant still vetoes the rest of the plan.
+            assert_eq!(budget_of(&ledger, 5 * GIB), 5 * GIB);
+            // A store that carries its own VMM ledger keeps answering to it.
+            let store_ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB));
+            let selected = select_step_plan_ledger(
+                Some(store_ledger.clone()),
+                Some(DEVICE.to_owned()),
+                bounds,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(Arc::ptr_eq(&selected, &store_ledger));
+            return;
+        }
+
+        // Standalone: no grant and the ledger off, so the plan keeps live free VRAM alone.
+        if !HostLedger::enabled() {
+            assert!(
+                select_step_plan_ledger(None, Some(DEVICE.to_owned()), bounds)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Isolate the grant environment from other libtest threads.
+        let dir = tempfile::tempdir().unwrap();
+        let parent = Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB));
+        // A store's own VMM ledger passes through unchanged, standalone or not.
+        let selected =
+            select_step_plan_ledger(Some(parent.clone()), Some(DEVICE.to_owned()), bounds)
+                .unwrap()
+                .unwrap();
+        assert!(Arc::ptr_eq(&selected, &parent));
+        parent
+            .attach_host_ledger(dir.path().into(), Some(DEVICE.into()), None)
+            .unwrap();
+        let worker_owner = parent.register_owner(ResourceOwnerKind::Engine, "worker");
+        let grant = parent
+            .try_reserve_and_issue_worker_grant(
+                worker_owner,
+                &[(device, ResourceCategory::DenseWeights, 8 * GIB)],
+                Some(DEVICE.into()),
+                true,
+                1,
+            )
+            .unwrap();
+        // The peer: admitted beside this worker, never started, so its bytes stay reserved.
+        let peer_owner = parent.register_owner(ResourceOwnerKind::Engine, "peer");
+        let peer_grant = parent
+            .try_reserve_and_issue_worker_grant(
+                peer_owner,
+                &[(device, ResourceCategory::DenseWeights, 6 * GIB)],
+                Some(DEVICE.into()),
+                true,
+                1,
+            )
+            .unwrap();
+        assert_eq!(parent.domain_headroom(device), 10 * GIB);
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1", "--nocapture"])
+            .env_remove(HOST_LEDGER_VAR)
+            .env(HOST_LEDGER_WORKER_GRANT_ENV, grant.encoded_env().unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+            "child: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The child's plan left both reservations as it found them.
+        drop(peer_grant);
+        drop(grant);
+        assert_eq!(parent.domain_headroom(device), 24 * GIB);
     }
 
     #[test]
