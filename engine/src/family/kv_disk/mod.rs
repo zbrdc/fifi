@@ -7265,8 +7265,9 @@ fn inspect_honeycomb_park(dir: &Path) -> Result<Option<HoneycombPurge>, String> 
             ));
         }
         let identity = (meta.dev(), meta.ino());
-        // A ledger entry vetoes a replacement at the same slab name. Only the recorded backing
-        // may be purged; a different inode is left for the retry path.
+        // A ledger entry names the backing that may be purged. A different inode at the slab
+        // name stays: the retry keeps it as a record, and the orphan sweep removes it when it
+        // is free.
         if let Some(recorded) =
             crate::family::step::dormant_stage::unlink_obligation_identity(&park, &path)
                 .map_err(|e| e.describe())?
