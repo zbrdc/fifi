@@ -6353,10 +6353,8 @@ mod tests {
             )
             .expect_err("a latched executor must refuse the writable check");
         assert!(
-            refused
-                .to_string()
-                .contains("latched (test fault hook): ensure writable"),
-            "{refused}"
+            format!("{refused:?}").contains("latched (test fault hook): ensure writable"),
+            "{refused:?}"
         );
         assert_eq!(cow_a.handle().host_blocks().len(), hot_before);
 

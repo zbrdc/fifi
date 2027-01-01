@@ -19339,7 +19339,7 @@ mod tests {
         let err = exec
             .set_namespace(ns_b)
             .expect_err("a latched executor takes no new namespace");
-        assert!(err.to_string().contains("namespace switch"), "{err}");
+        assert!(format!("{err:?}").contains("namespace switch"), "{err:?}");
         assert_eq!(exec.prefix_chain.borrow().namespace(), ns_a);
         exec.set_namespace(ns_a)
             .expect("a call that changes nothing stays permitted");
@@ -19368,7 +19368,7 @@ mod tests {
         let err = exec
             .note_prefill_chunk(8, 8)
             .expect_err("a latched executor records no chunk counter");
-        assert!(err.to_string().contains("prefill chunk"), "{err}");
+        assert!(format!("{err:?}").contains("prefill chunk"), "{err:?}");
         assert!(!covers(16), "the refused chunk advanced nothing");
     }
 }
