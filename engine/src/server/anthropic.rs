@@ -215,6 +215,7 @@ fn anthropic_error_body(error: &ServerError) -> Value {
         ServerError::Eng(EngError::ModelOutput(_)) => "api_error",
         ServerError::Eng(EngError::Backend { .. } | EngError::Checkpoint(_)) => "api_error",
         ServerError::Unauthorized => "authentication_error",
+        ServerError::Forbidden => "permission_error",
         ServerError::NotFound(_) => "not_found_error",
         ServerError::Overloaded(_) | ServerError::OverloadedRetry { .. } => "overloaded_error",
         ServerError::Eng(

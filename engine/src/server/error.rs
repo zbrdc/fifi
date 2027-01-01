@@ -16,6 +16,8 @@ pub(crate) enum ServerError {
     Eng(EngError),
     /// The bearer credential is missing or wrong.
     Unauthorized,
+    /// The server needs no credential, and the request comes from a page on another origin.
+    Forbidden,
     /// The requested engine, model, session, or route does not exist.
     NotFound(String),
     /// The bounded queue or the engine state refuses the job.
@@ -47,6 +49,7 @@ impl ServerError {
             ServerError::Eng(EngError::ModelOutput(_)) => StatusCode::INTERNAL_SERVER_ERROR,
             ServerError::Eng(EngError::Backend { .. }) => StatusCode::INTERNAL_SERVER_ERROR,
             ServerError::Unauthorized => StatusCode::UNAUTHORIZED,
+            ServerError::Forbidden => StatusCode::FORBIDDEN,
             ServerError::NotFound(_) => StatusCode::NOT_FOUND,
             ServerError::Overloaded(_) | ServerError::OverloadedRetry { .. } => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -58,6 +61,7 @@ impl ServerError {
         match self {
             ServerError::Eng(error) => error.code(),
             ServerError::Unauthorized => "unauthorized",
+            ServerError::Forbidden => "forbidden",
             ServerError::NotFound(_) => "not_found",
             ServerError::Overloaded(_) | ServerError::OverloadedRetry { .. } => "overloaded",
         }
@@ -90,6 +94,9 @@ impl ServerError {
             ServerError::Eng(EngError::ModelOutput(_)) => BACKEND_MESSAGE.to_string(),
             ServerError::Eng(EngError::Backend { .. }) => BACKEND_MESSAGE.to_string(),
             ServerError::Unauthorized => "missing or invalid bearer token".to_string(),
+            ServerError::Forbidden => {
+                "a keyless server refuses a request from a page on another origin".to_string()
+            }
         }
     }
 

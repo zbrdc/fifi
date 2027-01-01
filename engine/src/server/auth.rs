@@ -33,6 +33,17 @@ fn unrecognized_value() -> StartupError {
     ))
 }
 
+/// Whether a browser made the request for a page on another origin. The browser sets
+/// `Sec-Fetch-Site` itself, and page script cannot set it. A request that carries the header with
+/// a value other than `same-origin` or `none` comes from a page this server did not serve.
+/// Clients that are not browsers do not send the header. A value that is not valid text counts as
+/// another origin.
+pub(crate) fn is_cross_site_browser_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .is_some_and(|value| !matches!(value.to_str(), Ok("same-origin" | "none")))
+}
+
 /// Logical tenant identity attached to an authenticated request.
 ///
 /// Carries the tenant label (never raw secret key bytes). Single-key servers
@@ -485,5 +496,25 @@ mod tests {
         // Unmapped tenants named "team" or "shared:team" must never alias the trusted namespace.
         assert_ne!(ns_team, ns_alpha);
         assert_ne!(ns_literal, ns_alpha);
+    }
+
+    #[test]
+    fn the_fetch_site_header_identifies_a_page_on_another_origin() {
+        use super::is_cross_site_browser_request;
+        let mut headers = HeaderMap::new();
+        assert!(!is_cross_site_browser_request(&headers));
+        for served in ["same-origin", "none"] {
+            headers.insert("sec-fetch-site", HeaderValue::from_static(served));
+            assert!(!is_cross_site_browser_request(&headers), "{served}");
+        }
+        for other in ["cross-site", "same-site", "", "Same-Origin"] {
+            headers.insert("sec-fetch-site", HeaderValue::from_static(other));
+            assert!(is_cross_site_browser_request(&headers), "{other}");
+        }
+        headers.insert(
+            "sec-fetch-site",
+            HeaderValue::from_bytes(&[0xff]).expect("header value"),
+        );
+        assert!(is_cross_site_browser_request(&headers));
     }
 }

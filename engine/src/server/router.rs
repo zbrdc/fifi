@@ -12,7 +12,9 @@
 //! defines no 405. `HEAD` on a `GET` route stays as axum serves it.
 
 use super::anthropic::{count_tokens, messages};
-use super::auth::{TenantId, authenticate_bearer, authenticate_messages};
+use super::auth::{
+    TenantId, authenticate_bearer, authenticate_messages, is_cross_site_browser_request,
+};
 use super::chat::chat;
 use super::completions::completions;
 use super::error::ServerError;
@@ -368,7 +370,11 @@ async fn require_auth(
     next: Next,
 ) -> Response {
     if !state.auth_required() {
-        // A start that requires no credential serves every request as the default tenant.
+        // A start that requires no credential serves every request as the default tenant, except
+        // one that a page on another origin made the browser send.
+        if is_cross_site_browser_request(request.headers()) {
+            return ServerError::Forbidden.into_response();
+        }
         request.extensions_mut().insert(TenantId::default_tenant());
         return next.run(request).await;
     }
@@ -417,6 +423,9 @@ async fn require_messages_auth(
     next: Next,
 ) -> Response {
     if !state.auth_required() {
+        if is_cross_site_browser_request(request.headers()) {
+            return super::anthropic::error_response(&ServerError::Forbidden);
+        }
         request.extensions_mut().insert(TenantId::default_tenant());
         return next.run(request).await;
     }
@@ -877,6 +886,82 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(testkit::json_of(&reply)["content"][0]["text"], "Pong.");
+    }
+
+    const CHAT_BODY: &[u8] =
+        br#"{"model":"model-a","messages":[{"role":"user","content":"ping"}]}"#;
+
+    #[tokio::test]
+    async fn a_keyless_request_from_a_page_on_another_origin_is_refused() {
+        use axum::http::HeaderValue;
+        for site in ["cross-site", "same-site"] {
+            let (state, _engine) = keyless_state(testkit::script("Pong."));
+            let mut request = testkit::post_bytes("/v1/chat/completions", None, CHAT_BODY.to_vec());
+            request
+                .headers_mut()
+                .insert("sec-fetch-site", HeaderValue::from_static(site));
+            let (status, _headers, reply) = testkit::send(&router(state), request).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{site}");
+            let body = testkit::json_of(&reply);
+            assert_schema("Error", &body);
+            assert_eq!(body["error"]["code"], "forbidden");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyless_request_from_the_served_page_passes() {
+        use axum::http::HeaderValue;
+        for site in ["same-origin", "none"] {
+            let (state, _engine) = keyless_state(testkit::script("Pong."));
+            let mut request = testkit::post_bytes("/v1/chat/completions", None, CHAT_BODY.to_vec());
+            request
+                .headers_mut()
+                .insert("sec-fetch-site", HeaderValue::from_static(site));
+            let (status, _headers, reply) = testkit::send(&router(state), request).await;
+            assert_eq!(status, StatusCode::OK, "{site}");
+            assert_eq!(
+                testkit::json_of(&reply)["choices"][0]["message"]["content"],
+                "Pong."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyless_messages_request_from_a_page_on_another_origin_is_refused() {
+        use axum::http::HeaderValue;
+        let (state, _engine) = keyless_state(testkit::script("Pong."));
+        let body =
+            br#"{"model":"model-a","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}"#;
+        let mut request = testkit::post_bytes("/v1/messages", None, body.to_vec());
+        request
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let (status, _headers, reply) = testkit::send(&router(state), request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let body = testkit::json_of(&reply);
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "permission_error");
+    }
+
+    #[tokio::test]
+    async fn a_required_key_serves_a_cross_site_request_that_carries_the_key() {
+        use axum::http::HeaderValue;
+        // The fetch-site rule guards the keyless branch only: a request that carries the bearer
+        // has already passed a check no other page can pass.
+        let engine = testkit::engine(testkit::script("Pong."));
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
+        let mut request = testkit::post_bytes(
+            "/v1/chat/completions",
+            Some(testkit::API_KEY),
+            CHAT_BODY.to_vec(),
+        );
+        request
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let (status, _headers, _reply) = testkit::send(&router(state), request).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
