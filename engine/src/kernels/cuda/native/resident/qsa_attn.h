@@ -90,7 +90,8 @@ int inference_cuda_qsa_attn_launch(const inference_cuda_qsa_attn_args *args, voi
  * another written range or any read range. The poison rule differs: a negative first position,
  * or a chosen block not below donor_rows / ratio, makes that token's output NaN and raises
  * status bits 4. The consumer plane is a ring, so there is no own-plane row bound
- * p0 + m <= rows. `qsa_donor_launch` is staged: no executor calls it yet. */
+ * p0 + m <= rows. `qsa_donor_launch` refuses `use_adapter != 0` until S3d and has no executor
+ * caller yet. */
 typedef struct inference_cuda_qsa_donor_args {
     const void *q;         /* f32 [m][n_head][256] */
     const void *proj;      /* f32 [m][ld], the gates */

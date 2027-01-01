@@ -583,16 +583,105 @@ extern "C" int inference_cuda_qsa_attn_launch(const inference_cuda_qsa_attn_args
     }
 }
 
-// Staged two-zone entry (#644, S3). It refuses every call until the split, donor reduce and
-// combine kernels land in the next slice. The definition keeps the Rust FFI declaration paired
-// with a native symbol so the static GPU audit stays balanced.
+bool shape_ok_donor(const inference_cuda_qsa_donor_args &a) {
+    if (a.n_kv_head < 1 || a.n_kv_head > kMaxKvHeads || a.n_head < a.n_kv_head ||
+        a.n_head % a.n_kv_head != 0 || a.n_head / a.n_kv_head > kMaxGroup) {
+        return false;
+    }
+    const int window = a.window > 1 ? a.window : 1;
+    return a.m >= 1 && a.m <= kMaxM && a.donor_rows >= 1 && a.donor_rows <= kMaxRows &&
+           a.ratio >= 1 && a.ratio <= kMaxRatio && a.ratio <= window + 1 &&
+           a.budget_blocks >= 1 && a.budget_blocks <= kMaxBudget && a.max_splits >= 1 &&
+           a.max_splits <= kMaxSplits && a.window >= 0 && a.sink >= 0 && a.ring >= 1 &&
+           (long long)a.ring >= (long long)window + a.m - 1 &&
+           (long long)a.own_rows == (long long)a.sink + a.ring &&
+           (long long)a.own_rows <= kMaxRows &&
+           (long long)a.ld >= (long long)a.n_head * 2 * kHead && std::isfinite(a.scale) &&
+           (a.kv_f32 == 0 || a.kv_f32 == 1) && a.use_adapter == 0;
+}
+
+bool valid_donor(const inference_cuda_qsa_donor_args &a, void *stream) {
+    if (stream == NULL || a.q == NULL || a.proj == NULL || a.k_own == NULL || a.v_own == NULL ||
+        a.k_donor == NULL || a.v_donor == NULL || a.chosen == NULL || a.part == NULL ||
+        a.part_donor == NULL || a.donor_out == NULL || a.out == NULL || !shape_ok_donor(a)) {
+        return false;
+    }
+    const void *wide[] = {a.q, a.k_own, a.v_own, a.k_donor, a.v_donor};
+    for (const void *p : wide) {
+        if (!aligned(p, 16)) return false;
+    }
+    const void *narrow[] = {a.proj,   a.chosen, a.pos,    a.part,
+                            a.part_donor, a.donor_out, a.out, a.status};
+    for (const void *p : narrow) {
+        if (p != NULL && !aligned(p, 4)) return false;
+    }
+    const size_t f = 4, m = (size_t)a.m, heads = (size_t)a.n_head;
+    const size_t elem = a.kv_f32 ? 4 : 2;
+    const size_t own_cache = (size_t)a.own_rows * a.n_kv_head * kHead * elem;
+    const size_t donor_cache = (size_t)a.donor_rows * a.n_kv_head * kHead * elem;
+    const size_t proj = ((m - 1) * (size_t)a.ld + heads * 2 * kHead) * f;
+    const Span written[] = {{a.part, m * heads * a.max_splits * kPartStride * f},
+                            {a.part_donor, m * heads * a.max_splits * kPartStride * f},
+                            {a.donor_out, m * heads * kPartStride * f},
+                            {a.out, m * heads * kHead * f},
+                            {a.status, f}};
+    const Span read[] = {{a.q, m * heads * kHead * f},
+                         {a.proj, proj},
+                         {a.k_own, own_cache},
+                         {a.v_own, own_cache},
+                         {a.k_donor, donor_cache},
+                         {a.v_donor, donor_cache},
+                         {a.chosen, m * a.budget_blocks * f},
+                         {a.pos, f}};
+    for (int i = 0; i < 5; ++i) {
+        for (int j = i + 1; j < 5; ++j) {
+            if (!apart(written[i], written[j])) return false;
+        }
+        for (const Span &r : read) {
+            if (!apart(written[i], r)) return false;
+        }
+    }
+    return true;
+}
+
 extern "C" int inference_cuda_qsa_donor_launch(const inference_cuda_qsa_donor_args *args,
                                                void *stream, int *out_stage) {
-    (void)args;
-    (void)stream;
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (args == NULL || !valid_donor(*args, stream)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const inference_cuda_qsa_donor_args &x = *args;
+        const DonorArgs a{(const float *)x.q,     (const float *)x.proj, x.k_own,
+                          x.v_own,                x.k_donor,             x.v_donor,
+                          (const int *)x.chosen, (const int *)x.pos,    (float *)x.part,
+                          (float *)x.part_donor, (float *)x.donor_out,  (float *)x.out,
+                          (int *)x.status,       x.ld,                  x.n_head,
+                          x.n_kv_head,           x.own_rows,            x.donor_rows,
+                          x.ratio,               x.budget_blocks,       x.max_splits,
+                          x.pos0,                x.window,              x.sink,
+                          x.ring,                x.m,                   x.scale,
+                          x.use_adapter};
+        const cudaStream_t s = (cudaStream_t)stream;
+        const int group = x.n_head / x.n_kv_head;
+        Failure failure;
+        const dim3 split_grid(x.n_kv_head, x.max_splits, x.m);
+        if (x.kv_f32) {
+            qsa_donor_split_k<float, kTileF32><<<split_grid, group * 32, 0, s>>>(a);
+        } else {
+            qsa_donor_split_k<__half, kTile><<<split_grid, group * 32, 0, s>>>(a);
+        }
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        if (failure.err == cudaSuccess) {
+            qsa_donor_reduce_k<<<dim3(x.n_head, x.m), kHead, 0, s>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        if (failure.err == cudaSuccess) {
+            qsa_donor_combine_k<<<dim3(x.n_head, x.m), kHead, 0, s>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
