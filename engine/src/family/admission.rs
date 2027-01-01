@@ -610,7 +610,7 @@ fn plan_raon1_demand(
         ));
     }
     let header = model.header();
-    let embed_table_bytes = embedding_table_bytes(&header);
+    let embed_table_bytes = embedding_table_bytes(header);
     let (expansion_bytes, summary) = raon1_weight_walk(engine, header)?;
 
     let context_cells = u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32));
