@@ -76,13 +76,16 @@ int inference_cuda_qsa_attn_launch(const inference_cuda_qsa_attn_args *args, voi
  * part and part_donor hold the split partials of the two zones; donor_out [m][n_head][258] holds
  * the reduced donor output and its log-sum-exp.
  *
- * m_k [N][N] and m_v [n_kv_head][N][256] (N = n_kv_head * 256) are the adapter's cross-head
- * maps. The six residual weight arrays follow the shapes of donor_zone.rs::reference::Adapter:
- * dynq_w1, dynq_w3, dyno_w1, dyno_wq are [n_head][256][rank], and dynq_w2, dyno_w2 are
- * [n_head][rank][256]. rank == 0 leaves the residual out. use_adapter is 0 or 1.
+ * m_k [N][N] and m_v_packed [n_kv_head][N][256] (N = n_kv_head * 256) are the adapter's
+ * cross-head maps. The six residual weight arrays follow the shapes of the stage-2 host
+ * reference Adapter: dynq_w1, dynq_w3, dyno_w1, dyno_wq are [n_head][256][rank], and dynq_w2,
+ * dyno_w2 are [n_head][rank][256]. rank == 0 leaves the residual out. use_adapter == 0 scores
+ * the donor zone with raw q and skips the output map and residual; use_adapter == 1 applies them.
  *
- * The kernel contract, limits, poison rule and alignment of inference_cuda_qsa_attn_args apply.
- * `qsa_donor_launch` is staged: no executor calls it yet. */
+ * The limits and alignment of inference_cuda_qsa_attn_args apply. The poison rule differs: a
+ * negative first position, or a chosen block not below donor_rows / ratio, makes that token's
+ * output NaN and raises status bits 4. The consumer plane is a ring, so there is no own-plane
+ * row bound p0 + m <= rows. `qsa_donor_launch` is staged: no executor calls it yet. */
 typedef struct inference_cuda_qsa_donor_args {
     const void *q;         /* f32 [m][n_head][256] */
     const void *proj;      /* f32 [m][ld], the gates */
@@ -98,7 +101,7 @@ typedef struct inference_cuda_qsa_donor_args {
     void *out;             /* f32 [m][n_head][256] */
     void *status;          /* device i32, or NULL */
     const void *m_k;       /* f32 [N][N] */
-    const void *m_v;       /* f32 [n_kv_head][N][256], packed per kv head */
+    const void *m_v_packed;/* f32 [n_kv_head][N][256], packed per kv head */
     const void *dynq_w1;   /* f32 [n_head][256][rank] */
     const void *dynq_w3;   /* f32 [n_head][256][rank] */
     const void *dynq_w2;   /* f32 [n_head][rank][256] */

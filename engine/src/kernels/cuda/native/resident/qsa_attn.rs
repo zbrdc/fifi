@@ -79,6 +79,16 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[expect(
+        dead_code,
+        reason = "staged donor ABI; the kernel and launch wrapper land in S3b"
+    )]
+    #[link_name = "inference_cuda_qsa_donor_launch"]
+    fn qsa_donor_raw(
+        args: *const QsaDonorArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
 }
 
 /// The `repr(C)` mirror of `inference_cuda_qsa_donor_args` in `qsa_attn.h` (#644, S3). It is
@@ -103,7 +113,7 @@ struct QsaDonorArgsRaw {
     out: *mut c_void,
     status: *mut c_void,
     m_k: *const c_void,
-    m_v: *const c_void,
+    m_v_packed: *const c_void,
     dynq_w1: *const c_void,
     dynq_w3: *const c_void,
     dynq_w2: *const c_void,
@@ -137,19 +147,6 @@ const _: () = assert!(
         && offset_of!(QsaDonorArgsRaw, scale) == 228
         && offset_of!(QsaDonorArgsRaw, use_adapter) == 232
 );
-
-unsafe extern "C" {
-    #[expect(
-        dead_code,
-        reason = "staged donor ABI; the kernel and launch wrapper land in S3b"
-    )]
-    #[link_name = "inference_cuda_qsa_donor_launch"]
-    fn qsa_donor_raw(
-        args: *const QsaDonorArgsRaw,
-        stream: *mut c_void,
-        out_stage: *mut c_int,
-    ) -> c_int;
-}
 
 /// The geometry of one call. It gives `m` tokens, and `n_head` query heads over `n_kv_head` kv
 /// heads of 256. It gives a cache of `rows` positions and blocks of `ratio`. It gives at most
