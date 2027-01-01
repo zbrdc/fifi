@@ -377,6 +377,10 @@ mod cuda {
             <CpuForward as TokenStepper>::reset(&mut self.forward)
         }
 
+        fn forward_failed(&self) -> bool {
+            self.forward.is_failed()
+        }
+
         fn reset_running(&mut self) -> Result<(), EngError> {
             <CpuForward as TokenStepper>::reset(&mut self.forward)
         }

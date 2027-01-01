@@ -1984,6 +1984,12 @@ pub(crate) trait DeviceStep {
         Ok(None)
     }
 
+    /// Whether the step's last forward failed and left its sequence state invalid. A pooled
+    /// executor asks before it keeps the step warm for a turn: a failed step holds nothing to keep.
+    fn forward_failed(&self) -> bool {
+        false
+    }
+
     /// Full clear after a failed step: zeroes both running state and position-addressed cache.
     fn reset(&mut self) -> Result<(), EngError>;
 

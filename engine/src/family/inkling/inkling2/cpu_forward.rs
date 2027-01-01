@@ -2269,7 +2269,7 @@ impl CpuForward {
         self.position
     }
 
-    pub(super) fn is_failed(&self) -> bool {
+    pub(crate) fn is_failed(&self) -> bool {
         self.failed
     }
 

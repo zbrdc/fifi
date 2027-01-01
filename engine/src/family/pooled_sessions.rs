@@ -642,6 +642,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     }
     /// Discards a staged save without publishing it upon retirement of its owner's part.
     fn discard_save(&mut self) {}
+    /// Whether the step's last forward failed. A turn that would keep the step warm for a prefix
+    /// restore asks this first: a failed step holds no warm state to keep.
+    fn forward_failed(&self) -> bool {
+        false
+    }
     /// Runs before a session's decode: the host's per-job bookkeeping that its own `decode` does.
     fn before_decode(&mut self) {}
     /// Every id that ends generation: the host's shared handle.
@@ -6543,7 +6548,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 has_prefix_boundary,
             )?;
         }
-        if self.preserves_warm_for_prefix(has_prefix_boundary) {
+        // A failed forward holds no warm state to preserve: the turn takes the sizing and the
+        // reset of any other turn, or its first prefill piece refuses on the marker the failure
+        // left (#662).
+        if self.preserves_warm_for_prefix(has_prefix_boundary) && !self.step.forward_failed() {
             st.core = DecodeSession::default();
             st.slot.inner.borrow_mut().pending_target_cells = Some(cells);
             self.sync_allocated_cells();
@@ -7789,6 +7797,9 @@ mod tests {
         fail_grow: bool,
         fail_reset_on: Option<usize>,
         resets: usize,
+        /// Whether the step reports its last forward failed, as the Inkling forward does after a
+        /// failed single-token forward.
+        forward_failed: bool,
         /// A save is staged and not finished.
         staged: bool,
         /// How many staged saves were discarded instead of finished.
@@ -7902,6 +7913,7 @@ mod tests {
                 fail_grow: false,
                 fail_reset_on: None,
                 resets: 0,
+                forward_failed: false,
                 staged: false,
                 discards: 0,
                 saved: Vec::new(),
@@ -8115,6 +8127,7 @@ mod tests {
                     message: "injected cleanup reset failure".into(),
                 });
             }
+            self.forward_failed = false;
             st.reset(self)
         }
 
@@ -8190,6 +8203,10 @@ mod tests {
     impl PartHost for Fake {
         type Part = FakePart;
         const LABEL: &'static str = "fake";
+
+        fn forward_failed(&self) -> bool {
+            self.forward_failed
+        }
 
         fn check_sessions(&self) -> Result<()> {
             if self.refuses {
@@ -10058,6 +10075,56 @@ mod tests {
         engine.deactivate().expect("deactivate");
         drop(s1);
         assert_eq!(tel.snapshot().live_allocated_cells, 0);
+    }
+
+    #[test]
+    fn a_failed_forward_takes_the_sizing_and_reset_of_any_other_turn() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = fake_with_progressive_kv(262_144, false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let cancel = AtomicBool::new(false);
+        let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut g1 = generation(2);
+        engine.decode(&mut s1, &mut g1).expect("decode");
+        let history = engine.history(&s1).to_vec();
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park warm");
+        assert_eq!(engine.warm_idle.len(), 1);
+
+        // A warm turn keeps the step as it is: no reset, the cells stay pending.
+        let resets = engine.step.resets;
+        let mut warm = engine.new_session().expect("warm turn");
+        engine
+            .reset_for_request(&mut warm, history.len() + 8, Some(4), true)
+            .expect("warm turn sizing");
+        assert_eq!(engine.step.resets, resets);
+        assert!(warm.slot.inner.borrow().pending_target_cells.is_some());
+
+        // The step failed since. The next turn with a boundary takes the sizing and the reset of
+        // any other turn instead of keeping a step whose first piece would refuse (#662).
+        engine.step.forward_failed = true;
+        let mut after = engine.new_session().expect("turn after the failure");
+        engine
+            .reset_for_request(&mut after, history.len() + 8, Some(4), true)
+            .expect("turn after the failure");
+        assert_eq!(engine.step.resets, resets + 1);
+        assert!(!engine.step.forward_failed);
+        assert!(after.slot.inner.borrow().pending_target_cells.is_none());
     }
 
     #[test]

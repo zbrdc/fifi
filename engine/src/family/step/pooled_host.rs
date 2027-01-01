@@ -1376,6 +1376,10 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper.device().context_cells()
     }
 
+    fn forward_failed(&self) -> bool {
+        self.stepper.device().forward_failed()
+    }
+
     fn ceiling_cells(&self) -> usize {
         if let Some(c) = PartHost::progressive_kv(self) {
             return c.physical_tokens();
