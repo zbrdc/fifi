@@ -72,7 +72,8 @@ int inference_cuda_qsa_attn_launch(const inference_cuda_qsa_attn_args *args, voi
  * `k_own`/`v_own` [own_rows][n_kv_head][256] with its `sink` leading rows pinned and a ring of
  * `ring` cells at rows sink + (p - sink) % ring, and long-range K/V from `k_donor`/`v_donor`
  * [donor_rows][n_kv_head][256] at the positions named by `chosen` [m][budget_blocks]. The own
- * zone covers [0, sink) and [row - window + 1, row]; the donor zone covers [sink, row - window].
+ * zone covers [0, pinned) and [first, row] with pinned = min(sink, row + 1) and
+ * first = max(row + 1 - window, pinned); the donor zone covers [sink, row - window].
  * part and part_donor hold the split partials of the two zones; donor_out [m][n_head][258] holds
  * the reduced donor output and its log-sum-exp.
  *
@@ -82,10 +83,13 @@ int inference_cuda_qsa_attn_launch(const inference_cuda_qsa_attn_args *args, voi
  * dyno_w2 are [n_head][rank][256]. rank == 0 leaves the residual out. use_adapter == 0 scores
  * the donor zone with raw q and skips the output map and residual; use_adapter == 1 applies them.
  *
- * The limits and alignment of inference_cuda_qsa_attn_args apply. The poison rule differs: a
- * negative first position, or a chosen block not below donor_rows / ratio, makes that token's
- * output NaN and raises status bits 4. The consumer plane is a ring, so there is no own-plane
- * row bound p0 + m <= rows. `qsa_donor_launch` is staged: no executor calls it yet. */
+ * The limits of inference_cuda_qsa_attn_args apply. q, k_own, v_own, k_donor and v_donor are
+ * 16-byte aligned, as are m_k, m_v_packed and the six residual weights. part, part_donor,
+ * donor_out and out are written ranges, and status is written when present; none may overlap
+ * another written range or any read range. The poison rule differs: a negative first position,
+ * or a chosen block not below donor_rows / ratio, makes that token's output NaN and raises
+ * status bits 4. The consumer plane is a ring, so there is no own-plane row bound
+ * p0 + m <= rows. `qsa_donor_launch` is staged: no executor calls it yet. */
 typedef struct inference_cuda_qsa_donor_args {
     const void *q;         /* f32 [m][n_head][256] */
     const void *proj;      /* f32 [m][ld], the gates */
