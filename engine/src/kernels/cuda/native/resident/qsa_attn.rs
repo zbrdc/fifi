@@ -80,6 +80,10 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[expect(
+        dead_code,
+        reason = "staged donor ABI; S3c device tests and S4 construct it"
+    )]
     #[link_name = "inference_cuda_qsa_donor_launch"]
     fn qsa_donor_raw(
         args: *const QsaDonorArgsRaw,
@@ -90,6 +94,10 @@ unsafe extern "C" {
 
 /// The `repr(C)` mirror of `inference_cuda_qsa_donor_args` in `qsa_attn.h` (#644, S3). It is
 /// staged: no entry calls `qsa_donor_raw` until the two-zone kernel lands.
+#[expect(
+    dead_code,
+    reason = "staged donor ABI; S3c device tests and S4 construct it"
+)]
 #[repr(C)]
 struct QsaDonorArgsRaw {
     q: *const c_void,
@@ -317,6 +325,10 @@ pub(in crate::kernels::cuda) fn qsa_attn_launch(
 
 /// The staged raw call of the two-zone donor entry (`inference_cuda_qsa_donor_args`). No executor
 /// builds one yet. S3c device parity tests and S4 construct it.
+#[expect(
+    dead_code,
+    reason = "staged donor call; S3c device tests and S4 construct it"
+)]
 pub(in crate::kernels::cuda) struct QsaDonorRaw<'a> {
     pub(in crate::kernels::cuda) shape: QsaDonorShape,
     pub(in crate::kernels::cuda) ld: usize,
@@ -337,7 +349,17 @@ pub(in crate::kernels::cuda) struct QsaDonorRaw<'a> {
     pub(in crate::kernels::cuda) status: Option<RawRange<'a>>,
 }
 
+#[expect(
+    dead_code,
+    reason = "staged donor call; S3c device tests and S4 construct it"
+)]
 fn check_donor(call: &QsaDonorRaw<'_>) -> Result<QsaDonorBytes, DeviceFailure> {
+    if call.cache_element != F16_ELEMENT && call.cache_element != F32_ELEMENT {
+        return Err(invalid_argument());
+    }
+    if call.ld < call.shape.n_head * 2 * QSA_ATTN_HEAD || c_int::try_from(call.ld).is_err() {
+        return Err(invalid_argument());
+    }
     let need = call
         .shape
         .bytes(call.cache_element)
@@ -387,7 +409,7 @@ fn check_donor(call: &QsaDonorRaw<'_>) -> Result<QsaDonorBytes, DeviceFailure> {
 /// caller until S4, and `use_adapter == 0` until S3d.
 #[expect(
     dead_code,
-    reason = "staged two-zone entry; no executor caller until S4"
+    reason = "staged two-zone entry; S3c device tests and S4 construct it"
 )]
 pub(in crate::kernels::cuda) fn qsa_donor_launch(
     stream: &RawStream,
@@ -440,7 +462,8 @@ pub(in crate::kernels::cuda) fn qsa_donor_launch(
     // SAFETY: `check_donor` proved every range inside its live allocation (`RawRange::new`), large
     // enough for the D7 bytes, aligned (16 bytes for q and the caches, 4 for the rest), and every
     // written range (part, part_donor, donor_out, out, status) apart from the other written ranges
-    // and from every read range; the C entry checks the addresses again. The allocations outlive
+    // and from every read range. The adapter pointers are null and use_adapter is 0 as required by
+    // the native validator. The C entry checks the addresses again. The allocations outlive
     // the queued work (`inference_cuda_free` synchronizes first). `args` is a live local that the
     // entry reads only during the call, `stream` is live, and `stage` is a writable c_int.
     let status = unsafe { qsa_donor_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
