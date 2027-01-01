@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>fifi Blockers</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --font: Arial, sans-serif;
+        --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+        --bg: #19151c;
+        --surface: #29232d;
+        --line: #49404d;
+        --text: #faf9f2;
+        --text-3: #b6b7ad;
+        --accent: #e8a8e0;
+        --ok: #4ade80;
+        --warn: #fbbf24;
+        --err: #f87171;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.5 var(--font);
+      }
+      main { max-width: 940px; margin: 0 auto; }
+      a { color: var(--accent); }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      .skip {
+        position: absolute;
+        left: -9999px;
+        top: 0;
+        background: var(--surface);
+        padding: 6px 10px;
+        z-index: 1;
+      }
+      .skip:focus { left: 24px; }
+      header { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; }
+      h1 { font-size: 20px; margin: 0; }
+      h2 { font-size: 13px; margin: 28px 0 8px; color: var(--text-3); font-weight: 600; }
+      .spacer { flex: 1; }
+      form { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 8px; }
+      input, button {
+        background: var(--surface);
+        color: var(--text);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 6px 10px;
+        font: inherit;
+      }
+      input { min-width: 220px; }
+      button { cursor: pointer; }
+      #status, .muted { color: var(--text-3); font-size: 12px; }
+      #banner {
+        margin: 12px 0;
+        padding: 10px 14px;
+        border: 1px solid var(--warn);
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--warn);
+        font-size: 13px;
+      }
+      #summary { margin: 16px 0 0; font-size: 13px; }
+      .notice { margin: 12px 0; color: var(--warn); font-size: 12px; }
+      .card {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+        padding: 14px 16px;
+        margin: 12px 0;
+      }
+      .head { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; }
+      .title { font-weight: 600; }
+      .badge {
+        border-radius: 999px;
+        padding: 1px 8px;
+        font-size: 11px;
+        border: 1px solid var(--line);
+        color: var(--text-3);
+      }
+      .badge.blocked { color: var(--err); border-color: var(--err); }
+      .badge.warn { color: var(--warn); border-color: var(--warn); }
+      .badge.ok { color: var(--ok); border-color: var(--ok); }
+      dl.meta { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 8px 0 0; font-size: 12px; color: var(--text-3); }
+      dl.meta dt { display: inline; }
+      dl.meta dd { display: inline; margin: 0 0 0 4px; color: var(--text); font-family: var(--mono); }
+      ol.chains, ul.sources { list-style: none; margin: 0; padding: 0; font-size: 12px; }
+      ol.chains li, ul.sources li { padding: 6px 0; border-bottom: 1px solid var(--line); }
+      ol.chains .nodes { font-family: var(--mono); }
+      ul.sources li.degraded { color: var(--warn); }
+      .empty { border: 1px dashed var(--line); border-radius: 8px; padding: 18px; color: var(--text-3); }
+      code { font-family: var(--mono); }
+    </style>
+  </head>
+  <body>
+    <a class="skip" href="#entities">Skip to blockers</a>
+    <main>
+      <header>
+        <h1>Blockers</h1>
+        <span class="spacer"></span>
+        <a href="/issue-fix.html">Bug worker</a>
+      </header>
+      <form id="controls">
+        <input id="api-token" type="password" autocomplete="off" placeholder="bearer token"
+               aria-label="Bearer token" />
+        <input id="api-base" type="text" autocomplete="off" placeholder="API base (blank = same origin)"
+               aria-label="API base" />
+        <button id="refresh" type="submit">Refresh</button>
+      </form>
+      <div id="status" role="status" aria-live="polite" class="muted">Paste the agent token to load blockers.</div>
+      <div id="banner" role="status" aria-live="polite" hidden></div>
+      <p id="summary" hidden></p>
+      <p id="truncated" class="notice" hidden>Showing a bounded view; some entries were omitted.</p>
+      <section id="entities" aria-label="Work items and blockers"></section>
+      <h2>Blocking chains</h2>
+      <ol id="chains" class="chains" aria-label="Blocking chain"></ol>
+      <h2>Source health</h2>
+      <ul id="sources" class="sources" aria-label="Source health"></ul>
+      <h2>Capacity and advisor</h2>
+      <section id="capacity" aria-label="Capacity and advisor"></section>
+    </main>
+    <script type="module" src="/src/blockers.ts"></script>
+  </body>
+</html>
