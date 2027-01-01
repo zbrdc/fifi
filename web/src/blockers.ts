@@ -6,7 +6,7 @@ export interface ChainNode { entity_key: string; blocker_class: string; target_k
 export interface Chain { head: string; nodes: ChainNode[]; cycle: boolean; cycle_verified: boolean; cycle_class: string | null; uncertainty: string; truncated: boolean; resolved: boolean; resolved_at: number | null; owner_action: string; next_wake_condition: string; }
 export interface BlockerEntity {
   entity_key: string; durable_job_id: string | null; attempts: Attempt[]; coordinator_job_id: string | null;
-  issue_id: number | null; lane: string | null; gate_stage: string | null; decision_id: string | null; url?: string | null;
+  issue_id: number | null; lane: string | null; gate_stage: string | null; decision_id: string | null;
   reservation: { lane: string; generation: string; job: string | null; progress_at: number | null } | null;
   cache: { requested: string | null; effective: string | null; fallback_reason: string | null; uncertainty: string };
   observed_at: number; uncertainty: string; resolved: boolean; resolved_at: number | null;
@@ -24,13 +24,20 @@ export interface BlockerPayload {
 export interface EntityView { key: string; title: string; href: string; badge: string; badgeClass: string; meta: Array<[string, string]>; }
 export interface ViewModel { summary: string; banner: string; truncated: boolean; entities: EntityView[]; chains: string[]; sources: string[]; capacity: string[]; }
 
-export function safeHref(url: string): string {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? url : "#";
-  } catch {
-    return "#";
-  }
+const ADVISOR_STALE_SEC = 300;
+const TEXT_LIMIT = 200;
+
+function obj(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+function num(value: unknown): number | null { return typeof value === "number" && Number.isFinite(value) ? value : null; }
+function bounded(value: unknown, limit = TEXT_LIMIT): string {
+  return value === null || value === undefined ? "" : String(value).slice(0, limit);
+}
+
+// The backend emits issue_id, not a URL; link only to the existing bug-worker page.
+export function safeIssueHref(issueId: unknown): string {
+  return typeof issueId === "number" && Number.isSafeInteger(issueId) && issueId > 0 ? "/issue-fix.html" : "";
 }
 
 export function formatAge(seconds: number | null | undefined): string {
@@ -40,18 +47,73 @@ export function formatAge(seconds: number | null | undefined): string {
   return `${Math.floor(age / step)}${unit} ago`;
 }
 
-export function degradedSources(sources: Record<string, BlockerSource>): string[] {
-  return Object.keys(sources || {}).sort().filter((name) => !sources[name] || sources[name].stale
-    || !sources[name].available || sources[name].uncertainty !== "none");
+function advisorProblem(advisor: unknown): string | null {
+  const a = obj(advisor);
+  if (!a || a.available !== true) return "unavailable";
+  if (a.uncertainty !== "none") return bounded(a.uncertainty, 40) || "unknown";
+  const health = obj(a.health);
+  if (!health || health.observed !== true) return "unobserved";
+  const age = num(health.observation_age_sec), err = bounded(health.last_error_class, 40);
+  const detail = [err ? `error=${err}` : "", age !== null ? `aged ${Math.round(age)}s` : ""].filter(Boolean).join(", ");
+  if (health.degraded === true || age === null || age > ADVISOR_STALE_SEC) return `degraded${detail ? ` (${detail})` : ""}`;
+  return health.degraded === false ? null : "unknown";
+}
+
+export function degradedSources(payload: BlockerPayload): string[] {
+  const sources = obj(payload.sources);
+  const empty = !sources || Object.keys(sources).length === 0;
+  const bad = empty ? ["sources"] : Object.keys(sources).sort().filter((name) => {
+    const entry = obj(sources[name]);
+    return !entry || entry.stale === true || entry.available !== true || entry.uncertainty !== "none";
+  });
+  if (advisorProblem(payload.advisor)) bad.push("advisor");
+  return bad;
 }
 
 export function bannerText(payload: BlockerPayload): string {
-  const parts = degradedSources(payload.sources).map((name) => {
-    const entry = payload.sources[name];
-    const age = typeof entry?.observation_age_sec === "number" ? ` (aged ${Math.round(entry.observation_age_sec)}s)` : "";
-    return `${name}: ${entry?.uncertainty || "missing"}${age}`;
+  const parts = degradedSources(payload).map((name) => {
+    if (name === "sources") return "sources: missing_source";
+    if (name === "advisor") return `advisor: ${advisorProblem(payload.advisor)}`;
+    const entry = obj(obj(payload.sources)?.[name]);
+    const age = num(entry?.observation_age_sec);
+    return `${name}: ${bounded(entry?.uncertainty, 40) || "missing"}${age !== null ? ` (aged ${Math.round(age)}s)` : ""}`;
   });
   return parts.length ? `Degraded view — ${parts.join(", ")}` : "";
+}
+
+function degradedDetail(payload: BlockerPayload, name: string): string {
+  if (name === "sources") return "sources (unknown): missing_source · age unknown";
+  if (name === "advisor") return `advisor (advisor_health): ${advisorProblem(payload.advisor)}`;
+  const entry = obj(obj(payload.sources)?.[name]);
+  return `${name} (${bounded(entry?.provenance, 80) || "unknown"}): ${bounded(entry?.uncertainty, 40) || "missing"} · ${formatAge(num(entry?.observation_age_sec))}`;
+}
+
+function pair(label: string, values: unknown): string {
+  const map = obj(values);
+  const entries = map ? Object.entries(map).map(([k, v]) => `${bounded(k, 40)}: ${bounded(v ?? "unknown", 40)}`) : [];
+  return `${label} — ${entries.length ? entries.join(" · ") : "unknown"}`;
+}
+
+function advisorLines(advisor: unknown): string[] {
+  const a = obj(advisor), health = obj(a?.health);
+  const err = bounded(health?.last_error_class, 40), abstentions = num(health?.abstentions);
+  const head = [`status: ${advisorProblem(a) ?? "healthy"}`, `available: ${a?.available === true ? "yes" : "no"}`,
+    `uncertainty: ${bounded(a?.uncertainty, 40) || "unknown"}`,
+    `degraded: ${health?.degraded === true ? "yes" : health?.degraded === false ? "no" : "unknown"}`,
+    `observation age: ${formatAge(num(health?.observation_age_sec))}`,
+    err ? `last error: ${err}` : "", abstentions !== null ? `abstentions: ${abstentions}` : ""].filter(Boolean);
+  return [`advisor — ${head.join(" · ")}`,
+    `scheduling — mode: ${bounded(a?.scheduling_mode, 64) || "unknown"} · fallback: ${bounded(a?.fallback_reason, 160) || "none"} · decision: ${bounded(a?.decision_id, 64) || "unknown"}`];
+}
+
+export function capacityLines(payload: BlockerPayload): string[] {
+  const cap = obj(payload.capacity), lines = advisorLines(payload.advisor);
+  lines.push(pair("slots", cap?.slots), pair("locks", cap?.locks));
+  for (const [device, view] of Object.entries(obj(cap?.storage_by_device) || {})) {
+    const row = obj(view);
+    lines.push(`${bounded(device, 40)} — pressure: ${bounded(row?.pressure, 40) || "unknown"} · accounting: ${row?.accounting_complete === true ? "complete" : row?.accounting_complete === false ? "incomplete" : "unknown"}`);
+  }
+  return lines;
 }
 
 export function describeEntity(entity: BlockerEntity): EntityView {
@@ -71,14 +133,17 @@ export function describeEntity(entity: BlockerEntity): EntityView {
   if (entity.gate_stage) meta.push(["stage", entity.gate_stage]);
   if (entity.decision_id) meta.push(["decision", entity.decision_id]);
   return { key, title: `${entity.lane ? `lane:${entity.lane}` : key}${issue}`,
-    href: safeHref(entity.url || ""), badge, badgeClass, meta };
+    href: safeIssueHref(entity.issue_id), badge, badgeClass, meta };
 }
 
 export function formatChain(chain: Chain): string {
-  const text = (chain.nodes || []).map((n) => n.entity_key).join(" -> ") || "empty";
-  const suffix = chain.resolved ? " [resolved]" : chain.cycle ? ` [${chain.cycle_class || "suspected cycle"}]`
-    : chain.truncated ? " [truncated]" : "";
-  return `${text}${suffix}`;
+  const text = (Array.isArray(chain.nodes) ? chain.nodes : [])
+    .map((n) => bounded(n?.entity_key, 80)).join(" -> ") || "empty";
+  const tag = chain.resolved ? "resolved" : chain.cycle ? bounded(chain.cycle_class, 40) || "suspected cycle"
+    : chain.truncated ? "truncated" : "";
+  return [`${text}${tag ? ` [${tag}]` : ""}`, `uncertainty: ${bounded(chain.uncertainty, 40) || "unknown"}`,
+    `wake: ${bounded(chain.next_wake_condition, 120) || "unknown"}`,
+    `owner action: ${bounded(chain.owner_action, 120) || "none"}`].filter(Boolean).join(" · ");
 }
 
 export function buildViewModel(payload: BlockerPayload, cap = 50): ViewModel {
@@ -87,7 +152,7 @@ export function buildViewModel(payload: BlockerPayload, cap = 50): ViewModel {
   const s = payload.summary;
   const count = s ? `${s.durable_jobs} durable jobs · ${s.direct_coordinator_jobs} direct jobs · ${s.attempts} attempts`
     : `${entities.length} entities`;
-  const bad = degradedSources(payload.sources || {});
+  const bad = degradedSources(payload);
   return {
     summary: `${count} · ${bad.length} degraded source(s)`,
     banner: bannerText(payload),
@@ -95,12 +160,8 @@ export function buildViewModel(payload: BlockerPayload, cap = 50): ViewModel {
       || (payload.chains?.length ?? 0) > 50,
     entities: entities.map(describeEntity),
     chains: chains.map(formatChain),
-    sources: bad.map((name) => {
-      const entry = payload.sources[name];
-      return `${name} (${entry?.provenance || "unknown"}): ${entry?.uncertainty || "missing"} · ${formatAge(entry?.observation_age_sec)}`;
-    }),
-    capacity: Object.entries(payload.capacity?.storage_by_device || {}).map(([device, view]) =>
-      `${device}: ${String(view.pressure ?? "unknown")}`),
+    sources: bad.map((name) => degradedDetail(payload, name)),
+    capacity: capacityLines(payload),
   };
 }
 
@@ -161,9 +222,9 @@ function render(view: ViewModel, d: Dom): void {
   for (const item of view.entities) {
     const card = node("article", "", "card");
     const head = node("div", "", "head");
-    const link = node("a", item.title);
-    link.href = item.href;
-    head.append(link, node("span", item.badge, `badge ${item.badgeClass}`));
+    const title = node(item.href ? "a" : "span", item.title, "title");
+    if (item.href) (title as HTMLAnchorElement).href = item.href;
+    head.append(title, node("span", item.badge, `badge ${item.badgeClass}`));
     const meta = node("dl", "", "meta");
     for (const [label, value] of item.meta) meta.append(node("dt", label), node("dd", value));
     card.append(head, meta);
