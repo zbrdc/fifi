@@ -189,10 +189,17 @@ export function parseSseFrame(frame: string): { id: number | null; event: string
 
 const POLL_MS = 10000;
 const TOKEN_KEY = "fifi-queue.token";
-interface Dom {
+export interface Dom {
   status: HTMLElement; banner: HTMLElement; summary: HTMLElement; truncated: HTMLElement;
   entities: HTMLElement; chains: HTMLElement; sources: HTMLElement; capacity: HTMLElement;
 }
+export interface BlockerRuntime {
+  fetch: (input: string, init?: RequestInit) => Promise<Response>;
+  setTimeout: (fn: () => void, ms: number) => unknown;
+  setInterval: (fn: () => void, ms: number) => unknown;
+  hidden: () => boolean;
+}
+export interface BlockerController { start(): void; submit(): void; onVisible(): void; poll(): void; }
 
 function el<K extends keyof HTMLElementTagNameMap>(id: string): HTMLElementTagNameMap[K] {
   const found = document.getElementById(id);
@@ -212,7 +219,7 @@ function saveToken(token: string): void {
   try { localStorage.setItem(TOKEN_KEY, token); } catch { /* Keep token in this page view only. */ }
 }
 
-function render(view: ViewModel, d: Dom): void {
+export function render(view: ViewModel, d: Dom): void {
   d.summary.hidden = false;
   d.summary.textContent = view.summary;
   d.banner.hidden = view.banner === "";
@@ -239,50 +246,43 @@ function render(view: ViewModel, d: Dom): void {
   d.status.textContent = `loaded ${new Date().toLocaleTimeString()}`;
 }
 
-export function startBlockersPage(): void {
-  const form = el("controls") as HTMLFormElement, tokenInput = el("api-token") as HTMLInputElement;
-  const baseInput = el("api-base") as HTMLInputElement;
-  const d: Dom = { status: el("status"), banner: el("banner"), summary: el("summary"),
-    truncated: el("truncated"), entities: el("entities"), chains: el("chains"),
-    sources: el("sources"), capacity: el("capacity") };
-  tokenInput.value = storedToken();
+export function createBlockersController(d: Dom, tokenInput: HTMLInputElement,
+  baseInput: HTMLInputElement, rt: BlockerRuntime): BlockerController {
   const guard = createLoadGuard();
-  let epoch = 0, lastEventId = 0, backoffMs = 1000;
+  let epoch = 0, lastEventId = 0, backoffMs = 1000, degraded = false;
   let sseAbort: AbortController | null = null;
   const auth = (): Record<string, string> => ({ Authorization: `Bearer ${tokenInput.value.trim()}` });
   const base = (): string => baseInput.value.trim().replace(/\/+$/, "");
   const degrade = (message: string, focusToken: boolean): void => {
+    degraded = true;
     d.status.textContent = message;
-    d.banner.hidden = false;
-    d.banner.textContent = `Degraded view — ${message}`;
+    d.banner.hidden = false; d.banner.textContent = `Degraded view — ${message}`;
     if (focusToken) tokenInput.focus();
   };
-
   const load = (focusToken: boolean): Promise<void> => guard(async () => {
     const token = tokenInput.value.trim();
     if (!token) { degrade("Unavailable: no bearer token", focusToken); return; }
     saveToken(token);
     try {
-      const resp = await fetch(`${base()}/v1/queue/blockers`, { headers: auth() });
+      const resp = await rt.fetch(`${base()}/v1/queue/blockers`, { headers: auth() });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      degraded = false;
       render(buildViewModel((await resp.json()) as BlockerPayload), d);
-    } catch (error) {
-      degrade(`blockers request failed: ${String(error)}`, false);
-    }
+    } catch (error) { degrade(`blockers request failed: ${String(error)}`, false); }
   });
-
   const connectSse = async (myEpoch: number): Promise<void> => {
     sseAbort?.abort();
+    if (!tokenInput.value.trim()) return;
     const ctrl = new AbortController();
     sseAbort = ctrl;
     try {
       const headers = auth();
       if (lastEventId > 0) headers["Last-Event-ID"] = String(lastEventId);
-      const resp = await fetch(`${base()}/v1/queue/events`, { headers, signal: ctrl.signal });
+      const resp = await rt.fetch(`${base()}/v1/queue/events`, { headers, signal: ctrl.signal });
       if (!resp.ok || !resp.body) throw new Error(`SSE HTTP ${resp.status}`);
       if (myEpoch !== epoch) return;
       backoffMs = 1000;
-      d.status.textContent = "Live";
+      if (!degraded) d.status.textContent = "Live";
       const reader = resp.body.getReader(), decoder = new TextDecoder();
       let buf = "";
       while (!ctrl.signal.aborted && myEpoch === epoch) {
@@ -301,27 +301,34 @@ export function startBlockersPage(): void {
     } catch {
       if (ctrl.signal.aborted || myEpoch !== epoch) return;
       lastEventId = 0;
-      d.status.textContent = "Polling (event stream closed)";
+      if (!degraded) d.status.textContent = "Polling (event stream closed)";
       void load(false);
       const wait = backoffMs;
       backoffMs = Math.min(15000, backoffMs * 2);
-      setTimeout(() => { if (myEpoch === epoch) void connectSse(myEpoch); }, wait);
+      rt.setTimeout(() => { if (myEpoch === epoch) void connectSse(myEpoch); }, wait);
     }
   };
+  const poll = (): void => { if (!rt.hidden()) void load(false); };
+  return {
+    start(): void { rt.setInterval(poll, POLL_MS); void load(false); void connectSse(epoch); },
+    submit(): void { epoch += 1; sseAbort?.abort(); lastEventId = 0; backoffMs = 1000; void load(true); void connectSse(epoch); },
+    onVisible: poll, poll,
+  };
+}
 
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    epoch += 1;
-    sseAbort?.abort();
-    lastEventId = 0;
-    backoffMs = 1000;
-    void load(true);
-    void connectSse(epoch);
-  });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) void load(false); });
-  window.setInterval(() => { if (!document.hidden) void load(false); }, POLL_MS);
-  void load(false);
-  void connectSse(epoch);
+export function startBlockersPage(): void {
+  const form = el("controls") as HTMLFormElement, tokenInput = el("api-token") as HTMLInputElement;
+  const baseInput = el("api-base") as HTMLInputElement;
+  const d: Dom = { status: el("status"), banner: el("banner"), summary: el("summary"),
+    truncated: el("truncated"), entities: el("entities"), chains: el("chains"),
+    sources: el("sources"), capacity: el("capacity") };
+  tokenInput.value = storedToken();
+  const rt: BlockerRuntime = { fetch, setTimeout,
+    setInterval: (fn, ms) => window.setInterval(fn, ms), hidden: () => document.hidden };
+  const ctrl = createBlockersController(d, tokenInput, baseInput, rt);
+  form.addEventListener("submit", (event) => { event.preventDefault(); ctrl.submit(); });
+  document.addEventListener("visibilitychange", ctrl.onVisible);
+  ctrl.start();
 }
 
 if (typeof document !== "undefined" && document.getElementById("controls")) {
