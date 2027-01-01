@@ -254,6 +254,17 @@ fn initial_workspaces_compete_before_allocation_and_keep_the_same_ledger() {
 }
 
 #[test]
+fn a_bound_ledger_is_the_one_cuda_contexts_arc_returns() {
+    use std::sync::atomic::AtomicUsize;
+    static SLOTS: AtomicUsize = AtomicUsize::new(0);
+    let ctx = pending_context("test:bound-arc", &SLOTS);
+    let (ledger, dense) = bind_dense(&ctx, 1024);
+    let returned = ResourceLedger::cuda_contexts_arc(std::slice::from_ref(&ctx)).unwrap();
+    assert!(Arc::ptr_eq(&returned, &ledger));
+    drop(dense);
+}
+
+#[test]
 fn projection_credit_rolls_back_without_displacing_live_backing() {
     use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
     use std::sync::atomic::AtomicUsize;

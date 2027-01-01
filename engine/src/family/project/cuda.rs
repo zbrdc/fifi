@@ -1802,7 +1802,7 @@ fn load_inner(
     uninterleave_qk: Option<usize>,
 ) -> Result<CudaWeights, EngError> {
     let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(knobs.context))?;
-    let (mut plan, dense_bytes) = prepare_load(
+    let (mut plan, [dense_bytes, routed_bytes]) = prepare_load(
         knobs,
         weights,
         names,
@@ -1865,27 +1865,38 @@ fn load_inner(
     plan.host_backing_class = host_backing_class;
     plan.host_backing_fallback = host_backing_fallback;
     // Declare credit before the load: on failure, the upload ring and all destinations
-    // must retire before the pending credit can return to the shared device.
-    let mut funding = if dense_bytes != 0
-        && crate::kernels::vmm_core::VmmSwitchConfig::from_env()?.enabled
-        && knobs.context.probe_vmm().supported
+    // must retire before the pending credit can return to the shared device. Both
+    // categories fund their own planned bytes, as the worker path does: the non-worker
+    // load carries device-resident routed expert stacks beside its dense tensors.
+    let vmm_enabled = crate::kernels::vmm_core::VmmSwitchConfig::from_env()?.enabled;
+    let mut funding = Vec::new();
+    if vmm_enabled && (dense_bytes != 0 || routed_bytes != 0) && knobs.context.probe_vmm().supported
     {
         knobs.context.require_uncached_backing()?;
         let admission = VmmAdmission::cuda(knobs.context, None)?;
-        Some(WorkerBacking::step(
-            &admission,
-            ResourceCategory::DenseWeights,
-            dense_bytes,
-        )?)
-    } else {
-        None
-    };
-    let mut loaded = transfer(knobs, weights, plan, false, uninterleave_qk)?;
-    if let Some(credit) = &mut funding {
-        credit.commit(loaded.backing_bytes(false))?;
-        knobs.context.bind_step_backing(credit);
+        for (category, bytes) in [
+            (ResourceCategory::DenseWeights, dense_bytes),
+            (ResourceCategory::ExpertWeights, routed_bytes),
+        ] {
+            if bytes != 0 {
+                funding.push(WorkerBacking::step(&admission, category, bytes)?);
+            }
+        }
     }
-    loaded.funding.extend(funding);
+    let mut loaded = transfer(knobs, weights, plan, false, uninterleave_qk)?;
+    if !funding.is_empty() {
+        let mut charges = funding.iter_mut();
+        for (routed, total) in [dense_bytes, routed_bytes].into_iter().enumerate() {
+            if total != 0 {
+                let credit = charges.next().expect("one credit per funded category");
+                credit.commit(loaded.backing_bytes(routed != 0))?;
+            }
+        }
+        if let Some(first) = funding.first() {
+            knobs.context.bind_step_backing(first);
+        }
+    }
+    loaded.funding = funding;
     Ok(loaded)
 }
 
@@ -1900,7 +1911,7 @@ fn prepare_load<'w>(
     slices: &[(&str, SliceSpec)],
     host_expert_bytes: u64,
     worker: bool,
-) -> Result<(LoadPlan<'w>, u64), EngError> {
+) -> Result<(LoadPlan<'w>, [u64; 2]), EngError> {
     knobs.context.ensure_usable()?;
     if worker {
         knobs.context.check_worker_upload()?;
@@ -1928,7 +1939,7 @@ fn prepare_load<'w>(
         }
     }
     admit(knobs, total, options.reserve)?;
-    Ok((plan, dense))
+    Ok((plan, [dense, routed]))
 }
 
 /// Split final destinations, not file sizes: slices and encoding are already

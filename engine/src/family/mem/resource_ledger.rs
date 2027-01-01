@@ -6512,6 +6512,13 @@ impl ResourceLedger {
         if let Some(ledger) = Self::cuda_worker_set_arc(contexts)? {
             return Ok(ledger);
         }
+        // One context that already bound its VmmAdmission ledger keeps that ledger:
+        // a fresh snapshot here would split one device across two ledgers.
+        if contexts.len() == 1
+            && let Some(ledger) = contexts[0].backing_ledger()?
+        {
+            return Ok(ledger);
+        }
         let mut total = 0u64;
         let mut free = 0u64;
         for ctx in contexts {
