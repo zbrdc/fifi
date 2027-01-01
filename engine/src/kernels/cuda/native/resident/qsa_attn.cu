@@ -320,3 +320,18 @@ extern "C" int inference_cuda_qsa_attn_launch(const inference_cuda_qsa_attn_args
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+// Staged two-zone entry (#644, S3). It refuses every call until the split, donor reduce and
+// combine kernels land in the next slice. The definition keeps the Rust FFI declaration paired
+// with a native symbol so the static GPU audit stays balanced.
+extern "C" int inference_cuda_qsa_donor_launch(const inference_cuda_qsa_donor_args *args,
+                                               void *stream, int *out_stage) {
+    (void)args;
+    (void)stream;
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        return INFERENCE_CUDA_INVALID_ARGUMENT;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
