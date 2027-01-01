@@ -7508,11 +7508,15 @@ fn check_slot_kind_pairing(
     if has_kind == (delta_slots > 0) {
         return Ok(());
     }
-    Err(bad_request(if has_kind {
-        "session_park: a recurrent kind needs delta_slots > 0"
+    let refusal = if has_kind {
+        format!("{recurrent_kind:?} needs delta_slots > 0 (got delta_slots={delta_slots})")
     } else {
-        "session_park: RecurrentKind::None needs delta_slots == 0; pass the step's recurrent kind"
-    }))
+        format!(
+            "RecurrentKind::None needs delta_slots == 0 (got delta_slots={delta_slots}). \
+             Pass the kind of the state in those slots."
+        )
+    };
+    Err(bad_request(format!("session_park: {refusal}")))
 }
 
 impl SessionParkStore {
@@ -7762,6 +7766,8 @@ impl SessionParkStore {
     }
 
     #[cfg(feature = "native-cuda")]
+    /// A CUDA store with one Global attention visit and the given recurrent slots. See
+    /// [`Self::new_host`] for the kind rule.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_cuda(
         ctx: &CudaContext,
@@ -7791,6 +7797,8 @@ impl SessionParkStore {
     }
 
     #[cfg(feature = "native-cuda")]
+    /// A CUDA store with one attention visit and the given recurrent slots. See
+    /// [`Self::new_host_with_planes`] for the visit and the kind rule.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_cuda_with_planes(
         ctx: &CudaContext,
@@ -11332,6 +11340,8 @@ impl SessionParkStore {
             instance_id,
             crate::family::kv_format::KvTransformMeta::NONE,
         );
+        let recurrent_kind =
+            park_recurrent_kind_from_step(layout.delta.layers, Some(StepRecurrentKind::DeltaNet))?;
         let mut store = Self::new_cuda(
             ctx,
             cfg,
@@ -11339,7 +11349,7 @@ impl SessionParkStore {
             ident,
             layout.kv.layers,
             layout.delta.layers,
-            RecurrentKind::DeltaNet,
+            recurrent_kind,
             layout.kv.kv_heads,
             layout.kv.head_dim,
             q8_kv,
@@ -16298,7 +16308,7 @@ mod tests {
             matches!(
                 none_with_slots,
                 EngError::BadRequest(ref message)
-                    if message.contains("RecurrentKind::None needs delta_slots == 0")
+                    if message.contains("RecurrentKind::None needs delta_slots == 0 (got delta_slots=1)")
             ),
             "{none_with_slots:?}"
         );
@@ -16319,7 +16329,7 @@ mod tests {
             matches!(
                 kind_without_slots,
                 EngError::BadRequest(ref message)
-                    if message.contains("a recurrent kind needs delta_slots > 0")
+                    if message.contains("DeltaNet needs delta_slots > 0 (got delta_slots=0)")
             ),
             "{kind_without_slots:?}"
         );
