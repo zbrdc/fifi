@@ -30,6 +30,7 @@ use crate::family::step::loop_step::step::{LoopStep, Routing, StepExtensions, St
 use crate::family::step::moe_ungated::LatentUngatedConfig;
 use crate::family::step::recipe::{Forward, LatentUngatedNames, Layer, Mixer, Scoring, Site};
 use crate::family::step::site::StaticHyperSpec;
+use crate::kernels::cuda::prefill::gemm_q::{K_ACT_GRID, K_MAX};
 use crate::kernels::cuda::{CudaContext, DeviceStream};
 use crate::weights::{GgufType, GgufWeights};
 
@@ -82,7 +83,8 @@ fn upload_raw(
     })
 }
 
-/// Checks NemoChonk CUDA geometry bounds and context limits before device allocation.
+/// Checks NemoChonk CUDA geometry bounds and context limits before device allocation. Every
+/// width that carries a Q8_1 activation buffer must sit on the `gemm_q` K grid.
 pub(super) fn validate_cuda_geometry(g: &Geometry, limit: usize) -> Result<(), EngError> {
     if limit == 0 || limit > g.context || limit > 1_048_576 || limit < g.dsa_topk {
         return Err(EngError::BadRequest(format!(
@@ -94,20 +96,19 @@ pub(super) fn validate_cuda_geometry(g: &Geometry, limit: usize) -> Result<(), E
         .heads
         .checked_mul(g.head_dim)
         .ok_or_else(|| EngError::BadRequest("nemochonk cuda: q_width overflows".into()))?;
-    if !g.dim.is_multiple_of(32)
-        || !g.dense_ff.is_multiple_of(32)
-        || !g.inner().is_multiple_of(32)
-        || !q_w_chk.is_multiple_of(32)
+    // These six widths carry the Q8_1 activation buffers of `CudaStep` (`alloc_q8`), and `gemm_q`
+    // consumes them under its K rule. `alloc_q8` sizes a buffer without that rule, so a width
+    // off the grid fails only after the dense weights are on the device without this check.
+    let widths = [g.dim, g.dense_ff, g.expert_ff, g.inner(), q_w_chk, g.latent];
+    if widths
+        .into_iter()
+        .any(|k| !(K_ACT_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_ACT_GRID))
         || !(1..=512).contains(&g.experts)
         || !(1..=32).contains(&g.top_k)
     {
         return Err(EngError::BadRequest(format!(
-            "nemochonk cuda: unsupported geometry (dim={}, dense_ff={}, inner={}, q_w={q_w_chk}, experts={}, top_k={})",
-            g.dim,
-            g.dense_ff,
-            g.inner(),
-            g.experts,
-            g.top_k
+            "nemochonk cuda: unsupported geometry: K widths [dim, dense_ff, expert_ff, inner, q_w, latent] = {widths:?}, experts={}, top_k={}. gemm_q needs every K width as a multiple of {K_ACT_GRID} in {K_ACT_GRID}..={K_MAX}. Experts must lie in 1..=512 and top_k in 1..=32.",
+            g.experts, g.top_k
         )));
     }
     Ok(())
@@ -759,8 +760,7 @@ mod tests {
     use super::super::weights::BlockPlan;
     use super::*;
 
-    #[test]
-    fn preview_recipe_maps_40_blocks_with_optional_static_hyper_halves() {
+    fn preview_geometry() -> Geometry {
         let blocks: Vec<BlockPlan> = preview_blocks()
             .expect("preview blocks")
             .into_iter()
@@ -769,7 +769,7 @@ mod tests {
                 ffn: spec.ffn,
             })
             .collect();
-        let g = Geometry {
+        Geometry {
             dim: 3072,
             dense_ff: 12288,
             expert_ff: 4096,
@@ -795,7 +795,97 @@ mod tests {
             router_bias_on_logits: false,
             decay_min: None,
             blocks,
-        };
+        }
+    }
+
+    /// `preview_geometry` with one field changed.
+    fn edited_geometry(edit: impl FnOnce(&mut Geometry)) -> Geometry {
+        let mut g = preview_geometry();
+        edit(&mut g);
+        g
+    }
+
+    /// The width list as `validate_cuda_geometry` prints it.
+    fn listed_widths(g: &Geometry) -> String {
+        let widths = [
+            g.dim,
+            g.dense_ff,
+            g.expert_ff,
+            g.inner(),
+            g.heads * g.head_dim,
+            g.latent,
+        ];
+        format!("K widths [dim, dense_ff, expert_ff, inner, q_w, latent] = {widths:?}")
+    }
+
+    #[test]
+    fn cuda_geometry_passes_the_preview_shape_and_the_gemm_q_minimum() {
+        assert!(validate_cuda_geometry(&preview_geometry(), 4096).is_ok());
+        let smallest = edited_geometry(|g| g.latent = K_ACT_GRID);
+        assert!(validate_cuda_geometry(&smallest, 4096).is_ok());
+    }
+
+    #[test]
+    fn cuda_geometry_refuses_each_gemm_q_width_off_the_k_grid() {
+        // Every case passes the earlier rule (a multiple of 32) and fails the kernel's rule.
+        let cases: [(&str, fn(&mut Geometry)); 6] = [
+            ("dim=96", |g| g.dim = 96),
+            ("dense_ff=96", |g| g.dense_ff = 96),
+            ("expert_ff=96", |g| g.expert_ff = 96),
+            ("latent=96", |g| g.latent = 96),
+            ("inner=96", |g| {
+                g.v_heads = 3;
+                g.v_head_dim = 32;
+            }),
+            ("q_w=96", |g| {
+                g.heads = 3;
+                g.head_dim = 32;
+            }),
+        ];
+        let rule = "gemm_q needs every K width as a multiple of 64 in 64..=32768";
+        for (name, edit) in cases {
+            let g = edited_geometry(edit);
+            let listed = listed_widths(&g);
+            let err = validate_cuda_geometry(&g, 4096).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    EngError::BadRequest(message)
+                        if message.contains(&listed) && message.contains(rule)
+                ),
+                "{name}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_geometry_refuses_a_gemm_q_width_over_k_max() {
+        let too_wide = edited_geometry(|g| g.latent = K_MAX + K_ACT_GRID);
+        let listed = listed_widths(&too_wide);
+        let err = validate_cuda_geometry(&too_wide, 4096).unwrap_err();
+        assert!(
+            matches!(&err, EngError::BadRequest(message) if message.contains(&listed)),
+            "{err:?}"
+        );
+        assert!(
+            listed.ends_with(&format!("{}]", K_MAX + K_ACT_GRID)),
+            "{listed}"
+        );
+        let routing = edited_geometry(|g| g.top_k = 33);
+        let err = validate_cuda_geometry(&routing, 4096).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                EngError::BadRequest(message)
+                    if message.contains("top_k=33") && message.contains("top_k in 1..=32")
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn preview_recipe_maps_40_blocks_with_optional_static_hyper_halves() {
+        let g = preview_geometry();
         let inv = build_layers_and_names(&g);
         assert_eq!(inv.layers.len(), 40);
         assert_eq!(inv.gdp_count, 32);
