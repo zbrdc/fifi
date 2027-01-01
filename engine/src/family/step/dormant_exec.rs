@@ -10550,6 +10550,9 @@ pub(crate) fn plan_dormant_physical_backing_with_auto(
     let hot_pool_blocks = auto_blocks.unwrap_or(floor_blocks);
     let gpu_cow_on =
         crate::family::session_park::gpu_cow_wanted_with_default(false).unwrap_or(false);
+    // The gate keeps the lane's session policy and main's rule that the pool this plan carries
+    // stays under the logical blocks. An automatically sized pool reaches the logical block
+    // count when the budget covers every row, and main plans that case as dense.
     let use_bounded = bounded_hot_pool_ok(
         spec,
         cfg,
@@ -10557,7 +10560,7 @@ pub(crate) fn plan_dormant_physical_backing_with_auto(
         logical_rows,
         inputs.prefill_chunk_rows,
         sessions,
-    );
+    ) && hot_pool_blocks < logical_blocks;
     // Every pooled part allocates its own plane pair. A CoW-backed executor keeps one pair, because
     // its parts hold no private planes.
     let pool_sessions: u64 = if cow_backed_block_tokens_ok(gpu_cow_on, bt) {
