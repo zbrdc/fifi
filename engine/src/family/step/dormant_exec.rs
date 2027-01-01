@@ -15661,7 +15661,8 @@ mod tests {
                 .expect("prefill rotary_row");
                 p += n;
             }
-            exec.note_prefill_chunk(0, prefill_rows);
+            exec.note_prefill_chunk(0, prefill_rows)
+                .expect("note_prefill_chunk");
 
             // Decode one step past `sink + recent + top_k` -> enters `launch_sparse_decode`.
             let decode_pos = prefill_rows;
@@ -16057,7 +16058,7 @@ mod tests {
                         82,
                     )
                     .expect("bounded chunk");
-                exec_b.note_prefill_chunk(0, n);
+                exec_b.note_prefill_chunk(0, n).expect("note_prefill_chunk");
 
                 // Reference runs identically through dense Cuda::rotary_attend At::Chunk across all chunks.
                 {
@@ -16081,7 +16082,7 @@ mod tests {
                     )
                     .expect("dense chunk");
                 }
-                exec_d.note_prefill_chunk(0, n);
+                exec_d.note_prefill_chunk(0, n).expect("note_prefill_chunk");
 
                 if p0 + n == total_tokens {
                     stream.synchronize().expect("sync tail");
@@ -16278,7 +16279,8 @@ mod tests {
             }
             p += n;
         }
-        exec.note_prefill_chunk(0, prefill_rows);
+        exec.note_prefill_chunk(0, prefill_rows)
+            .expect("note_prefill_chunk");
 
         // Decode triggers sparse_topk + sparse_block_mass (adaptive_every = 1).
         let proj_dec = ctx
@@ -16729,7 +16731,7 @@ mod tests {
                     82,
                 )
                 .expect("prefill chunk");
-                exec.note_prefill_chunk(0, n);
+                exec.note_prefill_chunk(0, n).expect("note_prefill_chunk");
                 p0 += n;
             }
 
@@ -16764,7 +16766,7 @@ mod tests {
                     status_buf.range(0, 4).expect("st_w"),
                 )
                 .expect("decode step");
-                exec.note_prefill_chunk(0, 1);
+                exec.note_prefill_chunk(0, 1).expect("note_prefill_chunk");
                 stream.synchronize().expect("sync decode");
                 dec_outs.push(read_f32(&out, hq * hd));
             }
@@ -17178,7 +17180,8 @@ mod tests {
                     sm_count,
                 )
                 .expect("rotary_chunk_bounded");
-                exec.note_prefill_chunk(p0, prefill_chunk);
+                exec.note_prefill_chunk(p0, prefill_chunk)
+                    .expect("note_prefill_chunk");
             }
             let gpu_timing = exec
                 .drain_prefill_gpu_timings(&stream)
@@ -17599,7 +17602,8 @@ mod tests {
                         82,
                     )
                     .expect("rotary_chunk_bounded");
-                    exec.note_prefill_chunk(p0, prefill_chunk);
+                    exec.note_prefill_chunk(p0, prefill_chunk)
+                        .expect("note_prefill_chunk");
                 }
                 let sel = exec.last_sparse_prefill_selected.borrow().clone();
                 // Exercise two sparse decode steps (fresh block_only score + reuse).
@@ -17644,7 +17648,7 @@ mod tests {
                         status_dev.range(0, 4).expect("str"),
                     )
                     .expect("decode");
-                    exec.note_prefill_chunk(p0, 1);
+                    exec.note_prefill_chunk(p0, 1).expect("note_prefill_chunk");
                     stream.synchronize().expect("sync dec");
                 }
                 out_buf.read_at(&stream, 0, &mut dec_out).expect("read dec");
@@ -18495,7 +18499,9 @@ mod tests {
                     82,
                 )
                 .expect("bounded prefill");
-            exec_b.note_prefill_chunk(p0, n);
+            exec_b
+                .note_prefill_chunk(p0, n)
+                .expect("note_prefill_chunk");
             {
                 use crate::family::step::rows::Device as _;
                 Cuda::rotary_attend(
@@ -18517,7 +18523,9 @@ mod tests {
                 )
                 .expect("dense prefill");
             }
-            exec_d.note_prefill_chunk(p0, n);
+            exec_d
+                .note_prefill_chunk(p0, n)
+                .expect("note_prefill_chunk");
             if p0 + n == total_tokens {
                 stream.synchronize().expect("sync tail");
                 let gb = read_sub64_f32(stream, &out_b, n * hq * hd);
@@ -18563,7 +18571,7 @@ mod tests {
                     status_buf.range(0, 4).expect("st_r"),
                 )
                 .expect("decode row");
-                exec.note_prefill_chunk(pos, 1);
+                exec.note_prefill_chunk(pos, 1).expect("note_prefill_chunk");
             }
             stream.synchronize().expect("sync dec");
             let gb = read_sub64_f32(stream, &out_b, hq * hd);
@@ -18685,7 +18693,9 @@ mod tests {
                     82,
                 )
                 .expect("sparse prefill");
-            exec_s.note_prefill_chunk(p0, n);
+            exec_s
+                .note_prefill_chunk(p0, n)
+                .expect("note_prefill_chunk");
             p0 += n;
         }
         for step in 0..decode_steps {
@@ -18718,7 +18728,9 @@ mod tests {
                     status_buf.range(0, 4).expect("st_r"),
                 )
                 .expect("sparse decode");
-            exec_s.note_prefill_chunk(pos, 1);
+            exec_s
+                .note_prefill_chunk(pos, 1)
+                .expect("note_prefill_chunk");
             stream.synchronize().expect("sync sparse dec");
             let out = read_sub64_f32(stream, &out_s, hq * hd);
             assert!(
