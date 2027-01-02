@@ -535,7 +535,7 @@ impl CudaContext {
         let plan = block_plan(name, bytes, block_bytes, chunk_limit)?;
         let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
         let mut credit =
-            self.fixed_credit(ResourceCategory::DenseWeights, bytes, worker.as_ref())?;
+            self.fixed_credit(ResourceCategory::DenseWeights, bytes, worker.as_ref(), true)?;
         let mut upload = || self.upload_blocks(name, bytes, plan, read);
         let mut buffer = if let Some(ledger) = worker {
             let slot = plan.chunk_bytes();
@@ -597,6 +597,7 @@ impl CudaContext {
                     ResourceCategory::DenseWeights,
                     tensor.source_len,
                     worker.as_ref(),
+                    true,
                 )
             })
             .collect::<Result<_, _>>()?;
@@ -685,7 +686,7 @@ impl CudaContext {
     /// Use the final encoded byte count, not the checkpoint's source length.
     pub(super) fn dense_credit(&self, bytes: usize) -> Result<Option<WorkerBacking>, EngError> {
         let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
-        self.fixed_credit(ResourceCategory::DenseWeights, bytes, worker.as_ref())
+        self.fixed_credit(ResourceCategory::DenseWeights, bytes, worker.as_ref(), true)
     }
 
     fn weight_buffer(

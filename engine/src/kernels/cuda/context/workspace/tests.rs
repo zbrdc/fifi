@@ -293,6 +293,44 @@ fn projection_credit_rolls_back_without_displacing_live_backing() {
 }
 
 #[test]
+fn a_cached_context_charges_arena_backing_uncached() {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
+    use crate::kernels::cuda::arena::ArenaTensor;
+    if !device_present("a_cached_context_charges_arena_backing_uncached") {
+        return;
+    }
+    let ctx = CudaContext::with_workspace_cache(small_caps(), true).expect("cached context");
+    let cache = ctx.alloc_cache.as_ref().expect("the cache");
+    let (ledger, dense) = bind_dense(&ctx, 8192);
+    let free = || ledger.domain_headroom(DiscreteDevice);
+    let before = free();
+    let arena = ctx
+        .arena(&[ArenaTensor {
+            bytes: 4096,
+            first: 0,
+            last: 0,
+        }])
+        .expect("charged arena on a cached context");
+    let committed = arena.bytes() as u64;
+    assert_eq!(free(), before - committed);
+    let idle_slots = cache.idle_slots();
+    let idle_bytes = cache.idle_bytes();
+    drop(arena);
+    assert_eq!(free(), before);
+    assert_eq!(cache.idle_slots(), idle_slots);
+    assert_eq!(cache.idle_bytes(), idle_bytes);
+    // Uncharged allocations on the same context still use the cache.
+    drop(ctx.allocate(1024).expect("uncharged cached allocation"));
+    assert!(cache.idle_bytes() > idle_bytes);
+    // Callers that allocate through the context cache still refuse a charge.
+    assert!(matches!(
+        ctx.require_uncached_backing(),
+        Err(EngError::MemoryPlan(_))
+    ));
+    drop(dense);
+}
+
+#[test]
 fn direct_matrix_and_embedding_refuse_before_read_or_allocation() {
     use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
     use crate::kernels::cuda::resident::embed::EmbedTable;
