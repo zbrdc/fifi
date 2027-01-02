@@ -130,6 +130,22 @@ where
     Ok((None, None))
 }
 
+/// Host bytes a start may count on. The eviction store uploads every stack before it can evict,
+/// and admission also covers workers that may select a full-weight loader without a store.
+pub(crate) fn startup_host_expert_target(
+    label: &str,
+    eviction: Option<bool>,
+    explicit_override: Option<u64>,
+) -> Result<Option<u64>, EngError> {
+    match (eviction, explicit_override) {
+        (Some(true), Some(bytes @ 1..)) => Err(EngError::MemoryPlan(format!(
+            "{label}: FIFI_MOE_EVICT=1 requires all weights on device at startup and conflicts with FIFI_HOST_EXPERT_BYTES={bytes}"
+        ))),
+        (Some(true), _) => Ok(Some(0)),
+        _ => Ok(explicit_override),
+    }
+}
+
 /// Selects whole eligible stacks from the end of `candidates` until `minimum` is met.
 ///
 /// The only possible overshoot above `minimum` is one complete eligible stack. Returns an error on

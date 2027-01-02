@@ -21,7 +21,7 @@ use crate::family::cell_pool::INITIAL_CELLS;
 use crate::family::engine_announce::bounded_context;
 use crate::family::host_shape::HostShape;
 use crate::family::kv_format::{KvFormat, KvPlanePair, KvRowShape};
-use crate::family::mem::moe_evict::{HARD_MAX_EVICT_PCT, MoeEvictConfig};
+use crate::family::mem::moe_evict::MoeEvictConfig;
 #[cfg(any(feature = "server", test))]
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::mem::{DEVICE, hybrid_kv};
@@ -44,7 +44,7 @@ use crate::family::step::expert_placement::swa_kv_base_reserve;
 use crate::family::step::expert_placement::{
     DevicePlacementBudget, HostPlacementBudget, PlacementTopology, RoutedWeightRole,
     RoutedWeightSummary, is_routed_expert_stack_name, kv_device_reserve, plan_routed_host_spill,
-    resolve_host_expert_bytes_override,
+    resolve_host_expert_bytes_override, startup_host_expert_target,
 };
 use crate::family::step::layout::{QsaIndexFormat, QsaIndexerSpec};
 #[cfg(any(
@@ -1405,18 +1405,25 @@ fn resolve_spill_for_budget(
     let moe_cfg = MoeEvictConfig::from_env()?;
     let (explicit_override, _) =
         resolve_host_expert_bytes_override(override_env_vars, |var| std::env::var_os(var))?;
-    if moe_cfg.enable_override == Some(true) {
-        let total_routed = summary.routed_bytes()?;
-        let (kept, spilled) = adjust_expert_bytes_with(total_routed, &moe_cfg, explicit_override);
-        let resident = summary
-            .resident_non_spillable_bytes()?
-            .saturating_add(kept.min(summary.spillable_routed_bytes));
-        let final_spilled = summary.total_device_bytes()?.saturating_sub(resident);
-        return Ok((
-            resident,
-            final_spilled.max(spilled.min(summary.spillable_routed_bytes)),
-        ));
-    }
+    plan_spill_for_budget(
+        label,
+        summary,
+        device_reserve_bytes,
+        budget,
+        moe_cfg.enable_override,
+        explicit_override,
+    )
+}
+
+fn plan_spill_for_budget(
+    label: &'static str,
+    summary: &RoutedWeightSummary,
+    device_reserve_bytes: u64,
+    budget: PhysicalAdmissionBudget,
+    eviction: Option<bool>,
+    explicit_override: Option<u64>,
+) -> Result<(u64, u64), EngError> {
+    let explicit_override = startup_host_expert_target(label, eviction, explicit_override)?;
     let free_device_bytes = budget.free_device_bytes.unwrap_or(u64::MAX);
     let plan = plan_routed_host_spill(
         label,
@@ -1880,30 +1887,6 @@ fn plan_inkling2_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, St
     })
 }
 
-fn adjust_expert_bytes_with(
-    expert_bytes: u64,
-    moe_cfg: &MoeEvictConfig,
-    host_spill: Option<u64>,
-) -> (u64, u64) {
-    if moe_cfg.enable_override == Some(true) {
-        let evict_pct = u64::from(moe_cfg.max_evict_pct.min(HARD_MAX_EVICT_PCT));
-        let evict_cap = expert_bytes.saturating_mul(evict_pct) / 100;
-        let spilled = match host_spill {
-            Some(spill) => spill.max(evict_cap).min(expert_bytes),
-            None => evict_cap,
-        };
-        let kept = expert_bytes.saturating_sub(spilled);
-        return (kept, spilled);
-    }
-    match host_spill {
-        Some(spill) => {
-            let kept = expert_bytes.saturating_sub(spill);
-            (kept, expert_bytes.saturating_sub(kept))
-        }
-        None => (expert_bytes, 0),
-    }
-}
-
 fn embed_table_keep_free_bytes(header: &GgufHeader) -> u64 {
     let base = DEVICE
         .runtime_overhead_floor
@@ -2172,7 +2155,15 @@ fn plan_minicpm5_from_parts(
         false,
     )
     .map_err(|e| map_eng_err(engine, e))?;
-    plan_minicpm5_from_parts_with_pair(engine, header, spec, files, kv_pair)
+    let eviction = MoeEvictConfig::from_env()
+        .map_err(|e| map_eng_err(engine, e))?
+        .enable_override;
+    let host_spill = resolve_host_expert_bytes_override(&["FIFI_HOST_EXPERT_BYTES"], |var| {
+        std::env::var_os(var)
+    })
+    .map_err(|e| map_eng_err(engine, e))?
+    .0;
+    plan_minicpm5_from_parts_with_pair(engine, header, spec, files, kv_pair, eviction, host_spill)
 }
 
 fn plan_minicpm5_from_parts_with_pair(
@@ -2181,17 +2172,16 @@ fn plan_minicpm5_from_parts_with_pair(
     spec: MiniCPM5Spec,
     files: ResolvedFileSet,
     kv_pair: KvPlanePair,
+    eviction: Option<bool>,
+    host_spill: Option<u64>,
 ) -> Result<RuntimeMemoryDemand, String> {
     // MiniCPM5 streams `token_embd.weight` from host storage via `FileEmbedding` and uploads all
     // transformer layers + `output_norm.weight` + `output.weight` to CUDA via the shared `LoopStep` loader.
     let (dense_bytes, expert_bytes, expansion_bytes, _, _) =
         account_gguf_split_tensors(header, None, &["token_embd.weight"], true)
             .map_err(|e| map_eng_err(engine, e))?;
-    let host_spill = resolve_host_expert_bytes_override(&["FIFI_HOST_EXPERT_BYTES"], |var| {
-        std::env::var_os(var)
-    })
-    .map_err(|e| map_eng_err(engine, e))?
-    .0;
+    let host_spill = startup_host_expert_target(MINICPM5_ARCHITECTURE, eviction, host_spill)
+        .map_err(|e| map_eng_err(engine, e))?;
     let kept_experts = match host_spill {
         Some(spill) => expert_bytes.saturating_sub(spill),
         None => expert_bytes,
@@ -3618,25 +3608,77 @@ mod tests {
         let expected_kv = (3 * (512 + u64::from(DEFAULT_CHUNK_ROWS)) + 4096) * 2048;
         assert_eq!(demand.inference_state_bytes, expected_kv);
         assert_eq!(demand.workspace_and_peak_bytes, DEVICE.spare_min);
+    }
 
-        // `FIFI_MOE_EVICT` never assumes 100% expert offload (respects `MoeEvictConfig::max_evict_pct` <= 50%).
-        let default_evict = MoeEvictConfig {
-            enable_override: Some(true),
-            ..MoeEvictConfig::default()
+    #[test]
+    fn forced_eviction_requires_full_start_before_any_rebalance() {
+        use RoutedWeightRole::{NonRouted, RoutedNonSpillable, RoutedSpillable};
+        for entries in [
+            vec![(RoutedSpillable, 1_000)],
+            vec![
+                (NonRouted, 100),
+                (RoutedNonSpillable, 100),
+                (RoutedSpillable, 800),
+            ],
+        ] {
+            let summary = RoutedWeightSummary::from_entries(entries).unwrap();
+            let plan = |free, target| {
+                let budget = PhysicalAdmissionBudget {
+                    free_device_bytes: Some(free),
+                    outstanding_device_reservations_bytes: 20,
+                    ..Default::default()
+                };
+                plan_spill_for_budget("test", &summary, 30, budget, Some(true), target)
+            };
+            for target in [None, Some(0)] {
+                assert_eq!(plan(1_050, target).unwrap(), (1_000, 0));
+                assert!(matches!(plan(1_049, target), Err(EngError::MemoryPlan(_))));
+            }
+            for target in [1, 1_001] {
+                let err = plan(1_050, Some(target)).unwrap_err();
+                assert!(matches!(err, EngError::MemoryPlan(ref msg)
+                    if msg.contains("FIFI_MOE_EVICT") && msg.contains("FIFI_HOST_EXPERT_BYTES")));
+            }
+        }
+    }
+
+    #[test]
+    fn forced_eviction_respects_unified_memory_ceiling() {
+        let summary =
+            RoutedWeightSummary::from_entries([(RoutedWeightRole::RoutedSpillable, 1_000)])
+                .unwrap();
+        let plan = |ceiling, target| {
+            let budget = PhysicalAdmissionBudget {
+                topology: PlacementTopology::Unified {
+                    working_set_ceiling_bytes: Some(ceiling),
+                },
+                ..Default::default()
+            };
+            plan_spill_for_budget("test", &summary, 0, budget, Some(true), target)
         };
-        assert_eq!(
-            adjust_expert_bytes_with(1_000, &default_evict, None),
-            (750, 250)
-        );
-        let max50_evict = MoeEvictConfig {
-            enable_override: Some(true),
-            max_evict_pct: 90,
-            ..MoeEvictConfig::default()
-        };
-        assert_eq!(
-            adjust_expert_bytes_with(1_000, &max50_evict, None),
-            (500, 500)
-        );
+        assert!(matches!(plan(999, None), Err(EngError::MemoryPlan(_))));
+        assert_eq!(plan(1_000, None).unwrap(), (1_000, 0));
+        assert!(matches!(plan(1_000, Some(1)), Err(EngError::MemoryPlan(_))));
+    }
+
+    #[test]
+    fn automatic_and_disabled_eviction_keep_whole_stack_mapping() {
+        let summary =
+            RoutedWeightSummary::from_entries([(RoutedWeightRole::RoutedSpillable, 500); 2])
+                .unwrap();
+        for enable_override in [None, Some(false)] {
+            let plan = |free, target| {
+                let budget = PhysicalAdmissionBudget {
+                    free_device_bytes: Some(free),
+                    ..Default::default()
+                };
+                plan_spill_for_budget("test", &summary, 0, budget, enable_override, target)
+            };
+            assert_eq!(plan(1_000, None).unwrap(), (1_000, 0));
+            assert_eq!(plan(999, None).unwrap(), (500, 500));
+            assert_eq!(plan(1_000, Some(1)).unwrap(), (500, 500));
+            assert!(matches!(plan(999, Some(0)), Err(EngError::MemoryPlan(_))));
+        }
     }
 
     #[test]
@@ -5103,12 +5145,30 @@ mod tests {
                 spec,
                 files.clone(),
                 pair,
+                None,
+                None,
             )
             .expect("plan minicpm5 with pair");
             assert_eq!(demand.inference_state_bytes, expected_kv, "raw={raw:?}");
             kvs.push(demand.inference_state_bytes);
         }
         assert!(kvs[2] < kvs[3] && kvs[3] < kvs[1] && kvs[1] < kvs[0]);
+
+        // The eviction store uploads every expert, so forced eviction cannot count on host bytes.
+        let plan = |eviction, host_spill| {
+            plan_minicpm5_from_parts_with_pair(
+                &engine,
+                weights.header(),
+                spec,
+                files.clone(),
+                KvPlanePair::INT8_G32,
+                eviction,
+                host_spill,
+            )
+        };
+        let err = plan(Some(true), Some(1)).unwrap_err();
+        assert!(err.contains("FIFI_MOE_EVICT=1"), "{err}");
+        assert!(plan(Some(true), None).is_ok() && plan(None, Some(1)).is_ok());
     }
 
     #[test]

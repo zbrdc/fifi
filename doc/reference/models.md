@@ -91,7 +91,7 @@ These are configured limits: the default for an unset switch and the maximum the
 | Bolt E4B (`gemma4`), CUDA | Auto-sized from free VRAM | `131,072` (`65,536` typical on 24 GB) |
 | Mellum 2.1 (`mellum2_1`), Apple Silicon (Metal) | `32,768` | `32,768` default-on on M4 Max (`131,072` max with `FIFI_MELLUM_METAL=1`) |
 | Flint, Apple Silicon (MLX / Metal GGUF) | `32,768` | `32,768` default on MLX. `FIFI_FLINT_MLX_CONTEXT_LIMIT` sets a limit in `513..=262,144` under admission by unified memory (256K qualified). `32,768` default (`262,144` max) on Metal GGUF |
-| Flint, CUDA (GGUF) | Auto-sized from free VRAM | `262,144` (automatic routed-expert spillover or `FIFI_MOE_EVICT=1`) |
+| Flint, CUDA (GGUF) | Auto-sized from free VRAM | `262,144` (automatic routed-expert spillover or `FIFI_MOE_EVICT=1` with all weights fitting on the card at startup) |
 | Muse Glimmer 1.5, CUDA / Apple Silicon (Metal) | `32,768` target (CUDA admits against free VRAM), `32,768` on opt-in Metal | Checkpoint context `1,048,576`. Metal launcher caps at `262,144` (unqualified) |
 | Qwen3.8-Flash-Next, CUDA / MLX | Auto-planned on CUDA (`>= 4,096`), `262,144` on MLX | `262,144` |
 | Nemotron 3.5 Super, CUDA / CPU | Required in `nemotron.context_limit` | `262,144` trained |
