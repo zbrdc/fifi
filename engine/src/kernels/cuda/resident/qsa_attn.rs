@@ -249,7 +249,7 @@ impl CudaContext {
 /// `sink + (p - sink) % ring_capacity`. `donor_rows` counts the donor plane rows.
 /// `rank` sets the rank of the adapter residual. Zero leaves the residual out.
 ///
-/// No executor builds a call from this plan yet. No kernel reads it yet.
+/// No executor builds a call from this plan yet. S3c device tests and S4 construct it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QsaDonorShape {
     pub(crate) m: usize,

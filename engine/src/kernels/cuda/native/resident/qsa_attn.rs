@@ -89,7 +89,7 @@ unsafe extern "C" {
 }
 
 /// The `repr(C)` mirror of `inference_cuda_qsa_donor_args` in `qsa_attn.h` (#644, S3). It is
-/// staged: no entry calls `qsa_donor_raw` until the two-zone kernel lands.
+/// staged: the two-zone kernels exist, but no executor calls `qsa_donor_raw` until S4.
 #[repr(C)]
 struct QsaDonorArgsRaw {
     q: *const c_void,
