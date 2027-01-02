@@ -833,7 +833,7 @@ mod tests {
     #[test]
     fn raon_card_load_retry_keeps_other_failures_after_one_attempt() {
         let checkpoint = EngError::Checkpoint("raon1 model: unexpected tensor".into());
-        let (result, demands, _) = card_load(true, &[checkpoint.clone()]);
+        let (result, demands, _) = card_load(true, std::slice::from_ref(&checkpoint));
         assert_eq!(demands, [TableDemand::Carry]);
         assert_eq!(result, Err(checkpoint));
     }
