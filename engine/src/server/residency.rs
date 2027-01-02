@@ -640,7 +640,26 @@ type BeforeReleaseHook = Box<dyn Fn(&str) + Send + Sync>;
 pub(crate) static BEFORE_RELEASE_HOOK: std::sync::Mutex<Option<BeforeReleaseHook>> =
     std::sync::Mutex::new(None);
 
+/// The host the residency tests plan against: 128 GiB with 96 GiB available, far above every
+/// plan these tests load.
+#[cfg(test)]
+const TEST_HOST_MEMINFO: &str = "MemTotal: 134217728 kB\nMemAvailable: 100663296 kB\n";
+
 impl ResidencyManager {
+    /// The host a manager is constructed against. Production reads the live host.
+    #[cfg(not(test))]
+    fn construction_host_facts() -> Result<HostFacts, crate::EngError> {
+        HostFacts::read("residency coordinator", "residency")
+    }
+
+    /// The host a manager is constructed against. The tests plan against a fixed ample snapshot.
+    /// A loaded host once left a test 19 MiB of headroom and refused its load. The device figures
+    /// still come from each test's own probe.
+    #[cfg(test)]
+    fn construction_host_facts() -> Result<HostFacts, crate::EngError> {
+        HostFacts::from_meminfo("residency test", TEST_HOST_MEMINFO, None)
+    }
+
     pub(crate) fn from_config(config: &Config) -> Result<Self, StartupError> {
         let policy = config
             .residency
@@ -730,13 +749,13 @@ impl ResidencyManager {
         let device_key = Some(probe_gpu_device_key(backend_domain));
         let ledger = ledger_override.unwrap_or_else(|| {
             if backend_domain == PhysicalBackendDomain::UnifiedMemory {
-                let phys = HostFacts::read("residency coordinator", "residency")
+                let phys = Self::construction_host_facts()
                     .ok()
                     .map_or(dev_total, |facts| facts.total());
                 let ceiling = (dev_total > 0).then(|| dev_total.min(phys));
                 Arc::new(ResourceLedger::unified(phys, ceiling))
             } else {
-                match HostFacts::read("residency coordinator", "residency") {
+                match Self::construction_host_facts() {
                     Ok(facts) if !matches!(facts.provenance(), Provenance::Unified) => Arc::new(
                         ResourceLedger::from_host_facts(&facts, dev_total, dev_free, 0),
                     ),
@@ -9739,5 +9758,56 @@ httpd.serve_forever()
         assert_eq!(host_commitment.category, ResourceCategory::ExpertWeights);
         assert_eq!(host_commitment.requirement_bytes, 32 << 20);
         assert_eq!(host_commitment.outstanding_credit_bytes, 0);
+    }
+
+    #[test]
+    fn construction_host_facts_is_the_fixed_ample_snapshot_under_test() {
+        let facts =
+            ResidencyManager::construction_host_facts().expect("the test host snapshot parses");
+        // Equality with the fixture's parse, not only its two figures: a live read of a 128 GiB
+        // host would also pass a total and a spare check.
+        let parsed = HostFacts::from_meminfo("residency test", TEST_HOST_MEMINFO, None)
+            .expect("the fixture parses");
+        assert_eq!(facts, parsed);
+        assert_eq!(facts.total(), 128 * 1024 * MIB_BYTES);
+        assert!(
+            facts.spare() >= 64 * 1024 * MIB_BYTES,
+            "the tests plan against at least 64 GiB of spare host memory, got {} bytes",
+            facts.spare()
+        );
+    }
+
+    /// A manager built under test plans against the fixed snapshot: its ledger's host domain is
+    /// the one the fixture builds, whatever the host's free memory is.
+    #[test]
+    fn a_manager_under_test_plans_against_the_fixed_host_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("coord.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+              "listen": "127.0.0.1:0",
+              "api_key_env": "ENGINESRV_KEY",
+              "residency": { "max_resident": 1 },
+              "engines": [
+                {"id": "a", "family": "fake", "model": "a", "model_dir": "/tmp/a",
+                 "tokenizer_dir": "/tmp/t", "context_limit": 1024}
+              ]
+            }"#,
+        )
+        .expect("write the coordinator config");
+        let config = Config::from_file(&cfg_path).expect("load the coordinator config");
+        let policy = config.residency.clone().expect("residency policy");
+        let manager = ResidencyManager::from_config_with(&config, policy, None, Arc::new(|| None))
+            .expect("create the residency manager");
+        let parsed = HostFacts::from_meminfo("residency test", TEST_HOST_MEMINFO, None)
+            .expect("the fixture parses");
+        let expected = ResourceLedger::from_host_facts(&parsed, 0, 0, 0);
+        assert_eq!(
+            manager
+                .ledger
+                .domain_capacity(PhysicalMemoryDomain::HostRam),
+            expected.domain_capacity(PhysicalMemoryDomain::HostRam)
+        );
     }
 }

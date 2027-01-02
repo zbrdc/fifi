@@ -187,8 +187,9 @@ impl HostFacts {
         Ok(facts)
     }
 
-    /// Private to `verified_in` except for the host tests of the memory plans. Those tests build
-    /// the synthetic cgroup-clamped snapshot that a startup reads through `read` (the same seam).
+    /// Private to `verified_in` except for tests: the host tests of the memory plans and the
+    /// residency tests. Those tests build the synthetic snapshot that a startup reads through
+    /// `read` (the same seam).
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn from_meminfo(
         label: &'static str,
