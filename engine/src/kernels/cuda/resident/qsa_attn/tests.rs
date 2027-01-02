@@ -686,8 +686,8 @@ fn qsa_attn_of_two_tokens_reads_no_row_past_each_position_and_poisons_per_token(
 mod donor {
     use super::{HEAD, N_HEAD, N_KV, ROWS, Rig};
     use crate::EngError;
-    use crate::kernels::cuda::DeviceBuffer;
     use crate::kernels::cuda::resident::qsa_attn::{QsaDonorCall, QsaDonorShape, check_donor_call};
+    use crate::kernels::cuda::{DeviceBuffer, DeviceRange};
 
     fn shape() -> QsaDonorShape {
         QsaDonorShape {
@@ -705,7 +705,7 @@ mod donor {
         }
     }
 
-    fn refused<T>(result: Result<T, EngError>, expect: &str, case: &str) {
+    fn refused<T: std::fmt::Debug>(result: Result<T, EngError>, expect: &str, case: &str) {
         match result {
             Err(EngError::BadRequest(text)) => {
                 assert!(text.contains(expect), "{case}: {text:?} lacks {expect:?}");
@@ -723,7 +723,9 @@ mod donor {
         }
         let rig = Rig::new(ROWS, &[0, 1]);
         let ctx = &rig.ctx;
-        let range = |b: &DeviceBuffer| b.range(0, b.bytes()).expect("range");
+        fn range(b: &DeviceBuffer) -> DeviceRange<'_> {
+            b.range(0, b.bytes()).expect("range")
+        }
         let need = shape().bytes(2).expect("admits");
         let buf = |bytes: usize| ctx.upload(&vec![0u8; bytes]).expect("buffer");
         let (q, k_own, v_own, k_donor, v_donor) = (
