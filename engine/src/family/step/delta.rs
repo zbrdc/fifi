@@ -518,7 +518,18 @@ pub(crate) fn mix_with_form<D: Device>(
     let (hidden, read_floats) = (D::weight_rows(layer.out), vh * vd);
     let read_f32 = f32_rows(io, rows.read.f32, "what it reads")?;
     if let Rule::Householder(hh) = layer.rule {
-        return mix_householder(io, layer, hh, rows, read_f32, state, n, None);
+        return mix_householder(
+            io,
+            layer,
+            hh,
+            rows,
+            read_f32,
+            SteppedState {
+                state,
+                checkpoints: None,
+            },
+            n,
+        );
     }
     // The row the convolution reads: `ld` floats apart, the projections at their columns.
     let (ld, parts) = match layer.rule {
@@ -868,17 +879,52 @@ fn mix_multi_state_channels<D: Device>(
     )
 }
 
-/// Per-row recurrent checkpoints for a multi-row Householder walk: the walk's
-/// [`super::state::RunningCheckpoints`] and its layer slot under `native-cuda`, nothing elsewhere.
+/** Copies the recurrent state after row `r` into that row's checkpoint. The walk is generic over its
+ * device. The checkpoint store is CUDA-only, so the CUDA dispatch binds the store to this sink. The
+ * walk stays free of CUDA types.
+ */
+type RowCheckpoints<'a, D> =
+    &'a dyn Fn(usize, <D as Device>::Range<'_>, <D as Device>::Range<'_>) -> Result<(), EngError>;
+
+/// Copies row `row`'s recurrent state into its checkpoint: the ring, then the record, at the sizes the
+/// walk's layer names. Both checkpointed walks write through this one function. A walk without a store
+/// passes `None` and keeps nothing.
 #[cfg(feature = "native-cuda")]
-type RowCheckpoints<'a> = (&'a super::state::RunningCheckpoints, usize);
-#[cfg(not(feature = "native-cuda"))]
-type RowCheckpoints<'a> = ();
+fn snapshot_row(
+    io: &StepIo<'_, super::rows::Cuda>,
+    store: Option<&super::state::RunningCheckpoints>,
+    row: usize,
+    slot: usize,
+    row_bytes: (usize, usize),
+    ring: <super::rows::Cuda as Device>::Range<'_>,
+    record: <super::rows::Cuda as Device>::Range<'_>,
+) -> Result<(), EngError> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    let (ckpt_ring, ckpt_record) = store.ranges_for(row, slot, row_bytes.0, row_bytes.1)?;
+    io.ctx.copy_device_pinned(io.stream, ring, ckpt_ring)?;
+    io.ctx.copy_device_pinned(io.stream, record, ckpt_record)
+}
+
+/// The recurrent state of a Householder walk, with the checkpoint sink that takes each row's
+/// state after that row steps. `SteppedState` borrows the state for `'s`, a lifetime of the
+/// caller. It borrows the sink for `'c`, a separate lifetime. The CUDA dispatch builds the sink
+/// as a closure over locals of one call statement. One shared lifetime would make that borrow
+/// last as long as the caller's.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "read by the native-cuda walk only")
+)]
+struct SteppedState<'s, 'c, D: Device> {
+    state: DeltaState<'s, D>,
+    checkpoints: Option<RowCheckpoints<'c, D>>,
+}
 
 /// Batches all Householder DeltaProduct input/output projections across `n` chunk rows, then
 /// steps `BlockOp::gdp_step` on-device per token with zero host round-trips or mid-layer syncs.
-/// A walk that keeps per-row checkpoints passes them. The walk snapshots `state` after rows
-/// `0..n - 1`, so a partial acceptance rolls back on-device.
+/// A walk that keeps per-row checkpoints carries them next to its state. The walk snapshots the
+/// state after rows `0..n - 1`, so a partial acceptance rolls back on-device.
 #[cfg_attr(not(feature = "native-cuda"), allow(unused_variables))]
 fn mix_householder<D: Device>(
     io: &StepIo<'_, D>,
@@ -886,9 +932,8 @@ fn mix_householder<D: Device>(
     hh: Householder<'_, D>,
     rows: &DeltaRows<'_, D>,
     read_f32: &D::Buffer,
-    state: DeltaState<'_, D>,
+    stepped: SteppedState<'_, '_, D>,
     n: usize,
-    checkpoints: Option<RowCheckpoints<'_>>,
 ) -> Result<(), EngError> {
     #[cfg(not(feature = "native-cuda"))]
     {
@@ -899,6 +944,7 @@ fn mix_householder<D: Device>(
     }
     #[cfg(feature = "native-cuda")]
     {
+        let SteppedState { state, checkpoints } = stepped;
         let (vh, vd, qkh, kd, conv_dim) = (
             layer.value_heads,
             layer.value_dim,
@@ -1017,18 +1063,9 @@ fn mix_householder<D: Device>(
             // The row stepped `ring` and `record` in place, so both buffers are the exact state
             // after row `r`. A partial acceptance restores row `k - 1`; a full one keeps the live state.
             if r + 1 < n
-                && let Some((checkpoints, slot)) = checkpoints
+                && let Some(snapshot) = checkpoints
             {
-                let (ckpt_ring, ckpt_record) = checkpoints.ranges_for(
-                    r,
-                    slot,
-                    layer.ring_floats() * F32,
-                    layer.record_floats() * F32,
-                )?;
-                io.ctx
-                    .copy_device_pinned(io.stream, state.ring, ckpt_ring)?;
-                io.ctx
-                    .copy_device_pinned(io.stream, state.record, ckpt_record)?;
+                snapshot(r, state.ring, state.record)?;
             }
         }
         let read = floats::<D>(read_f32, n * inner)?;
@@ -1101,15 +1138,36 @@ pub(crate) fn mix_checkpointed_with_form(
         Rule::Heads { .. } => {}
         Rule::Householder(hh) => {
             let read_f32 = f32_rows(io, rows.read.f32, "what it reads")?;
+            let Some(store) = checkpoints else {
+                return mix_householder(
+                    io,
+                    layer,
+                    hh,
+                    rows,
+                    read_f32,
+                    SteppedState {
+                        state,
+                        checkpoints: None,
+                    },
+                    n,
+                );
+            };
+            let row_bytes = (layer.ring_floats() * F32, layer.record_floats() * F32);
+            // The sink borrows this block's `slot` and `row_bytes`. It is a temporary of this statement,
+            // and `SteppedState` gives it its own lifetime, so the borrow lasts exactly this call.
             return mix_householder(
                 io,
                 layer,
                 hh,
                 rows,
                 read_f32,
-                state,
+                SteppedState {
+                    state,
+                    checkpoints: Some(&|row, ring, record| {
+                        snapshot_row(io, Some(store), row, slot, row_bytes, ring, record)
+                    }),
+                },
                 n,
-                checkpoints.map(|checkpoints| (checkpoints, slot)),
             );
         }
         // The channel-decay rule steps all `n` rows in one call and has no per-row writer. Allocated
@@ -1205,15 +1263,16 @@ pub(crate) fn mix_checkpointed_with_form(
             state.record,
             read_row,
         )?;
-        if r + 1 < n
-            && let Some(checkpoints) = checkpoints
-        {
-            let (ckpt_ring, ckpt_record) =
-                checkpoints.ranges_for(r, slot, ring_bytes, record_bytes)?;
-            io.ctx
-                .copy_device_pinned(io.stream, state.ring, ckpt_ring)?;
-            io.ctx
-                .copy_device_pinned(io.stream, state.record, ckpt_record)?;
+        if r + 1 < n {
+            snapshot_row(
+                io,
+                checkpoints,
+                r,
+                slot,
+                (ring_bytes, record_bytes),
+                state.ring,
+                state.record,
+            )?;
         }
     }
 

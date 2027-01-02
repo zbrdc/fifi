@@ -866,12 +866,14 @@ mod cuda_compact_decode_tests {
     use crate::family::{
         nemochonk::{
             step::ServeStep,
-            weights::{LIMITS, Weights},
+            weights::{Geometry, LIMITS, Weights},
         },
         sampler::{Sampler, SamplingParams},
         scoring::{assert_token_scores_close, score_row},
         session::{TokenStepper, sample_logits},
+        step::loop_step::step::LoopStep,
     };
+    use crate::kernels::cuda::CudaContext;
     use crate::tokenizer::lazy_grammar::{
         ConstraintError, ConstraintMatcher, LazyGrammarConfig, LazyGrammarController, LogitBitmask,
     };
@@ -1235,7 +1237,7 @@ mod cuda_compact_decode_tests {
         use crate::family::nemochonk::{
             FAMILY,
             recipe::{MAX_PIECE, build_layers_and_names},
-            weights::{CONV_KERNEL, Geometry},
+            weights::CONV_KERNEL,
         };
         use crate::family::project::cuda::BorrowedLoader;
         use crate::family::step::{
@@ -1243,10 +1245,9 @@ mod cuda_compact_decode_tests {
             dormant_exec::StepPlanSpec,
             layout::RecurrentKind,
             loop_shape::LoopShape,
-            loop_step::step::{LoopStep, Routing, StepExtensions, StepSpec},
+            loop_step::step::{Routing, StepExtensions, StepSpec},
             recipe::{Layer, Mixer, Site},
         };
-        use crate::kernels::cuda::CudaContext;
 
         let mut layers: Vec<Layer> = build_layers_and_names(g)
             .layers
@@ -1266,7 +1267,7 @@ mod cuda_compact_decode_tests {
         ];
         layer.site = Site::Plain;
         layer.norms = norms;
-        let mut names = vec!["output_norm.weight".to_owned()];
+        let mut names = vec!["output.weight".to_owned(), "output_norm.weight".to_owned()];
         names.extend(layers.iter().flat_map(Layer::tensors));
         let mut dense = vec!["output.weight".to_owned()];
         dense.extend(layers.iter().flat_map(Layer::dense_tensors));
@@ -1331,12 +1332,10 @@ mod cuda_compact_decode_tests {
             FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, GgufEmbedding, TargetTapSpec,
         };
         use crate::family::speculate::window::Commit;
-        use crate::family::step::loop_step::step::LoopStep;
         use crate::family::step::spec_host::{StepModelHost, take_verify_graph_counts};
         use crate::family::step::tapped_spec::TappedSpecBackend;
         use crate::family::step::verify::{StepVerifyBackend, StepWindowModel};
         use crate::family::step::window_parity;
-        use crate::kernels::cuda::CudaContext;
 
         if !crate::kernels::cuda::device_present(
             "nemochonk_householder_partial_verify_rollback_matches_sequential_decodes",
