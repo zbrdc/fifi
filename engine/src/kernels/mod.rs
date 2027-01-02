@@ -1,6 +1,8 @@
 #[cfg(test)]
 pub(crate) mod attention_reference;
 #[cfg(test)]
+pub(crate) mod donor_zone;
+#[cfg(test)]
 pub(crate) mod gdn_reference;
 
 #[cfg(test)]
