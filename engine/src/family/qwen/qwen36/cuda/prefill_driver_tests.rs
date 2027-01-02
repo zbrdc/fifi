@@ -825,6 +825,11 @@ fn fixed_case(capacity: usize) -> FixedCase {
 
 #[test]
 fn fixed_admission_ledger_lists_every_charge_at_target_capacities() {
+    if !crate::test_support::enter_without_host_ledger(
+        "family::qwen::qwen36::cuda::prefill_driver_tests::fixed_admission_ledger_lists_every_charge_at_target_capacities",
+    ) {
+        return;
+    }
     use crate::kernels::cuda::plan as load_plan;
     for (capacity, rows) in [(131_072, 1024), (196_608, 512), (262_144, 512)] {
         let mut case = fixed_case(capacity);

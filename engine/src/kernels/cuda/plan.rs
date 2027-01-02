@@ -472,11 +472,21 @@ mod tests {
 
     #[test]
     fn admission_accepts_a_plan_that_fits_exactly() {
+        if !crate::test_support::enter_without_host_ledger(
+            "kernels::cuda::plan::tests::admission_accepts_a_plan_that_fits_exactly",
+        ) {
+            return;
+        }
         assert_eq!(admit(&DEMAND, 1000), Ok(1000));
     }
 
     #[test]
     fn admission_rejects_an_oversized_plan_with_memory_plan() {
+        if !crate::test_support::enter_without_host_ledger(
+            "kernels::cuda::plan::tests::admission_rejects_an_oversized_plan_with_memory_plan",
+        ) {
+            return;
+        }
         let error = admit(&DEMAND, 999).expect_err("one byte short must fail");
         let EngError::MemoryPlan(message) = error else {
             panic!("expected MemoryPlan, got {error:?}");

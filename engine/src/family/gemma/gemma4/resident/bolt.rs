@@ -3490,6 +3490,11 @@ mod tests {
 
     #[test]
     fn the_bolt_demand_is_refused_without_the_headroom() {
+        if !crate::test_support::enter_without_host_ledger(
+            "family::gemma::gemma4::resident::bolt::tests::the_bolt_demand_is_refused_without_the_headroom",
+        ) {
+            return;
+        }
         // A device holding exactly the allocations (weights + KV + scratch) with
         // no room for the headroom reserve must be refused by the shared admit;
         // the same demand fits once the reserve is included.
@@ -3525,6 +3530,11 @@ mod tests {
 
     #[test]
     fn the_pool_is_the_largest_count_the_card_carries() {
+        if !crate::test_support::enter_without_host_ledger(
+            "family::gemma::gemma4::resident::bolt::tests::the_pool_is_the_largest_count_the_card_carries",
+        ) {
+            return;
+        }
         let weights = 7_578_800_000u64;
         let free_for = |cells: usize| {
             let demand =
@@ -3556,6 +3566,11 @@ mod tests {
     /// context for a lone prompt and an even share of it for each of eight sessions.
     #[test]
     fn a_session_holds_the_model_context_and_the_pool_is_what_the_card_carries() {
+        if !crate::test_support::enter_without_host_ledger(
+            "family::gemma::gemma4::resident::bolt::tests::a_session_holds_the_model_context_and_the_pool_is_what_the_card_carries",
+        ) {
+            return;
+        }
         let weights = 7_946_927_552u64;
         let free = 23_448_322_048u64;
         let (cells, pool) = planned_cells(
@@ -3598,6 +3613,11 @@ mod tests {
 
     #[test]
     fn the_planned_cells_fund_the_wide_prefill_buffer_when_the_gate_passes() {
+        if !crate::test_support::enter_without_host_ledger(
+            "family::gemma::gemma4::resident::bolt::tests::the_planned_cells_fund_the_wide_prefill_buffer_when_the_gate_passes",
+        ) {
+            return;
+        }
         let weights = 7_600_000_000u64;
         for free in [11_000_000_000u64, 14_000_000_000, 21_000_000_000] {
             let plain = planned_cells(free, weights, Some(ATTN_SPLIT_MAX), false, 1)
