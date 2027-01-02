@@ -327,6 +327,17 @@ fn a_cached_context_charges_arena_backing_uncached() {
         ctx.require_uncached_backing(),
         Err(EngError::MemoryPlan(_))
     ));
+    // The IQ expert tables use the same charged direct-upload path on the warm step.
+    let table_bytes = native::resident::matvec_expert_q::build_iq_tables().len();
+    drop(dense);
+    let (ledger, dense) = bind_dense(&ctx, table_bytes as u64 + 8192);
+    let free = || ledger.domain_headroom(DiscreteDevice);
+    let before = free();
+    let idle_bytes = cache.idle_bytes();
+    ctx.ensure_iq_expert_tables()
+        .expect("charged IQ tables on a cached context");
+    assert!(free() < before);
+    assert_eq!(cache.idle_bytes(), idle_bytes);
     drop(dense);
 }
 

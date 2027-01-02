@@ -344,7 +344,7 @@ impl CudaContext {
         let caps = workspace.caps.union(need);
         // Reserve the entire replacement while the old allocation is still live.
         let placement = place(caps)?;
-        let credit = self.workspace_credit_uncached(placement.total)?;
+        let credit = self.workspace_credit(placement.total)?;
         if workspace.charge.is_some() && credit.is_none() {
             return Err(EngError::MemoryPlan("missing CUDA workspace grant".into()));
         }

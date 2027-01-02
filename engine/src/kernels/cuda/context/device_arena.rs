@@ -211,22 +211,10 @@ impl CudaContext {
         Ok(ledger)
     }
 
+    /// Credit for backing allocated directly with `DeviceBuffer::allocate` or `upload_uncached`.
+    /// Those buffers return to the driver on drop, even with an allocation cache attached to this
+    /// context.
     pub(super) fn workspace_credit(&self, bytes: usize) -> Result<Option<WorkerBacking>, EngError> {
-        let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
-        self.fixed_credit(
-            ResourceCategory::ExecutionWorkspace,
-            bytes,
-            worker.as_ref(),
-            true,
-        )
-    }
-
-    /// Credit for backing allocated directly with `DeviceBuffer::allocate`. That buffer returns
-    /// to the driver on drop, even with an allocation cache attached to this context.
-    pub(super) fn workspace_credit_uncached(
-        &self,
-        bytes: usize,
-    ) -> Result<Option<WorkerBacking>, EngError> {
         let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
         self.fixed_credit(
             ResourceCategory::ExecutionWorkspace,
@@ -264,7 +252,7 @@ impl CudaContext {
     }
 
     pub(super) fn projection_scratch(&self, bytes: usize) -> Result<ArenaBacking, EngError> {
-        ArenaBacking::materialize(self.workspace_credit_uncached(bytes)?, || {
+        ArenaBacking::materialize(self.workspace_credit(bytes)?, || {
             DeviceBuffer::allocate(&self.lease, bytes)
         })
     }
@@ -280,7 +268,7 @@ impl CudaContext {
             return Err(EngError::BadRequest("cuda arena of no tensors".to_owned()));
         }
         let plan = plan_arena(tensors)?;
-        let credit = self.workspace_credit_uncached(plan.total)?;
+        let credit = self.workspace_credit(plan.total)?;
         let charged = credit.is_some();
         let backing = ArenaBacking::materialize(credit, || {
             if charged {

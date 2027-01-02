@@ -820,6 +820,18 @@ impl CudaContext {
         Ok(self.wrap(raw))
     }
 
+    /// Copies `bytes` into a new uncached device allocation, for ledger-charged backing.
+    pub(crate) fn upload_uncached(&self, bytes: &[u8]) -> Result<DeviceBuffer, EngError> {
+        self.ensure_usable()?;
+        graph::ensure_closed("an uncached upload")?;
+        if bytes.is_empty() {
+            return Err(EngError::BadRequest("cuda upload of zero bytes".to_owned()));
+        }
+        let _dispatch = self.enter()?;
+        let raw = native::upload(bytes).map_err(device_error)?;
+        Ok(self.wrap(raw))
+    }
+
     /// Writes `bytes` into an existing device buffer at `offset` (the
     /// prefix snapshot restore refills planes without reallocating).
     pub(crate) fn upload_at(
@@ -2157,8 +2169,9 @@ impl CudaContext {
             return Ok(());
         }
         let bytes = native::resident::matvec_expert_q::build_iq_tables();
-        let buffer =
-            ArenaBacking::materialize(self.workspace_credit(bytes.len())?, || self.upload(&bytes))?;
+        let buffer = ArenaBacking::materialize(self.workspace_credit(bytes.len())?, || {
+            self.upload_uncached(&bytes)
+        })?;
         let mut slot = self
             .iq_expert_tables
             .try_borrow_mut()
