@@ -2839,6 +2839,12 @@ impl StepDormantExecutor {
     ///   state, selects or guards a session, or changes the namespace. A counter entry that
     ///   advances executor state (`note_tokens`, `note_prefill_chunk`) asks too. A latched
     ///   executor takes no step and advances no counter.
+    /// - The snapshot and park entries ask first, ahead of every read and write, on the dormant
+    ///   executor they take: `export_step_snapshot`, `import_step_snapshot`,
+    ///   `StepCowPart::save_park_anchor` and `StepCowPart::restore_park_anchor` in `cow_kv.rs`.
+    ///   `reset_running` asks too, ahead of the layer-ahead prefetch drain and the pending-reset
+    ///   marker. A latched executor exports, imports, saves and restores nothing, and starts no
+    ///   new sequence.
     /// - `release_session` does not ask: the release must always run, and it returns the drain
     ///   error afterwards. `set_namespace` asks after its no-op return, so a call that changes
     ///   nothing stays permitted. Constructors, attachers, getters and the ledger sync do not
@@ -2846,17 +2852,12 @@ impl StepDormantExecutor {
     /// - The device-work entries do not ask. The step paths to them sit behind an asking entry:
     ///   `rotary_row`, `run_cow_tiered_attention`, `read_cow_cold_block` and
     ///   `commit_verify_window`. A step reaches `evict_cow_blocks_if_needed` through
-    ///   `ensure_cow_writable`, whose dormant branch asks before the eviction. The snapshot
-    ///   import, export and park anchor paths reach `evict_cow_blocks_if_needed` and
-    ///   `read_cow_cold_block` with no ask.
-    /// - The maintenance entries do not ask, and no step precedes them. `reset_running` drains
-    ///   the layer-ahead prefetch and sets markers. `note_cow_restored_tokens` and
-    ///   `park_cow_cold_block` change host cold-tier state, tracker marks and the chain atoms.
-    ///   `note_imported_snapshot` does that and may also reset the sparse bounds and demote cold
-    ///   blocks on the stream. They belong to snapshot import and park anchors.
-    ///   `set_recurrent_basis` changes executor state, and tests are its only callers. The latch is
-    ///   sticky, so the next step still refuses. TODO(#709): ask at the top of these entries and
-    ///   of the snapshot paths.
+    ///   `ensure_cow_writable`, whose dormant branch asks before the eviction. The snapshot and
+    ///   park paths reach `read_cow_cold_block`, `park_cow_cold_block`,
+    ///   `note_cow_restored_tokens` and `note_imported_snapshot` only behind the asking entries
+    ///   above. `note_imported_snapshot` may also reset the sparse bounds and demote cold blocks
+    ///   on the stream.
+    /// - `set_recurrent_basis` changes executor state, and tests are its only callers.
     pub(crate) fn check_latched(&self) -> Result<(), EngError> {
         match self.fatal.borrow().as_ref() {
             Some(err) => Err(err.clone()),
@@ -8533,6 +8534,8 @@ impl StepDormantExecutor {
     }
 
     pub(crate) fn reset_running(&self) -> Result<(), EngError> {
+        // A latched executor drains no prefetch and sets no pending-reset marker.
+        self.check_latched()?;
         #[cfg(unix)]
         self.drain_layer_ahead_prefetch()?;
         // Preserve KV planes, cold tiers, `prefix_chain`, and `sketch_prefix` until the caller
@@ -19387,5 +19390,34 @@ mod tests {
             .expect_err("a latched executor records no chunk counter");
         assert!(format!("{err:?}").contains("prefill chunk"), "{err:?}");
         assert!(!covers(16), "the refused chunk advanced nothing");
+    }
+
+    #[test]
+    fn reset_running_asks_the_latch() {
+        if !crate::kernels::cuda::device_present("dormant_exec::reset_running_asks_the_latch") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("primary context");
+        let spec = namespace_test_spec(0x01);
+        let config = test_dormant_config(None);
+        let control = namespace_test_executor(&ctx, &spec, config.clone());
+        assert!(!control.pending_running_reset.get());
+        control
+            .reset_running()
+            .expect("an executor that latched nothing starts a new sequence");
+        assert!(
+            control.pending_running_reset.get(),
+            "the call set the pending-reset marker"
+        );
+        let exec = namespace_test_executor(&ctx, &spec, config);
+        exec.test_latch("reset running");
+        let err = exec
+            .reset_running()
+            .expect_err("a latched executor starts no new sequence");
+        assert!(format!("{err:?}").contains("reset running"), "{err:?}");
+        assert!(
+            !exec.pending_running_reset.get(),
+            "the refused call set no pending-reset marker"
+        );
     }
 }

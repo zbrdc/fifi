@@ -2167,6 +2167,10 @@ mod cuda {
             kind: crate::family::session_park::AnchorKind,
             cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<bool, EngError> {
+            // Ask before the park store reads a block, so a latched executor saves no anchor.
+            if let Some(d) = dormant {
+                d.check_latched()?;
+            }
             let mut pool = self.pool.borrow_mut();
             if pool.block_tokens() != crate::family::session_park::BLOCK_TOKENS {
                 return Err(EngError::BadRequest(format!(
@@ -2207,6 +2211,10 @@ mod cuda {
             prompt: &[u32],
             limit: usize,
         ) -> Result<usize, EngError> {
+            // Ask before the park store writes a block, so a latched executor restores no anchor.
+            if let Some(d) = dormant {
+                d.check_latched()?;
+            }
             let mut pool = self.pool.borrow_mut();
             if pool.block_tokens() != crate::family::session_park::BLOCK_TOKENS {
                 return Err(EngError::BadRequest(format!(
@@ -3370,7 +3378,8 @@ mod cuda {
     }
 
     /// Exports one `LoopStep` sequence's snapshot via GPU CoW, dormant-aware staged DMA, or direct
-    /// synchronous DMA.
+    /// synchronous DMA. A dormant executor that latched a fault refuses the export ahead of every
+    /// read.
     pub(crate) fn export_step_snapshot(
         ctx: &CudaContext,
         stream: &DeviceStream,
@@ -3380,6 +3389,11 @@ mod cuda {
         stage_owner: &AsyncStageOwner,
         fed: usize,
     ) -> Result<StateSnapshot, EngError> {
+        // Ask ahead of the cold-block reads and of the `ensure_hot_through_state` promotion, so
+        // a latched executor exports no snapshot.
+        if let Some(d) = dormant {
+            d.check_latched()?;
+        }
         if state.is_derived_ring() {
             return Err(EngError::BadRequest(
                 "prefix snapshot export is not yet supported for derived-ring KV backing".into(),
@@ -3421,7 +3435,8 @@ mod cuda {
 
     /// Restores one `LoopStep` sequence's snapshot via GPU CoW, dormant-aware staged DMA,
     /// or direct synchronous DMA. Returns `true` for snapshots requiring the caller to forget
-    /// dormant causal records.
+    /// dormant causal records. A dormant executor that latched a fault refuses the import ahead
+    /// of every write.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_step_snapshot(
         ctx: &CudaContext,
@@ -3434,6 +3449,11 @@ mod cuda {
         snap: &StateSnapshot,
         tokens: Option<&[u32]>,
     ) -> Result<bool, EngError> {
+        // Ask ahead of the block table, plane and chain-atom writes, so a latched executor
+        // imports no snapshot.
+        if let Some(d) = dormant {
+            d.check_latched()?;
+        }
         if state.is_derived_ring() {
             return Err(EngError::BadRequest(
                 "prefix snapshot import is not yet supported for derived-ring KV backing".into(),
@@ -6360,6 +6380,502 @@ mod tests {
 
         drop(cow_a);
         stream.synchronize().expect("sync");
+    }
+
+    /// The cow pool, the cow-backed dormant executor and the imported sequence that the
+    /// snapshot and park entries read and write. The sequence holds 7 full blocks, more than the
+    /// executor's high watermark of 6, so the import's watermark eviction parks a block in the
+    /// cold tiers and an export or an anchor save reads it back.
+    #[cfg(all(unix, feature = "native-cuda"))]
+    mod latch_fixture {
+        use super::*;
+        use crate::family::kv_format::KvRowShape;
+        use crate::family::parking::{PARK_FORMAT_VERSION, ParkIdentity, ParkProfile};
+        use crate::family::session_park::{
+            RecurrentKind, SessionParkConfig, SessionParkMode, SessionParkStore,
+        };
+        use crate::family::step::chunk_identity::{
+            CausalChunkNamespace, CausalNamespaceSpec, RopeAndLayoutSpec,
+        };
+        use crate::family::step::dormant_exec::{
+            DormantExecConfig, DormantMode, StepDormantExecutor,
+        };
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::snapshot::StateSnapshot;
+        use crate::family::step::state::{AsyncStageOwner, State};
+        use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
+        use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        /// The fixture's token count: 7 full blocks.
+        pub(super) const FED: usize = 7 * COW_KV_BLOCK_TOKENS;
+
+        /// The fields drop in this order: the part, then the executor, then the state and the
+        /// pool they were built on, then the context.
+        pub(super) struct LatchFixture {
+            pub(super) cow: StepCowPart,
+            pub(super) dormant: StepDormantExecutor,
+            pub(super) state: State,
+            pub(super) pool: StepCowPool,
+            pub(super) params: DeviceBuffer,
+            pub(super) layout: StepStateLayout,
+            pub(super) ns: CausalChunkNamespace,
+            /// `RopeAndLayoutSpec::digest` of the layout: the park identity's cache config.
+            pub(super) layout_digest: [u8; 32],
+            pub(super) snap: StateSnapshot,
+            /// The prompt the snapshot holds: `FED + 1` tokens, an anchor key of `FED` fed.
+            pub(super) tokens: Vec<u32>,
+            /// Keeps the executor's NVMe spill directory alive.
+            pub(super) nvme_tmp: tempfile::TempDir,
+            pub(super) stream: DeviceStream,
+            pub(super) ctx: CudaContext,
+        }
+
+        /// The exact-mode configuration of the tiered eviction test: 6 blocks is the high
+        /// watermark, and a 512 KiB RAM budget lets the cold tiers spill into `nvme_dir`.
+        fn latch_dormant_config(nvme_dir: std::path::PathBuf) -> DormantExecConfig {
+            DormantExecConfig {
+                mode: DormantMode::Exact,
+                block_tokens: 128,
+                sink_blocks: 1,
+                recent_blocks: 1,
+                low_watermark_blocks: 4,
+                high_watermark_blocks: 6,
+                top_k: 512,
+                adaptive_every: 8,
+                min_top_k: 128,
+                max_top_k: 1024,
+                target_mass: 0.97,
+                rank: 16,
+                sink: 128,
+                recent: 128,
+                ema_decay: 0.75,
+                stall_threshold: 0.10,
+                zero_evicted: true,
+                compact_vram: false,
+                host_attn: false,
+                sparse_prefill: false,
+                block_sketch: false,
+                block_only: false,
+                block_sketch_sub_tokens: 0,
+                prefill_cold_blocks: 64,
+                park_budget_bytes: 512 * 1024,
+                nvme_dir: Some(nvme_dir),
+                nvme_max_bytes: Some(64 * 1024 * 1024),
+                peer: None,
+            }
+        }
+
+        /// Builds the fixture, then imports `snap` through `import_step_snapshot` on the
+        /// unlatched executor: the handle and the causal chain hold `FED` tokens and a block is
+        /// cold.
+        pub(super) fn new_latch_fixture() -> LatchFixture {
+            let ctx = CudaContext::new().expect("cuda ctx");
+            let stream = ctx.stream().expect("cuda stream");
+            let geom = CowKvGeometry {
+                attend_slots: 2,
+                heads_q: 16,
+                heads_kv: 2,
+                head_dim: 256,
+                q8_kv: true,
+                kv_transform: KvTransformMeta::NONE,
+            };
+            // 16 blocks leave room for a second part next to the fixture's 7.
+            let pool = StepCowPool::open_for_test(&ctx, geom, 16, 12).expect("cow pool");
+            let layout = StepStateLayout::builder(1536)
+                .recurrent(2, 32, 64)
+                .attention_uniform(
+                    2,
+                    KV_INT8_G32,
+                    KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 256,
+                    },
+                    None,
+                )
+                .finalize()
+                .expect("layout");
+            let rope_and_layout = RopeAndLayoutSpec {
+                k_format: KV_INT8_G32,
+                v_format: KV_INT8_G32,
+                heads_kv: 2,
+                head_dim: 256,
+                block_tokens: 128,
+                attend_slots: 2,
+                delta_slots: 2,
+                rot_dims: 64,
+                rope_sections: [11, 11, 10, 0],
+                freq_base: 1_000_000.0,
+                rope_factor: 1.0,
+                original_context: 1536,
+            };
+            let layout_digest = rope_and_layout.digest();
+            let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+                model_digest: [0x11; 32],
+                tokenizer_digest: [0x22; 32],
+                adapter_digest: [0x33; 32],
+                rope_and_layout_digest: layout_digest,
+                tenant_scope: [0x44; 32],
+            });
+            let nvme_tmp = tempfile::tempdir().expect("nvme tempdir");
+            std::fs::set_permissions(nvme_tmp.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 nvme tempdir");
+            let config = latch_dormant_config(nvme_tmp.path().to_path_buf());
+            let hot_blocks = pool.pool_rc().borrow().max_blocks().saturating_sub(1);
+            let dormant = StepDormantExecutor::new_cow_backed(
+                &ctx, 2, 16, 2, 256, 1536, hot_blocks, 2, config, ns,
+            )
+            .expect("cow-backed dormant executor");
+            let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params");
+            let mut state = State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout)
+                .expect("external kv state");
+            let mut cow = pool.new_part(&ctx, &stream, &params).expect("cow part");
+            let bytes = state.snapshot_shape().bytes(FED).expect("snapshot bytes");
+            let payload: Vec<u8> = (0..bytes)
+                .map(|i| ((i.wrapping_mul(73) ^ (i >> 4)) & 0xff) as u8)
+                .collect();
+            let snap =
+                StateSnapshot::from_parts(state.snapshot_shape(), FED, payload).expect("snap");
+            let tokens: Vec<u32> = (0..=FED as u32).map(|t| 7000 + t).collect();
+            let forgot = import_step_snapshot(
+                &ctx,
+                &stream,
+                &mut state,
+                Some(&dormant),
+                Some(&pool),
+                Some(&mut cow),
+                &AsyncStageOwner::new(false),
+                &snap,
+                Some(&tokens),
+            )
+            .expect("an executor that latched nothing imports the snapshot");
+            assert!(
+                forgot,
+                "a cow-backed import asks the caller to forget dormant records"
+            );
+            assert_eq!(cow.handle().token_len(), FED);
+            assert!(
+                cow.handle().has_cold_blocks(),
+                "the import's watermark eviction parked a cold block"
+            );
+            assert_eq!(dormant.committed_tokens(), FED);
+            let fixture = LatchFixture {
+                cow,
+                dormant,
+                state,
+                pool,
+                params,
+                layout,
+                ns,
+                layout_digest,
+                snap,
+                tokens,
+                nvme_tmp,
+                stream,
+                ctx,
+            };
+            // The executor spills into this directory for as long as the fixture lives.
+            assert!(
+                fixture.nvme_tmp.path().is_dir(),
+                "the executor's spill directory stands"
+            );
+            fixture
+        }
+
+        /// A CUDA `SessionParkStore` for the fixture's geometry, with its NVMe spill under
+        /// `park_dir`.
+        pub(super) fn latch_park(fx: &LatchFixture, park_dir: &Path) -> SessionParkStore {
+            let park_dir = park_dir.to_string_lossy().into_owned();
+            std::fs::create_dir_all(&park_dir).expect("mkdir park");
+            std::fs::set_permissions(&park_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 park");
+            let mut config = SessionParkConfig::from_raw_with_options(
+                (SessionParkMode::Auto, true),
+                Some("1"),
+                Some("1"),
+                None,
+                Some("16"),
+                Some("1"),
+                Some(&park_dir),
+                Some("16"),
+                None,
+            )
+            .expect("park cfg");
+            config.block_tokens = COW_KV_BLOCK_TOKENS;
+            config.park_budget_bytes = 512 * 1024;
+            config
+                .apply_env_direct_io_policy(None, false, "cow_kv")
+                .expect("park direct_io policy");
+            SessionParkStore::new_cuda(
+                &fx.ctx,
+                config,
+                fx.ns,
+                ParkIdentity {
+                    model: [0xA1; 32],
+                    template: [0xB2; 32],
+                    cache_config: fx.layout_digest,
+                    format: PARK_FORMAT_VERSION,
+                    profile: ParkProfile::Q8,
+                    images: Vec::new(),
+                },
+                2,
+                2,
+                RecurrentKind::DeltaNet,
+                2,
+                256,
+                true,
+            )
+            .expect("session park")
+        }
+    }
+
+    #[cfg(all(unix, feature = "native-cuda"))]
+    #[test]
+    fn export_step_snapshot_asks_the_latch() {
+        use crate::family::step::dormant_exec::StepDormantExecutor;
+        use crate::family::step::state::AsyncStageOwner;
+        use crate::kernels::cuda::device_present;
+        use latch_fixture::{FED, new_latch_fixture};
+
+        if !device_present("cow_kv::export_step_snapshot_asks_the_latch") {
+            return;
+        }
+        let fx = new_latch_fixture();
+        let stage_owner = AsyncStageOwner::new(false);
+        let export = |dormant: Option<&StepDormantExecutor>| {
+            export_step_snapshot(
+                &fx.ctx,
+                &fx.stream,
+                &fx.state,
+                dormant,
+                Some(&fx.cow),
+                &stage_owner,
+                FED,
+            )
+        };
+        let exported = export(Some(&fx.dormant))
+            .expect("an executor that latched nothing exports the snapshot");
+        assert_eq!(
+            exported.buffer(),
+            fx.snap.buffer(),
+            "the export reads the cold block back"
+        );
+        let hot_before = fx.cow.handle().host_blocks().to_vec();
+        let in_use_before = fx.pool.pool_rc().borrow().stats().in_use_blocks;
+        fx.dormant.test_latch("export step snapshot");
+        let Err(refused) = export(Some(&fx.dormant)) else {
+            panic!("a latched executor exports no snapshot");
+        };
+        assert!(
+            format!("{refused:?}").contains("latched (test fault hook): export step snapshot"),
+            "{refused:?}"
+        );
+        assert_eq!(fx.cow.handle().host_blocks(), hot_before.as_slice());
+        assert_eq!(
+            fx.pool.pool_rc().borrow().stats().in_use_blocks,
+            in_use_before
+        );
+    }
+
+    #[cfg(all(unix, feature = "native-cuda"))]
+    #[test]
+    fn import_step_snapshot_asks_the_latch() {
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::snapshot::StateSnapshot;
+        use crate::family::step::state::{AsyncStageOwner, State};
+        use crate::kernels::cuda::device_present;
+        use latch_fixture::new_latch_fixture;
+
+        if !device_present("cow_kv::import_step_snapshot_asks_the_latch") {
+            return;
+        }
+        let fx = new_latch_fixture();
+        let mut part = fx
+            .pool
+            .new_part(&fx.ctx, &fx.stream, &fx.params)
+            .expect("the importing part");
+        let mut state = State::from_layout_external_kv(&Zeroed(OnDevice(&fx.ctx)), &fx.layout)
+            .expect("the importing state");
+        // A shorter snapshot under other tokens: an import that ran would re-seed the causal
+        // chain with them.
+        let shorter = 2 * COW_KV_BLOCK_TOKENS + 37;
+        let bytes = fx
+            .snap
+            .shape()
+            .bytes(shorter)
+            .expect("shorter snapshot bytes");
+        let payload: Vec<u8> = (0..bytes)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 2)) & 0xff) as u8)
+            .collect();
+        let snap = StateSnapshot::from_parts(fx.snap.shape().clone(), shorter, payload)
+            .expect("shorter snap");
+        let tokens: Vec<u32> = (0..=shorter as u32).map(|t| 9000 + t).collect();
+        let committed_before = fx.dormant.committed_tokens();
+        assert_ne!(
+            shorter, committed_before,
+            "the chain tells the two snapshots apart"
+        );
+        fx.dormant.test_latch("import step snapshot");
+        let refused = import_step_snapshot(
+            &fx.ctx,
+            &fx.stream,
+            &mut state,
+            Some(&fx.dormant),
+            Some(&fx.pool),
+            Some(&mut part),
+            &AsyncStageOwner::new(false),
+            &snap,
+            Some(&tokens),
+        )
+        .expect_err("a latched executor imports no snapshot");
+        assert!(
+            format!("{refused:?}").contains("latched (test fault hook): import step snapshot"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            part.handle().token_len(),
+            0,
+            "the refused call wrote no block table"
+        );
+        assert_eq!(
+            fx.dormant.committed_tokens(),
+            committed_before,
+            "the refused call re-seeded no causal chain"
+        );
+    }
+
+    #[cfg(all(unix, feature = "native-cuda"))]
+    #[test]
+    fn save_park_anchor_asks_the_latch() {
+        use crate::family::session_park::{AnchorKind, SessionParkStore};
+        use crate::kernels::cuda::device_present;
+        use latch_fixture::{latch_park, new_latch_fixture};
+        use std::sync::atomic::AtomicBool;
+
+        if !device_present("cow_kv::save_park_anchor_asks_the_latch") {
+            return;
+        }
+        let fx = new_latch_fixture();
+        let park_tmp = tempfile::tempdir().expect("park tempdir");
+        let mut park = latch_park(&fx, &park_tmp.path().join("park"));
+        let cancel = AtomicBool::new(false);
+        let save = |park: &mut SessionParkStore, key: &[u32]| {
+            fx.cow.save_park_anchor(
+                park,
+                &fx.ctx,
+                &fx.stream,
+                &fx.state,
+                Some(&fx.dormant),
+                key,
+                AnchorKind::PostDecode,
+                &cancel,
+            )
+        };
+        assert!(
+            save(&mut park, &fx.tokens).expect("an executor that latched nothing saves the anchor")
+        );
+        assert_eq!(park.anchors().len(), 1);
+        fx.dormant.test_latch("save park anchor");
+        // A shorter key would be a second anchor if the save ran.
+        let shorter_key = &fx.tokens[..3 * COW_KV_BLOCK_TOKENS + 1];
+        let refused = save(&mut park, shorter_key).expect_err("a latched executor saves no anchor");
+        assert!(
+            format!("{refused:?}").contains("latched (test fault hook): save park anchor"),
+            "{refused:?}"
+        );
+        assert_eq!(park.anchors().len(), 1, "the refused call stored no anchor");
+    }
+
+    #[cfg(all(unix, feature = "native-cuda"))]
+    #[test]
+    fn restore_park_anchor_asks_the_latch() {
+        use crate::family::session_park::AnchorKind;
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::state::State;
+        use crate::kernels::cuda::device_present;
+        use latch_fixture::{FED, latch_park, new_latch_fixture};
+        use std::sync::atomic::AtomicBool;
+
+        if !device_present("cow_kv::restore_park_anchor_asks_the_latch") {
+            return;
+        }
+        let fx = new_latch_fixture();
+        let park_tmp = tempfile::tempdir().expect("park tempdir");
+        let mut park = latch_park(&fx, &park_tmp.path().join("park"));
+        let cancel = AtomicBool::new(false);
+        assert!(
+            fx.cow
+                .save_park_anchor(
+                    &mut park,
+                    &fx.ctx,
+                    &fx.stream,
+                    &fx.state,
+                    Some(&fx.dormant),
+                    &fx.tokens,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                )
+                .expect("the anchor both restores read")
+        );
+        // `restore_loop_step_cow_anchor_with_cold` requires one token past the anchor key.
+        let mut prompt = fx.tokens.clone();
+        prompt.push(99_999);
+        // An unlatched executor restores the anchor into a second part.
+        let mut control = fx
+            .pool
+            .new_part(&fx.ctx, &fx.stream, &fx.params)
+            .expect("the control part");
+        let control_state = State::from_layout_external_kv(&Zeroed(OnDevice(&fx.ctx)), &fx.layout)
+            .expect("the control state");
+        let restored = control
+            .restore_park_anchor(
+                &mut park,
+                &fx.ctx,
+                &fx.stream,
+                &control_state,
+                Some(&fx.dormant),
+                fx.pool.active_namespace(),
+                &prompt,
+                prompt.len(),
+            )
+            .expect("an executor that latched nothing restores the anchor");
+        assert_eq!(restored, fx.tokens.len());
+        assert_eq!(control.handle().token_len(), FED);
+        fx.dormant.test_latch("restore park anchor");
+        let mut part = fx
+            .pool
+            .new_part(&fx.ctx, &fx.stream, &fx.params)
+            .expect("the refusing part");
+        let state = State::from_layout_external_kv(&Zeroed(OnDevice(&fx.ctx)), &fx.layout)
+            .expect("the refusing state");
+        let in_use_before = fx.pool.pool_rc().borrow().stats().in_use_blocks;
+        let refused = part
+            .restore_park_anchor(
+                &mut park,
+                &fx.ctx,
+                &fx.stream,
+                &state,
+                Some(&fx.dormant),
+                fx.pool.active_namespace(),
+                &prompt,
+                prompt.len(),
+            )
+            .expect_err("a latched executor restores no anchor");
+        assert!(
+            format!("{refused:?}").contains("latched (test fault hook): restore park anchor"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            part.handle().token_len(),
+            0,
+            "the refused call restored no token"
+        );
+        assert_eq!(
+            fx.pool.pool_rc().borrow().stats().in_use_blocks,
+            in_use_before
+        );
     }
 
     #[cfg(feature = "native-cuda")]
