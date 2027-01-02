@@ -145,13 +145,6 @@ impl ResidencyGeometry {
         order
     }
 
-    /// Mean byte footprint of a single routed expert across the model.
-    pub(crate) fn mean_expert_bytes(&self) -> u64 {
-        let total: u64 = self.layer_bytes.iter().copied().sum();
-        let count = (self.physical_layers as u64).saturating_mul(self.experts_per_layer as u64);
-        total.checked_div(count).unwrap_or(1).max(1)
-    }
-
     /// Total expert weight bytes across all physical layers.
     pub(crate) fn total_expert_bytes(&self) -> u64 {
         self.layer_bytes.iter().copied().sum()
@@ -183,7 +176,8 @@ impl ResidencyGeometry {
         let whole_budget = budget.saturating_sub(cache_reserve);
         let mut whole_layers = Vec::new();
         let mut whole_bytes = 0u64;
-        for layer in self.priority_layer_order() {
+        let priority = self.priority_layer_order();
+        for &layer in &priority {
             let bytes = self.layer_bytes[layer];
             if whole_bytes.saturating_add(bytes) <= whole_budget {
                 whole_bytes = whole_bytes.saturating_add(bytes);
@@ -192,16 +186,16 @@ impl ResidencyGeometry {
         }
         whole_layers.sort_unstable();
 
-        let remaining_for_cache = budget.saturating_sub(whole_bytes);
-        let non_resident_experts = self
-            .physical_layers
-            .saturating_sub(whole_layers.len())
-            .saturating_mul(self.experts_per_layer);
-        let expert_bytes = self.mean_expert_bytes();
-        let cache_slots = usize::try_from(remaining_for_cache / expert_bytes)
-            .unwrap_or(non_resident_experts)
-            .min(non_resident_experts);
-        let cache_bytes = (cache_slots as u64).saturating_mul(expert_bytes);
+        let cold = priority
+            .into_iter()
+            .filter(|layer| whole_layers.binary_search(layer).is_err())
+            .map(|layer| {
+                let bytes = self.layer_bytes[layer].div_ceil(self.experts_per_layer as u64);
+                (bytes, self.experts_per_layer)
+            });
+        let (slots, cache_bytes) =
+            crate::expert_tier::expert_cache_slots(budget - whole_bytes, cold);
+        let cache_slots = slots.iter().sum();
 
         let total_visits: usize = self.layer_visit_counts.iter().sum();
         let resident_visits: usize = whole_layers
@@ -1675,6 +1669,23 @@ mod tests {
         let layer_bytes = vec![228 * 1024 * 1024; 24];
         let expert_budget = 3_100 * 1024 * 1024; // ~3.03 GiB after dense + Q8 KV + 724 MiB headroom
         ResidencyGeometry::new(layer_bytes, visits, 128, expert_budget).unwrap()
+    }
+
+    #[test]
+    fn mixed_cache_layers_use_their_own_slot_bytes() {
+        // One slot costs ten bytes in the repeated layer and two bytes in the other.
+        let plan = |budget, fraction| {
+            ResidencyGeometry::new(vec![8, 40], vec![1, 3], 4, budget)
+                .unwrap()
+                .plan_allocation(fraction)
+        };
+        let small = plan(9, 1.0);
+        assert_eq!((small.cache_slots, small.cache_bytes), (4, 8));
+        let priority = plan(10, 1.0);
+        assert_eq!((priority.cache_slots, priority.cache_bytes), (1, 10));
+        let mixed = plan(18, 0.0);
+        assert_eq!(mixed.whole_layers, [0]);
+        assert_eq!((mixed.cache_slots, mixed.cache_bytes), (1, 10));
     }
 
     #[test]

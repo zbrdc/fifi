@@ -2299,6 +2299,27 @@ impl Residency {
             .is_none_or(|flags| flags.iter().any(|&placement| placement != Placement::Gpu))
     }
 
+    /// Sizes disposable streaming banks from current assignments. Streams only
+    /// mapped experts. GPU and CPU owners do not need a copy.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn stream_cache_slots(
+        &self,
+        budget: u64,
+        layers: impl IntoIterator<Item = (u32, u64, usize)>,
+    ) -> Vec<usize> {
+        let layout = layers.into_iter().map(|(layer, bytes, experts)| {
+            let owned = self.layers.get(&layer).map_or(0, |flags| {
+                flags
+                    .iter()
+                    .take(experts)
+                    .filter(|&&p| p != Placement::Nvme)
+                    .count()
+            });
+            (bytes, experts - owned)
+        });
+        super::expert_cache_slots(budget, layout).0
+    }
+
     pub fn full_layers(&self) -> Vec<u32> {
         self.layers
             .iter()
@@ -2488,6 +2509,32 @@ mod tests {
     use super::*;
     use crate::EngError;
     use crate::expert_tier::{ExpertId, Placement};
+
+    #[test]
+    fn stream_cache_follows_promotion_compaction_and_eviction() {
+        let slots = |map: &Residency| map.stream_cache_slots(12, [(6, 3, 3), (0, 2, 4)]);
+        let mut map = Residency::default();
+        assert_eq!(slots(&map), [2, 3]);
+        for expert in 0..3 {
+            map.mark_expert(6, expert, 3);
+        }
+        assert_eq!(slots(&map), [0, 4]);
+        map.mark_expert(0, 0, 4);
+        map.set_placement(
+            ExpertId {
+                layer: 0,
+                expert: 1,
+            },
+            4,
+            Placement::Cpu,
+        )
+        .unwrap();
+        assert_eq!(slots(&map), [0, 2]);
+        map.evict_layer(6);
+        assert_eq!(slots(&map), [2, 2]);
+        map.evict_layer(0);
+        assert_eq!(slots(&map), [2, 3]);
+    }
 
     #[test]
     fn placement_distinguishes_cpu_tail_and_gpu() {

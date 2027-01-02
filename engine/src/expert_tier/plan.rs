@@ -74,6 +74,41 @@ pub(crate) fn expert_cache_reserve(
     }
 }
 
+/// Assign one slot per eligible layer per round, in priority order. Each
+/// layer supplies its slot size in bytes and its number of cacheable experts.
+/// Return the counts in input order and the bytes they actually consume.
+pub(crate) fn expert_cache_slots(
+    budget: u64,
+    layers: impl IntoIterator<Item = (u64, usize)>,
+) -> (Vec<usize>, u64) {
+    let layers: Vec<_> = layers.into_iter().collect();
+    let mut counts = vec![0; layers.len()];
+    let mut left = budget;
+    loop {
+        // Skip complete rounds in bulk. A partial round spends in priority
+        // order and can leave room for smaller records in the next round.
+        let mut cost = 0u128;
+        let mut rounds = usize::MAX;
+        for (&(bytes, cap), &count) in layers.iter().zip(&counts) {
+            if count < cap && bytes != 0 && bytes <= left {
+                cost += u128::from(bytes);
+                rounds = rounds.min(cap - count);
+            }
+        }
+        if cost == 0 {
+            return (counts, budget - left);
+        }
+        let fit = usize::try_from(u128::from(left) / cost).unwrap_or(usize::MAX);
+        let take = rounds.min(fit).max(1);
+        for (&(bytes, cap), count) in layers.iter().zip(&mut counts) {
+            if *count < cap && bytes != 0 && bytes <= left {
+                left -= bytes * take as u64;
+                *count += take;
+            }
+        }
+    }
+}
+
 /// One part of one routed expert as the checkpoint stores it: its quantized data, the group scales
 /// that go with it and one per-tensor scale. The group scales are empty for formats without them.
 #[derive(Clone, Debug, PartialEq)]
@@ -239,6 +274,33 @@ pub fn place_gpu_layers<G: GpuExpertStore, S: ExpertPayloadSource>(
 mod tests {
     use super::*;
     use crate::expert_tier::{Coverage, StreamBankPlan};
+
+    #[test]
+    fn cache_slots_match_single_rounds_through_mixed_and_partial_layers() {
+        for layers in [
+            [(5, 4), (3, 2), (2, 5)],
+            [(8, 0), (3, 4), (2, 0)],
+            [(1, 8), (9, 1), (4, 3)],
+        ] {
+            for budget in 0..=64 {
+                let mut left = budget;
+                let mut counts = vec![0; layers.len()];
+                for round in 0..8 {
+                    for (i, (bytes, cap)) in layers.iter().copied().enumerate() {
+                        if round < cap && bytes <= left {
+                            counts[i] += 1;
+                            left -= bytes;
+                        }
+                    }
+                }
+                assert_eq!(expert_cache_slots(budget, layers), (counts, budget - left));
+            }
+        }
+        assert_eq!(
+            expert_cache_slots(u64::MAX, [(0, 2), (u64::MAX, 2), (1, 1)]),
+            (vec![0, 1, 0], u64::MAX)
+        );
+    }
 
     #[test]
     fn cache_reservation_preserves_whole_model_fit_and_device_floor() {

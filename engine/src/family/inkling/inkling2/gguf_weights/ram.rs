@@ -106,14 +106,14 @@ impl Prediction {
     }
 }
 
-pub(super) fn cold_stacks(
+pub(super) fn expert_stacks(
     weights: &GgufTextWeights,
     cuda: &GgufCuda,
     spec: &TextSpec,
 ) -> Result<Vec<Stack>, EngError> {
     let experts = spec.n_routed_experts as usize;
     let mut stacks = Vec::new();
-    for layer in expert_layer_order(spec).filter(|&l| cuda.streams_layer(l as u32)) {
+    for layer in expert_layer_order(spec) {
         let part = |key| -> Result<_, EngError> {
             Ok(weights
                 .tensor(&format!(
@@ -165,7 +165,8 @@ impl RamExperts {
         if limit == 0 {
             return Ok((None, true));
         }
-        let stacks = cold_stacks(weights, cuda, spec)?;
+        let mut stacks = expert_stacks(weights, cuda, spec)?;
+        stacks.retain(|stack| cuda.streams_layer(stack.layer as u32));
         if stacks.is_empty() {
             return Ok((None, true));
         }

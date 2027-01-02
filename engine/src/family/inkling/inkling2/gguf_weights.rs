@@ -776,7 +776,8 @@ impl GgufTextWeights {
             },
         )?;
         if reuse {
-            let layout = ram::cold_stacks(self, &cuda, spec)?
+            // Keep geometry even for currently resident layers: KV growth can evict them.
+            let layout = ram::expert_stacks(self, &cuda, spec)?
                 .into_iter()
                 .map(|stack| (stack.layer as u32, stack.ranges(0).map(|part| part.len())))
                 .collect();

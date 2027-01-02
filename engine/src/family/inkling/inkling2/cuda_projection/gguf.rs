@@ -524,12 +524,19 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
         let mut per_layer_hot: Vec<(u32, Vec<u32>)> = Vec::new();
         {
             let cache = self.cuda.cache.borrow();
+            let resident = self.cuda.resident.borrow();
             for (&lid, bank) in cache.iter() {
                 let max_pre = ((bank.slot_count() as f64) * fraction).round() as usize;
                 if max_pre == 0 {
                     continue;
                 }
-                let hot = aux.hot_candidates(lid, max_pre);
+                let mut hot = aux.hot_candidates(lid, max_pre);
+                hot.retain(|&expert| {
+                    resident
+                        .placement()
+                        .placement(ExpertId { layer: lid, expert })
+                        == Placement::Nvme
+                });
                 if !hot.is_empty() {
                     per_layer_hot.push((lid, hot));
                 }

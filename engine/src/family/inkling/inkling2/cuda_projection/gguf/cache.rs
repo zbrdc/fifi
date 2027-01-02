@@ -277,23 +277,14 @@ impl LayerCache {
     }
 }
 
-fn slot_counts(layout: &[(u32, [usize; 2])], mut budget: usize, experts: usize) -> Vec<usize> {
-    let mut counts = vec![0; layout.len()];
-    // Distribute one slot per eligible layer per round, in repeat-core priority order.
-    for _ in 0..experts {
-        let before = budget;
-        for (count, (_, bytes)) in counts.iter_mut().zip(layout) {
-            let size = bytes[0] + bytes[1];
-            if size <= budget {
-                budget -= size;
-                *count += 1;
-            }
-        }
-        if before == budget {
-            break;
-        }
+impl CachePlan {
+    fn slot_counts(&self, budget: u64, placement: &crate::expert_tier::Residency) -> Vec<usize> {
+        let layers = self
+            .layout
+            .iter()
+            .map(|&(layer, [a, b])| (layer, (a + b) as u64, self.n_routed_experts));
+        placement.stream_cache_slots(budget, layers)
     }
-    counts
 }
 
 impl GgufCuda {
@@ -341,23 +332,25 @@ impl GgufCuda {
     }
 
     pub(super) fn cache_bytes(&self) -> u64 {
+        self.cache_usage().0
+    }
+
+    pub(super) fn cache_usage(&self) -> (u64, usize) {
         self.cache
             .borrow()
             .values()
-            .map(|c| c.arena.bytes() as u64)
-            .sum()
+            .fold((0, 0), |(bytes, slots), bank| {
+                (bytes + bank.arena.bytes() as u64, slots + bank.slot_count())
+            })
     }
 
     /// Drops every adaptive expert cache bank immediately (zero host writeback), returning
     /// `(reclaimed_bytes, reclaimed_slots)` so progressive KV growth can claim contiguous VRAM.
     pub(super) fn clear_cache(&self) -> (u64, usize) {
-        let mut cache = self.cache.borrow_mut();
-        let bytes: u64 = cache.values().map(|c| c.arena.bytes() as u64).sum();
-        let slots: usize = cache.values().map(|c| c.slots.len()).sum();
-        cache.clear();
-        drop(cache);
+        let usage = self.cache_usage();
+        self.cache.borrow_mut().clear();
         self.resident.borrow_mut().set_cache_bytes(0);
-        (bytes, slots)
+        usage
     }
 
     /// Device bytes of the resident whole experts and of the adaptive cache, and the whole-layer
@@ -398,7 +391,7 @@ impl GgufCuda {
             plan.expert_budget
                 .saturating_sub(self.resident.borrow().bytes()),
         );
-        let slots = slot_counts(&plan.layout, cap as usize, plan.n_routed_experts);
+        let slots = plan.slot_counts(cap, self.resident.borrow().placement());
         let profile = Switch::Profile.on();
         let mut cache = self.cache.borrow_mut();
         let mut running_bytes = 0u64;
@@ -431,10 +424,9 @@ impl GgufCuda {
                 }
             }
         }
-        let bytes: u64 = cache.values().map(|c| c.arena.bytes() as u64).sum();
-        let count: usize = cache.values().map(|c| c.slots.len()).sum();
         drop(cache);
         drop(_sync);
+        let (bytes, count) = self.cache_usage();
         if profile {
             // The load, demotion and reset paths all refill here; only the load printed its result.
             eprintln!(
@@ -463,10 +455,59 @@ impl GgufCuda {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "needs leased CUDA, a partial-fit Inkling GGUF and progressive KV starting below 4096"]
+    fn progressive_refill_caches_newly_cold_layers_only() {
+        use crate::family::inkling::inkling2::CpuForward;
+        use crate::family::mem::residency_transition::ResidencyTransitionTarget;
+        let model = std::env::var_os("FIFI_INKLING_MODEL_DIR").unwrap();
+        let mut forward = CpuForward::open(std::path::Path::new(&model), 4096).unwrap();
+        forward.enable_cuda(0).unwrap();
+        let cuda = forward.cuda_resident_ref().unwrap();
+        let layer = cuda.resident.borrow().placement().full_layers()[0];
+        assert!(!cuda.cache.borrow().contains_key(&layer));
+        let before = cuda.cache_usage();
+        assert!(before.1 > 0);
+        let target = super::super::InklingTransitionTarget {
+            cuda,
+            aux: None,
+            layers: &[],
+            file: None,
+        };
+        assert_eq!(target.estimated_cache_bytes(), before.0);
+        crate::kernels::cuda::device_synchronize().unwrap();
+        let freed = cuda.evict_whole_layer_for_test(layer);
+        assert!(freed > 0);
+        assert!(cuda.ensure_progressive_kv(0, 4096).unwrap());
+        let after = cuda.cache_usage();
+        assert!(after.0 > before.0);
+        let budget = cuda.cache_plan.borrow().as_ref().unwrap().expert_budget;
+        assert!(after.0 + target.resident_expert_bytes() <= budget);
+        let cache = cuda.cache.borrow();
+        let added = cache[&layer].slot_count();
+        assert!(added > 0);
+        assert!(cache.keys().all(|&l| cuda.streams_layer(l)));
+        assert_eq!(target.estimated_cache_bytes(), after.0);
+        assert!(target.free_device_bytes().unwrap() >= target.device_headroom_bytes().unwrap());
+        eprintln!("adaptive refill: layer={layer} slots={added} before={before:?} after={after:?}");
+    }
+
+    #[test]
     fn cache_slots_respect_bytes_layer_priority_and_expert_count() {
-        let layout = [(6, [2, 1]), (0, [4, 2])];
-        assert_eq!(slot_counts(&layout, 0, 3), [0, 0]);
-        assert_eq!(slot_counts(&layout, 12, 3), [2, 1]);
-        assert_eq!(slot_counts(&layout, 99, 3), [3, 3]);
+        let plan = CachePlan {
+            layout: vec![(6, [2, 1]), (0, [4, 2])],
+            n_routed_experts: 3,
+            num_experts_per_tok: 1,
+            expert_budget: 99,
+        };
+        let mut map = crate::expert_tier::Residency::default();
+        assert_eq!(plan.slot_counts(0, &map), [0, 0]);
+        assert_eq!(plan.slot_counts(12, &map), [2, 1]);
+        assert_eq!(plan.slot_counts(99, &map), [3, 3]);
+        for id in 0..3 {
+            map.mark_expert(6, id, 3);
+        }
+        assert_eq!(plan.slot_counts(12, &map), [0, 2]);
+        map.evict_layer(6);
+        assert_eq!(plan.slot_counts(12, &map), [2, 1]);
     }
 }
