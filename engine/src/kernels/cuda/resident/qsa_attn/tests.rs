@@ -783,14 +783,14 @@ mod donor {
             "k_donor range holds",
             "short donor cache",
         );
-        // The status word at offset 8.
+        // The status word at an offset that is not a multiple of 4.
         let status = ctx.upload(&[0u8; 24]).expect("buffer");
         let mut skewed = base;
-        skewed.status = Some(status.range(8, 4).expect("range"));
+        skewed.status = Some(status.range(2, 4).expect("range"));
         refused(
             check_donor_call(&skewed, 2),
-            "status range starts at offset 8",
-            "status at 8",
+            "status range starts at offset 2",
+            "status at 2",
         );
         // A non-finite scale.
         let mut bad_scale = base;

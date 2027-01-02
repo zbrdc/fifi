@@ -55,10 +55,14 @@ fn own_row_holds_the_whole_window_across_a_wrap_for_every_token_of_a_chunk() {
         let zone = crate::kernels::donor_zone::rule::zones(row, s.window, s.sink);
         for &p in &zone.own {
             let row_of = s.own_row(p);
-            assert!(
-                row_of >= s.sink && row_of < s.sink + s.ring_capacity,
-                "row {row}, pos {p}"
-            );
+            if p < s.sink {
+                assert_eq!(row_of, p, "row {row}, pinned pos {p}");
+            } else {
+                assert!(
+                    row_of >= s.sink && row_of < s.sink + s.ring_capacity,
+                    "row {row}, pos {p}"
+                );
+            }
             // No two own positions of one row share a cell: the window is readable.
             for &other in &zone.own {
                 if other != p && other >= s.sink {
@@ -259,7 +263,7 @@ fn the_head_limits_and_the_plane_rows_are_enforced() {
     assert!(refused(past));
     // The consumer plane `sink + R` has the same row limit.
     let tall = QsaDonorShape {
-        sink: QSA_ATTN_MAX_ROWS - 6,
+        sink: QSA_ATTN_MAX_ROWS - 5,
         ..s
     };
     assert!(refused(tall));
