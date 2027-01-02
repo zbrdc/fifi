@@ -16,6 +16,9 @@ use crate::{
     EngError, family::executor::StartedEngine, sched::worker::ReadyNote, tokenizer::TokenizerBundle,
 };
 
+#[cfg(any(test, feature = "native-cuda"))]
+use super::TableDemand;
+
 /// The server-family key a config names to select this family.
 pub(crate) const FAMILY: &str = "raon1";
 
@@ -53,6 +56,119 @@ fn pooled_start_line(
         "raon1 cuda: pooled sessions active (max_seqs={}, ceiling={ceiling} cells, prefix_reuse={prefix_reuse})",
         crate::family::seq_plan::format_session_target(max_seqs, "unbounded")
     )
+}
+
+/// Default-off tri-state switch for the retry of the Raon-1 card load without the device embedding
+/// table in its fixed demand. Only the Raon-1 load puts the table's own bytes into that demand,
+/// so only it has an attempt without the table.
+///
+/// Unset keeps one attempt. `1`/`true`/`on` retries once after a memory refusal, with
+/// [`TableDemand::Omit`]. The card then keeps the gather on the host where the table does not fit.
+/// `0`/`false`/`off`/`no` is the explicit rollback and keeps one attempt.
+#[cfg(any(test, feature = "native-cuda"))]
+pub(crate) const RAON_CARD_LOAD_RETRY_VAR: &str = "FIFI_RAON_CARD_LOAD_RETRY";
+
+/// Resolves one read of [`RAON_CARD_LOAD_RETRY_VAR`] through the shared tri-state resolver. The
+/// qualified default is off: the retry waits for a device run. A value that is not UTF-8 or not a
+/// boolean word keeps one attempt and returns the line to print.
+#[cfg(any(test, feature = "native-cuda"))]
+fn raon_card_load_retry_from_read(
+    value: Result<String, std::env::VarError>,
+) -> (bool, Option<String>) {
+    let resolved =
+        crate::env_switch::read_env_opt(RAON_CARD_LOAD_RETRY_VAR, value).and_then(|raw| {
+            crate::env_switch::resolve_tri_state_override(
+                RAON_CARD_LOAD_RETRY_VAR,
+                None,
+                raw.as_deref(),
+                false,
+            )
+        });
+    match resolved {
+        Ok(retry) => (retry, None),
+        Err(err) => (false, Some(format!("raon1: {err}; keeping one attempt"))),
+    }
+}
+
+/// Reads [`RAON_CARD_LOAD_RETRY_VAR`] from the environment and prints the line of an invalid value.
+#[cfg(feature = "native-cuda")]
+fn raon_card_load_retry_from_env() -> bool {
+    let (retry, warning) = raon_card_load_retry_from_read(std::env::var(RAON_CARD_LOAD_RETRY_VAR));
+    if let Some(line) = warning {
+        eprintln!("{line}");
+    }
+    retry
+}
+
+/// Runs the card load `load` once with [`TableDemand::Carry`]. With `retry` set, a memory refusal
+/// runs it once more with [`TableDemand::Omit`], after `say` receives the line of
+/// [`card_load_retry_line`]. Any other failure stands after the one attempt. A retry that fails
+/// too reports one failure that names the switch. The device tests in `cuda_tests` run it over
+/// the test harness.
+#[cfg(any(test, feature = "native-cuda"))]
+pub(super) fn raon_card_load_with_retry<T>(
+    retry: bool,
+    mut load: impl FnMut(TableDemand) -> Result<T, EngError>,
+    say: impl Fn(&str),
+) -> Result<T, EngError> {
+    let first = match load(TableDemand::Carry) {
+        Ok(opened) => return Ok(opened),
+        Err(refused) => refused,
+    };
+    if !retry || !matches!(first, EngError::MemoryPlan(_)) {
+        return Err(first);
+    }
+    say(&card_load_retry_line(&first));
+    load(TableDemand::Omit).map_err(|again| card_load_refused_twice(&first, again))
+}
+
+/// The line before the retry of a refused card load, in the labeled form of the refusal. It names
+/// the switch and carries the first refusal, so a log shows the load without the table.
+#[cfg(any(test, feature = "native-cuda"))]
+fn card_load_retry_line(first: &EngError) -> String {
+    format!(
+        "raon1: the card load refused with the table in the demand; one more attempt without it ({RAON_CARD_LOAD_RETRY_VAR}): {}",
+        first.describe()
+    )
+}
+
+/// The failure of a card load that refused once and then failed on the retry. A second memory
+/// refusal is one memory refusal whose text names the switch and both attempts. A second failure
+/// of another kind keeps its kind and its own text, behind one line that names the switch. A
+/// `Backend` failure keeps its operation in its own field.
+#[cfg(any(test, feature = "native-cuda"))]
+fn card_load_refused_twice(first: &EngError, again: EngError) -> EngError {
+    let retry_failed = format!(
+        "raon1: the retry of {RAON_CARD_LOAD_RETRY_VAR} without the device embedding table failed"
+    );
+    let text = match &again {
+        EngError::MemoryPlan(text) => format!(
+            "raon1: the card load refused twice ({RAON_CARD_LOAD_RETRY_VAR}=1); attempt 1, table in the demand: {{{}}}; attempt 2, table out of the demand: {{{text}}}",
+            first.describe()
+        ),
+        // The operation stays in its field, so the line carries the message alone.
+        EngError::Backend { message, .. } => format!("{retry_failed}: {message}"),
+        other => format!("{retry_failed}: {}", other.describe()),
+    };
+    with_text(again, text)
+}
+
+/// `error` with `text` in place of its own. The kind stays. `PromptTooLong` carries no text and
+/// stays as it is.
+#[cfg(any(test, feature = "native-cuda"))]
+fn with_text(error: EngError, text: String) -> EngError {
+    match error {
+        EngError::MemoryPlan(_) => EngError::MemoryPlan(text),
+        EngError::ContextLimit(_) => EngError::ContextLimit(text),
+        EngError::Checkpoint(_) => EngError::Checkpoint(text),
+        EngError::ModelOutput(_) => EngError::ModelOutput(text),
+        EngError::BadRequest(_) => EngError::BadRequest(text),
+        EngError::Backend { operation, .. } => EngError::Backend {
+            operation,
+            message: text,
+        },
+        structured @ EngError::PromptTooLong { .. } => structured,
+    }
 }
 
 #[cfg(feature = "native-cuda")]
@@ -440,10 +556,15 @@ mod device {
             EngError::Checkpoint("raon1 serve: the vocabulary exceeds usize".into())
         })?;
         let wanted = context_limit.map(|limit| limit as usize);
+        let card_load_retry = raon_card_load_retry_from_env();
         let (engine, context) =
             spawn_planned_either(CHUNK, ready_note, "raon1", move |_, announce| {
                 let t_all = std::time::Instant::now();
-                let opened = open_raon1_card(&path, wanted, load_mode, &mut |_| {})?;
+                let opened = raon_card_load_with_retry(
+                    card_load_retry,
+                    |table| open_raon1_card(&path, wanted, load_mode, table, &mut |_| {}),
+                    |line| eprintln!("{line}"),
+                )?;
                 validate_vocab(opened.card.step.vocab(), &eos, vocab)?;
                 let (ceiling, trained_ceiling, header, pos_enc, is_pooled) = (
                     opened.ceiling,
@@ -555,6 +676,185 @@ mod tests {
             pooled_start_line(8, 4096, false),
             "raon1 cuda: pooled sessions active (max_seqs=8, ceiling=4096 cells, prefix_reuse=false)"
         );
+    }
+
+    /// Runs a card load whose attempts fail with `failures` in order and then succeed. Returns the
+    /// result, the table demand of every attempt and the lines said before a retry.
+    fn card_load(
+        retry: bool,
+        failures: &[EngError],
+    ) -> (Result<u8, EngError>, Vec<TableDemand>, Vec<String>) {
+        let demands = std::cell::RefCell::new(Vec::new());
+        let lines = std::cell::RefCell::new(Vec::new());
+        let result = raon_card_load_with_retry(
+            retry,
+            |table| {
+                let mut demands = demands.borrow_mut();
+                let attempt = demands.len();
+                demands.push(table);
+                match failures.get(attempt) {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(7),
+                }
+            },
+            |line| lines.borrow_mut().push(line.to_string()),
+        );
+        (result, demands.into_inner(), lines.into_inner())
+    }
+
+    fn first_refusal() -> EngError {
+        EngError::MemoryPlan(
+            "raon1: available memory has room for 1024 cached positions (20843790336 free, 20835025580 reserved, 8064 bytes/pos), below the minimum of 2048".into(),
+        )
+    }
+
+    fn retry_refusal() -> EngError {
+        EngError::MemoryPlan(
+            "raon1: weights, scratch and headroom need 21209195180 bytes, available memory has 20843790336 free".into(),
+        )
+    }
+
+    fn retry_line(first: &EngError) -> String {
+        format!(
+            "raon1: the card load refused with the table in the demand; one more attempt without it ({RAON_CARD_LOAD_RETRY_VAR}): {}",
+            first.describe()
+        )
+    }
+
+    /// The default is off: an unset or an empty switch keeps one attempt.
+    #[test]
+    fn raon_card_load_retry_is_off_unless_set_and_reads_boolean_words() {
+        let read = |raw: &str| raon_card_load_retry_from_read(Ok(raw.to_string()));
+        assert_eq!(
+            raon_card_load_retry_from_read(Err(std::env::VarError::NotPresent)),
+            (false, None)
+        );
+        assert_eq!(read(""), (false, None));
+        for on in ["1", "true", "on", " TRUE "] {
+            assert_eq!(read(on), (true, None), "{on:?}");
+        }
+        for off in ["0", "false", "off", "no"] {
+            assert_eq!(read(off), (false, None), "{off:?}");
+        }
+        let (retry, line) = read("yes");
+        assert!(!retry);
+        let line = line.expect("an invalid value returns the line to print");
+        assert!(
+            line.contains(RAON_CARD_LOAD_RETRY_VAR) && line.contains("keeping one attempt"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn raon_card_load_without_retry_keeps_the_first_refusal() {
+        let (result, demands, lines) = card_load(false, &[first_refusal()]);
+        assert_eq!(result, Err(first_refusal()));
+        assert_eq!(demands, [TableDemand::Carry]);
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn raon_card_load_retry_retries_once_without_the_table() {
+        let (result, demands, lines) = card_load(true, &[first_refusal()]);
+        assert_eq!(result, Ok(7));
+        assert_eq!(demands, [TableDemand::Carry, TableDemand::Omit]);
+        assert_eq!(lines, [retry_line(&first_refusal())]);
+        let (result, demands, lines) = card_load(true, &[]);
+        assert_eq!(result, Ok(7));
+        assert_eq!(demands, [TableDemand::Carry]);
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn raon_card_load_retry_says_the_first_refusal_once_between_the_attempts() {
+        let (_, demands, lines) = card_load(true, &[first_refusal(), retry_refusal()]);
+        assert_eq!(demands, [TableDemand::Carry, TableDemand::Omit]);
+        assert_eq!(lines, [retry_line(&first_refusal())]);
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = raon_card_load_with_retry(
+            true,
+            |table| -> Result<(), EngError> {
+                events.borrow_mut().push(format!("attempt {table:?}"));
+                Err(first_refusal())
+            },
+            |line| events.borrow_mut().push(format!("line {line}")),
+        );
+        assert!(matches!(result, Err(EngError::MemoryPlan(_))), "{result:?}");
+        let events = events.into_inner();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(events[0], "attempt Carry");
+        assert_eq!(events[1], format!("line {}", retry_line(&first_refusal())));
+        assert_eq!(events[2], "attempt Omit");
+    }
+
+    /// No line comes without the retry, after a first attempt that succeeds, or after a first
+    /// failure of another kind.
+    #[test]
+    fn raon_card_load_retry_says_nothing_without_a_retry() {
+        let checkpoint = EngError::Checkpoint("raon1 model: unexpected tensor".into());
+        for (retry, failures) in [
+            (false, vec![first_refusal()]),
+            (true, Vec::new()),
+            (true, vec![checkpoint.clone()]),
+        ] {
+            let (_, demands, lines) = card_load(retry, &failures);
+            assert_eq!(
+                demands.len(),
+                1,
+                "retry {retry}, {} failures",
+                failures.len()
+            );
+            assert!(lines.is_empty(), "retry {retry}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn raon_card_load_retry_refusal_names_the_switch_and_both_attempts() {
+        let (result, demands, _) = card_load(true, &[first_refusal(), retry_refusal()]);
+        let Err(EngError::MemoryPlan(text)) = result else {
+            panic!("the second refusal is a memory refusal, got {result:?}");
+        };
+        assert_eq!(demands, [TableDemand::Carry, TableDemand::Omit]);
+        let (Some(switch_at), Some(first_at), Some(retry_at)) = (
+            text.find(RAON_CARD_LOAD_RETRY_VAR),
+            text.find(first_refusal().describe().as_str()),
+            text.find(retry_refusal().describe().as_str()),
+        ) else {
+            panic!("the refusal names the switch and both attempts, got {text}");
+        };
+        assert!(
+            text.starts_with("raon1: ") && switch_at < first_at && first_at < retry_at,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn raon_card_load_retry_keeps_other_failures_after_one_attempt() {
+        let checkpoint = EngError::Checkpoint("raon1 model: unexpected tensor".into());
+        let (result, demands, _) = card_load(true, &[checkpoint.clone()]);
+        assert_eq!(demands, [TableDemand::Carry]);
+        assert_eq!(result, Err(checkpoint));
+    }
+
+    #[test]
+    fn raon_card_load_retry_keeps_the_kind_of_a_second_failure_that_is_not_a_memory_refusal() {
+        let backend = EngError::Backend {
+            operation: "cuda_malloc",
+            message: "status 2".into(),
+        };
+        let (result, demands, _) = card_load(true, &[first_refusal(), backend]);
+        assert_eq!(demands, [TableDemand::Carry, TableDemand::Omit]);
+        let Err(EngError::Backend { operation, message }) = result else {
+            panic!("the second failure keeps its kind, got {result:?}");
+        };
+        assert_eq!(operation, "cuda_malloc");
+        let line = format!(
+            "raon1: the retry of {RAON_CARD_LOAD_RETRY_VAR} without the device embedding table failed"
+        );
+        assert_eq!(message, format!("{line}: status 2"));
+        // The operation names itself once, at the front.
+        let described = EngError::Backend { operation, message }.describe();
+        assert_eq!(described, format!("cuda_malloc: {line}: status 2"));
     }
 
     #[test]

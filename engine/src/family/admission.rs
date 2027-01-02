@@ -4207,6 +4207,60 @@ mod tests {
         assert_eq!(demand.headroom_bytes, DEVICE.raon_headroom);
     }
 
+    /// The device reserve of the Raon-1 plan carries the table's bytes too: `non_kv_base` is the KV
+    /// reserve basis. A budget that fits every weight where the reserve leaves the table out makes
+    /// the plan spill routed stacks to the host. One table higher, every weight stays on the device.
+    /// An unlimited budget cannot show this, because it absorbs the reserve. The fit test of the
+    /// plan is non-strict (`free_device_bytes >= required_bytes`), and both budgets equal their
+    /// demand exactly; a strict comparison breaks both cases by one byte.
+    #[test]
+    fn raon1_device_reserve_carries_the_device_embedding_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("raon1.gguf");
+        write_sparse_raon1_gguf(&gguf);
+        let engine = test_engine("raon1", "raon1", dir.path().to_path_buf());
+        let weights =
+            crate::weights::GgufWeights::open_any_type(&gguf, default_gguf_limits(), None).unwrap();
+        let table = embedding_table_bytes(weights.header());
+        let (_, summary) =
+            raon1_weight_walk(&engine, weights.header()).expect("the sparse file's walk resolves");
+        let walk_total = summary.total_device_bytes().unwrap();
+        let plan = |free: u64| {
+            plan_runtime_memory_demand_for_budget(
+                &engine,
+                PhysicalAdmissionBudget {
+                    free_device_bytes: Some(free),
+                    host_available_bytes: Some(32 * 1024 * MIB),
+                    ..Default::default()
+                },
+            )
+        };
+        let unlimited =
+            plan(u64::MAX).expect("the sparse Raon-1 GGUF resolves under an unlimited budget");
+        assert_eq!(unlimited.host_persistent_bytes, 0);
+        let all_weights = walk_total.saturating_add(table);
+        assert_eq!(unlimited.weights_device_bytes, all_weights);
+        // The unlimited plan's device total is every weight and the reserve with the table. Take
+        // the weights out of it and the table's bytes are left: the walk's bytes beside that budget
+        // fit every weight where the reserve leaves the table out.
+        let fits_without_table = walk_total
+            .saturating_add(unlimited.total_device_bytes())
+            .saturating_sub(unlimited.weights_device_bytes);
+        let spilled = plan(fits_without_table)
+            .expect("a budget short of the table's bytes spills routed stacks to the host");
+        assert!(
+            spilled.host_persistent_bytes >= table,
+            "{} spilled, the table is {table}",
+            spilled.host_persistent_bytes
+        );
+        assert!(spilled.total_device_bytes() <= fits_without_table);
+        let fits_with_table = fits_without_table.saturating_add(table);
+        let resident = plan(fits_with_table)
+            .expect("a budget with the table's bytes keeps every weight on the device");
+        assert_eq!(resident.host_persistent_bytes, 0);
+        assert_eq!(resident.weights_device_bytes, all_weights);
+    }
+
     /// The admission counts a table that gathers on the device. `EmbedTable::gathers` is the card
     /// path's own rule for that; the two must agree on every GGUF type.
     #[cfg(feature = "native-cuda")]

@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use super::recipe::{CONV, CONVS, build_loop_layers};
 use super::reference::{Hyper, hyper};
-use super::{LOOP_CORE, Raon1Model, Raon1Spec, open_raon1, planned_loop_passes};
+use super::{LOOP_CORE, Raon1Model, Raon1Spec, TableDemand, open_raon1, planned_loop_passes};
 use crate::EngError;
 use crate::family::kv_disk::RecurrenceDescriptor;
 use crate::family::mem::DEVICE;
@@ -297,10 +297,14 @@ fn upload_mla_and_conv(
     Ok((factors, CudaWeights::from_weights(conv)?))
 }
 
+/// Loads the weights and plans the context ceiling of one Raon-1 card. `table` says whether the
+/// fixed demand carries the device embedding table's bytes ([`TableDemand::Carry`]) or leaves
+/// them out ([`TableDemand::Omit`]).
 fn load_raon1_parts(
     path: &Path,
     context_limit: Option<usize>,
     mode: RaonLoadMode,
+    table: TableDemand,
     announce: &mut dyn FnMut(usize),
 ) -> Result<PreparedRaon1Load, EngError> {
     crate::family::mem::alloc_sampler::phase("load");
@@ -327,9 +331,14 @@ fn load_raon1_parts(
     let (passes, layers, mla_of_slot, [kv_per_position, work_base, scratch_bytes]) =
         plan_demand_summary(spec, &hy, fixup)?;
     // The headroom already covers the keep-free base, the larger of `DEVICE.runtime_overhead_floor`
-    // and `DEVICE.embedding_table_reserve`, so only the table's own bytes are added: the fixed
-    // demand, the context ceiling and the loader reserve all carry them.
-    let table_bytes = embed_table_keep_free(model.weights(), true).1;
+    // and `DEVICE.embedding_table_reserve`, so only the table's own bytes are added: with
+    // `TableDemand::Carry` the fixed demand, the context ceiling and the loader reserve all carry
+    // them. With `TableDemand::Omit` they leave the table out, and `CardDevice::new_for_shape`
+    // uploads it only where it fits beside `DEVICE.embedding_table_reserve`.
+    let table_bytes = match table {
+        TableDemand::Carry => embed_table_keep_free(model.weights(), true).1,
+        TableDemand::Omit => 0,
+    };
     let state_and_margin = step_fixed_demand(work_base, table_bytes);
     let recurrence = RecurrenceDescriptor {
         passes,
@@ -432,7 +441,7 @@ fn load_raon1_parts(
     announce(ceiling);
     let t_weights = std::time::Instant::now();
     // Both loads reserve the same step floor: the context ceiling, the work bytes with the
-    // table's bytes, and the headroom.
+    // table's bytes (zero under `TableDemand::Omit`), and the headroom.
     let step_reserve = Reserve {
         kv_cache: ceiling as u64 * kv_per_position,
         work: work_base.saturating_add(table_bytes),
@@ -737,14 +746,16 @@ fn build_raon1_card(
 }
 
 /// Opens Raon-1 once onto shared [`CardDevice`] + [`LoopStep<'static>`].
-/// `LoopStep` owns `Rc<CudaWeights>` directly and releases device memory on drop.
+/// `LoopStep` owns `Rc<CudaWeights>` directly and releases device memory on drop. `table` says
+/// whether the fixed demand carries the device embedding table's bytes.
 pub(crate) fn open_raon1_card(
     path: &Path,
     context_limit: Option<usize>,
     mode: RaonLoadMode,
+    table: TableDemand,
     announce: &mut dyn FnMut(usize),
 ) -> Result<OpenedRaon1Card, EngError> {
-    let parts = load_raon1_parts(path, context_limit, mode, announce)?;
+    let parts = load_raon1_parts(path, context_limit, mode, table, announce)?;
     let (ceiling, trained_ceiling) = (parts.ceiling, parts.trained_ceiling);
     let (card, model, pos_enc, pooled, _auto_park, device_load_ms) = build_raon1_card(parts)?;
     Ok(OpenedRaon1Card {
@@ -857,7 +868,18 @@ mod test_harness {
             mode: RaonLoadMode,
             announce: &mut dyn FnMut(usize),
         ) -> Result<Self, EngError> {
-            let parts = load_raon1_parts(path, context_limit, mode, announce)?;
+            Self::load_with_table(path, context_limit, mode, TableDemand::Carry, announce)
+        }
+
+        /// Loads with the given table demand, for the tests that compare the two card loads.
+        pub(crate) fn load_with_table(
+            path: &Path,
+            context_limit: Option<usize>,
+            mode: RaonLoadMode,
+            table: TableDemand,
+            announce: &mut dyn FnMut(usize),
+        ) -> Result<Self, EngError> {
+            let parts = load_raon1_parts(path, context_limit, mode, table, announce)?;
             let (card, model, pos_enc, _pooled, _auto_park_qualified, _ms) =
                 build_raon1_card(parts)?;
             Ok(Self {

@@ -8,11 +8,14 @@
 
 use std::path::PathBuf;
 
-use super::cuda::{HeadRows, Raon1Device};
+use super::TableDemand;
+use super::cuda::{HeadRows, Raon1Device, RaonLoadMode};
 use super::reference::{ActivationRule, attn_half, ffn_half, head, hyper, with_activation_rule};
+use super::serve::raon_card_load_with_retry;
 use super::{Raon1Model, open_raon_1_mini_preview};
 use crate::EngError;
 use crate::kernels::cuda::device_present;
+use crate::kernels::cuda::{CudaContext, DeviceBuffer};
 
 /// The first twelve tokens of the frozen fixture prompt.
 const PROMPT: [u32; 12] = [
@@ -726,6 +729,255 @@ fn the_device_top_logits_match_the_recorded_logits_on_the_fixture_prompt() {
             row[id]
         );
     }
+}
+
+/// The lever of the Raon-1 serving chain on a tight card. The card load reads it through
+/// `plan_or_filter_routed_load`.
+const HOST_EXPERT_LEVER: &str = "FIFI_HOST_EXPERT_BYTES=2147483648";
+
+/// The memory in MiB that a device test of the two table demands takes off the card before its
+/// load, named like `RAON_Q4_KM`.
+const HOG_MIB_VAR: &str = "RAON_TEST_HOG_MIB";
+
+/// The host reference cache of `var`, or a file under the temporary directory.
+fn ref_cache(var: &str, default: &str) -> PathBuf {
+    std::env::var(var).map_or_else(|_| std::env::temp_dir().join(default), PathBuf::from)
+}
+
+/// The memory refusal of a failed card load. A load, or a failure of another kind, fails the test.
+fn memory_refusal_of(result: Result<Raon1Device, EngError>) -> String {
+    match result {
+        Err(EngError::MemoryPlan(text)) => text,
+        Err(other) => panic!("a memory refusal, got {}", other.describe()),
+        Ok(_) => panic!("a memory refusal, got a load"),
+    }
+}
+
+/// The memory a device test takes off the card for its duration. The fields drop in order: the
+/// buffer first, then its context.
+struct DeviceHog {
+    mib: usize,
+    buffer: DeviceBuffer,
+    context: CudaContext,
+}
+
+impl DeviceHog {
+    /// The bytes the hog holds on the device.
+    fn bytes(&self) -> usize {
+        self.buffer.bytes()
+    }
+}
+
+/// Takes `RAON_TEST_HOG_MIB` MiB off the device for the caller's scope. The buffer lives on a
+/// context of its own, so the card load takes the second adapter lease. An unset variable fails
+/// the test, as an unset `RAON_Q4_KM` does.
+fn device_hog() -> DeviceHog {
+    let raw = std::env::var(HOG_MIB_VAR)
+        .unwrap_or_else(|_| panic!("{HOG_MIB_VAR} names the MiB the test takes off the device"));
+    let mib: usize = raw
+        .parse()
+        .unwrap_or_else(|_| panic!("{HOG_MIB_VAR} is a whole number of MiB, got {raw:?}"));
+    let context = CudaContext::new().expect("a context for the hog");
+    let with_context = context.memory_info().expect("free bytes").free;
+    let buffer = context
+        .upload(&vec![0u8; mib * 1024 * 1024])
+        .expect("the hog upload");
+    let with_hog = context.memory_info().expect("free bytes").free;
+    let hog = DeviceHog {
+        mib,
+        buffer,
+        context,
+    };
+    eprintln!(
+        "{HOG_MIB_VAR}={mib} ({} bytes of hog): {with_context} bytes free with the hog context, {with_hog} bytes free with the hog",
+        hog.bytes()
+    );
+    hog
+}
+
+/// The text of a refusal before its clause of measured bytes.
+fn refusal_head(text: &str) -> &str {
+    text.split(" (").next().unwrap_or(text)
+}
+
+/// The decoded positions whose greedy token differs from `tokens` beyond `bound`, the margin rule
+/// of the module for a top-1 difference. The row before a decoded position picks its token.
+fn greedy_tokens_beyond(
+    rows: &[Vec<f32>],
+    tokens: &[u32],
+    prompt: usize,
+    bound: f32,
+) -> Vec<usize> {
+    (prompt..tokens.len())
+        .filter(|&position| {
+            let row = &rows[position - 1];
+            let top = top_k(row, 2);
+            top[0] != tokens[position] as usize && row[top[0]] - row[top[1]] > bound
+        })
+        .collect()
+}
+
+/// The two card loads of the fixture prompt under `RAON_TEST_HOG_MIB`, both at the auto context.
+/// One load carries the device embedding table in its fixed demand, the other leaves it out.
+/// Both load, and both sit within the rule of the host reference. The card without the table in
+/// its demand keeps the table on the host. A refusal of a load names the lever of the serving
+/// chain.
+#[test]
+#[ignore = "needs RAON_Q4_KM, RAON_TEST_HOG_MIB and a device; run with --ignored"]
+fn the_device_loads_the_fixture_with_the_table_carried_and_left_out_and_the_logits_agree() {
+    let path = model_path();
+    require_device(
+        "the_device_loads_the_fixture_with_the_table_carried_and_left_out_and_the_logits_agree",
+    );
+    let hog = device_hog();
+    let mib = hog.mib;
+    // One card at a time: the weights of the model fill most of the device.
+    let run = |table: TableDemand| {
+        let mut ceiling = 0;
+        let mut device = Raon1Device::load_with_table(
+            &path,
+            None,
+            RaonLoadMode::ForceSerial,
+            table,
+            &mut |cells| ceiling = cells,
+        )
+        .unwrap_or_else(|refusal| {
+            panic!(
+                "the load with {table:?} refused under {HOG_MIB_VAR}={mib}: {}; the serving chain loads with {HOST_EXPERT_LEVER}",
+                refusal.describe()
+            )
+        });
+        let on_device = device.takes_tokens();
+        eprintln!(
+            "ceiling with {table:?}: {ceiling} cells, embedding table on the device: {on_device}"
+        );
+        (on_device, device_sequence(&mut device))
+    };
+    let (carried_on_device, (carried_tokens, carried_rows)) = run(TableDemand::Carry);
+    let (omitted_on_device, (omitted_tokens, omitted_rows)) = run(TableDemand::Omit);
+    assert!(
+        !omitted_on_device,
+        "the card without the table in its demand keeps the table on the host: under {HOG_MIB_VAR}={mib} it took its tokens on the device (the carried card: {carried_on_device}), and the measured row of the #645 receipt under an external hog is 2000 MiB (a hog inside this process needs about 300 MiB more)"
+    );
+    drop(hog);
+    // The rule of the module for the prompt rows: the gap of the host reference under its two
+    // activation rules, twice over.
+    let model = open_raon_1_mini_preview(&path, None).expect("open");
+    let fork = host_rows_cached(
+        &model,
+        &PROMPT,
+        ActivationRule::ForkCpu,
+        &ref_cache("RAON_REF_LOGITS", "raon1-649-ref-logits"),
+    );
+    let q81 = host_rows_cached(
+        &model,
+        &PROMPT,
+        ActivationRule::Q8_1Blocks,
+        &ref_cache("RAON_REF_LOGITS_Q8_1", "raon1-649-ref-logits-q8-1"),
+    );
+    let noise = worst_diff(&fork, &q81);
+    let bound = 2.0 * noise;
+    let prompt = PROMPT.len();
+    let (carried_gap, omitted_gap) = (
+        worst_diff(&carried_rows[..prompt], &q81),
+        worst_diff(&omitted_rows[..prompt], &q81),
+    );
+    eprintln!(
+        "max abs logit difference of the prompt rows: host rules {noise:.4} | table carried {carried_gap:.4} | table left out {omitted_gap:.4} | carried vs left out {:.4}",
+        worst_diff(&carried_rows[..prompt], &omitted_rows[..prompt])
+    );
+    assert!(
+        carried_gap <= bound && omitted_gap <= bound,
+        "the prompt rows sit within {bound} = 2 x {noise} of the host run of the device rule: carried {carried_gap}, left out {omitted_gap}"
+    );
+    let (carried_beyond, omitted_beyond) = (
+        greedy_tokens_beyond(&carried_rows, &omitted_tokens, prompt, bound),
+        greedy_tokens_beyond(&omitted_rows, &carried_tokens, prompt, bound),
+    );
+    assert!(
+        carried_beyond.is_empty() && omitted_beyond.is_empty(),
+        "the greedy tokens of the two loads agree within {bound}: against the carried rows {carried_beyond:?}, against the left-out rows {omitted_beyond:?}"
+    );
+}
+
+/// The retry of a refused card load on the device. The precondition is a card that refuses the
+/// load with the table in its fixed demand: `RAON_TEST_HOG_MIB` takes that memory off the card.
+/// A card that still admits the load fails the test with the hog, the free bytes and the
+/// ceiling. The attempts come from the recording closure, the ceiling from the announce of the
+/// harness.
+#[test]
+#[ignore = "needs RAON_Q4_KM, RAON_TEST_HOG_MIB and a device; run with --ignored"]
+fn a_refused_card_load_retries_once_without_the_table() {
+    let path = model_path();
+    require_device("a_refused_card_load_retries_once_without_the_table");
+    let hog = device_hog();
+    let mib = hog.mib;
+    let ceiling = std::cell::Cell::new(0);
+    let load = |table: TableDemand| {
+        Raon1Device::load_with_table(
+            &path,
+            None,
+            RaonLoadMode::ForceSerial,
+            table,
+            &mut |cells| ceiling.set(cells),
+        )
+    };
+    let first_refusal = match load(TableDemand::Carry) {
+        Err(EngError::MemoryPlan(text)) => text,
+        Err(other) => panic!(
+            "the first attempt refuses with a memory refusal, got {}",
+            other.describe()
+        ),
+        Ok(_) => {
+            let free = hog.context.memory_info().map(|info| info.free).unwrap_or(0);
+            panic!(
+                "the card admitted the load with the table carried under {HOG_MIB_VAR}={mib} ({} cells of ceiling, {free} bytes free): raise the hog",
+                ceiling.get()
+            );
+        }
+    };
+    eprintln!("the card refused the load with the table carried: {first_refusal}");
+    let mut attempts = Vec::new();
+    let without = raon_card_load_with_retry(
+        false,
+        |table| {
+            attempts.push(table);
+            load(table)
+        },
+        |line| eprintln!("{line}"),
+    );
+    let without_refusal = memory_refusal_of(without);
+    assert_eq!(attempts, [TableDemand::Carry]);
+    // The refusal of one attempt stands as it is, up to the measured bytes in its last clause.
+    assert!(
+        refusal_head(&without_refusal) == refusal_head(&first_refusal)
+            && !without_refusal.contains("refused twice"),
+        "without the retry the one refusal stands: {without_refusal}; the first attempt refused with: {first_refusal}"
+    );
+    attempts.clear();
+    let with = raon_card_load_with_retry(
+        true,
+        |table| {
+            attempts.push(table);
+            load(table)
+        },
+        |line| eprintln!("{line}"),
+    );
+    assert_eq!(attempts, [TableDemand::Carry, TableDemand::Omit]);
+    let mut retried = with.unwrap_or_else(|refusal| {
+        panic!(
+            "the retry without the table refused under {HOG_MIB_VAR}={mib}: {}; the serving chain loads with {HOST_EXPERT_LEVER}",
+            refusal.describe()
+        )
+    });
+    eprintln!(
+        "the retry loaded with the ceiling {} cells, embedding table on the device: {}",
+        ceiling.get(),
+        retried.takes_tokens()
+    );
+    let (tokens, rows) = device_sequence(&mut retried);
+    assert_eq!(rows.len(), tokens.len());
+    assert!(rows.iter().flatten().all(|logit| logit.is_finite()));
 }
 
 /// Prefill and decode rates at the prompt lengths of `RAON_BENCH` (comma separated tokens),

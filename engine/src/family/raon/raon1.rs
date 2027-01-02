@@ -927,6 +927,17 @@ pub(crate) fn planned_loop_passes() -> Result<usize, EngError> {
     resolved_loop_passes().map(|(passes, _)| passes)
 }
 
+/// Whether the fixed demand of a Raon-1 card load carries the bytes of the device embedding table.
+#[cfg(any(test, feature = "native-cuda"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableDemand {
+    /// The demand holds the table's bytes, so the context ceiling keeps room for the table.
+    Carry,
+    /// The demand leaves the table's bytes out, as before the table entered the step floor.
+    /// `CardDevice::new_for_shape` then uploads the table only where it fits beside the reserve.
+    Omit,
+}
+
 #[cfg(feature = "native-cuda")]
 pub(crate) mod cuda;
 #[cfg(any(
