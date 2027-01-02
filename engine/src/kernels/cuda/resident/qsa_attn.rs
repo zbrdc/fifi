@@ -421,6 +421,7 @@ pub(crate) fn pack_m_v(m_v: &[f32], n_kv_head: usize) -> Vec<f32> {
 /// `[m][n_head][256]`. The adapter buffers follow [`QsaDonorBytes`].
 ///
 /// No executor builds this call yet.
+#[derive(Clone, Copy)]
 pub(crate) struct QsaDonorCall<'b> {
     pub(crate) shape: QsaDonorShape,
     pub(crate) ld: usize,

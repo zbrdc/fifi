@@ -80,10 +80,6 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "staged donor ABI; S4 constructs it")
-    )]
     #[link_name = "inference_cuda_qsa_donor_launch"]
     fn qsa_donor_raw(
         args: *const QsaDonorArgsRaw,
@@ -94,10 +90,6 @@ unsafe extern "C" {
 
 /// The `repr(C)` mirror of `inference_cuda_qsa_donor_args` in `qsa_attn.h` (#644, S3). It is
 /// staged: no entry calls `qsa_donor_raw` until the two-zone kernel lands.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged donor ABI; S4 constructs it")
-)]
 #[repr(C)]
 struct QsaDonorArgsRaw {
     q: *const c_void,

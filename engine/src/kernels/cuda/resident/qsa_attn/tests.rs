@@ -744,7 +744,7 @@ mod donor {
             buf(need.m_v),
         );
         let (proj, chosen) = (buf(need.proj), buf(need.chosen));
-        let call = |part_donor: &DeviceBuffer| QsaDonorCall {
+        let base = QsaDonorCall {
             shape: shape(),
             ld: N_HEAD * 2 * HEAD,
             scale: 1.0 / 16.0,
@@ -756,16 +756,17 @@ mod donor {
             v_donor: range(&v_donor),
             chosen: range(&chosen),
             part: range(&part),
-            part_donor: range(part_donor),
+            part_donor: range(&part_donor),
             donor_out: range(&donor_out),
             out: range(&out),
             m_k: range(&m_k),
             m_v: range(&m_v),
             status: None,
         };
-        check_donor_call(&call(&part_donor), 2)?;
+        check_donor_call(&base, 2)?;
         // The donor scratch aliasing the own scratch is an overlap of two written ranges.
-        let alias = call(&part);
+        let mut alias = base;
+        alias.part_donor = range(&part);
         refused(
             check_donor_call(&alias, 2),
             "overlap",
@@ -775,7 +776,7 @@ mod donor {
         let short = ctx
             .upload(&vec![0u8; need.donor_cache - 16])
             .expect("buffer");
-        let mut tight = call(&part_donor);
+        let mut tight = base;
         tight.k_donor = range(&short);
         refused(
             check_donor_call(&tight, 2),
@@ -784,7 +785,7 @@ mod donor {
         );
         // The status word at offset 8.
         let status = ctx.upload(&vec![0u8; 24]).expect("buffer");
-        let mut skewed = call(&part_donor);
+        let mut skewed = base;
         skewed.status = Some(status.range(8, 4).expect("range"));
         refused(
             check_donor_call(&skewed, 2),
@@ -792,7 +793,7 @@ mod donor {
             "status at 8",
         );
         // A non-finite scale.
-        let mut bad_scale = call(&part_donor);
+        let mut bad_scale = base;
         bad_scale.scale = f32::NAN;
         refused(
             check_donor_call(&bad_scale, 2),
