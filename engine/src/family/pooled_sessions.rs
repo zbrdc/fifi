@@ -16180,6 +16180,11 @@ mod tests {
 
     #[test]
     fn infeasible_policy_deferred_and_resource_constrained_reclaim_avoid_graph_invalidation() {
+        if !crate::test_support::enter_without_host_ledger(
+            "family::pooled_sessions::tests::infeasible_policy_deferred_and_resource_constrained_reclaim_avoid_graph_invalidation",
+        ) {
+            return;
+        }
         use crate::family::mem::moe_evict::{
             EvictPlanReason, MigrationInfeasibility, ReclaimDisposition,
         };
