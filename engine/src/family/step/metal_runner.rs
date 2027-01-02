@@ -2757,7 +2757,7 @@ impl MetalStepRunner {
             ParkRecurrentKind::None,
             heads_kv,
             head_dim,
-            q8_kv,
+            crate::family::session_park::ParkKvFormat::from_q8_kv(q8_kv),
             false,
             full_block_bytes,
         )?;

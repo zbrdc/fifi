@@ -6858,13 +6858,13 @@ fn loop_step_park_format_mismatch_fails_closed() {
         nvme_max_bytes: Some(256 * 1024 * 1024),
         ..SessionParkConfig::default()
     };
-    // U-12 format arm: an F16-expecting store (`q8_kv = false`) against an Int8G32 state whose
+    // U-12 format arm: an F16-expecting store (`ParkKvFormat::F16`) against an Int8G32 state whose
     // transform MATCHES (the spec carries the same rotation). Only the format check in
     // `ensure_loop_step_kv_compatible` rejects this; the pre-U-12 transform-only gate accepted it.
     let mut park_format_mismatch = SessionParkStore::from_loop_step_config(
         &f.ctx,
         step_reopen.resolved_spec(),
-        false,
+        crate::family::session_park::ParkKvFormat::F16,
         park_cfg,
     )
     .expect("F16-expecting loop_step park store");
@@ -7539,7 +7539,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         let mut park_loop = SessionParkStore::from_loop_step_config(
             &f.ctx,
             step_reopen.resolved_spec(),
-            true,
+            crate::family::session_park::ParkKvFormat::Int8G32,
             park_cfg,
         )
         .expect("rotated loop_step park store");

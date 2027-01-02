@@ -653,7 +653,13 @@ fn check_session_parking(spill_live_only: bool) {
         ..SessionParkConfig::default()
     };
 
-    let park = SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg).unwrap();
+    let park = SessionParkStore::from_loop_step_config(
+        &ctx,
+        &spec,
+        crate::family::session_park::ParkKvFormat::Int8G32,
+        cfg,
+    )
+    .unwrap();
     let step = LoopStep::open_model_with_dormant(
         Rc::clone(&ctx),
         &loaded,
@@ -1153,7 +1159,13 @@ fn batch_worker_preemption_and_step_mix_preserve_parity_on_cuda_loop_step() {
                 park_budget_bytes: 64 * 1024 * 1024,
                 ..SessionParkConfig::default()
             };
-            let park = SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg).unwrap();
+            let park = SessionParkStore::from_loop_step_config(
+                &ctx,
+                &spec,
+                crate::family::session_park::ParkKvFormat::Int8G32,
+                cfg,
+            )
+            .unwrap();
             let step = LoopStep::open_model_with_dormant(
                 Rc::clone(&ctx),
                 &loaded,

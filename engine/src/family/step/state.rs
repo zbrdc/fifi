@@ -1604,8 +1604,13 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                     heads_kv = h;
                     head_dim = d;
                     saw_global = true;
-                    let blk =
-                        SessionParkStore::compute_block_bytes(block_tokens, h, d, q8_kv, false)?;
+                    let blk = SessionParkStore::compute_block_bytes(
+                        block_tokens,
+                        h,
+                        d,
+                        crate::family::session_park::ParkKvFormat::from_q8_kv(q8_kv),
+                        false,
+                    )?;
                     max_global_block_bytes = max_global_block_bytes.max(blk);
                     AttentionVisitKind::Global
                 }
@@ -1615,7 +1620,13 @@ impl State<crate::kernels::metal::DeviceBuffer> {
         let full_block_bytes = if saw_global {
             max_global_block_bytes
         } else {
-            SessionParkStore::compute_block_bytes(block_tokens, heads_kv, head_dim, q8_kv, false)?
+            SessionParkStore::compute_block_bytes(
+                block_tokens,
+                heads_kv,
+                head_dim,
+                crate::family::session_park::ParkKvFormat::from_q8_kv(q8_kv),
+                false,
+            )?
         };
         Ok((visit_meta, heads_kv, head_dim, q8_kv, full_block_bytes))
     }

@@ -14824,8 +14824,13 @@ mod tests {
             nvme_max_bytes: Some(16 << 20),
             ..SessionParkConfig::default()
         };
-        let park = SessionParkStore::from_loop_step_config(&ctx, &spec, true, park_cfg)
-            .expect("session park");
+        let park = SessionParkStore::from_loop_step_config(
+            &ctx,
+            &spec,
+            crate::family::session_park::ParkKvFormat::Int8G32,
+            park_cfg,
+        )
+        .expect("session park");
 
         // 1. When no external SharedDiskBudget was created by kv_disk, SessionParkStore adopts
         //    dormant's existing Arc<SharedDiskBudget>.

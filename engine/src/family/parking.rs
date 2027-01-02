@@ -22,6 +22,8 @@ pub(crate) enum ParkProfile {
     F16,
     Q8,
     AsymmetricQ8KF16,
+    /// Four-byte elements, no scales: the GDP families' F32 visits (#752).
+    F32,
 }
 
 /// Region of a parked payload being staged through the ping-pong buffer.

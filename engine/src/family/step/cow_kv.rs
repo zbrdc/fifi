@@ -7753,7 +7753,7 @@ mod tests {
                     RecurrentKind::DeltaNet,
                     heads_kv,
                     head_dim,
-                    true,
+                    crate::family::session_park::ParkKvFormat::from_q8_kv(true),
                 )
                 .expect("session park");
                 park.attach_shared_disk_budget(Arc::clone(&shared_budget));

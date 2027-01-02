@@ -44,7 +44,7 @@ use crate::family::kv_disk::{
     DiskReaderFence, DiskReservationErr, DiskWriteReservation, HONEYCOMB_PARK_SUBDIR,
     HONEYCOMB_SLAB_PREFIX, SharedDiskBudget, SharedDiskResource, SharedDiskTier,
 };
-use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::kv_format::{KvFormat, KvPlanePair, KvRowShape};
 #[cfg(feature = "native-cuda")]
 use crate::family::mem::resource_cost::TransferFlightGuard;
 use crate::family::mem::resource_cost::{
@@ -7401,6 +7401,100 @@ impl SharedPromotionStager {
     }
 }
 
+/// The K/V plane format a park store records: the three of [`KvFormat`] it can size and name.
+/// NemoChonk's GDP visits are F32, so a store that named only F16 and Int8G32 refused them and the
+/// family could not park (#752).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParkKvFormat {
+    F16,
+    F32,
+    Int8G32,
+}
+
+impl ParkKvFormat {
+    /// The store's format for a visit's `k_format`. Any other `KvFormat` is refused here, where
+    /// the store is constructed.
+    fn from_kv_format(fmt: KvFormat) -> Result<Self, EngError> {
+        match fmt {
+            KvFormat::F16 => Ok(Self::F16),
+            KvFormat::F32 => Ok(Self::F32),
+            KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            } => Ok(Self::Int8G32),
+            other => Err(bad_request(format!(
+                "unsupported SessionParkStore KV format {other:?}"
+            ))),
+        }
+    }
+
+    /// The format of the former `q8_kv` bool. A set bool names `Int8G32`. A clear bool names `F16`.
+    pub(crate) fn from_q8_kv(q8_kv: bool) -> Self {
+        if q8_kv { Self::Int8G32 } else { Self::F16 }
+    }
+
+    /// The store's format for a plan's K/V pair. A plan with a pair takes the pair's format. A
+    /// plan without a pair keeps the format of the `q8_kv` bool the callers still carry. K and V
+    /// must name one format: an asymmetric pair
+    /// parks through the mixed-device path, which names its own profile. The pair is passed as
+    /// it is, so this stays independent of the CUDA-only plan spec that carries it.
+    pub(crate) fn from_kv_pair(pair: Option<&KvPlanePair>, q8_kv: bool) -> Result<Self, EngError> {
+        let Some(pair) = pair else {
+            return Ok(Self::from_q8_kv(q8_kv));
+        };
+        if pair.k != pair.v {
+            return Err(bad_request(format!(
+                "SessionParkStore requires one K/V format, spec has {:?}/{:?}",
+                pair.k, pair.v
+            )));
+        }
+        Self::from_kv_format(pair.k)
+    }
+
+    fn kv_format(self) -> KvFormat {
+        match self {
+            Self::F16 => KvFormat::F16,
+            Self::F32 => KvFormat::F32,
+            Self::Int8G32 => KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+        }
+    }
+
+    fn is_int8(self) -> bool {
+        matches!(self, Self::Int8G32)
+    }
+
+    /// Payload bytes per element of the two plain formats. Int8G32 is sized through its block
+    /// layout, scales included, where it is used.
+    fn element_bytes(self) -> usize {
+        match self {
+            Self::F16 => 2,
+            Self::F32 => 4,
+            Self::Int8G32 => 1,
+        }
+    }
+
+    /// Bytes of one K or V row of the two plain formats. An Int8G32 row lives in the packed
+    /// block layout and has no plain size: [`SessionParkStore::row_bytes`] names it.
+    fn plain_row_bytes(self, heads_kv: usize, head_dim: usize) -> usize {
+        debug_assert!(!self.is_int8());
+        heads_kv
+            .saturating_mul(head_dim)
+            .saturating_mul(self.element_bytes())
+    }
+
+    #[cfg(any(test, feature = "native-cuda"))]
+    fn park_profile(self) -> ParkProfile {
+        match self {
+            Self::F16 => ParkProfile::F16,
+            Self::F32 => ParkProfile::F32,
+            Self::Int8G32 => ParkProfile::Q8,
+        }
+    }
+}
+
 /// Session-pool-independent block-deduplicated KV and semantic GDN anchor store.
 pub(crate) struct SessionParkStore {
     config: SessionParkConfig,
@@ -7420,7 +7514,7 @@ pub(crate) struct SessionParkStore {
     recurrent_kind: RecurrentKind,
     heads_kv: usize,
     head_dim: usize,
-    q8_kv: bool,
+    kv_format: ParkKvFormat,
     kv_transform: crate::family::kv_format::KvTransformMeta,
     single_plane: bool,
     full_block_bytes: usize,
@@ -7545,7 +7639,7 @@ impl SessionParkStore {
         recurrent_kind: RecurrentKind,
         heads_kv: usize,
         head_dim: usize,
-        q8_kv: bool,
+        kv_format: ParkKvFormat,
     ) -> Result<Self, EngError> {
         Self::new_host_with_planes(
             config,
@@ -7556,9 +7650,37 @@ impl SessionParkStore {
             recurrent_kind,
             heads_kv,
             head_dim,
-            q8_kv,
+            kv_format,
             false,
         )
+    }
+
+    /// Bytes of one K or V row the store sizes its blocks with. An Int8G32 row is the packed row,
+    /// scales included, one plane's share of a block's row. Any other format takes its plain
+    /// row. Save, restore and zero all read it here. An F32 row is never sized as an F16 row.
+    pub(crate) fn row_bytes(&self) -> usize {
+        Self::row_bytes_for(
+            self.kv_format,
+            self.heads_kv,
+            self.head_dim,
+            self.full_block_bytes / self.config.block_tokens.max(1),
+            self.single_plane,
+        )
+    }
+
+    /// The row size of a format. `block_row_bytes` is one full block split by its rows.
+    fn row_bytes_for(
+        kv_format: ParkKvFormat,
+        heads_kv: usize,
+        head_dim: usize,
+        block_row_bytes: usize,
+        single_plane: bool,
+    ) -> usize {
+        if kv_format.is_int8() {
+            block_row_bytes / if single_plane { 1usize } else { 2usize }
+        } else {
+            kv_format.plain_row_bytes(heads_kv, head_dim)
+        }
     }
 
     /// A host store with one attention visit and the given recurrent slots. `single_plane`
@@ -7576,7 +7698,7 @@ impl SessionParkStore {
         recurrent_kind: RecurrentKind,
         heads_kv: usize,
         head_dim: usize,
-        q8_kv: bool,
+        kv_format: ParkKvFormat,
         single_plane: bool,
     ) -> Result<Self, EngError> {
         config.validate()?;
@@ -7585,15 +7707,16 @@ impl SessionParkStore {
             config.block_tokens,
             heads_kv,
             head_dim,
-            q8_kv,
+            kv_format,
             single_plane,
         )?;
-        let row_bytes = if q8_kv {
-            (full_block_bytes / config.block_tokens.max(1))
-                / if single_plane { 1usize } else { 2usize }
-        } else {
-            heads_kv.saturating_mul(head_dim).saturating_mul(2)
-        };
+        let row_bytes = Self::row_bytes_for(
+            kv_format,
+            heads_kv,
+            head_dim,
+            full_block_bytes / config.block_tokens.max(1),
+            single_plane,
+        );
         let visit_meta = vec![
             AttentionVisitMeta {
                 kind: if single_plane {
@@ -7614,7 +7737,7 @@ impl SessionParkStore {
             recurrent_kind,
             heads_kv,
             head_dim,
-            q8_kv,
+            kv_format,
             single_plane,
             full_block_bytes,
         )
@@ -7633,7 +7756,7 @@ impl SessionParkStore {
         recurrent_kind: RecurrentKind,
         heads_kv: usize,
         head_dim: usize,
-        q8_kv: bool,
+        kv_format: ParkKvFormat,
         single_plane: bool,
         full_block_bytes: usize,
     ) -> Result<Self, EngError> {
@@ -7693,7 +7816,7 @@ impl SessionParkStore {
             recurrent_kind,
             heads_kv,
             head_dim,
-            q8_kv,
+            kv_format,
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
             single_plane,
             full_block_bytes,
@@ -7791,7 +7914,7 @@ impl SessionParkStore {
         recurrent_kind: RecurrentKind,
         heads_kv: usize,
         head_dim: usize,
-        q8_kv: bool,
+        kv_format: ParkKvFormat,
     ) -> Result<Self, EngError> {
         Self::new_cuda_with_planes(
             ctx,
@@ -7803,7 +7926,7 @@ impl SessionParkStore {
             recurrent_kind,
             heads_kv,
             head_dim,
-            q8_kv,
+            kv_format,
             false,
         )
     }
@@ -7822,7 +7945,7 @@ impl SessionParkStore {
         recurrent_kind: RecurrentKind,
         heads_kv: usize,
         head_dim: usize,
-        q8_kv: bool,
+        kv_format: ParkKvFormat,
         single_plane: bool,
     ) -> Result<Self, EngError> {
         let mut store = if single_plane {
@@ -7835,7 +7958,7 @@ impl SessionParkStore {
                 recurrent_kind,
                 heads_kv,
                 head_dim,
-                q8_kv,
+                kv_format,
                 true,
             )?
         } else {
@@ -7848,7 +7971,7 @@ impl SessionParkStore {
                 recurrent_kind,
                 heads_kv,
                 head_dim,
-                q8_kv,
+                kv_format,
             )?
         };
         if store.config.active() {
@@ -7867,17 +7990,14 @@ impl SessionParkStore {
         block_tokens: usize,
         heads_kv: usize,
         head_dim: usize,
-        q8_kv: bool,
+        kv_format: ParkKvFormat,
         single_plane: bool,
     ) -> Result<usize, EngError> {
         if heads_kv == 0 || head_dim == 0 {
             return Ok(0);
         }
-        if q8_kv {
-            let fmt = KvFormat::Int8 {
-                group: 32,
-                scale_bytes: 2,
-            };
+        if kv_format.is_int8() {
+            let fmt = kv_format.kv_format();
             let shape = KvRowShape {
                 heads_kv: heads_kv as u64,
                 head_dim: head_dim as u64,
@@ -7889,12 +8009,14 @@ impl SessionParkStore {
             };
             layout.block_payload_bytes(block_tokens)
         } else {
-            let plane_bytes_per_elem = if single_plane { 2 } else { 4 }; // K(f16) vs K(f16)+V(f16)
+            let plane_bytes_per_elem = kv_format.element_bytes() * if single_plane { 1 } else { 2 }; // K vs K+V
             block_tokens
                 .checked_mul(heads_kv)
                 .and_then(|n| n.checked_mul(head_dim))
                 .and_then(|n| n.checked_mul(plane_bytes_per_elem))
-                .ok_or_else(|| bad_request("F16 block byte size overflows usize"))
+                .ok_or_else(|| {
+                    bad_request(format!("{kv_format:?} block byte size overflows usize"))
+                })
         }
     }
 
@@ -10948,6 +11070,7 @@ impl SessionParkStore {
             return Ok((None, None));
         }
         Self::refuse_packed_kv_for_spec(spec)?;
+        let kv_format = Self::loop_step_kv_format(spec, q8_kv);
         apply_elastic_host_park_budget(&mut cfg, host_budget)?;
         let decision = admission.plan_decision(
             cfg.effective_mode(),
@@ -10962,7 +11085,7 @@ impl SessionParkStore {
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
         cfg.apply_env_direct_io_policy(host_budget, admission.is_integrated, spec.family)?;
-        let mut store = Self::from_loop_step_config(ctx, spec, q8_kv, cfg)?;
+        let mut store = Self::from_loop_step_config(ctx, spec, kv_format, cfg)?;
         if let Some((_, ref budget)) = shared {
             store.attach_shared_disk_budget(Arc::clone(budget));
         }
@@ -10994,7 +11117,8 @@ impl SessionParkStore {
             );
             return Ok((None, None));
         }
-        match Self::from_loop_step_config(ctx, spec, q8_kv, cfg) {
+        let kv_format = Self::loop_step_kv_format(spec, q8_kv);
+        match Self::from_loop_step_config(ctx, spec, kv_format, cfg) {
             Ok(store) => Ok((Some(store), None)),
             Err(err) => {
                 eprintln!(
@@ -11009,13 +11133,13 @@ impl SessionParkStore {
     pub(crate) fn from_loop_step_config(
         ctx: &CudaContext,
         spec: &StepPlanSpec,
-        q8_kv: bool,
+        kv_format: ParkKvFormat,
         cfg: SessionParkConfig,
     ) -> Result<Self, EngError> {
         let recurrent_kind =
             park_recurrent_kind_from_step(spec.delta_slots, Some(spec.recurrent_kind))?;
         let (ns_spec, ns, ident) =
-            namespace_for_loop_step_with_kind(spec, q8_kv, cfg.block_tokens, recurrent_kind);
+            namespace_for_loop_step_with_kind(spec, kv_format, cfg.block_tokens, recurrent_kind);
         let mut store = Self::new_cuda(
             ctx,
             cfg,
@@ -11026,7 +11150,7 @@ impl SessionParkStore {
             recurrent_kind,
             spec.heads_kv,
             spec.head_dim,
-            q8_kv,
+            kv_format,
         )?
         .with_namespace_spec(ns_spec);
         store.kv_transform = spec.kv_transform;
@@ -11057,9 +11181,9 @@ impl SessionParkStore {
         .map(|(store, _)| store)
     }
 
-    /// Refuses a store for a KV format its block layout cannot hold. The layout serves F16 and
-    /// Int8G32 only. A packed format is therefore refused at load, with a diagnostic that names
-    /// the conflict, instead of a refusal at pressure time.
+    /// Refuses a store for a KV format its block layout cannot hold. The layout serves F16, F32
+    /// and Int8G32 only. A packed format is therefore refused at load, with a diagnostic that
+    /// names the conflict, instead of a refusal at pressure time.
     fn refuse_packed_kv(state: &State) -> Result<(), EngError> {
         for slot in 0..state.attention_slots() {
             let spec = state.visit_spec(slot)?;
@@ -11070,17 +11194,38 @@ impl SessionParkStore {
         Ok(())
     }
 
+    /// Refuses a store for a KV layout its single row width cannot hold. That is a packed format
+    /// other than Int8G32, or a visit whose K and V name different formats.
     fn refuse_packed_kv_for_spec(spec: &StepPlanSpec) -> Result<(), EngError> {
-        Self::refuse_packed_kv_formats(
-            spec.kv_pair
-                .into_iter()
-                .chain(
-                    spec.visit_kv_pairs
-                        .iter()
-                        .flat_map(|pairs| pairs.iter().copied()),
-                )
-                .flat_map(|pair| [pair.k, pair.v]),
-        )
+        let pairs = spec.kv_pair.into_iter().chain(
+            spec.visit_kv_pairs
+                .iter()
+                .flat_map(|pairs| pairs.iter().copied()),
+        );
+        let mut formats = Vec::new();
+        for pair in pairs {
+            if pair.k != pair.v {
+                return Err(bad_request(format!(
+                    "session parking requires one K/V format, a visit has {:?}/{:?}; set FIFI_HONEYCOMB_SESSION_PARK=0 and FIFI_HONEYCOMB_PRESSURE_DEMOTE=0",
+                    pair.k, pair.v
+                )));
+            }
+            formats.push(pair.k);
+            formats.push(pair.v);
+        }
+        Self::refuse_packed_kv_formats(formats.into_iter())
+    }
+
+    /// The format a loop-step store sizes its blocks with. A symmetric F32 pair names F32. Every
+    /// other pair keeps the meaning of the `q8_kv` bool, as before F32 joined: `Int8G32` for
+    /// `true`, else the two-byte row. F16 and Bf16 rows have the same bytes. The armed-gate
+    /// refusal names the layouts the store cannot hold.
+    #[cfg(feature = "native-cuda")]
+    fn loop_step_kv_format(spec: &StepPlanSpec, q8_kv: bool) -> ParkKvFormat {
+        match ParkKvFormat::from_kv_pair(spec.kv_pair.as_ref(), q8_kv) {
+            Ok(ParkKvFormat::F32) => ParkKvFormat::F32,
+            _ => ParkKvFormat::from_q8_kv(q8_kv),
+        }
     }
 
     /// Refuses the first format in `formats` that is neither floating point nor `Int8G32`.
@@ -11221,12 +11366,12 @@ impl SessionParkStore {
     ) -> Result<Self, EngError> {
         let attend_slots = state.attention_slots();
         let delta_slots = state.recurrent_slots();
-        let (single_plane, heads_kv, head_dim, q8_kv, kv_transform) = if attend_slots == 0 {
+        let (single_plane, heads_kv, head_dim, kv_format, kv_transform) = if attend_slots == 0 {
             (
                 false,
                 0,
                 0,
-                false,
+                ParkKvFormat::F16,
                 crate::family::kv_format::KvTransformMeta::NONE,
             )
         } else {
@@ -11255,23 +11400,12 @@ impl SessionParkStore {
                     "SessionParkStore requires symmetric K/V formats on two-plane visits",
                 ));
             }
-            let q8 = match first.k_format {
-                KvFormat::F16 => false,
-                KvFormat::Int8 {
-                    group: 32,
-                    scale_bytes: 2,
-                } => true,
-                other => {
-                    return Err(bad_request(format!(
-                        "unsupported SessionParkStore KV format {other:?}"
-                    )));
-                }
-            };
+            let kv_format = ParkKvFormat::from_kv_format(first.k_format)?;
             let hkv = usize::try_from(first.row_shape.heads_kv)
                 .map_err(|_| bad_request("heads_kv overflows usize"))?;
             let hd = usize::try_from(first.row_shape.head_dim)
                 .map_err(|_| bad_request("head_dim overflows usize"))?;
-            (single, hkv, hd, q8, first.transform)
+            (single, hkv, hd, kv_format, first.transform)
         };
         let recurrent_kind = park_recurrent_kind_from_step(delta_slots, state.recurrent_kind())?;
         let instance_id = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
@@ -11280,7 +11414,7 @@ impl SessionParkStore {
             text_identity,
             position_encoding,
             (attend_slots, delta_slots, heads_kv, head_dim),
-            (q8_kv, single_plane),
+            (kv_format, single_plane),
             kv_transform,
             recurrent_kind,
             cfg.block_tokens,
@@ -11296,7 +11430,7 @@ impl SessionParkStore {
             recurrent_kind,
             heads_kv,
             head_dim,
-            q8_kv,
+            kv_format,
             single_plane,
         )?
         .with_namespace_spec(ns_spec);
@@ -11341,7 +11475,11 @@ impl SessionParkStore {
         identity: &PrefixIdentity,
         cfg: SessionParkConfig,
     ) -> Result<Self, EngError> {
-        let q8_kv = layout.kv.mode == KvMode::Int8G32;
+        let kv_format = if layout.kv.mode == KvMode::Int8G32 {
+            ParkKvFormat::Int8G32
+        } else {
+            ParkKvFormat::F16
+        };
         let instance_id = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let (ns_spec, ns, ident) = namespace_for_qwen36(
             layout,
@@ -11364,7 +11502,7 @@ impl SessionParkStore {
             recurrent_kind,
             layout.kv.kv_heads,
             layout.kv.head_dim,
-            q8_kv,
+            kv_format,
         )?
         .with_namespace_spec(ns_spec);
         store.instance_id = instance_id;
@@ -11395,21 +11533,14 @@ impl SessionParkStore {
 
     /// Checks every attention slot's KV transform, stored format, and recurrent mixer kind against
     /// the store's identity. The format arm closes U-12. The park identity derives its format from
-    /// a `q8_kv` bool (`namespace_for_loop_step_with_kind`/`namespace_for_step_state`). Thus a
-    /// state whose actual `k_format`/`v_format` diverges from that bool must fail closed rather
+    /// the store's [`ParkKvFormat`] (`namespace_for_loop_step_with_kind`/`namespace_for_step_state`).
+    /// Thus a state whose actual `k_format`/`v_format` diverges from it must fail closed rather
     /// than restore wrong-format KV. For `delta_slots > 0`, `state.recurrent_kind()` must also
     /// match `self.recurrent_kind`. Production construction already restricts park formats to
-    /// F16/Int8G32 (see `docs/reviews/2026-12-16-u12-park-format-check.md`). This makes the
+    /// F16/F32/Int8G32 (see `docs/reviews/2026-12-16-u12-park-format-check.md`). This makes the
     /// invariant machine-enforced.
     fn ensure_loop_step_kv_compatible(&self, state: &State) -> Result<(), EngError> {
-        let expected = if self.q8_kv {
-            KvFormat::Int8 {
-                group: 32,
-                scale_bytes: 2,
-            }
-        } else {
-            KvFormat::F16
-        };
+        let expected = self.kv_format.kv_format();
         let expected_v = if self.single_plane {
             None
         } else {
@@ -11483,11 +11614,15 @@ impl SessionParkStore {
         let capacity = state.rows();
         let full_blocks = fed / self.config.block_tokens;
         let tail_rows = fed % self.config.block_tokens;
-        let (hkv, hd, q8, single_plane) =
-            (self.heads_kv, self.head_dim, self.q8_kv, self.single_plane);
+        let (hkv, hd, kv_format, single_plane) = (
+            self.heads_kv,
+            self.head_dim,
+            self.kv_format,
+            self.single_plane,
+        );
         let attend_slots = self.attend_slots;
         let block_tokens = self.config.block_tokens;
-        let layout = if q8 {
+        let layout = if kv_format.is_int8() {
             Some(
                 q8_block_layout_with_planes(hkv, hd, capacity, block_tokens, single_plane)
                     .inspect_err(|_| {
@@ -11517,7 +11652,7 @@ impl SessionParkStore {
         };
         let buf_pool = std::cell::RefCell::new(std::mem::take(&mut self.gdn_buf_pool));
         let d2h_pool = std::cell::RefCell::new(self.prepare_d2h_buf_pool());
-        let row_bytes = hkv * hd * 2;
+        let row_bytes = self.row_bytes();
         let tail_start_block = full_blocks;
 
         let res = self.save_anchor_with_block_runs(
@@ -11803,11 +11938,15 @@ impl SessionParkStore {
             prompt.len().saturating_sub(1)
         };
         let max_len = limit.min(cap_len).min(prompt_cap);
-        let (hkv, hd, q8, single_plane) =
-            (self.heads_kv, self.head_dim, self.q8_kv, self.single_plane);
+        let (hkv, hd, kv_format, single_plane) = (
+            self.heads_kv,
+            self.head_dim,
+            self.kv_format,
+            self.single_plane,
+        );
         let attend_slots = self.attend_slots;
         let block_tokens = self.config.block_tokens;
-        let layout = if q8 {
+        let layout = if kv_format.is_int8() {
             Some(
                 q8_block_layout_with_planes(hkv, hd, capacity, block_tokens, single_plane)
                     .inspect_err(|_| {
@@ -11821,7 +11960,7 @@ impl SessionParkStore {
             attend_slots,
             block_tokens,
             single_plane,
-            row_bytes: hkv * hd * 2,
+            row_bytes: self.row_bytes(),
             full_block_bytes: self.full_block_bytes,
             layout: layout.as_ref(),
         };
@@ -12311,7 +12450,7 @@ impl SessionParkStore {
         let attend_slots = self.attend_slots;
         let block_tokens = self.config.block_tokens;
         let single_plane = self.single_plane;
-        let row_bytes = self.heads_kv * self.head_dim * 2;
+        let row_bytes = self.row_bytes();
         let skip_chunks = loaded
             .iter()
             .take_while(|(t, b, _)| *t == BlockTier::Peer && b.is_empty())
@@ -12551,7 +12690,7 @@ impl SessionParkStore {
             let _ = self.telemetry.take_save_hint();
             return Err(bad_request("loop step cow anchor attention slot mismatch"));
         }
-        if !self.q8_kv || self.single_plane {
+        if !self.kv_format.is_int8() || self.single_plane {
             let _ = self.telemetry.take_save_hint();
             return Err(bad_request(
                 "loop step cow anchor requires symmetric Int8G32 park store",
@@ -14142,22 +14281,15 @@ fn namespace_for_step_state(
     text_identity: &TokenizerIdentity,
     position_encoding: &PositionEncoding,
     geometry: (usize, usize, usize, usize),
-    flags: (bool, bool),
+    flags: (ParkKvFormat, bool),
     kv_transform: crate::family::kv_format::KvTransformMeta,
     recurrent_kind: RecurrentKind,
     block_tokens: usize,
     instance_id: u64,
 ) -> (CausalNamespaceSpec, CausalChunkNamespace, ParkIdentity) {
     let (attend_slots, delta_slots, heads_kv, head_dim) = geometry;
-    let (q8_kv, single_plane) = flags;
-    let fmt = if q8_kv {
-        KvFormat::Int8 {
-            group: 32,
-            scale_bytes: 2,
-        }
-    } else {
-        KvFormat::F16
-    };
+    let (kv_format, single_plane) = flags;
+    let fmt = kv_format.kv_format();
     let (rot_dims, rope_sections, freq_base, rope_factor, original_context) =
         match *position_encoding {
             PositionEncoding::Rotary {
@@ -14221,11 +14353,7 @@ fn namespace_for_step_state(
         template: park_template_digest(tokenizer_digest, adapter_digest),
         cache_config: layout_digest,
         format: PARK_FORMAT_VERSION,
-        profile: if q8_kv {
-            ParkProfile::Q8
-        } else {
-            ParkProfile::F16
-        },
+        profile: kv_format.park_profile(),
         images: Vec::new(),
     };
     (spec, ns, ident)
@@ -14244,18 +14372,11 @@ fn qwen36_plane_offsets(kv: &KvPool, ordinal: usize) -> Result<Vec<usize>, EngEr
 #[cfg(feature = "native-cuda")]
 fn namespace_for_loop_step_with_kind(
     spec: &StepPlanSpec,
-    q8_kv: bool,
+    kv_format: ParkKvFormat,
     block_tokens: usize,
     recurrent_kind: RecurrentKind,
 ) -> (CausalNamespaceSpec, CausalChunkNamespace, ParkIdentity) {
-    let fmt = if q8_kv {
-        KvFormat::Int8 {
-            group: 32,
-            scale_bytes: 2,
-        }
-    } else {
-        KvFormat::F16
-    };
+    let fmt = kv_format.kv_format();
     let (rot_dims, rope_sections, freq_base, rope_factor, original_context) = spec.rope_params;
     let layout_digest = mix_step_state_recurrent_digest(
         RopeAndLayoutSpec {
@@ -14288,11 +14409,7 @@ fn namespace_for_loop_step_with_kind(
         template: park_template_digest(spec.tokenizer_digest, spec.adapter_digest),
         cache_config: layout_digest,
         format: PARK_FORMAT_VERSION,
-        profile: if q8_kv {
-            ParkProfile::Q8
-        } else {
-            ParkProfile::F16
-        },
+        profile: kv_format.park_profile(),
         images: Vec::new(),
     };
     (ns_spec, ns, ident)
@@ -15172,7 +15289,7 @@ impl SessionParkStore {
         recurrent_kind: RecurrentKind,
         global_heads_kv: usize,
         global_head_dim: usize,
-        q8_kv: bool,
+        kv_format: ParkKvFormat,
         full_block_bytes: usize,
     ) -> Result<Self, EngError> {
         let has_global = visit_meta
@@ -15191,7 +15308,7 @@ impl SessionParkStore {
             recurrent_kind,
             global_heads_kv,
             global_head_dim,
-            q8_kv,
+            kv_format,
             single_plane,
             full_block_bytes,
         )?;
@@ -15247,7 +15364,10 @@ impl SessionParkStore {
             recurrent_kind,
             0,
             0,
-            matches!(global_layout, DeviceRingPlaneLayout::SplitInt8 { .. }),
+            ParkKvFormat::from_q8_kv(matches!(
+                global_layout,
+                DeviceRingPlaneLayout::SplitInt8 { .. }
+            )),
             full_block_bytes,
         )?;
         Ok(store.with_namespace_spec(ns_spec))
@@ -15858,8 +15978,14 @@ mod tests {
     fn shared_prefix_blocks_stay_in_ram_and_promote_under_direct_io() {
         let dir = temp_nvme_dir("shared_prefix_ram_keep");
         let (ns, ident) = test_ns_and_ident();
-        let full_block_bytes =
-            SessionParkStore::compute_block_bytes(128, 2, 4, false, false).unwrap();
+        let full_block_bytes = SessionParkStore::compute_block_bytes(
+            128,
+            2,
+            4,
+            ParkKvFormat::from_q8_kv(false),
+            false,
+        )
+        .unwrap();
         let single_charge = ParkKey {
             identity: ident.clone(),
             tokens: chunk_id_to_tokens(&[0u8; 32]),
@@ -15887,7 +16013,7 @@ mod tests {
             RecurrentKind::None,
             2,
             4,
-            false,
+            ParkKvFormat::from_q8_kv(false),
         )
         .unwrap();
         let make_key = |uniq: u32| -> Vec<u32> {
@@ -16281,7 +16407,7 @@ mod tests {
                 kind,
                 2,
                 256,
-                true,
+                ParkKvFormat::from_q8_kv(true),
             )
             .unwrap();
             assert_eq!(store.recurrent_kind(), kind);
@@ -16296,7 +16422,7 @@ mod tests {
             RecurrentKind::None,
             2,
             256,
-            true,
+            ParkKvFormat::from_q8_kv(true),
         )
         .unwrap();
         assert_eq!(store.recurrent_kind(), RecurrentKind::None);
@@ -16314,7 +16440,7 @@ mod tests {
             RecurrentKind::None,
             2,
             256,
-            true,
+            ParkKvFormat::from_q8_kv(true),
         )
         .err()
         .expect("RecurrentKind::None with delta_slots=1 is refused");
@@ -16336,7 +16462,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             2,
             256,
-            true,
+            ParkKvFormat::from_q8_kv(true),
         )
         .err()
         .expect("DeltaNet with delta_slots=0 is refused");
@@ -16361,9 +16487,18 @@ mod tests {
             park_budget_bytes: 512 * 1024 * 1024,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            256,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
         let blk_bytes = 2 * 128 * (256 + 16) * 2;
         let d2h_reads = Cell::new(0usize);
@@ -16441,9 +16576,18 @@ mod tests {
             park_budget_bytes: 64 * 1024 * 1024,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            256,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
         let blk_bytes = 2 * 128 * (256 + 16) * 2;
         let save = |store: &mut SessionParkStore, key: &[u32], kind: AnchorKind| {
@@ -16539,9 +16683,18 @@ mod tests {
             nvme_max_bytes: Some((blk_bytes * 4) as u64),
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            256,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
 
         let k1: Vec<u32> = (0..129).collect();
@@ -16624,9 +16777,18 @@ mod tests {
             nvme_max_bytes: Some((blk_bytes * 2) as u64),
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            256,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
 
         let k1: Vec<u32> = (0..129).collect();
@@ -16683,9 +16845,18 @@ mod tests {
             semantic_anchors: true,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            256,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
         let blk_bytes = 2 * 128 * (256 + 16) * 2;
         let key: Vec<u32> = (0..257).collect();
@@ -16735,9 +16906,18 @@ mod tests {
             nvme_max_bytes: Some(1024 * 1024),
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            256,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
         let d2h_reads = std::cell::Cell::new(0u64);
 
@@ -16901,9 +17081,18 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
-                .expect("store");
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .expect("store");
         let cancel = AtomicBool::new(false);
         let k1: Vec<u32> = (1..=129).collect();
         assert!(
@@ -16992,9 +17181,18 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
-                .expect("store");
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .expect("store");
         let cancel = AtomicBool::new(false);
 
         let k1: Vec<u32> = (1..=129).collect();
@@ -17081,9 +17279,18 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .unwrap();
         let key: Vec<u32> = (0..257).collect();
         let ids = compute_block_chunks(ns, 128, 1, 1, &key[..256]).unwrap();
         // Only the second block survives as a clean shadow. There is room for one block.
@@ -17144,9 +17351,18 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
-                .expect("store");
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .expect("store");
         let cancel = AtomicBool::new(false);
 
         let miss_prompt: Vec<u32> = (1..=16).collect();
@@ -17473,7 +17689,7 @@ mod tests {
             RecurrentKind::None,
             2,
             64,
-            false,
+            ParkKvFormat::from_q8_kv(false),
         )
         .unwrap();
         {
@@ -17506,9 +17722,18 @@ mod tests {
             nvme_dir: Some(park_dir_b.clone()),
             ..cfg
         };
-        let mut park_b =
-            SessionParkStore::new_host(cfg_b, ns_a, ident, 1, 0, RecurrentKind::None, 2, 64, false)
-                .unwrap();
+        let mut park_b = SessionParkStore::new_host(
+            cfg_b,
+            ns_a,
+            ident,
+            1,
+            0,
+            RecurrentKind::None,
+            2,
+            64,
+            ParkKvFormat::from_q8_kv(false),
+        )
+        .unwrap();
         let mut tx = park_b.begin_tx();
         park_b
             .insert_ram_block_in_tx(&mut tx, [0xC1u8; 32], vec![0x22u8; 128])
@@ -17766,9 +17991,18 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
         let shared_sys: Vec<u32> = (1..=128).collect();
 
@@ -17843,9 +18077,18 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .unwrap();
         let tel = Arc::clone(store.telemetry_arc());
         let cancel = AtomicBool::new(false);
 
@@ -17963,19 +18206,47 @@ mod tests {
 
         // 2. Exact byte accounting for 128-token single-plane MLA blocks vs two-plane K+V.
         assert_eq!(
-            SessionParkStore::compute_block_bytes(128, 1, 576, false, true).unwrap(),
+            SessionParkStore::compute_block_bytes(
+                128,
+                1,
+                576,
+                ParkKvFormat::from_q8_kv(false),
+                true
+            )
+            .unwrap(),
             147_456
         );
         assert_eq!(
-            SessionParkStore::compute_block_bytes(128, 1, 576, false, false).unwrap(),
+            SessionParkStore::compute_block_bytes(
+                128,
+                1,
+                576,
+                ParkKvFormat::from_q8_kv(false),
+                false
+            )
+            .unwrap(),
             294_912
         );
         assert_eq!(
-            SessionParkStore::compute_block_bytes(128, 1, 576, true, true).unwrap(),
+            SessionParkStore::compute_block_bytes(
+                128,
+                1,
+                576,
+                ParkKvFormat::from_q8_kv(true),
+                true
+            )
+            .unwrap(),
             78_336
         );
         assert_eq!(
-            SessionParkStore::compute_block_bytes(128, 1, 576, true, false).unwrap(),
+            SessionParkStore::compute_block_bytes(
+                128,
+                1,
+                576,
+                ParkKvFormat::from_q8_kv(true),
+                false
+            )
+            .unwrap(),
             156_672
         );
 
@@ -18034,7 +18305,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             1,
             576,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             true,
         )
         .unwrap();
@@ -18192,8 +18463,13 @@ mod tests {
             nvme_max_bytes: Some(16 * 1024 * 1024),
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg.clone()).unwrap();
+        let mut store = SessionParkStore::from_loop_step_config(
+            &ctx,
+            &spec,
+            ParkKvFormat::from_q8_kv(true),
+            cfg.clone(),
+        )
+        .unwrap();
         let tel = Arc::clone(store.telemetry_arc());
         let cancel = AtomicBool::new(false);
         let mut rw = PingPongStaging::new(&ctx, 64 * 1024).unwrap();
@@ -18488,10 +18764,14 @@ mod tests {
             rope_and_layout_digest: [0x44u8; 32],
             tenant_scope: [0u8; 32],
         };
-        let mut tenant_store =
-            SessionParkStore::from_loop_step_config(&ctx, &spec, true, tenant_cfg)
-                .unwrap()
-                .with_namespace_spec(tenant_base);
+        let mut tenant_store = SessionParkStore::from_loop_step_config(
+            &ctx,
+            &spec,
+            ParkKvFormat::from_q8_kv(true),
+            tenant_cfg,
+        )
+        .unwrap()
+        .with_namespace_spec(tenant_base);
         tenant_store.set_tenant_scope(Some("tenant:alpha"));
         assert!(
             tenant_store
@@ -18618,8 +18898,14 @@ mod tests {
             assert_eq!(state.recurrent_slots(), delta_slots);
             assert!(state.value_buffer(0).unwrap().is_none());
 
-            let blk_bytes =
-                SessionParkStore::compute_block_bytes(128, 1, mla_dim, q8, true).unwrap();
+            let blk_bytes = SessionParkStore::compute_block_bytes(
+                128,
+                1,
+                mla_dim,
+                ParkKvFormat::from_q8_kv(q8),
+                true,
+            )
+            .unwrap();
             assert_eq!(blk_bytes, if q8 { 78_336 } else { 147_456 });
 
             let rope_digest = RopeAndLayoutSpec {
@@ -18678,7 +18964,7 @@ mod tests {
                 RecurrentKind::DeltaNet,
                 1,
                 mla_dim,
-                q8,
+                ParkKvFormat::from_q8_kv(q8),
                 true,
             )
             .unwrap();
@@ -18693,7 +18979,7 @@ mod tests {
                 RecurrentKind::DeltaNet,
                 1,
                 mla_dim,
-                q8,
+                ParkKvFormat::from_q8_kv(q8),
                 false,
             )
             .unwrap();
@@ -19183,7 +19469,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             1,
             mla_dim,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             true,
         )
         .unwrap();
@@ -19356,7 +19642,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             1,
             mla_dim,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             true,
         )
         .unwrap();
@@ -19530,7 +19816,14 @@ mod tests {
         // 2. Host single-plane Raon-1 geometry: 7 MLA slots (1x576 F16 = 147,456 B/block) +
         //    18 DeltaNet recurrent slots, tight HostRAM cap so older blocks spill to NVMe.
         let spill_dir = temp_nvme_dir("raon1-r5-host");
-        let blk_bytes = SessionParkStore::compute_block_bytes(128, 1, 576, false, true).unwrap();
+        let blk_bytes = SessionParkStore::compute_block_bytes(
+            128,
+            1,
+            576,
+            ParkKvFormat::from_q8_kv(false),
+            true,
+        )
+        .unwrap();
         assert_eq!(blk_bytes, 147_456);
         let cfg = SessionParkConfig {
             session_park: true,
@@ -19584,7 +19877,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             1,
             576,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             true,
         )
         .unwrap();
@@ -19894,7 +20187,7 @@ mod tests {
             RecurrentKind::ConvOnly,
             2,
             4,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             false,
             full_block_bytes,
         )
@@ -20410,7 +20703,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             1,
             576,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             true,
         )
         .unwrap();
@@ -20521,7 +20814,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             1,
             576,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             true,
         )
         .unwrap();
@@ -20602,16 +20895,13 @@ mod tests {
         let mla_dim = 576usize;
         let capacity = 512usize;
 
-        for q8_kv in [false, true] {
-            let spill_dir = temp_nvme_dir(if q8_kv { "r5-q8" } else { "r5-f16" });
-            let k_fmt = if q8_kv {
-                KvFormat::Int8 {
-                    group: 32,
-                    scale_bytes: 2,
-                }
-            } else {
-                KvFormat::F16
-            };
+        for kv_format in [ParkKvFormat::F16, ParkKvFormat::Int8G32, ParkKvFormat::F32] {
+            let spill_dir = temp_nvme_dir(match kv_format {
+                ParkKvFormat::Int8G32 => "r5-q8",
+                ParkKvFormat::F32 => "r5-f32",
+                ParkKvFormat::F16 => "r5-f16",
+            });
+            let k_fmt = kv_format.kv_format();
             let mla_spec = AttentionSpec::single_plane(
                 k_fmt,
                 KvRowShape {
@@ -20631,13 +20921,18 @@ mod tests {
             let ring_bytes_total = ring_buf.bytes();
             let rec_bytes_total = rec_buf.bytes();
 
-            let blk_bytes = if q8_kv {
+            let model_tag = match kv_format {
+                ParkKvFormat::Int8G32 => 0xE2,
+                ParkKvFormat::F32 => 0xE3,
+                ParkKvFormat::F16 => 0xE1,
+            };
+            let blk_bytes = if kv_format.is_int8() {
                 q8_block_layout_with_planes(1, mla_dim, capacity, 128, true)
                     .unwrap()
                     .block_payload_bytes(128)
                     .unwrap()
             } else {
-                128 * mla_dim * 2
+                128 * mla_dim * kv_format.element_bytes()
             };
             let rope_digest = RopeAndLayoutSpec {
                 k_format: k_fmt,
@@ -20655,22 +20950,18 @@ mod tests {
             }
             .digest_single_plane();
             let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
-                model_digest: [if q8_kv { 0xE2 } else { 0xE1 }; 32],
+                model_digest: [model_tag; 32],
                 tokenizer_digest: [0x22; 32],
                 adapter_digest: [0x33; 32],
                 rope_and_layout_digest: rope_digest,
                 tenant_scope: [0x44; 32],
             });
             let ident = ParkIdentity {
-                model: [if q8_kv { 0xE2 } else { 0xE1 }; 32],
+                model: [model_tag; 32],
                 template: [0x22; 32],
                 cache_config: rope_digest,
                 format: PARK_FORMAT_VERSION,
-                profile: if q8_kv {
-                    ParkProfile::Q8
-                } else {
-                    ParkProfile::F16
-                },
+                profile: kv_format.park_profile(),
                 images: Vec::new(),
             };
             let cfg = SessionParkConfig {
@@ -20695,7 +20986,7 @@ mod tests {
                 RecurrentKind::DeltaNet,
                 1,
                 mla_dim,
-                q8_kv,
+                kv_format,
                 true,
             )
             .unwrap();
@@ -20710,7 +21001,8 @@ mod tests {
             for slot in 0..mla_slots {
                 let mut host = vec![0u8; plane_bytes];
                 for (i, b) in host.iter_mut().enumerate() {
-                    *b = ((slot * 41 + i * 17 + usize::from(q8_kv) * 7) % 251 + 1) as u8;
+                    *b = ((slot * 41 + i * 17 + usize::from(kv_format.is_int8()) * 7) % 251 + 1)
+                        as u8;
                 }
                 rw.write_device_chunked(
                     &ctx,
@@ -20822,8 +21114,8 @@ mod tests {
                     )
                     .unwrap()
                     .unwrap();
-                if !q8_kv {
-                    let valid_bytes = fed_tip * mla_dim * 2;
+                if !kv_format.is_int8() {
+                    let valid_bytes = fed_tip * mla_dim * kv_format.element_bytes();
                     assert_eq!(&got[..valid_bytes], &exp_k[..valid_bytes]);
                     assert!(got[valid_bytes..].iter().all(|&b| b == 0));
                 } else {
@@ -20989,7 +21281,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             2,
             32,
-            true,
+            ParkKvFormat::from_q8_kv(true),
         )
         .expect("store")
         .with_namespace_spec(base_spec);
@@ -21107,7 +21399,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             2,
             32,
-            true,
+            ParkKvFormat::from_q8_kv(true),
         )
         .expect("store")
         .with_namespace_spec(base_spec);
@@ -21326,7 +21618,7 @@ mod tests {
                 RecurrentKind::DeltaNet,
                 2,
                 8,
-                false,
+                ParkKvFormat::from_q8_kv(false),
             )
             .unwrap()
         };
@@ -21786,9 +22078,18 @@ mod tests {
             .apply_kv_cache_nvme_default(None, Some(&kv_resolved), true)
             .unwrap()
             .unwrap();
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 8, false)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            8,
+            ParkKvFormat::from_q8_kv(false),
+        )
+        .unwrap();
         store.attach_shared_disk_budget(Arc::clone(&budget));
 
         #[cfg(unix)]
@@ -21913,7 +22214,7 @@ mod tests {
                 &text_ident,
                 &pos_enc,
                 (10, 30, 2, 256),
-                (true, false),
+                (ParkKvFormat::Int8G32, false),
                 tx,
                 RecurrentKind::DeltaNet,
                 128,
@@ -22657,9 +22958,18 @@ mod tests {
             nvme_max_bytes: Some(budget.honeycomb_quota_bytes()),
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 256, true)
-                .unwrap();
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            256,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .unwrap();
         store.attach_shared_disk_budget(Arc::clone(&budget));
         let cancel = AtomicBool::new(false);
 
@@ -22734,7 +23044,7 @@ mod tests {
             RecurrentKind::None,
             1,
             576,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             true,
         )
         .unwrap();
@@ -22880,7 +23190,7 @@ mod tests {
             RecurrentKind::ConvOnly,
             1,
             32,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             false,
             64,
         )
@@ -23131,7 +23441,7 @@ mod tests {
             RecurrentKind::ConvOnly,
             1,
             128,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             false,
             2048,
         )
@@ -23145,7 +23455,7 @@ mod tests {
             RecurrentKind::ConvOnly,
             1,
             128,
-            false,
+            ParkKvFormat::from_q8_kv(false),
             false,
             2048,
         )
@@ -23198,17 +23508,21 @@ mod tests {
                 tokenizer_digest: tok_b,
                 ..spec_a.clone()
             };
-            let (_, _, id_a) =
-                namespace_for_loop_step_with_kind(&spec_a, true, 128, RecurrentKind::DeltaNet);
+            let (_, _, id_a) = namespace_for_loop_step_with_kind(
+                &spec_a,
+                ParkKvFormat::from_q8_kv(true),
+                128,
+                RecurrentKind::DeltaNet,
+            );
             let (_, _, id_adp) = namespace_for_loop_step_with_kind(
                 &spec_diff_adp,
-                true,
+                ParkKvFormat::from_q8_kv(true),
                 128,
                 RecurrentKind::DeltaNet,
             );
             let (_, _, id_tok) = namespace_for_loop_step_with_kind(
                 &spec_diff_tok,
-                true,
+                ParkKvFormat::from_q8_kv(true),
                 128,
                 RecurrentKind::DeltaNet,
             );
@@ -23557,10 +23871,11 @@ mod tests {
     fn estimate_restore_bytes_matches_legacy_f16_q8_and_single_plane_mla_without_double_count() {
         let (ns, ident) = test_ns_and_ident();
         let cancel = AtomicBool::new(false);
-        for (q8_kv, single_plane, heads_kv, head_dim) in [
-            (false, false, 2usize, 32usize),
-            (true, false, 2usize, 64usize),
-            (false, true, 1usize, 576usize),
+        for (kv_format, single_plane, heads_kv, head_dim) in [
+            (ParkKvFormat::F16, false, 2usize, 32usize),
+            (ParkKvFormat::Int8G32, false, 2usize, 64usize),
+            (ParkKvFormat::F16, true, 1usize, 576usize),
+            (ParkKvFormat::F32, false, 2usize, 32usize),
         ] {
             let mut store = SessionParkStore::new_host_with_planes(
                 SessionParkConfig {
@@ -23577,11 +23892,25 @@ mod tests {
                 RecurrentKind::None,
                 heads_kv,
                 head_dim,
-                q8_kv,
+                kv_format,
                 single_plane,
             )
             .unwrap();
             let blk = store.full_block_bytes();
+            // The store's row size is its one source: four bytes an element for F32, two for F16,
+            // and the packed Int8G32 row through the block layout.
+            let row = match kv_format {
+                ParkKvFormat::F32 => heads_kv * head_dim * 4,
+                ParkKvFormat::F16 => heads_kv * head_dim * 2,
+                ParkKvFormat::Int8G32 => blk / 128 / 2,
+            };
+            assert_eq!(store.row_bytes(), row, "format {kv_format:?}");
+            if kv_format == ParkKvFormat::F32 {
+                assert_eq!(
+                    blk, 65_536,
+                    "128 tokens x 2 planes x 2 heads x 32 x 4 bytes"
+                );
+            }
             let key: Vec<u32> = (1..=129).collect();
             assert!(
                 store
@@ -23605,7 +23934,7 @@ mod tests {
             assert_eq!(
                 store.estimate_restore_bytes(anchor),
                 expected,
-                "legacy q8={q8_kv} single_plane={single_plane} must not double-count two-plane blocks"
+                "format {kv_format:?} single_plane={single_plane} must not double-count two-plane blocks"
             );
         }
     }
@@ -24198,7 +24527,7 @@ mod tests {
             RecurrentKind::None,
             2,
             128,
-            true,
+            ParkKvFormat::from_q8_kv(true),
         )
         .expect("late store");
         let attached = late_store
@@ -24343,7 +24672,7 @@ mod tests {
             RecurrentKind::None,
             1,
             64,
-            false,
+            ParkKvFormat::from_q8_kv(false),
         )
         .expect("store");
         let block_bytes = store.full_block_bytes;
@@ -25248,8 +25577,13 @@ mod tests {
             nvme_max_bytes: Some(16 * 1024 * 1024),
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg).expect("store");
+        let mut store = SessionParkStore::from_loop_step_config(
+            &ctx,
+            &spec,
+            ParkKvFormat::from_q8_kv(true),
+            cfg,
+        )
+        .expect("store");
         let shared = SharedResourceCost::shared(
             crate::family::mem::resource_cost::HardwareClass::DiscreteCuda,
         );
@@ -25401,9 +25735,18 @@ mod tests {
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
-                .expect("store");
+        let mut store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .expect("store");
         let mk_anchor = |namespace, key: Vec<u32>, kind| SemanticGdnAnchor {
             namespace,
             key: Arc::from(key),
@@ -25539,7 +25882,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             2,
             32,
-            true,
+            ParkKvFormat::from_q8_kv(true),
         )
         .expect("store");
         let cid = [0xABu8; 32];
@@ -25714,7 +26057,7 @@ mod tests {
             RecurrentKind::DeltaNet,
             2,
             32,
-            true,
+            ParkKvFormat::from_q8_kv(true),
         )
         .expect("store");
         let mk_anchor = |key: Vec<u32>, kind, seq| SemanticGdnAnchor {
@@ -25774,9 +26117,18 @@ mod tests {
 
         // Incoming speculative Block extending a sole PostDecode must evict a tier-4 Block,
         // never its own chain's sole surviving leaf, and must not downgrade PostDecode on exact key.
-        let mut chain_store =
-            SessionParkStore::new_host(cfg, ns, ident, 1, 1, RecurrentKind::DeltaNet, 2, 32, true)
-                .expect("store");
+        let mut chain_store = SessionParkStore::new_host(
+            cfg,
+            ns,
+            ident,
+            1,
+            1,
+            RecurrentKind::DeltaNet,
+            2,
+            32,
+            ParkKvFormat::from_q8_kv(true),
+        )
+        .expect("store");
         chain_store.push_anchor(mk_anchor(vec![400, 1, 2], AnchorKind::PostDecode, 1));
         for i in 0u32..7 {
             chain_store.push_anchor(mk_anchor(
@@ -25906,7 +26258,7 @@ mod tests {
             RecurrentKind::Mamba,
             2,
             128,
-            true,
+            ParkKvFormat::from_q8_kv(true),
             false,
             128 * 512 * 2,
         )
@@ -25926,7 +26278,7 @@ mod tests {
                 &text_id,
                 &pos_enc,
                 (6, 23, 2, 128),
-                (true, false),
+                (ParkKvFormat::Int8G32, false),
                 crate::family::kv_format::KvTransformMeta::NONE,
                 kind,
                 128,
@@ -25974,14 +26326,34 @@ mod tests {
             true,
             (0, [0; 4], 10_000.0, 1.0, 4096),
         );
-        let ns_delta =
-            namespace_for_loop_step_with_kind(&base_spec, true, 128, RecurrentKind::DeltaNet).0;
-        let ns_mamba =
-            namespace_for_loop_step_with_kind(&base_spec, true, 128, RecurrentKind::Mamba).0;
-        let ns_conv =
-            namespace_for_loop_step_with_kind(&base_spec, true, 128, RecurrentKind::ConvOnly).0;
-        let ns_product =
-            namespace_for_loop_step_with_kind(&base_spec, true, 128, RecurrentKind::DeltaProduct).0;
+        let ns_delta = namespace_for_loop_step_with_kind(
+            &base_spec,
+            ParkKvFormat::from_q8_kv(true),
+            128,
+            RecurrentKind::DeltaNet,
+        )
+        .0;
+        let ns_mamba = namespace_for_loop_step_with_kind(
+            &base_spec,
+            ParkKvFormat::from_q8_kv(true),
+            128,
+            RecurrentKind::Mamba,
+        )
+        .0;
+        let ns_conv = namespace_for_loop_step_with_kind(
+            &base_spec,
+            ParkKvFormat::from_q8_kv(true),
+            128,
+            RecurrentKind::ConvOnly,
+        )
+        .0;
+        let ns_product = namespace_for_loop_step_with_kind(
+            &base_spec,
+            ParkKvFormat::from_q8_kv(true),
+            128,
+            RecurrentKind::DeltaProduct,
+        )
+        .0;
         for other in [&ns_delta, &ns_mamba, &ns_conv] {
             assert_ne!(
                 ns_product.rope_and_layout_digest,
@@ -26075,8 +26447,13 @@ mod tests {
             nvme_max_bytes: Some(16 * 1024 * 1024),
             ..SessionParkConfig::default()
         };
-        let mut store =
-            SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg).expect("store");
+        let mut store = SessionParkStore::from_loop_step_config(
+            &ctx,
+            &spec,
+            ParkKvFormat::from_q8_kv(true),
+            cfg,
+        )
+        .expect("store");
         let shared = SharedResourceCost::shared(
             crate::family::mem::resource_cost::HardwareClass::DiscreteCuda,
         );
@@ -26194,5 +26571,175 @@ mod tests {
         assert_eq!(after_unwind.in_flight_pcie_h2d, 0);
         assert_eq!(after_unwind.in_flight_nvme_read, 0);
         crate::kernels::cuda::record_device_test_passed(test_name);
+    }
+
+    #[test]
+    fn park_kv_format_names_f16_f32_and_int8g32_and_refuses_the_rest() {
+        assert_eq!(
+            ParkKvFormat::from_kv_format(KvFormat::F16).unwrap(),
+            ParkKvFormat::F16
+        );
+        assert_eq!(
+            ParkKvFormat::from_kv_format(KvFormat::F32).unwrap(),
+            ParkKvFormat::F32
+        );
+        assert_eq!(
+            ParkKvFormat::from_kv_format(KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2
+            })
+            .unwrap(),
+            ParkKvFormat::Int8G32
+        );
+        for other in [
+            KvFormat::Bf16,
+            KvFormat::Int8 {
+                group: 64,
+                scale_bytes: 2,
+            },
+        ] {
+            let err = ParkKvFormat::from_kv_format(other).unwrap_err();
+            assert!(
+                matches!(&err, EngError::BadRequest(m) if m.contains("unsupported SessionParkStore KV format")),
+                "{other:?}: {err:?}"
+            );
+        }
+        assert_eq!(ParkKvFormat::F32.kv_format(), KvFormat::F32);
+        assert_eq!(ParkKvFormat::F32.park_profile(), ParkProfile::F32);
+        assert_eq!(ParkKvFormat::F16.park_profile(), ParkProfile::F16);
+        assert_eq!(ParkKvFormat::Int8G32.park_profile(), ParkProfile::Q8);
+        // The two formats that predate F32 keep their `kv_format()`: the namespace digests and
+        // the park profiles already on disk derive from them.
+        assert_eq!(ParkKvFormat::F16.kv_format(), KvFormat::F16);
+        assert_eq!(
+            ParkKvFormat::Int8G32.kv_format(),
+            crate::family::step::layout::KV_INT8_G32
+        );
+    }
+
+    #[test]
+    fn f32_store_sizes_each_plane_at_four_bytes() {
+        let two = SessionParkStore::compute_block_bytes(4, 2, 8, ParkKvFormat::F32, false).unwrap();
+        let one = SessionParkStore::compute_block_bytes(4, 2, 8, ParkKvFormat::F32, true).unwrap();
+        let f16 = SessionParkStore::compute_block_bytes(4, 2, 8, ParkKvFormat::F16, false).unwrap();
+        assert_eq!(two, 512);
+        assert_eq!(one, 256);
+        assert_eq!(two, 2 * f16);
+    }
+
+    #[test]
+    fn step_spec_pair_names_the_format_and_the_bool_falls_back() {
+        let none = crate::family::kv_format::KvTransformMeta::NONE;
+        assert_eq!(
+            ParkKvFormat::from_kv_pair(None, false).unwrap(),
+            ParkKvFormat::F16
+        );
+        assert_eq!(
+            ParkKvFormat::from_kv_pair(None, true).unwrap(),
+            ParkKvFormat::Int8G32
+        );
+        let f32 = KvPlanePair {
+            k: KvFormat::F32,
+            v: KvFormat::F32,
+            transform: none,
+        };
+        assert_eq!(
+            ParkKvFormat::from_kv_pair(Some(&f32), false).unwrap(),
+            ParkKvFormat::F32
+        );
+        let mixed = KvPlanePair {
+            k: KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            v: KvFormat::F16,
+            transform: none,
+        };
+        let err = ParkKvFormat::from_kv_pair(Some(&mixed), true).unwrap_err();
+        assert!(
+            matches!(&err, EngError::BadRequest(m) if m.contains("requires one K/V format")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn loop_step_format_keeps_the_bool_except_for_a_symmetric_f32_pair() {
+        let none = crate::family::kv_format::KvTransformMeta::NONE;
+        let mut spec = StepPlanSpec::from_parts(
+            "session_park_format_devtest",
+            [2, 128, 256, 2],
+            [8, 2, 128],
+            true,
+            (64, [16, 16, 16, 16], 10_000.0, 1.0, 4096),
+        );
+        // Without a pair the bool names the row, as before F32 joined.
+        assert_eq!(
+            SessionParkStore::loop_step_kv_format(&spec, false),
+            ParkKvFormat::F16
+        );
+        assert_eq!(
+            SessionParkStore::loop_step_kv_format(&spec, true),
+            ParkKvFormat::Int8G32
+        );
+        let pair = |k, v| {
+            Some(crate::family::kv_format::KvPlanePair {
+                k,
+                v,
+                transform: none,
+            })
+        };
+        spec.kv_pair = pair(KvFormat::F32, KvFormat::F32);
+        assert_eq!(
+            SessionParkStore::loop_step_kv_format(&spec, false),
+            ParkKvFormat::F32
+        );
+        // A two-byte float pair the store cannot name keeps the bool's two-byte row.
+        spec.kv_pair = pair(KvFormat::Bf16, KvFormat::Bf16);
+        assert_eq!(
+            SessionParkStore::loop_step_kv_format(&spec, false),
+            ParkKvFormat::F16
+        );
+        SessionParkStore::refuse_packed_kv_for_spec(&spec).unwrap();
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn armed_construction_refuses_a_visit_whose_k_and_v_differ() {
+        let none = crate::family::kv_format::KvTransformMeta::NONE;
+        let mut spec = StepPlanSpec::from_parts(
+            "session_park_format_devtest",
+            [2, 128, 256, 2],
+            [8, 2, 128],
+            true,
+            (64, [16, 16, 16, 16], 10_000.0, 1.0, 4096),
+        );
+        spec.kv_pair = Some(crate::family::kv_format::KvPlanePair {
+            k: KvFormat::F16,
+            v: KvFormat::F32,
+            transform: none,
+        });
+        let err = SessionParkStore::refuse_packed_kv_for_spec(&spec).unwrap_err();
+        assert!(
+            matches!(&err, EngError::BadRequest(m) if m.contains("one K/V format")
+                && m.contains("FIFI_HONEYCOMB_SESSION_PARK=0")),
+            "{err:?}"
+        );
+        spec.kv_pair = None;
+        spec.visit_kv_pairs = Some(vec![crate::family::kv_format::KvPlanePair {
+            k: KvFormat::F16,
+            v: KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            transform: none,
+        }]);
+        assert!(SessionParkStore::refuse_packed_kv_for_spec(&spec).is_err());
+        spec.visit_kv_pairs = Some(vec![crate::family::kv_format::KvPlanePair {
+            k: KvFormat::F32,
+            v: KvFormat::F32,
+            transform: none,
+        }]);
+        SessionParkStore::refuse_packed_kv_for_spec(&spec).unwrap();
     }
 }

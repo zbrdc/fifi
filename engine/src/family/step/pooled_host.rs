@@ -3316,7 +3316,7 @@ mod tests {
             RecurrentKind::ConvOnly,
             1,
             32,
-            false,
+            crate::family::session_park::ParkKvFormat::from_q8_kv(false),
             false,
             64,
         )
