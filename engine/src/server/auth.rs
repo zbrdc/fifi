@@ -45,6 +45,17 @@ pub(crate) fn is_cross_site_browser_request(headers: &HeaderMap) -> bool {
         .any(|value| !matches!(value.to_str(), Ok("same-origin" | "none")))
 }
 
+/// Whether a keyless response must refuse this request as a browser request from another origin.
+/// Browsers set `Sec-Fetch-Site` themselves and cannot forge it. Its presence marks a browser
+/// request, where both the header value and the `Host`/`Origin` authority must name a loopback
+/// origin. Non-browser clients that omit `Sec-Fetch-Site` use their own `Host` and stay free to call the loopback server.
+pub(crate) fn is_keyless_browser_refusal(headers: &HeaderMap) -> bool {
+    if !headers.contains_key("sec-fetch-site") {
+        return false;
+    }
+    is_cross_site_browser_request(headers) || has_non_loopback_authority(headers)
+}
+
 /// Whether a request names a non-loopback `Host` or `Origin` authority. A DNS-rebinding page
 /// sends `Sec-Fetch-Site: same-origin` with its own domain as `Host`. Clients that address a
 /// loopback authority and omit `Origin` pass. Non-loopback aliases are refused.
@@ -576,5 +587,26 @@ mod tests {
             HeaderValue::from_bytes(&[0xff]).expect("header value"),
         );
         assert!(has_non_loopback_authority(&headers));
+    }
+
+    #[test]
+    fn the_keyless_refusal_requires_fetch_metadata_headers() {
+        use super::is_keyless_browser_refusal;
+        use axum::http::header::{HOST, ORIGIN};
+        let mut headers = HeaderMap::new();
+        // Non-browser clients omit Sec-Fetch-Site and may send a synthetic Host on loopback.
+        headers.insert(HOST, HeaderValue::from_static("t"));
+        assert!(!is_keyless_browser_refusal(&headers));
+        headers.insert(ORIGIN, HeaderValue::from_static("http://evil.example"));
+        assert!(!is_keyless_browser_refusal(&headers));
+        // A browser sends Sec-Fetch-Site. DNS rebinding then fails on the non-loopback Host.
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(is_keyless_browser_refusal(&headers));
+        headers.insert(HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        assert!(is_keyless_browser_refusal(&headers));
+        headers.remove(ORIGIN);
+        assert!(!is_keyless_browser_refusal(&headers));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(is_keyless_browser_refusal(&headers));
     }
 }

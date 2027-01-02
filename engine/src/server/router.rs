@@ -13,8 +13,7 @@
 
 use super::anthropic::{count_tokens, messages};
 use super::auth::{
-    TenantId, authenticate_bearer, authenticate_messages, has_non_loopback_authority,
-    is_cross_site_browser_request,
+    TenantId, authenticate_bearer, authenticate_messages, is_keyless_browser_refusal,
 };
 use super::chat::chat;
 use super::completions::completions;
@@ -373,9 +372,7 @@ async fn require_auth(
     if !state.auth_required() {
         // A start that requires no credential serves every request as the default tenant, except
         // one that a page on another origin made the browser send.
-        if is_cross_site_browser_request(request.headers())
-            || has_non_loopback_authority(request.headers())
-        {
+        if is_keyless_browser_refusal(request.headers()) {
             return ServerError::Forbidden.into_response();
         }
         request.extensions_mut().insert(TenantId::default_tenant());
@@ -426,9 +423,7 @@ async fn require_messages_auth(
     next: Next,
 ) -> Response {
     if !state.auth_required() {
-        if is_cross_site_browser_request(request.headers())
-            || has_non_loopback_authority(request.headers())
-        {
+        if is_keyless_browser_refusal(request.headers()) {
             return super::anthropic::error_response(&ServerError::Forbidden);
         }
         request.extensions_mut().insert(TenantId::default_tenant());

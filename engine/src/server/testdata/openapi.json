@@ -1,11 +1,11 @@
 {
- "x-source-sha256": "c40e977a25d10d41bc9cff75e8d4c7cd428ad646a999108a090f2d225691db92",
+ "x-source-sha256": "12f523f3a7b96ecd95c6c0a2e2403f4bf35dc092186c32584cebecaf547e472b",
  "components": {
   "securitySchemes": {
    "apiKey": {
     "type": "http",
     "scheme": "bearer",
-    "description": "Send `Authorization: Bearer <key>`. No credential is required by default: the key is required only when ENGINESRV_REQUIRE_API_KEY is `1`, `true` or `on`. With the requirement on, every path except /health, /ready, and static / and /assets/* (when web_dir is enabled) requires an API key or a loopback fifi_session cookie; with `--config` the server reads keys from `api_key_env` (and optional `tenant_keys_env`) and refuses to start if unset, and on `fifisrv serve` with ENGINESRV_API_KEY unset it creates or reuses `~/.config/fifi/loopback-key`. A request with more than one Authorization header gets 401. With the requirement off, a request gets 403 when `Sec-Fetch-Site` is neither `same-origin` nor `none`, or when `Host` or `Origin` names a non-loopback authority."
+    "description": "Send `Authorization: Bearer <key>`. No credential is required by default: the key is required only when ENGINESRV_REQUIRE_API_KEY is `1`, `true` or `on`. With the requirement on, every path except /health, /ready, and static / and /assets/* (when web_dir is enabled) requires an API key or a loopback fifi_session cookie; with `--config` the server reads keys from `api_key_env` (and optional `tenant_keys_env`) and refuses to start if unset, and on `fifisrv serve` with ENGINESRV_API_KEY unset it creates or reuses `~/.config/fifi/loopback-key`. A request with more than one Authorization header gets 401. With the requirement off, a request gets 403 when `Sec-Fetch-Site` is neither `same-origin` nor `none`, or when that browser request names a non-loopback `Host` or `Origin` authority."
    },
    "apiKeyHeader": {
     "type": "apiKey",
