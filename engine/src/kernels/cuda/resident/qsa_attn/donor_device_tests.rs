@@ -93,7 +93,7 @@ impl Rig {
         let stream = ctx.stream().expect("stream");
         let dense = floats(ROWS * N_KV * D, |i| q4(i + 1));
         let ring = ring(&dense);
-        let q = floats(M * N_HEAD * D, |i| q4(i));
+        let q = floats(M * N_HEAD * D, q4);
         let proj = floats(M * LD, |i| q4(i + 2));
         let chosen: Vec<i32> = (0..M * BUDGET).map(|i| (i % BUDGET) as i32).collect();
         let upload = |v: Vec<u8>| ctx.upload(&v).expect("upload");
@@ -188,7 +188,7 @@ fn expected(pos0: usize, q: &[f32], proj: &[f32], dense: &[f32]) -> Vec<f32> {
 fn assert_parity(pos0: usize) {
     let mut rig = Rig::new();
     let device = rig.run(pos0 as i32).expect("run");
-    let q = floats(M * N_HEAD * D, |i| q4(i));
+    let q = floats(M * N_HEAD * D, q4);
     let proj = floats(M * LD, |i| q4(i + 2));
     let dense = floats(ROWS * N_KV * D, |i| q4(i + 1));
     let oracle = expected(pos0, &q, &proj, &dense);

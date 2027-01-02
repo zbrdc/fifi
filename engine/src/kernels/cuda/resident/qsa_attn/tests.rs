@@ -784,7 +784,7 @@ mod donor {
             "short donor cache",
         );
         // The status word at offset 8.
-        let status = ctx.upload(&vec![0u8; 24]).expect("buffer");
+        let status = ctx.upload(&[0u8; 24]).expect("buffer");
         let mut skewed = base;
         skewed.status = Some(status.range(8, 4).expect("range"));
         refused(
