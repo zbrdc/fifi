@@ -59,8 +59,10 @@ fn pooled_start_line(
 }
 
 /// Default-off tri-state switch for the retry of the Raon-1 card load without the device embedding
-/// table in its fixed demand. Only the Raon-1 load puts the table's own bytes into that demand,
-/// so only it has an attempt without the table.
+/// table in its fixed demand. The card load of the loop step (`step/loop_step/serve.rs`,
+/// `load_card_step`) keeps the table's bytes free in its plan. On a memory refusal with the table
+/// in that amount it reopens the step with only `DEVICE.runtime_overhead_floor` kept free, on
+/// every load. The Raon-1 load adds the table's bytes to its fixed demand and had no such retry.
 ///
 /// Unset keeps one attempt. `1`/`true`/`on` retries once after a memory refusal, with
 /// [`TableDemand::Omit`]. The card then keeps the gather on the host where the table does not fit.
