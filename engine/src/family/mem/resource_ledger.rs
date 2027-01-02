@@ -8572,6 +8572,11 @@ mod tests {
 
     #[test]
     fn from_mac_option_applies_metal_override_and_falls_back_to_host_arc() {
+        if !crate::test_support::enter_without_host_ledger(
+            "family::mem::resource_ledger::tests::from_mac_option_applies_metal_override_and_falls_back_to_host_arc",
+        ) {
+            return;
+        }
         let mac = MacMemory {
             physical_bytes: 36 * GIB,
             metal_bytes: None,

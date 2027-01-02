@@ -1476,6 +1476,11 @@ mod tests {
     /// server that requires the key the spawn generated.
     #[tokio::test]
     async fn a_spawned_worker_starts_from_the_derived_config_file() {
+        if !crate::test_support::enter_without_host_ledger(
+            "server::supervisor::tests::a_spawned_worker_starts_from_the_derived_config_file",
+        ) {
+            return;
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind worker port");

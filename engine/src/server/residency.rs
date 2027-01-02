@@ -5417,6 +5417,11 @@ httpd.serve_forever()
 
     #[tokio::test]
     async fn residency_manager_tracks_owner_allocations_across_load_eviction_and_shutdown() {
+        if !crate::test_support::enter_without_host_ledger(
+            "server::residency::tests::residency_manager_tracks_owner_allocations_across_load_eviction_and_shutdown",
+        ) {
+            return;
+        }
         if !python3_available() {
             eprintln!(
                 "SKIPPED residency_manager_tracks_owner_allocations_across_load_eviction_and_shutdown: no python3 in PATH"
@@ -5748,6 +5753,11 @@ httpd.serve_forever()
 
     #[test]
     fn stage_guard_measures_single_gguf_and_tracks_directory_bytes() {
+        if !crate::test_support::enter_without_host_ledger(
+            "server::residency::tests::stage_guard_measures_single_gguf_and_tracks_directory_bytes",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let gguf = dir.path().join("model.gguf");
         std::fs::write(&gguf, vec![0u8; 4096]).expect("write gguf");
@@ -6174,6 +6184,11 @@ httpd.serve_forever()
 
     #[tokio::test]
     async fn co_resident_multi_worker_lifecycle_leases_lru_eviction_and_ledger_conservation() {
+        if !crate::test_support::enter_without_host_ledger(
+            "server::residency::tests::co_resident_multi_worker_lifecycle_leases_lru_eviction_and_ledger_conservation",
+        ) {
+            return;
+        }
         if !python3_available() {
             eprintln!(
                 "SKIPPED co_resident_multi_worker_lifecycle_leases_lru_eviction_and_ledger_conservation: no python3 in PATH"
@@ -6427,6 +6442,11 @@ httpd.serve_forever()
 
     #[tokio::test]
     async fn concurrent_admission_race_and_same_target_coalescing() {
+        if !crate::test_support::enter_without_host_ledger(
+            "server::residency::tests::concurrent_admission_race_and_same_target_coalescing",
+        ) {
+            return;
+        }
         if !python3_available() {
             eprintln!(
                 "SKIPPED concurrent_admission_race_and_same_target_coalescing: no python3 in PATH"
@@ -6538,6 +6558,11 @@ httpd.serve_forever()
 
     #[tokio::test]
     async fn failed_co_resident_spawn_and_mid_load_cancellation_and_crash_recovery() {
+        if !crate::test_support::enter_without_host_ledger(
+            "server::residency::tests::failed_co_resident_spawn_and_mid_load_cancellation_and_crash_recovery",
+        ) {
+            return;
+        }
         if !python3_available() {
             eprintln!(
                 "SKIPPED failed_co_resident_spawn_and_mid_load_cancellation_and_crash_recovery: no python3 in PATH"

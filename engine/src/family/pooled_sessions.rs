@@ -14863,6 +14863,11 @@ mod tests {
 
     #[test]
     fn reset_for_request_applies_runtime_overhead_floor_once_and_guards_protected_commitments() {
+        if !crate::test_support::enter_without_host_ledger(
+            "family::pooled_sessions::tests::reset_for_request_applies_runtime_overhead_floor_once_and_guards_protected_commitments",
+        ) {
+            return;
+        }
         use crate::family::mem::resource_ledger::{ResourceCategory, ResourceOwnerKind};
 
         let tel = Arc::new(SessionParkTelemetry::default());
@@ -15666,6 +15671,11 @@ mod tests {
 
     #[test]
     fn pooled_sessions_adopts_initial_device_backing_without_double_counting_or_cow_blowup() {
+        if !crate::test_support::enter_without_host_ledger(
+            "family::pooled_sessions::tests::pooled_sessions_adopts_initial_device_backing_without_double_counting_or_cow_blowup",
+        ) {
+            return;
+        }
         use crate::family::mem::HostFacts;
         use crate::family::mem::resource_ledger::{
             PhysicalMemoryDomain, ProductionLedgerTopology, ResourceCategory, ResourceLedger,

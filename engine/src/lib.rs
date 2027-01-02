@@ -28,6 +28,36 @@ pub mod tensor;
 pub(crate) mod test_parity;
 #[cfg(test)]
 mod test_paths;
+/// Helpers shared by tests that need a controlled process environment.
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// Runs the calling test in a child test process with `FIFI_HOST_LEDGER=0` and a fresh
+    /// `XDG_RUNTIME_DIR`. Single-process tests predating the default-on switch would otherwise
+    /// coordinate with unrelated host-ledger peers and enter co-resident admission. Returns
+    /// `true` in the child, which should run the test body.
+    pub(crate) fn enter_without_host_ledger(test_name: &str) -> bool {
+        use crate::family::mem::{HOST_LEDGER_VAR, HOST_LEDGER_WORKER_GRANT_ENV};
+        if std::env::var("FIFI_TEST_NO_HOST_LEDGER").as_deref() == Ok(test_name) {
+            return true;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test_name, "--test-threads=1"])
+            .env("FIFI_TEST_NO_HOST_LEDGER", test_name)
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env(HOST_LEDGER_VAR, "0")
+            .env_remove(HOST_LEDGER_WORKER_GRANT_ENV)
+            .output()
+            .expect("run isolated host-ledger test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test_name} with FIFI_HOST_LEDGER=0 failed:\n{stdout}\n{stderr}"
+        );
+        false
+    }
+}
 pub mod text;
 pub mod tokenizer;
 pub mod trace;

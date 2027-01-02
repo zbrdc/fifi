@@ -2458,6 +2458,11 @@ mod tests {
     /// configuration; the worker's configuration must still carry it.
     #[tokio::test]
     async fn a_supervised_add_hands_the_worker_its_engine() {
+        if !crate::test_support::enter_without_host_ledger(
+            "server::router::tests::a_supervised_add_hands_the_worker_its_engine",
+        ) {
+            return;
+        }
         let scratch = std::env::temp_dir();
         let tag = format!("fifi-supervised-add-{}", std::process::id());
         let model_dir = scratch.join(&tag);
