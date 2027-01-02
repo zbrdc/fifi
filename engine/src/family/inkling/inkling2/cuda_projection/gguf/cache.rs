@@ -335,6 +335,25 @@ impl GgufCuda {
         self.cache_usage().0
     }
 
+    /// Reject bank sets made stale by an intervening promotion or eviction.
+    /// A free-memory-limited refill may also have left a smaller layout.
+    pub(super) fn compatible_cache_usage(&self) -> Option<(u64, usize)> {
+        let plan = self.cache_plan.borrow();
+        let plan = plan.as_ref()?;
+        let res = self.resident.borrow();
+        let budget = plan.expert_budget.checked_sub(res.bytes())?;
+        let counts = plan.slot_counts(budget, res.placement());
+        let ok = {
+            let cache = self.cache.borrow();
+            let exp = plan.layout.iter().map(|r| r.0).zip(counts);
+            let banks = cache
+                .iter()
+                .map(|(&l, b)| (l, b.slots.iter().map(|s| s.expert)));
+            res.placement().matches_stream_cache(exp, banks)
+        };
+        ok.then(|| self.cache_usage())
+    }
+
     pub(super) fn cache_usage(&self) -> (u64, usize) {
         self.cache
             .borrow()
@@ -477,6 +496,7 @@ mod tests {
         crate::kernels::cuda::device_synchronize().unwrap();
         let freed = cuda.evict_whole_layer_for_test(layer);
         assert!(freed > 0);
+        assert!(cuda.compatible_cache_usage().is_none());
         assert!(cuda.ensure_progressive_kv(0, 4096).unwrap());
         let after = cuda.cache_usage();
         assert!(after.0 > before.0);

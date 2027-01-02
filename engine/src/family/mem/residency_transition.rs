@@ -37,6 +37,13 @@ pub(crate) struct KvGrowthPlan {
     pub(crate) one_visit_bytes: u64,
 }
 
+impl KvGrowthPlan {
+    /// Additional free bytes needed while replacing one visit at a time.
+    pub(crate) fn peak_bytes(self) -> Option<u64> {
+        self.delta_bytes.checked_add(self.one_visit_bytes)
+    }
+}
+
 /// Completed physical KV resize (growth or contraction) reported by a backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KvResizeOutcome {
@@ -331,6 +338,14 @@ pub(crate) trait ResidencyTransitionTarget {
     ) -> Result<MemoryHeadroomInput, EngError>;
     fn resident_expert_bytes(&self) -> u64;
     fn estimated_cache_bytes(&self) -> u64;
+    fn keep_cache_on_growth(&self) -> bool {
+        super::phase_residency::GrowthSwitch::KeepCache.on()
+    }
+    /// Opt in only for banks independent of KV backing, with unchanged placement
+    /// and an exact live (payload bytes, slots) count. Never transfer ownership.
+    fn reusable_cache(&self) -> Option<(u64, usize)> {
+        None
+    }
     fn total_whole_layers(&self) -> usize;
 
     /// Waits for all outstanding device readers before releasing workspace, clearing caches,
@@ -383,9 +398,13 @@ pub(crate) trait ResidencyTransitionTarget {
 
 /// Transactionally grows progressive physical KV rings to cover `needed_tokens`.
 ///
-/// Synchronizes device readers, snapshots cache warmth, releases transient workspace, and clears
-/// the disposable cache. It evicts lowest-priority whole layers only as required for headroom. On
-/// resize failure, it restores the disposable cache cleanly.
+/// Synchronizes device readers, snapshots cache warmth, and releases transient workspace.
+/// Compatible banks stay live across six checks. Those checks require `plan.delta_bytes != 0`,
+/// `refill_after` true, `populated_tokens != 0`, `keep_cache_on_growth()` true, `reusable_cache()`
+/// `Some`, and live free memory covering the replacement without reclaim. Otherwise, this clears
+/// the disposable cache and evicts lowest-priority whole layers as required for headroom. A
+/// zero-delta plan (`PooledStepTransitionTarget`) keeps the original `headroom` requirement and
+/// skips the post-reclaim refusal. On resize failure, this restores the disposable cache cleanly.
 pub(crate) fn execute_kv_growth<T: ResidencyTransitionTarget>(
     runtime: Option<&mut PhaseTransitionRuntime>,
     target: &mut T,
@@ -398,11 +417,42 @@ pub(crate) fn execute_kv_growth<T: ResidencyTransitionTarget>(
     };
     let t0 = Instant::now();
     let headroom = target.device_headroom_bytes()?;
-    let swap_floor = headroom.saturating_sub(plan.one_visit_bytes).max(128 << 20);
+    let (swap_floor, peak, required_free) = if plan.delta_bytes == 0 {
+        (
+            headroom.saturating_sub(plan.one_visit_bytes).max(128 << 20),
+            0,
+            headroom,
+        )
+    } else {
+        let swap_floor = headroom.max(128 << 20);
+        let overflow = || EngError::MemoryPlan("progressive KV growth peak overflows".into());
+        let peak = plan.peak_bytes().ok_or_else(overflow)?;
+        let required_free = peak.checked_add(swap_floor).ok_or_else(overflow)?;
+        (swap_floor, peak, required_free)
+    };
     target.synchronize_readers("residency_kv_growth_sync")?;
     target.snapshot_warmth();
     let released_workspace_bytes = target.release_transient_workspace();
-    let (cleared_cache_bytes, cleared_cache_slots) = target.clear_disposable_cache();
+    let retained = if plan.delta_bytes != 0
+        && refill_after
+        && populated_tokens != 0
+        && target.keep_cache_on_growth()
+    {
+        match target.reusable_cache() {
+            Some(usage) => {
+                let free = target.free_device_bytes()?;
+                (free >= required_free).then_some(usage)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let (cleared_cache_bytes, cleared_cache_slots) = if retained.is_some() {
+        (0, 0)
+    } else {
+        target.clear_disposable_cache()
+    };
 
     let kv_hardware = runtime.as_ref().map_or(HardwareClass::DiscreteCuda, |rt| {
         rt.controller.cost_estimator().hardware()
@@ -433,26 +483,37 @@ pub(crate) fn execute_kv_growth<T: ResidencyTransitionTarget>(
             ResourceCostEstimator::check_memory_admission(&est, h)
         });
 
-    let required_free = plan.delta_bytes.saturating_add(headroom);
-    let evicted_whole_layers = if target.free_device_bytes()? < required_free {
-        target.evict_whole_layers_for_headroom(required_free)?
-    } else {
-        Vec::new()
-    };
-    if let Some(rt) = runtime {
-        rt.remove_evicted_layers(&evicted_whole_layers);
-    }
-
-    let resize = match target.resize_physical_kv(plan.target_context, populated_tokens, swap_floor)
-    {
-        Ok(r) => r,
+    // The estimate is observational. Eviction can stop at the last core
+    // layer, so admit physical growth against live free bytes after reclaim.
+    let prepared = (|| {
+        let mut evicted = Vec::new();
+        if retained.is_none() && target.free_device_bytes()? < required_free {
+            evicted = target.evict_whole_layers_for_headroom(required_free)?;
+            if let Some(rt) = runtime {
+                rt.remove_evicted_layers(&evicted);
+            }
+            if peak != 0 && target.free_device_bytes()? < required_free {
+                return Err(EngError::MemoryPlan(format!(
+                    "progressive KV growth: need {peak} B plus {swap_floor} B headroom after reclaim"
+                )));
+            }
+        }
+        let resized =
+            target.resize_physical_kv(plan.target_context, populated_tokens, swap_floor)?;
+        Ok((resized, evicted))
+    })();
+    let (resize, evicted_whole_layers) = match prepared {
+        Ok(pair) => pair,
         Err(err) => {
-            // Roll back disposable cache so serving can proceed cleanly at the previous rung.
-            let _ = target.refill_disposable_cache();
+            if retained.is_none() {
+                let _ = target.refill_disposable_cache();
+            }
             return Err(err);
         }
     };
-    let (new_cache_bytes, new_cache_slots) = if refill_after {
+    let (new_cache_bytes, new_cache_slots) = if let Some(usage) = retained {
+        usage
+    } else if refill_after {
         target.refill_disposable_cache()?
     } else {
         (0, 0)
@@ -942,12 +1003,16 @@ mod tests {
         sync_calls: Vec<&'static str>,
         warmth_snapshots: usize,
         refill_calls: usize,
+        keep_cache: bool,
+        reusable: bool,
+        fail_free_query: bool,
         fail_kv_resize: bool,
         fail_promote_after: Option<usize>,
         fail_refill_once: bool,
         fail_preseed: bool,
         preseed_calls: usize,
         evict_for_headroom_calls: usize,
+        plan_override: Option<KvGrowthPlan>,
     }
 
     impl FakeTarget {
@@ -977,18 +1042,28 @@ mod tests {
                 sync_calls: Vec::new(),
                 warmth_snapshots: 0,
                 refill_calls: 0,
+                keep_cache: false,
+                reusable: true,
+                fail_free_query: false,
                 fail_kv_resize: false,
                 fail_promote_after: None,
                 fail_refill_once: false,
                 fail_preseed: false,
                 preseed_calls: 0,
                 evict_for_headroom_calls: 0,
+                plan_override: None,
             }
         }
     }
 
     impl ResidencyTransitionTarget for FakeTarget {
         fn free_device_bytes(&self) -> Result<u64, EngError> {
+            if self.fail_free_query {
+                return Err(EngError::Backend {
+                    operation: "free_device_bytes",
+                    message: "simulated memory query failure".into(),
+                });
+            }
             Ok(self.free_bytes)
         }
 
@@ -1037,6 +1112,15 @@ mod tests {
             ws
         }
 
+        fn keep_cache_on_growth(&self) -> bool {
+            self.keep_cache
+        }
+
+        fn reusable_cache(&self) -> Option<(u64, usize)> {
+            self.reusable
+                .then_some((self.cache_bytes, self.cache_slots))
+        }
+
         fn clear_disposable_cache(&mut self) -> (u64, usize) {
             let b = std::mem::take(&mut self.cache_bytes);
             let s = std::mem::take(&mut self.cache_slots);
@@ -1062,6 +1146,9 @@ mod tests {
         }
 
         fn plan_kv_growth(&self, needed_tokens: usize) -> Result<Option<KvGrowthPlan>, EngError> {
+            if let Some(plan) = self.plan_override {
+                return Ok(Some(plan));
+            }
             if needed_tokens <= self.kv_context {
                 return Ok(None);
             }
@@ -1339,8 +1426,8 @@ mod tests {
                 .contains(&"residency_prefill_promote_sync")
         );
 
-        // Exact boundary (free == required_free = 272 + 512 = 784 MiB): must not evict layers.
-        let required_free = 272 * MIB + 512 * MIB;
+        // Exact live-peak boundary (free == delta + one_visit + swap_floor): must not evict layers.
+        let required_free = 272 * MIB + 34 * MIB + 512 * MIB;
         let mut eq_target = FakeTarget::new();
         eq_target.workspace_bytes = 0;
         eq_target.cache_bytes = 0;
@@ -1423,6 +1510,121 @@ mod tests {
             initial_free,
             "zero VRAM drift across rollback"
         );
+    }
+
+    #[test]
+    fn warm_growth_requires_live_peak_and_unchanged_ownership() {
+        for (keep, reusable, populated, refill, tight) in [
+            (false, true, 1, true, false),
+            (true, false, 1, true, false),
+            (true, true, 0, true, false),
+            (true, true, 1, false, false),
+            (true, true, 1, true, true),
+            (true, true, 1, true, false),
+        ] {
+            let mut t = FakeTarget::new();
+            t.keep_cache = keep;
+            t.reusable = reusable;
+            if tight {
+                t.free_bytes = t.headroom_bytes;
+            }
+            let before = (t.cache_bytes, t.cache_slots);
+            let receipt = execute_kv_growth(None, &mut t, populated, 32768, refill)
+                .unwrap()
+                .unwrap();
+            let retained = keep && reusable && populated != 0 && refill && !tight;
+            assert_eq!(receipt.cleared_cache_bytes == 0, retained);
+            assert_eq!(t.refill_calls, usize::from(refill && !retained));
+            if retained {
+                assert_eq!((receipt.new_cache_bytes, receipt.new_cache_slots), before);
+                assert!(receipt.evicted_whole_layers.is_empty());
+                assert_eq!(t.sync_calls, ["residency_kv_growth_sync"]);
+            }
+        }
+    }
+
+    #[test]
+    fn warm_growth_propagates_free_query_error_without_clearing_cache() {
+        let mut t = FakeTarget::new();
+        t.keep_cache = true;
+        t.fail_free_query = true;
+        let before = (t.cache_bytes, t.cache_slots, t.kv_context);
+        assert!(execute_kv_growth(None, &mut t, 512, 32768, true).is_err());
+        assert_eq!(t.refill_calls, 0);
+        assert_eq!((t.cache_bytes, t.cache_slots, t.kv_context), before);
+    }
+
+    #[test]
+    fn failed_warm_growth_keeps_original_banks() {
+        let mut t = FakeTarget::new();
+        t.keep_cache = true;
+        t.fail_kv_resize = true;
+        let before = (t.cache_bytes, t.cache_slots, t.kv_context);
+        assert!(execute_kv_growth(None, &mut t, 512, 32768, true).is_err());
+        assert_eq!(t.refill_calls, 0);
+        assert_eq!((t.cache_bytes, t.cache_slots, t.kv_context), before);
+    }
+
+    #[test]
+    fn zero_delta_plan_keeps_pooled_headroom_without_phantom_eviction() {
+        let mut t = FakeTarget::new();
+        t.workspace_bytes = 0;
+        t.cache_bytes = 0;
+        t.cache_slots = 0;
+        t.reusable = false;
+        t.free_bytes = t.headroom_bytes + 17 * MIB;
+        t.plan_override = Some(KvGrowthPlan {
+            target_context: 32_768,
+            delta_bytes: 0,
+            one_visit_bytes: 34 * MIB,
+        });
+        let receipt = execute_kv_growth(None, &mut t, 512, 32_768, false)
+            .expect("zero-delta plan must not require one_visit_bytes above headroom")
+            .expect("growth receipt");
+        assert!(receipt.evicted_whole_layers.is_empty());
+        assert_eq!(t.evict_for_headroom_calls, 0);
+    }
+
+    #[test]
+    fn peak_bytes_overflow_returns_memory_plan_error() {
+        let peak_overflow = KvGrowthPlan {
+            target_context: 32_768,
+            delta_bytes: u64::MAX,
+            one_visit_bytes: 1,
+        };
+        assert!(peak_overflow.peak_bytes().is_none());
+        let floor_overflow = KvGrowthPlan {
+            target_context: 32_768,
+            delta_bytes: u64::MAX - 1,
+            one_visit_bytes: 1,
+        };
+        assert_eq!(floor_overflow.peak_bytes(), Some(u64::MAX));
+        for plan in [peak_overflow, floor_overflow] {
+            let mut t = FakeTarget::new();
+            t.plan_override = Some(plan);
+            assert!(matches!(
+                execute_kv_growth(None, &mut t, 512, 32_768, true),
+                Err(EngError::MemoryPlan(_))
+            ));
+            assert_eq!(t.refill_calls, 0);
+        }
+    }
+
+    #[test]
+    fn post_reclaim_shortfall_refuses_growth_and_restores_cache() {
+        let mut t = FakeTarget::new();
+        t.workspace_bytes = 0;
+        t.cache_bytes = 0;
+        t.cache_slots = 0;
+        t.whole_layers = vec![6];
+        t.reusable = false;
+        t.free_bytes = 100 * MIB;
+        assert!(matches!(
+            execute_kv_growth(None, &mut t, 512, 32_768, true),
+            Err(EngError::MemoryPlan(_))
+        ));
+        assert_eq!(t.evict_for_headroom_calls, 1);
+        assert_eq!(t.refill_calls, 1);
     }
 
     #[test]

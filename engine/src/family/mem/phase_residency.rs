@@ -1252,6 +1252,12 @@ impl Default for ProgressiveKvRuntimePolicy {
     }
 }
 
+crate::family::switch_table::switch_table! {
+    pub(crate) enum GrowthSwitch {
+        KeepCache = "FIFI_PROGRESSIVE_KV_KEEP_CACHE", false;
+    }
+}
+
 impl ProgressiveKvRuntimePolicy {
     pub(crate) fn from_env() -> Result<Self, EngError> {
         Self::from_lookup(|k| std::env::var(k).ok())
@@ -2314,6 +2320,30 @@ mod tests {
             ),
             "invalid boolean must fail with BadRequest"
         );
+    }
+
+    #[test]
+    fn keep_cache_switch_defaults_off_and_honors_bool_words() {
+        let default = super::TABLE[GrowthSwitch::KeepCache as usize].2;
+        assert_eq!(default, Some(false));
+        let name = GrowthSwitch::KeepCache.name();
+        let parse = |raw: Option<&str>| {
+            crate::family::switch_table::read(name, raw.map(Into::into), default) == Some(true)
+        };
+        for off in [
+            None,
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("no"),
+            Some("auto"),
+            Some("bogus"),
+        ] {
+            assert!(!parse(off), "{off:?} must stay off");
+        }
+        for on in [Some("1"), Some("true"), Some("on"), Some(" TRUE ")] {
+            assert!(parse(on), "{on:?} must enable");
+        }
     }
 
     #[test]

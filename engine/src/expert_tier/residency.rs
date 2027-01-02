@@ -2320,6 +2320,42 @@ impl Residency {
         super::expert_cache_slots(budget, layout).0
     }
 
+    /// Match the complete live plan, including empty slots. An unchanged
+    /// slot count alone cannot rule out a change in expert ownership.
+    /// Rejects duplicate layer entries in `expected`. Callers must ensure
+    /// slot expert IDs are within layer bounds and bank byte geometry matches
+    /// the plan (immutable after bank allocation).
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn matches_stream_cache<I: ExactSizeIterator<Item = Option<u32>>>(
+        &self,
+        expected: impl IntoIterator<Item = (u32, usize)>,
+        banks: impl IntoIterator<Item = (u32, I)>,
+    ) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut required = std::collections::BTreeMap::new();
+        for (layer, slots) in expected {
+            if !seen.insert(layer) {
+                return false;
+            }
+            if slots != 0 {
+                required.insert(layer, slots);
+            }
+        }
+        if required.is_empty() {
+            return false;
+        }
+        for (layer, slots) in banks {
+            if required.remove(&layer) != Some(slots.len())
+                || slots
+                    .flatten()
+                    .any(|expert| self.placement(ExpertId { layer, expert }) != Placement::Nvme)
+            {
+                return false;
+            }
+        }
+        required.is_empty()
+    }
+
     pub fn full_layers(&self) -> Vec<u32> {
         self.layers
             .iter()
@@ -2515,10 +2551,23 @@ mod tests {
         let slots = |map: &Residency| map.stream_cache_slots(12, [(6, 3, 3), (0, 2, 4)]);
         let mut map = Residency::default();
         assert_eq!(slots(&map), [2, 3]);
+        let banks = || [(6, [Some(0), None].into_iter())];
+        assert!(map.matches_stream_cache([(6, 2), (0, 0)], banks()));
+        for layout in [
+            vec![],
+            vec![(6, 1)],
+            vec![(6, 2), (0, 1)],
+            vec![(0, 2)],
+            vec![(6, 2), (6, 2)],
+            vec![(6, 0), (6, 2)],
+        ] {
+            assert!(!map.matches_stream_cache(layout, banks()));
+        }
         for expert in 0..3 {
             map.mark_expert(6, expert, 3);
         }
         assert_eq!(slots(&map), [0, 4]);
+        assert!(!map.matches_stream_cache([(6, 2)], banks()));
         map.mark_expert(0, 0, 4);
         map.set_placement(
             ExpertId {

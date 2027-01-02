@@ -260,6 +260,10 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
         self.cuda.cache_bytes()
     }
 
+    fn reusable_cache(&self) -> Option<(u64, usize)> {
+        self.cuda.compatible_cache_usage()
+    }
+
     fn total_whole_layers(&self) -> usize {
         self.cuda.resident.borrow().placement().full_layers().len()
     }
