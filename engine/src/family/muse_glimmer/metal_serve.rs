@@ -553,7 +553,8 @@ mod tests {
         let live_f16 = runner_f16.live_bytes() as u64;
         let ws = runner_f16.recommended_max_working_set_size().unwrap_or(0) as u64;
         let ledger =
-            ResourceLedger::from_current_mac((ws > 0).then_some(ws), live_f16, None, false, 0, 0);
+            ResourceLedger::from_current_mac((ws > 0).then_some(ws), live_f16, None, false, 0, 0)
+                .expect("mac ledger");
         let mut serial_f16 =
             SerialDecode::new(MetalTokenStepper::new(runner_f16), eos.clone(), vocab, ctx)
                 .with_resource_ledger(Arc::clone(&ledger));
@@ -714,7 +715,8 @@ mod tests {
                 false,
                 0,
                 0,
-            );
+            )
+            .expect("mac ledger");
             let mut serial =
                 SerialDecode::new(MetalTokenStepper::new(runner), eos.clone(), vocab, ctx)
                     .with_resource_ledger(Arc::clone(&ledger));
@@ -918,7 +920,8 @@ mod tests {
             PromptSpan::Tokens(&prefix[split_b..]),
         ];
         let ledger =
-            ResourceLedger::from_current_mac((ws > 0).then_some(ws), live_bytes, None, false, 0, 0);
+            ResourceLedger::from_current_mac((ws > 0).then_some(ws), live_bytes, None, false, 0, 0)
+                .expect("mac ledger");
         let serial =
             SerialDecode::new(stepper, eos, vocab, ctx).with_resource_ledger(Arc::clone(&ledger));
         let mut host =

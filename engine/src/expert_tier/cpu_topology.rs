@@ -5,7 +5,9 @@
 //! parser covers the sysfs CPU list format and topology files. Unit tests exercise those parsers
 //! without sysfs access. No environment variable or model-specific constant enters this choice.
 
+#[cfg(any(target_os = "linux", test))]
 use std::collections::BTreeSet;
+#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
 /// Lower bound for a topology-derived worker count.
@@ -14,7 +16,9 @@ pub const MIN_WORKERS: usize = 2;
 pub const MAX_WORKERS: usize = 16;
 const FALLBACK_PARALLELISM: usize = 4;
 const FALLBACK_MAX_WORKERS: usize = 8;
+#[cfg(any(target_os = "linux", test))]
 const MAX_CPUS: usize = 4096;
+#[cfg(any(target_os = "linux", test))]
 const MAX_INDEX_DIGITS: usize = 6;
 
 /// Resolve the cold-expert pool worker count from runtime hardware topology.
@@ -43,6 +47,7 @@ pub(crate) fn resolve_worker_count(physical_cores: Option<usize>, available: usi
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 /// Parse a sysfs CPU list such as `0-3,8,10-11` into a sorted list of indices.
 ///
 /// Empty fields, reversed ranges, non-decimal text, oversized indices and lists over
@@ -65,6 +70,7 @@ pub(crate) fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
     (!cpus.is_empty()).then(|| cpus.into_iter().collect())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_cpu_index(text: &str) -> Option<usize> {
     let text = text.trim();
     if text.is_empty() || text.len() > MAX_INDEX_DIGITS || !text.bytes().all(|b| b.is_ascii_digit())

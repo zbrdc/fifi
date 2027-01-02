@@ -650,7 +650,7 @@ impl DecisionMetal {
             )));
         }
         let ledger =
-            ResourceLedger::from_current_mac(Some(working_set as u64), 0, None, false, 0, 0);
+            ResourceLedger::from_current_mac(Some(working_set as u64), 0, None, false, 0, 0)?;
         let owner = ledger.register_owner(ResourceOwnerKind::Engine, "sensenova-decision-metal");
         let reservation = ledger
             .try_reserve(

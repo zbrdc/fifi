@@ -2651,7 +2651,8 @@ mod batched_decode_parity {
             let mut fwd = CpuForward::open_synthetic(&ckpt.dir, ctx).expect("open pooled");
             fwd.enable_metal_with_global_kv_format(RelativeKvFormat::F16)
                 .expect("enable pooled metal");
-            let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0);
+            let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0)
+                .expect("mac ledger");
             let serial = SerialDecode::new(fwd, vec![], VOCAB, ctx)
                 .with_resource_ledger(Arc::clone(&ledger));
             let host = SerialPartHost::new(serial, vec![], VOCAB, 1 << 30, ledger)

@@ -1724,7 +1724,8 @@ mod tests {
         let live = runner.live_bytes() as u64;
         let ws = runner.recommended_max_working_set_size().unwrap_or(0) as u64;
         let ledger =
-            ResourceLedger::from_current_mac((ws > 0).then_some(ws), live, None, false, 0, 0);
+            ResourceLedger::from_current_mac((ws > 0).then_some(ws), live, None, false, 0, 0)
+                .expect("mac ledger");
         let serial = SerialDecode::new(MetalTokenStepper::new(runner), vec![], vocab, ctx)
             .with_resource_ledger(Arc::clone(&ledger));
         MetalPartHost::new(serial, vec![], vocab, ctx, ledger)
@@ -2802,7 +2803,8 @@ mod tests {
         let live = runner.live_bytes() as u64;
         let ws = runner.recommended_max_working_set_size().unwrap_or(0) as u64;
         let ledger =
-            ResourceLedger::from_current_mac((ws > 0).then_some(ws), live, None, false, 0, 0);
+            ResourceLedger::from_current_mac((ws > 0).then_some(ws), live, None, false, 0, 0)
+                .expect("mac ledger");
         let serial = SerialDecode::new(MetalTokenStepper::new(runner), vec![], vocab, ctx)
             .with_resource_ledger(Arc::clone(&ledger))
             .with_reuse_limits(16, Some(1 << 20), admit_metal_kept, KEPT_LIMITS);
@@ -4199,7 +4201,8 @@ mod tests {
             }
         }
 
-        let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0);
+        let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0)
+            .expect("mac ledger");
         let serial = SerialDecode::new(
             FakeStepper {
                 active_tag: 0,
@@ -4456,7 +4459,8 @@ mod tests {
             evicted_experts: 5,
             ..Default::default()
         };
-        let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0);
+        let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0)
+            .expect("mac ledger");
         let serial = SerialDecode::new(
             RecordingStepper {
                 fed: 0,
@@ -4745,7 +4749,8 @@ mod tests {
 
     fn run_fake_batched_two_steps(enabled: bool) -> (usize, Vec<Vec<u32>>) {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0);
+        let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0)
+            .expect("mac ledger");
         let serial =
             SerialDecode::new(FakeBatchedStepper::new(Arc::clone(&calls)), vec![], 8, 4096)
                 .with_resource_ledger(Arc::clone(&ledger));
