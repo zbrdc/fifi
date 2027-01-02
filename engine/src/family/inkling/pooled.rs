@@ -948,6 +948,10 @@ mod metal {
             self.vocab_size() as usize
         }
 
+        fn forward_failed(&self) -> bool {
+            self.is_failed()
+        }
+
         fn batched(&self) -> bool {
             self.metal_batched_decode_ready()
         }

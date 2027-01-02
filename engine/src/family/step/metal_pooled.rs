@@ -708,11 +708,13 @@ impl TokenStepper for MetalPartHost {
     }
 }
 
-// TODO(#708): override forward_failed from the stepper latch; the Metal grouped prefill sets
-// the same failed marker, so the warm-turn hazard of #662 is possible here too.
 impl PartHost for MetalPartHost {
     type Part = MetalPart;
     const LABEL: &'static str = "metal step";
+
+    fn forward_failed(&self) -> bool {
+        self.serial.step().is_failed()
+    }
 
     fn check_sessions(&self) -> Result<(), EngError> {
         if self.runner().is_derived_enabled() {
@@ -1057,6 +1059,11 @@ pub(crate) trait SerialPartStepper: TokenStepper + 'static {
     fn part_bytes_at(&self, cells: usize) -> u64;
     fn live_device_bytes(&self) -> u64;
     fn vocab_rows(&self) -> usize;
+
+    /// Reports whether the stepper's last forward failed and invalidated state.
+    fn forward_failed(&self) -> bool {
+        false
+    }
 
     /// Reports whether this stepper supports batched multi-part decode windows.
     fn batched(&self) -> bool {
@@ -1550,10 +1557,13 @@ impl<S: SerialPartStepper> TokenStepper for SerialPartHost<S> {
     }
 }
 
-// TODO(#708): override forward_failed from the stepper latch, as for `MetalPartHost` above.
 impl<S: SerialPartStepper> PartHost for SerialPartHost<S> {
     type Part = S::Part;
     const LABEL: &'static str = S::LABEL;
+
+    fn forward_failed(&self) -> bool {
+        self.serial.step().forward_failed()
+    }
 
     fn check_sessions(&self) -> Result<()> {
         Ok(())
@@ -6316,6 +6326,189 @@ mod tests {
             PooledSessions::new(host, DecodeSession::default(), 1, true).expect("open pooled");
         assert!(!ExecutorOps::enforces_output_constraints(&pooled));
         assert_eq!(ExecutorOps::numerical_terms(&pooled), expected_terms);
+    }
+
+    #[test]
+    fn metal_part_host_reports_forward_failed_from_stepper_latch() {
+        use crate::family::session_park::{
+            ParkReason, SessionParkConfig, SessionParkMode, SessionParkPolicy,
+        };
+
+        let ctx = 2 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let muse_path = dir.path().join("muse-forward-failed.gguf");
+        write_synthetic_muse_gguf_with_ctx(&muse_path, ctx as u32);
+        let runner =
+            MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, ctx, 16, KvFormat::F16)
+                .expect("open muse");
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 4,
+            block_tokens: 16,
+            gdn_budget_bytes: 4 * 1024 * 1024,
+            park_budget_bytes: 16 * 1024 * 1024,
+            nvme_dir: None,
+            ..SessionParkConfig::default()
+        };
+        let (store, block_tokens) = runner
+            .open_session_park_store(cfg, None, Some("metal.test"))
+            .expect("open park store");
+        let tel = Arc::clone(store.telemetry_arc());
+        tel.set_policy(SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut host = wrap_runner(runner, ctx).with_session_park(MetalSessionPark {
+            store,
+            block_tokens,
+        });
+        let mut st = DecodeSession::default();
+        assert!(!PartHost::forward_failed(&host));
+        host.serial.step_mut().mark_failed_after_clear();
+        assert!(PartHost::forward_failed(&host));
+        <MetalPartHost as ExecutorOps>::reset(&mut host, &mut st).expect("reset clears latch");
+        assert!(!PartHost::forward_failed(&host));
+
+        // Inside PooledSessions with a warm idle entry, a failed stepper latch must decline
+        // the warm branch of reset_for_request and run the reset that clears the latch (#708).
+        let (mut pooled, mut s1) = open_metal_pooled_sessions(host, 2, false).expect("pooled 2");
+        let prompt: Vec<u32> = (0..24).map(|i| ((i * 5 + 1) % 30) as u32).collect();
+        pooled
+            .reset_for_request(&mut s1, prompt.len() + 8, Some(1), true)
+            .expect("reset s1");
+        pooled.prefill(&mut s1, &prompt).expect("prefill s1");
+        let cancel = AtomicBool::new(false);
+        pooled
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park s1");
+        assert_eq!(pooled.warm_idle_len(), 1);
+
+        pooled
+            .step_mut()
+            .serial
+            .step_mut()
+            .mark_failed_after_clear();
+        assert!(PartHost::forward_failed(pooled.step_ref()));
+        let mut s2 = pooled.new_session().expect("s2");
+        pooled
+            .reset_for_request(&mut s2, prompt.len() + 8, Some(1), true)
+            .expect("reset after failure");
+        assert!(!PartHost::forward_failed(pooled.step_ref()));
+    }
+
+    #[test]
+    fn serial_part_host_forwards_forward_failed_and_clears_on_reset() {
+        struct LatchPart {
+            fed: usize,
+        }
+
+        struct LatchStepper {
+            fed: usize,
+            failed: bool,
+        }
+
+        impl TokenStepper for LatchStepper {
+            const OPERATION: &'static str = "latch serial part step";
+
+            fn feed(&mut self, _token: u32) -> Result<()> {
+                self.fed += 1;
+                Ok(())
+            }
+
+            fn logits(&mut self, _token: u32) -> Result<Vec<f32>> {
+                self.fed += 1;
+                Ok(vec![0.0f32; 8])
+            }
+
+            fn fed(&self) -> usize {
+                self.fed
+            }
+
+            fn reset(&mut self) -> Result<()> {
+                self.fed = 0;
+                self.failed = false;
+                Ok(())
+            }
+        }
+
+        impl SerialPartStepper for LatchStepper {
+            type Part = LatchPart;
+            const LABEL: &'static str = "latch_serial_part";
+
+            fn context_cells(&self) -> usize {
+                4096
+            }
+
+            fn new_part(&mut self, _cells: usize) -> Result<Self::Part> {
+                Ok(LatchPart { fed: 0 })
+            }
+
+            fn swap_part(&mut self, part: &mut Self::Part) {
+                std::mem::swap(&mut self.fed, &mut part.fed);
+            }
+
+            fn grow_part(&mut self, _part: &mut Self::Part, cells: usize) -> Result<()> {
+                if cells <= 4096 {
+                    Ok(())
+                } else {
+                    Err(EngError::BadRequest("overflow".to_owned()))
+                }
+            }
+
+            fn part_cells(_part: &Self::Part) -> usize {
+                4096
+            }
+
+            fn part_fed(part: &Self::Part) -> usize {
+                part.fed
+            }
+
+            fn part_bytes_at(&self, _cells: usize) -> u64 {
+                1024
+            }
+
+            fn live_device_bytes(&self) -> u64 {
+                0
+            }
+
+            fn vocab_rows(&self) -> usize {
+                8
+            }
+
+            fn forward_failed(&self) -> bool {
+                self.failed
+            }
+        }
+
+        let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0)
+            .expect("mac ledger");
+        let serial = SerialDecode::new(
+            LatchStepper {
+                fed: 0,
+                failed: false,
+            },
+            vec![0],
+            8,
+            4096,
+        )
+        .with_resource_ledger(Arc::clone(&ledger));
+        let mut host = SerialPartHost::new(serial, vec![0], 8, 1 << 30, ledger);
+        let mut st = DecodeSession::default();
+        assert!(!PartHost::forward_failed(&host));
+        host.serial.step_mut().failed = true;
+        assert!(PartHost::forward_failed(&host));
+        <SerialPartHost<LatchStepper> as ExecutorOps>::reset(&mut host, &mut st)
+            .expect("reset clears latch");
+        assert!(!PartHost::forward_failed(&host));
+
+        host.serial.step_mut().failed = true;
+        let (mut pooled, mut s0) = open_serial_pooled_sessions(host, 2, true).expect("open pooled");
+        assert!(PartHost::forward_failed(pooled.step_ref()));
+        pooled.reset(&mut s0).expect("pooled reset clears latch");
+        assert!(!PartHost::forward_failed(pooled.step_ref()));
     }
 
     #[test]

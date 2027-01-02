@@ -2568,12 +2568,12 @@ impl<E: PartHost> PooledSessions<E> {
         self.step.batched()
     }
 
-    #[cfg(all(test, feature = "native-cuda"))]
+    #[cfg(test)]
     pub(crate) fn step_ref(&self) -> &E {
         &self.step
     }
 
-    #[cfg(all(test, feature = "native-cuda"))]
+    #[cfg(test)]
     pub(crate) fn step_mut(&mut self) -> &mut E {
         &mut self.step
     }
@@ -10250,6 +10250,106 @@ mod tests {
         assert_eq!(engine.step.resets, resets + 1);
         assert!(!engine.step.forward_failed);
         assert!(after.slot.inner.borrow().pending_target_cells.is_none());
+    }
+
+    #[test]
+    fn failed_forward_progressive_turn_sizes_full_cells_and_reclaims_warm_idle() {
+        let make_parked = || {
+            let tel = Arc::new(SessionParkTelemetry::default());
+            tel.set_policy(crate::family::session_park::SessionParkPolicy {
+                mode: Some(SessionParkMode::Auto),
+                low_watermark_pct: 70,
+                high_watermark_pct: 85,
+                idle_timeout_ms: 20,
+            });
+            let mut step = fake_with_progressive_kv(262_144, false);
+            step.parking_armed = true;
+            step.anchoring_armed = true;
+            step.telemetry = Some(Arc::clone(&tel));
+            let (mut engine, mut s1) =
+                PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+            let cancel = AtomicBool::new(false);
+            let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+            engine
+                .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+                .expect("first turn");
+            engine.prefill(&mut s1, &prompt).expect("prefill");
+            let mut g1 = generation(2);
+            engine.decode(&mut s1, &mut g1).expect("decode");
+            let history = engine.history(&s1).to_vec();
+            engine
+                .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+                .expect("park warm");
+            (engine, history)
+        };
+        fn coord(engine: &Engine) -> &StepProgressiveKvCoordinator {
+            engine.step.progressive_kv().expect("coordinator")
+        }
+
+        // Part A: a healthy warm turn skips full cell credit and stays on the 131,072-token rung.
+        // A failed forward sizes full cells through prepare_progressive_turn_for_reset (#708).
+        let (mut engine, history) = make_parked();
+        assert_eq!(engine.warm_idle.len(), 1);
+        assert_eq!(coord(&engine).physical_tokens(), 131_072);
+        let resets = engine.step.resets;
+        let mut warm = engine.new_session().expect("warm turn");
+        engine
+            .reset_for_request(&mut warm, history.len() + 8, Some(4), true)
+            .expect("warm turn sizing");
+        assert_eq!(coord(&engine).physical_tokens(), 131_072);
+        assert_eq!(engine.warm_idle.len(), 1);
+        assert!(warm.slot.inner.borrow().pending_target_cells.is_some());
+        assert_eq!(engine.step.resets, resets);
+
+        engine.step.forward_failed = true;
+        let mut after = engine.new_session().expect("failed turn");
+        engine
+            .reset_for_request(&mut after, history.len() + 8, Some(4), true)
+            .expect("failed turn sizing");
+        assert_eq!(coord(&engine).physical_tokens(), 262_144);
+        assert!(after.slot.inner.borrow().lease.cells() >= history.len() + 8);
+        assert!(after.slot.inner.borrow().pending_target_cells.is_none());
+        assert!(!engine.step.forward_failed);
+        assert_eq!(engine.step.resets, resets + 1);
+
+        // Part B: under tight free VRAM, a healthy warm turn keeps warm_idle intact, while a
+        // failed forward reclaims warm_idle inside prepare_progressive_turn_for_reset (#708).
+        let (mut tight, tight_history) = make_parked();
+        let mut tight_warm = tight.new_session().expect("tight warm turn");
+        let mut tight_after = tight.new_session().expect("tight failed turn");
+        tight.step.free_bytes = Some(crate::family::mem::DEVICE.runtime_overhead_floor / 2);
+        assert_eq!(tight.warm_idle.len(), 1);
+        let tight_resets = tight.step.resets;
+        tight
+            .reset_for_request(&mut tight_warm, tight_history.len() + 8, Some(4), true)
+            .expect("tight warm turn keeps warm_idle");
+        assert_eq!(tight.warm_idle.len(), 1);
+        assert_eq!(coord(&tight).physical_tokens(), 131_072);
+        assert!(
+            tight_warm
+                .slot
+                .inner
+                .borrow()
+                .pending_target_cells
+                .is_some()
+        );
+        assert_eq!(tight.step.resets, tight_resets);
+
+        tight.step.forward_failed = true;
+        tight
+            .reset_for_request(&mut tight_after, tight_history.len() + 8, Some(4), true)
+            .expect("tight failed turn reclaims warm_idle");
+        assert_eq!(tight.warm_idle.len(), 0);
+        assert!(
+            tight_after
+                .slot
+                .inner
+                .borrow()
+                .pending_target_cells
+                .is_none()
+        );
+        assert!(!tight.step.forward_failed);
+        assert_eq!(tight.step.resets, tight_resets + 1);
     }
 
     #[test]
