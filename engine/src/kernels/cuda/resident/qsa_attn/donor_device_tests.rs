@@ -2,6 +2,8 @@
 //! (`crate::kernels::donor_zone::reference::sliding_1c_f64`). Geometry and tolerance are from
 //! the design record's fixture section. All values are multiples of 1/4, so the score is exact in f32.
 
+use crate::EngError;
+use crate::kernels::cuda::native::resident::RawRange;
 use crate::kernels::cuda::native::resident::qsa_attn::{QsaDonorRaw, qsa_donor_launch};
 use crate::kernels::cuda::resident::qsa_attn::{QSA_DONOR_MAX_RANK, QsaDonorShape};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream, device_present};
@@ -115,56 +117,42 @@ impl Rig {
         }
     }
 
-    fn run(&mut self, pos0: i32) -> Vec<f32> {
-        self.pos = self.ctx.upload(&pos0.to_le_bytes()).expect("pos");
+    fn raw<'b>(&self, buf: &'b DeviceBuffer) -> Result<RawRange<'b>, EngError> {
+        let range = buf.range(0, buf.bytes())?;
+        self.ctx.raw_range(&range)
+    }
+
+    fn run(&mut self, pos0: i32) -> Result<Vec<f32>, EngError> {
+        self.pos = self.ctx.upload(&pos0.to_le_bytes())?;
+        let call = QsaDonorRaw {
+            shape: self.shape,
+            ld: LD,
+            scale: SCALE as f32,
+            cache_element: 4,
+            q: self.raw(&self.q)?,
+            proj: self.raw(&self.proj)?,
+            k_own: self.raw(&self.k_own)?,
+            v_own: self.raw(&self.v_own)?,
+            k_donor: self.raw(&self.k_donor)?,
+            v_donor: self.raw(&self.v_donor)?,
+            chosen: self.raw(&self.chosen)?,
+            pos: Some(self.ctx.raw_range(&self.pos.range(0, 4)?)?),
+            part: self.raw(&self.part)?,
+            part_donor: self.raw(&self.part_donor)?,
+            donor_out: self.raw(&self.donor_out)?,
+            out: self.raw(&self.out)?,
+            status: Some(self.ctx.raw_range(&self.status.range(0, 4)?)?),
+        };
         self.ctx
-            .launch_on(&self.stream, |raw| {
-                qsa_donor_launch(
-                    raw,
-                    QsaDonorRaw {
-                        shape: self.shape,
-                        ld: LD,
-                        scale: SCALE as f32,
-                        cache_element: 4,
-                        q: self.q.range(0, self.q.bytes()).expect("q"),
-                        proj: self.proj.range(0, self.proj.bytes()).expect("proj"),
-                        k_own: self.k_own.range(0, self.k_own.bytes()).expect("k_own"),
-                        v_own: self.v_own.range(0, self.v_own.bytes()).expect("v_own"),
-                        k_donor: self
-                            .k_donor
-                            .range(0, self.k_donor.bytes())
-                            .expect("k_donor"),
-                        v_donor: self
-                            .v_donor
-                            .range(0, self.v_donor.bytes())
-                            .expect("v_donor"),
-                        chosen: self.chosen.range(0, self.chosen.bytes()).expect("chosen"),
-                        pos: Some(self.pos.range(0, 4).expect("pos")),
-                        part: self.part.range(0, self.part.bytes()).expect("part"),
-                        part_donor: self
-                            .part_donor
-                            .range(0, self.part_donor.bytes())
-                            .expect("part_donor"),
-                        donor_out: self
-                            .donor_out
-                            .range(0, self.donor_out.bytes())
-                            .expect("donor_out"),
-                        out: self.out.range(0, self.out.bytes()).expect("out"),
-                        status: Some(self.status.range(0, 4).expect("status")),
-                    },
-                )
-            })
-            .expect("launch");
-        self.stream.synchronize().expect("synchronize");
+            .launch_on(&self.stream, |raw| qsa_donor_launch(raw, call))?;
+        self.stream.synchronize()?;
         let mut status = [0u8; 4];
-        self.ctx
-            .download(&self.status, &mut status)
-            .expect("status");
+        self.ctx.download(&self.status, &mut status)?;
         assert_eq!(i32::from_le_bytes(status), 0, "status bits");
         let mut out = vec![0u8; self.out.bytes()];
-        self.ctx.download(&self.out, &mut out).expect("download");
+        self.ctx.download(&self.out, &mut out)?;
         let (words, _) = out.as_chunks::<4>();
-        words.iter().map(|w| f32::from_le_bytes(*w)).collect()
+        Ok(words.iter().map(|w| f32::from_le_bytes(*w)).collect())
     }
 }
 
@@ -199,7 +187,7 @@ fn expected(pos0: usize, q: &[f32], proj: &[f32], dense: &[f32]) -> Vec<f32> {
 
 fn assert_parity(pos0: usize) {
     let mut rig = Rig::new();
-    let device = rig.run(pos0 as i32);
+    let device = rig.run(pos0 as i32).expect("run");
     let q = floats(M * N_HEAD * D, |i| q4(i));
     let proj = floats(M * LD, |i| q4(i + 2));
     let dense = floats(ROWS * N_KV * D, |i| q4(i + 1));

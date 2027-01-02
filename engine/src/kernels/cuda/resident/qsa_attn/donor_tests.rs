@@ -6,7 +6,7 @@ use super::{QSA_DONOR_MAX_RANK, QsaDonorShape, pack_m_v};
 use crate::kernels::cuda::native::resident::qsa_attn::{
     QSA_ATTN_HEAD, QSA_ATTN_MAX_KV_HEADS, QSA_ATTN_MAX_ROWS,
 };
-use crate::kernels::donor_zone::reference::{self, Adapter, Geometry};
+use crate::kernels::donor_zone::reference::{self, Adapter};
 
 const HEAD: usize = QSA_ATTN_HEAD;
 const N_HEAD: usize = 4;
@@ -325,15 +325,6 @@ fn m_v_f64(m_v: &[f32]) -> Vec<f64> {
 fn the_packed_copy_keeps_the_reference_adapter_layout() {
     // The stage-2 Adapter with an identity m_v packs to the identity per K/V head: block `kv` of
     // the identity maps o_flat to the values of K/V head `kv` only.
-    let g = Geometry {
-        rows: 1,
-        hq: N_HEAD,
-        d: HEAD,
-        gqa: GQA,
-        scale: 1.0,
-        window: 1,
-        sink: 0,
-    };
     let n = N_KV * HEAD;
     let mut eye = vec![0.0; n * n];
     for i in 0..n {

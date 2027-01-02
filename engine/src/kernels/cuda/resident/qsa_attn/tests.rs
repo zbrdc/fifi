@@ -705,7 +705,7 @@ mod donor {
         }
     }
 
-    fn refused(result: Result<_, EngError>, expect: &str, case: &str) {
+    fn refused<T>(result: Result<T, EngError>, expect: &str, case: &str) {
         match result {
             Err(EngError::BadRequest(text)) => {
                 assert!(text.contains(expect), "{case}: {text:?} lacks {expect:?}");

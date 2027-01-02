@@ -318,7 +318,9 @@ impl QsaDonorShape {
     /// The bytes of a call with caches of `cache_element` bytes, or `None` outside the limits of
     /// [`QsaDonorShape::check`].
     pub(crate) fn bytes(&self, cache_element: usize) -> Option<QsaDonorBytes> {
-        self.check()?;
+        if !self.check() {
+            return None;
+        }
         let base = QsaAttnShape {
             m: self.m,
             n_head: self.n_head,
@@ -419,7 +421,6 @@ pub(crate) fn pack_m_v(m_v: &[f32], n_kv_head: usize) -> Vec<f32> {
 /// `[m][n_head][256]`. The adapter buffers follow [`QsaDonorBytes`].
 ///
 /// No executor builds this call yet.
-#[derive(Debug)]
 pub(crate) struct QsaDonorCall<'b> {
     pub(crate) shape: QsaDonorShape,
     pub(crate) ld: usize,
