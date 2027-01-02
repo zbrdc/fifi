@@ -507,6 +507,8 @@ pub(crate) fn check_donor_call(
 }
 
 #[cfg(all(test, feature = "native-cuda"))]
+mod donor_device_tests;
+#[cfg(all(test, feature = "native-cuda"))]
 mod donor_tests;
 #[cfg(all(test, feature = "native-cuda"))]
 mod tests;

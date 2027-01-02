@@ -80,9 +80,9 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
-    #[expect(
-        dead_code,
-        reason = "staged donor ABI; S3c device tests and S4 construct it"
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "staged donor ABI; S4 constructs it")
     )]
     #[link_name = "inference_cuda_qsa_donor_launch"]
     fn qsa_donor_raw(
@@ -94,9 +94,9 @@ unsafe extern "C" {
 
 /// The `repr(C)` mirror of `inference_cuda_qsa_donor_args` in `qsa_attn.h` (#644, S3). It is
 /// staged: no entry calls `qsa_donor_raw` until the two-zone kernel lands.
-#[expect(
-    dead_code,
-    reason = "staged donor ABI; S3c device tests and S4 construct it"
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged donor ABI; S4 constructs it")
 )]
 #[repr(C)]
 struct QsaDonorArgsRaw {
@@ -325,9 +325,9 @@ pub(in crate::kernels::cuda) fn qsa_attn_launch(
 
 /// The staged raw call of the two-zone donor entry (`inference_cuda_qsa_donor_args`). No executor
 /// builds one yet. S3c device parity tests and S4 construct it.
-#[expect(
-    dead_code,
-    reason = "staged donor call; S3c device tests and S4 construct it"
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged donor call; S4 constructs it")
 )]
 pub(in crate::kernels::cuda) struct QsaDonorRaw<'a> {
     pub(in crate::kernels::cuda) shape: QsaDonorShape,
@@ -349,9 +349,9 @@ pub(in crate::kernels::cuda) struct QsaDonorRaw<'a> {
     pub(in crate::kernels::cuda) status: Option<RawRange<'a>>,
 }
 
-#[expect(
-    dead_code,
-    reason = "staged donor call; S3c device tests and S4 construct it"
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged donor call; S4 constructs it")
 )]
 fn check_donor(call: &QsaDonorRaw<'_>) -> Result<QsaDonorBytes, DeviceFailure> {
     if call.cache_element != F16_ELEMENT && call.cache_element != F32_ELEMENT {
@@ -407,9 +407,9 @@ fn check_donor(call: &QsaDonorRaw<'_>) -> Result<QsaDonorBytes, DeviceFailure> {
 
 /// Queues the split, donor reduce and two-zone combine kernels on `stream`. Staged: no executor
 /// caller until S4, and `use_adapter == 0` until S3d.
-#[expect(
-    dead_code,
-    reason = "staged two-zone entry; S3c device tests and S4 construct it"
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged two-zone entry; S4 constructs it")
 )]
 pub(in crate::kernels::cuda) fn qsa_donor_launch(
     stream: &RawStream,
