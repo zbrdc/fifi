@@ -396,6 +396,42 @@ pub(crate) trait ResidencyTransitionTarget {
     }
 }
 
+fn kv_growth_budget(plan: KvGrowthPlan, headroom: u64) -> Result<(u64, u64, u64), EngError> {
+    if plan.delta_bytes == 0 {
+        return Ok((
+            headroom.saturating_sub(plan.one_visit_bytes).max(128 << 20),
+            0,
+            headroom,
+        ));
+    }
+    let swap_floor = headroom.max(128 << 20);
+    let overflow = || EngError::MemoryPlan("progressive KV growth peak overflows".into());
+    let peak = plan.peak_bytes().ok_or_else(overflow)?;
+    let required_free = peak.checked_add(swap_floor).ok_or_else(overflow)?;
+    Ok((swap_floor, peak, required_free))
+}
+
+fn try_retain_compatible_cache<T: ResidencyTransitionTarget>(
+    target: &T,
+    plan: KvGrowthPlan,
+    populated_tokens: usize,
+    refill_after: bool,
+    required_free: u64,
+) -> Result<Option<(u64, usize)>, EngError> {
+    if plan.delta_bytes == 0
+        || !refill_after
+        || populated_tokens == 0
+        || !target.keep_cache_on_growth()
+    {
+        return Ok(None);
+    }
+    let Some(usage) = target.reusable_cache() else {
+        return Ok(None);
+    };
+    let free = target.free_device_bytes()?;
+    Ok((free >= required_free).then_some(usage))
+}
+
 /// Transactionally grows progressive physical KV rings to cover `needed_tokens`.
 ///
 /// Synchronizes device readers, snapshots cache warmth, and releases transient workspace.
@@ -417,37 +453,12 @@ pub(crate) fn execute_kv_growth<T: ResidencyTransitionTarget>(
     };
     let t0 = Instant::now();
     let headroom = target.device_headroom_bytes()?;
-    let (swap_floor, peak, required_free) = if plan.delta_bytes == 0 {
-        (
-            headroom.saturating_sub(plan.one_visit_bytes).max(128 << 20),
-            0,
-            headroom,
-        )
-    } else {
-        let swap_floor = headroom.max(128 << 20);
-        let overflow = || EngError::MemoryPlan("progressive KV growth peak overflows".into());
-        let peak = plan.peak_bytes().ok_or_else(overflow)?;
-        let required_free = peak.checked_add(swap_floor).ok_or_else(overflow)?;
-        (swap_floor, peak, required_free)
-    };
+    let (swap_floor, peak, required_free) = kv_growth_budget(plan, headroom)?;
     target.synchronize_readers("residency_kv_growth_sync")?;
     target.snapshot_warmth();
     let released_workspace_bytes = target.release_transient_workspace();
-    let retained = if plan.delta_bytes != 0
-        && refill_after
-        && populated_tokens != 0
-        && target.keep_cache_on_growth()
-    {
-        match target.reusable_cache() {
-            Some(usage) => {
-                let free = target.free_device_bytes()?;
-                (free >= required_free).then_some(usage)
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
+    let retained =
+        try_retain_compatible_cache(target, plan, populated_tokens, refill_after, required_free)?;
     let (cleared_cache_bytes, cleared_cache_slots) = if retained.is_some() {
         (0, 0)
     } else {
@@ -1549,7 +1560,17 @@ mod tests {
         t.keep_cache = true;
         t.fail_free_query = true;
         let before = (t.cache_bytes, t.cache_slots, t.kv_context);
-        assert!(execute_kv_growth(None, &mut t, 512, 32768, true).is_err());
+        let err = execute_kv_growth(None, &mut t, 512, 32768, true).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EngError::Backend {
+                    operation: "free_device_bytes",
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
         assert_eq!(t.refill_calls, 0);
         assert_eq!((t.cache_bytes, t.cache_slots, t.kv_context), before);
     }
